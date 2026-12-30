@@ -20,6 +20,7 @@
 
 #include "dbtype_def.h"		/* DB_BIGINT */
 #include "log_lsa.hpp"
+#include "memory_private_allocator.hpp"
 #include "recovery.h"		/* LOG_RCV */
 #include "span.hpp"
 #include "storage_common.h"
@@ -83,18 +84,44 @@ enum oos_reclaim_intent_flag
   OOS_RECLAIM_INTERNAL_LOB = 0x2	/* the chains are in the heap's internal LOB file, not its OOS file */
 };
 
+using oos_chain_ref_vec = cubmem::vector<oos_chain_ref>;
+using oos_vfid_vec = cubmem::vector<VFID>;
+
 extern int oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
 				   const char *op_ctx, cubbase::span<const oos_chain_ref> refs);
 extern int oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
-				   const char *op_ctx, const std::vector<oos_chain_ref> &refs);
+				   const char *op_ctx, const oos_chain_ref_vec &refs);
 extern int oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid,
 					int flags, const char *op_ctx, cubbase::span<const oos_chain_ref> refs);
 extern int oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid,
-					int flags, const char *op_ctx, const std::vector<oos_chain_ref> &refs);
+					int flags, const char *op_ctx, const oos_chain_ref_vec &refs);
 extern int oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid,
 				       cubbase::span<const oos_chain_ref> refs, int flags = 0);
 extern int oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid,
-				       const std::vector<oos_chain_ref> &refs, int flags = 0);
+				       const oos_chain_ref_vec &refs, int flags = 0);
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+inline int
+oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
+			const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+{
+  return oos_log_reclaim_intent (thread_p, oos_vfid, owner_oid, flags, op_ctx,
+				 cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()));
+}
+inline int
+oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid, int flags,
+			     const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+{
+  return oos_log_heap_reclaim_intent (thread_p, heap_hfid, owner_oid, flags, op_ctx,
+				      cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()));
+}
+inline int
+oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const std::vector<oos_chain_ref> &refs,
+			    int flags = 0)
+{
+  return oos_log_update_drop_intent (thread_p, heap_hfid,
+				     cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()), flags);
+}
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 /* Vacuum's consumer of one RVOOS_NOTIFY_VACUUM record. Returns NO_ERROR, ER_INTERRUPTED (shutdown), the error
  * of a failed heap header lookup for the OOS file, whose heap is returned through heap_hfid_out (the caller
  * leaves the block for a later run), or, with defer_transient, ER_VACUUM_OOS_RECLAIM_DEFERRED for a wait that
@@ -104,7 +131,7 @@ extern int oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_
  * because the caller already left the block for a later run. notify_data is copied before the first page fix,
  * so it may point into the caller's log page. */
 extern int oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *notify_data, int notify_length,
-					HFID *heap_hfid_out, const std::vector<VFID> *deferred_heaps, bool defer_transient);
+					HFID *heap_hfid_out, const oos_vfid_vec *deferred_heaps, bool defer_transient);
 
 /* What oos_delete did with the chain a reference names. Every skip is a successful call that modified
  * nothing and set no error: the chain the reference described is gone, and whatever occupies its head
@@ -405,9 +432,10 @@ struct oos_check_head
 /* checkdb: appends to unreferenced_out every chain head of oos_vfid whose OID and identity stamp no element of
  * sorted_refs (sorted by oos_chain_ref_less) has. The caller must exclude every writer of the file and every pending
  * reclaim for the result to be exact. */
+using oos_check_head_vec = cubmem::vector<oos_check_head>;
 extern int oos_check_find_unreferenced_heads (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
-    const std::vector<oos_chain_ref> &sorted_refs,
-    std::vector<oos_check_head> &unreferenced_out);
+    const oos_chain_ref_vec &sorted_refs,
+    oos_check_head_vec &unreferenced_out);
 
 extern int oos_rv_redo_delete (THREAD_ENTRY *thread_p, LOG_RCV *rcv);
 extern int oos_rv_undo_insert (THREAD_ENTRY *thread_p, LOG_RCV *rcv);

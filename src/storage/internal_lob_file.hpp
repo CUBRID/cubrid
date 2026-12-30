@@ -25,6 +25,7 @@
 
 #include "dbtype_def.h"
 #include "internal_lob_marker.h"
+#include "memory_private_allocator.hpp"
 #include "oos_file.hpp"
 #include "object_domain.h"
 #include "oid.h"
@@ -52,7 +53,7 @@ struct internal_lob_reverse_writer
   int unit_capacity = 0;		/* plain bytes of a full unit */
   int chunk_payload = 0;		/* payload bytes of one OOS chunk */
   bool compress = false;		/* enable_string_compression when the value began */
-  std::vector<char> encoded;		/* the unit as stored: header, stored bytes */
+  cubmem::vector<char> encoded { shmem_heap_id (SHMEM_ID_SESSION_TABLE) };		/* the unit as stored: header, stored bytes */
   DB_BIGINT total_bytes = 0;
   DB_BIGINT logical_length = 0;
   DB_BIGINT expected_offset = 0;
@@ -75,8 +76,8 @@ struct internal_lob_reader
   DB_BIGINT total_bytes = 0;   /* physical payload bytes to expose */
   DB_BIGINT total_read = 0;
   bool opened = false;
-  std::vector<char> unit_plain;	/* the unit being handed out, decoded */
-  std::vector<char> unit_stored;	/* its stored bytes while they are decoded */
+  cubmem::vector<char> unit_plain { cubmem::req_heap_id (SHMEM_ID_FILE_MGR) };	/* the unit being handed out, decoded */
+  cubmem::vector<char> unit_stored { cubmem::req_heap_id (SHMEM_ID_FILE_MGR) };	/* its stored bytes while they are decoded */
   int unit_length = 0;
   int unit_position = 0;
 };

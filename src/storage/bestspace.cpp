@@ -35,6 +35,8 @@
 #include <chrono>
 #include <limits>
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1497,7 +1499,7 @@ namespace cubstorage
     bestspace_map::destroy (m_map);
     if (m_map_pages != nullptr)
       {
-	free_and_init (m_map_pages);
+	shmem_free_and_init (m_map_pages);
       }
   }
 
@@ -1507,22 +1509,14 @@ namespace cubstorage
     return get_shard (0) != nullptr;
   }
 
-  std::size_t
-  bestspace::get_memory_size () const
-  {
-    std::size_t size = sizeof (bestspace);
-
-    for (std::size_t i = 0; i < m_num_shards; i++)
-      {
-	size += get_shard (i) != nullptr ? sizeof (shard) : 0;
-      }
-    return size;
-  }
-
   bestspace::shard *
   bestspace::create_shard ()
   {
+#if defined (SERVER_MODE)
+    void *area = shmem_heap_alloc_aligned (SHMEM_ID_BESTSPACE, alignof (shard), sizeof (shard));
+#else
     void *area = cub_aligned_alloc (alignof (shard), sizeof (shard), __FILE__, __LINE__);
+#endif
 
     return area != nullptr ? placement_new (static_cast<shard *> (area), *this) : nullptr;
   }
@@ -1533,7 +1527,7 @@ namespace cubstorage
     if (s != nullptr)
       {
 	s->~shard ();
-	free (s);
+	shmem_free (s);
       }
   }
 
@@ -1567,7 +1561,6 @@ namespace cubstorage
 	destroy_shard (made);
 	return expected;
       }
-    bestspace_count_bytes (sizeof (shard));
     return made;
   }
 
@@ -1740,7 +1733,7 @@ namespace cubstorage
   bestspace::map_grow_page_slots ()
   {
     std::size_t alloc = m_map_pages_alloc == 0 ? 4 : m_map_pages_alloc * 2;
-    VPID *pages = (VPID *) realloc (m_map_pages, alloc * sizeof (VPID));
+    VPID *pages = (VPID *) shmem_realloc (SHMEM_ID_BESTSPACE, m_map_pages, alloc * sizeof (VPID));
 
     if (pages == nullptr)
       {
@@ -2104,7 +2097,7 @@ namespace cubstorage
     while (head)
       {
 	next = head->next;
-	delete head;
+	shmem_delete (SHMEM_ID_BESTSPACE, head);
 	head = next;
       }
   }
@@ -2143,8 +2136,8 @@ namespace cubstorage
     // the engine does not use exceptions, and in SERVER_MODE memory_wrapper.hpp turns 'new' into a macro that does not
     // take std::nothrow: malloc and construct in place (destroy_entry () undoes both)
     static_assert (alignof (bestspace) <= alignof (std::max_align_t), "malloc must align a bestspace");
-    registry_entry *node = (registry_entry *) malloc (sizeof (registry_entry));
-    void *area = malloc (sizeof (bestspace));
+    registry_entry *node = (registry_entry *) shmem_alloc (SHMEM_ID_BESTSPACE, sizeof (registry_entry));
+    void *area = shmem_alloc (SHMEM_ID_BESTSPACE, sizeof (bestspace));
 
     if (node == nullptr || area == nullptr)
       {
@@ -2152,15 +2145,15 @@ namespace cubstorage
 	bestspace_map::destroy (map);
 	if (map_pages != nullptr)
 	  {
-	    free_and_init (map_pages);
+	    shmem_free_and_init (map_pages);
 	  }
 	if (area != nullptr)
 	  {
-	    free_and_init (area);
+	    shmem_free_and_init (area);
 	  }
 	if (node != nullptr)
 	  {
-	    free_and_init (node);
+	    shmem_free_and_init (node);
 	  }
 	return nullptr;
       }
@@ -2174,11 +2167,10 @@ namespace cubstorage
     if (!node->entry->has_first_shard ())
       {
 	node->entry->~bestspace ();
-	free_and_init (node->entry);
-	free_and_init (node);
+	shmem_free_and_init (node->entry);
+	shmem_free_and_init (node);
 	return nullptr;
       }
-    bestspace_count_bytes (static_cast<std::int64_t> (node->entry->get_memory_size ()));
 
     std::lock_guard<std::mutex> lock (m_mutex);
     if (m_cache_count == 0)
@@ -2300,7 +2292,7 @@ namespace cubstorage
       {
 	return NO_ERROR;
       }
-    out = (pinned *) malloc (n * sizeof (pinned));
+    out = (pinned *) shmem_alloc (SHMEM_ID_BESTSPACE, n * sizeof (pinned));
     if (out == nullptr)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, n * sizeof (pinned));
@@ -2330,7 +2322,7 @@ namespace cubstorage
     }
     if (pins != nullptr)
       {
-	free_and_init (pins);
+	shmem_free_and_init (pins);
       }
   }
 
@@ -2571,7 +2563,7 @@ namespace cubstorage
     // the size reaches the count the list cannot be empty, hence get_tail_from_list () cannot return null here.
     if (TLS_cache.size < cache_count)
       {
-	cache = new registry_entry;	// does not throw, see memory_wrapper.hpp
+	cache = shmem_new (SHMEM_ID_BESTSPACE, registry_entry);	// does not throw, see memory_wrapper.hpp
 	if (cache == nullptr)
 	  {
 	    // the next call looks in the global list again
@@ -2602,10 +2594,9 @@ namespace cubstorage
   void
   bestspace_registry::destroy_entry (registry_entry *entry)
   {
-    bestspace_count_bytes (-static_cast<std::int64_t> (entry->entry->get_memory_size ()));
     entry->entry->~bestspace ();
-    free_and_init (entry->entry);
-    free_and_init (entry);
+    shmem_free_and_init (entry->entry);
+    shmem_free_and_init (entry);
   }
 
   // a node already taken out of the global list: a pinned one stays until its last unpin

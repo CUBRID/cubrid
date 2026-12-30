@@ -24,6 +24,8 @@
 #include "oos_file.hpp"
 #include "oos_small_vector.hpp"
 #include "record_descriptor.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 #include "thread_compat.hpp"
 
 #include <cstddef>
@@ -148,7 +150,7 @@ class heap_pending_record
     oos_small_vector<retained_value, 4> m_values;
     OID m_reused_stubs_class = OID_INITIALIZER;
     OID m_internal_lob_class = OID_INITIALIZER;
-    std::vector<int> m_reused_lob_attrs;
+    cubmem::vector<int> m_reused_lob_attrs { shmem_heap_id (SHMEM_ID_OOS_BESTSPACE) };
     bool m_lob_stubs_not_reusable = false;
     THREAD_ENTRY *m_scratch_owner = nullptr;
     std::size_t m_payload_used = 0;

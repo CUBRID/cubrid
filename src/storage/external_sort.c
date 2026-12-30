@@ -33,7 +33,7 @@
 #include "error_manager.h"
 #include "system_parameter.h"
 #include "memory_alloc.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "work_memory.h"
 #include "external_sort.h"
 #include "file_manager.h"
@@ -205,7 +205,7 @@ struct sort_param
   PX_STATUS px_status;
   int px_result_file_idx;
   THREAD_ENTRY *px_orig_thread_p;
-  rtmem_query_account_t *px_rtmem_account;
+  workmem_query_account_t *px_workmem_account;
   SORT_PARALLEL_TYPE px_type;
   SORT_PARAM *ori_sort_param;
   int px_parallel_num;
@@ -3655,7 +3655,7 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
       if (qfile_sort_rec_same_keys (key_info_p, base[i - 1], base[i]))
 	{
 	  assert ((*ctx.cmp_fn) (&base[i - 1], &base[i], ctx.cmp_arg) == 0
-		  || rtmem_heap_must_fail (thread_p->private_heap_id));
+		  || workmem_heap_must_fail (thread_p->private_heap_id));
 	  ents[i].flags = SORT_NK_EQ_PREV;
 	}
     }
@@ -3880,7 +3880,7 @@ sort_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, char **base, lo
 		  {
 		    /* a comparison that was refused memory has no answer; the statement ends with that error */
 		    assert ((*sort_param->cmp_fn) (&result[i - 1], &result[i], sort_param->cmp_arg) < 0
-			    || rtmem_heap_must_fail (thread_p->private_heap_id));
+			    || workmem_heap_must_fail (thread_p->private_heap_id));
 		  }
 	      }
 #endif
@@ -4157,7 +4157,7 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
   {
     size_t floor_bytes = (size_t) 4 * (size_t) DB_PAGESIZE;
     size_t ceiling_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
-    workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+    workmem_query_account_t *acc = (thread_p != NULL) ? workmem_heap_get_account (thread_p->private_heap_id) : NULL;
     size_t grant_bytes = workmem_area_acquire (&sort_param->wm_area, false, true, floor_bytes, ceiling_bytes, acc);
     int granted_buffers = (int) (grant_bytes / (size_t) DB_PAGESIZE);
     if (granted_buffers < 4)
@@ -4230,7 +4230,11 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
     }
   else
     {
+#if defined (SERVER_MODE)
+      px_sort_param = (SORT_PARAM *) db_private_alloc (thread_p, sizeof (SORT_PARAM) * sort_param->px_parallel_num);
+#else
       px_sort_param = (SORT_PARAM *) malloc (sizeof (SORT_PARAM) * sort_param->px_parallel_num);
+#endif
       if (px_sort_param == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -4323,11 +4327,16 @@ cleanup:
 	      if (px_sort_param[i].px_stats != NULL)
 		{
 		  perfmon_add_values_to_local (thread_p, px_sort_param[i].px_stats);
-		  free_and_init (px_sort_param[i].px_stats);
+		  perfmon_free_values (px_sort_param[i].px_stats);
+		  px_sort_param[i].px_stats = NULL;
 		}
 	    }
 	}
+#if defined (SERVER_MODE)
+      db_private_free_and_init (thread_p, px_sort_param);
+#else
       free_and_init (px_sort_param);
+#endif
     }
   else
 #endif
@@ -4348,8 +4357,8 @@ sort_listfile_execute (cubthread::entry & thread_ref, SORT_PARAM * sort_param)
   TSCTIMEVAL tv_diff;
   THREAD_ENTRY *thread_p = &thread_ref;
   bool is_worker = (&thread_ref != sort_param->px_orig_thread_p);
-  rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				is_worker ? sort_param->px_rtmem_account : nullptr,
+  workmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				is_worker ? sort_param->px_workmem_account : nullptr,
 				nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   PX_STATUS px_status;
 
@@ -5446,7 +5455,7 @@ sort_mt_play (SORT_MERGE_TREE * t, int a, int b)
 
       assert ((key_info != NULL && key_info->error != NO_ERROR)
 	      || ((k == 0) ? (long_rec || equal_unknown) : ((k < 0) == (ra < rb)))
-	      || rtmem_heap_must_fail (t->thread_p->private_heap_id));
+	      || workmem_heap_must_fail (t->thread_p->private_heap_id));
     }
 #endif
   if (ra < rb)
@@ -7603,7 +7612,7 @@ sort_return_used_resources (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, PA
     {
       if (sort_param->file_contents[k].num_pages != sort_param->file_contents[k].first_num_pages)
 	{
-	  free (sort_param->file_contents[k].num_pages);
+	  shmem_free (sort_param->file_contents[k].num_pages);
 	}
       sort_param->file_contents[k].num_pages = NULL;
     }
@@ -7827,7 +7836,7 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
       assert (min_worker_buffers <= sort_param->tot_buffers);
       size_t floor_bytes = (size_t) min_worker_buffers * (size_t) DB_PAGESIZE;
       size_t ceiling_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
-      workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+      workmem_query_account_t *acc = (thread_p != NULL) ? workmem_heap_get_account (thread_p->private_heap_id) : NULL;
       size_t grant_bytes =
 	workmem_area_acquire (&px_sort_param[i].wm_area, false, true, floor_bytes, ceiling_bytes, acc);
       int w_buffers = (int) (grant_bytes / (size_t) DB_PAGESIZE);
@@ -7871,7 +7880,7 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
       /* Copy the parent's thread_p. */
       px_sort_param[i].px_orig_thread_p =
 	thread_p->m_px_orig_thread_entry ? thread_p->m_px_orig_thread_entry : thread_p;
-      px_sort_param[i].px_rtmem_account = rtmem_heap_get_account (thread_p->private_heap_id);
+      px_sort_param[i].px_workmem_account = workmem_heap_get_account (thread_p->private_heap_id);
       px_sort_param[i].ori_sort_param = sort_param;
       px_sort_param[i].main_error_context = &cuberr::context::get_thread_local_context ();
     }
@@ -8061,7 +8070,7 @@ static int
 sort_merge_queue_run (THREAD_ENTRY * thread_p, SORT_MERGE_QUEUE_CTX * qctx)
 {
   pthread_mutex_lock (&qctx->mtx);
-  while (qctx->queue_size >= 2 && qctx->queue_size + qctx->in_flight > qctx->target_runs)
+  while (!qctx->has_error && qctx->queue_size >= 2 && qctx->queue_size + qctx->in_flight > qctx->target_runs)
     {
       sort_merge_queue_try_dispatch (qctx);
     }
@@ -8161,9 +8170,34 @@ sort_merge_queue_try_dispatch (SORT_MERGE_QUEUE_CTX * qctx)
       sort_merge_queue_setup_ctx (pool_idx, qctx, runs, k);
       qctx->in_flight++;
       ctx = &qctx->px_sort_param[pool_idx];
-      task = new parallel_query::callable_task (qctx->sort_param->px_worker_manager,
-						std::bind (sort_merge_nruns_queue_cb,
-							   std::placeholders::_1, ctx, qctx));
+      /* *INDENT-OFF* */
+      task =
+	shmem_new (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, qctx->sort_param->px_worker_manager,
+		      [ctx, qctx] (THREAD_ENTRY &thrd)
+		      {
+			sort_merge_nruns_queue_cb (thrd, ctx, qctx);
+		      });
+      /* *INDENT-ON* */
+      if (task == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  sizeof (parallel_query::callable_task));
+	  qctx->has_error = true;
+	  for (j = 0; j < k; j++)
+	    {
+	      if (runs[j].temp_file.volid != NULL_VOLID)
+		{
+		  sort_merge_queue_enqueue (qctx, runs[j]);
+		}
+	    }
+	  sort_merge_queue_release_ctx (qctx, pool_idx);
+	  qctx->in_flight--;
+	  if (qctx->in_flight == 0)
+	    {
+	      pthread_cond_signal (&qctx->done_cond);
+	    }
+	  return;
+	}
       qctx->sort_param->px_worker_manager->push_task (task);
     }
   else if (qctx->in_flight == 0)
@@ -8182,8 +8216,8 @@ sort_merge_nruns_queue_cb (cubthread::entry & thread_ref, SORT_PARAM * ctx, SORT
   int pool_idx;
 
   bool is_worker = (&thread_ref != ctx->px_orig_thread_p);
-  rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				is_worker ? ctx->px_rtmem_account : nullptr,
+  workmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				is_worker ? ctx->px_workmem_account : nullptr,
 				nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   thread_ref.tran_index = ctx->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = ctx->px_orig_thread_p;
@@ -8531,8 +8565,8 @@ sort_put_result_for_parallel (cubthread::entry & thread_ref, SORT_PARAM * sort_p
   PX_STATUS px_status;
 
   bool is_worker = (&thread_ref != sort_param->px_orig_thread_p);
-  rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				is_worker ? sort_param->px_rtmem_account : nullptr,
+  workmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				is_worker ? sort_param->px_workmem_account : nullptr,
 				nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
@@ -9561,7 +9595,7 @@ sort_run_add_new (FILE_CONTENTS * file_contents, int num_pages)
     {
       new_total_elements = ((int) (((float) file_contents->num_slots * SORT_EXPAND_DYN_ARRAY_RATIO) + 0.5));
       /* from malloc: a parallel worker adds the runs and the leader frees the array */
-      new_num_pages = (int *) malloc (new_total_elements * sizeof (int));
+      new_num_pages = (int *) shmem_alloc (SHMEM_ID_FILE_MGR, new_total_elements * sizeof (int));
       if (new_num_pages == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_total_elements * sizeof (int));
@@ -9570,7 +9604,7 @@ sort_run_add_new (FILE_CONTENTS * file_contents, int num_pages)
       memcpy (new_num_pages, file_contents->num_pages, file_contents->num_slots * sizeof (int));
       if (file_contents->num_pages != file_contents->first_num_pages)
 	{
-	  free (file_contents->num_pages);
+	  shmem_free (file_contents->num_pages);
 	}
       file_contents->num_pages = new_num_pages;
       file_contents->num_slots = new_total_elements;

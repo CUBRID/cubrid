@@ -25,6 +25,8 @@
 #include "log_impl.h"
 
 #include <cstring>
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -41,8 +43,8 @@ mvcc_active_tran::mvcc_active_tran ()
 
 mvcc_active_tran::~mvcc_active_tran ()
 {
-  delete [] m_bit_area;
-  delete [] m_long_tran_mvccids;
+  shmem_delete_array (SHMEM_ID_MVCC, m_bit_area);
+  shmem_delete_array (SHMEM_ID_MVCC, m_long_tran_mvccids);
 }
 
 void
@@ -52,11 +54,20 @@ mvcc_active_tran::initialize ()
     {
       return;
     }
+#if defined (SERVER_MODE)
+  m_bit_area = cubmem::alloc_new_array<unit_type> (shmem_get_heap_id (SHMEM_ID_MVCC), BITAREA_MAX_SIZE);
+#else
   m_bit_area = new unit_type[BITAREA_MAX_SIZE] ();
+#endif
   m_bit_area_start_mvccid = MVCCID_FIRST;
   m_bit_area_length = 0;
   m_long_tran_mvccids_capacity = long_tran_max_size ();
+#if defined (SERVER_MODE)
+  m_long_tran_mvccids = cubmem::alloc_new_array<MVCCID> (shmem_get_heap_id (SHMEM_ID_MVCC),
+			m_long_tran_mvccids_capacity);
+#else
   m_long_tran_mvccids = new MVCCID[m_long_tran_mvccids_capacity] ();
+#endif
   m_long_tran_mvccids_length = 0;
   m_initialized = true;
 }
@@ -64,10 +75,10 @@ mvcc_active_tran::initialize ()
 void
 mvcc_active_tran::finalize ()
 {
-  delete [] m_bit_area;
+  shmem_delete_array (SHMEM_ID_MVCC, m_bit_area);
   m_bit_area = NULL;
 
-  delete [] m_long_tran_mvccids;
+  shmem_delete_array (SHMEM_ID_MVCC, m_long_tran_mvccids);
   m_long_tran_mvccids = NULL;
   m_long_tran_mvccids_capacity = 0;
 
@@ -550,7 +561,11 @@ mvcc_active_tran::reserve_long_transactions (size_t count)
 
   /* Replacing the array is safe only when no other thread reads it: logtb_expand_trantable () grows the arrays of
    * the MVCC table and of the transaction descriptors while recovery runs alone. */
+#if defined (SERVER_MODE)
+  new_mvccids = cubmem::alloc_new_array<MVCCID> (shmem_get_heap_id (SHMEM_ID_MVCC), count);
+#else
   new_mvccids = new MVCCID[count] ();
+#endif
   if (new_mvccids == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, count * sizeof (MVCCID));
@@ -560,7 +575,7 @@ mvcc_active_tran::reserve_long_transactions (size_t count)
     {
       std::memcpy (new_mvccids, m_long_tran_mvccids, get_long_tran_memsize ());
     }
-  delete [] m_long_tran_mvccids;
+  shmem_delete_array (SHMEM_ID_MVCC, m_long_tran_mvccids);
   m_long_tran_mvccids = new_mvccids;
   m_long_tran_mvccids_capacity = count;
 

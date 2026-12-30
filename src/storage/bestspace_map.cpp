@@ -31,6 +31,7 @@
 #include <limits>
 #include <type_traits>
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -38,9 +39,6 @@ namespace cubstorage
 {
   namespace
   {
-    // written when a table is loaded or its map grows, read once a second; on a line of its own
-    alignas (64) std::atomic<std::int64_t> bestspace_total_bytes (0);
-
     constexpr std::uint64_t ALL_NOT_DATA = 0xEEEEEEEEEEEEEEEEULL;
     constexpr std::uint64_t ALL_UNVERIFIED = 0xFFFFFFFFFFFFFFFFULL;
 
@@ -64,7 +62,7 @@ namespace cubstorage
 	  return nullptr;
 	}
 #endif
-      void *mem = malloc (sizeof (T));
+      void *mem = shmem_alloc (SHMEM_ID_BESTSPACE, sizeof (T));
       if (mem == nullptr)
 	{
 	  return nullptr;
@@ -79,7 +77,7 @@ namespace cubstorage
       if (ptr != nullptr)
 	{
 	  ptr->~T ();
-	  free_and_init (ptr);
+	  shmem_free_and_init (ptr);
 	}
     }
 
@@ -139,18 +137,6 @@ namespace cubstorage
   // bestspace_map
   //////////////////////////////////////////////////////////////////////////
 
-  void
-  bestspace_count_bytes (std::int64_t delta)
-  {
-    bestspace_total_bytes.fetch_add (delta, std::memory_order_relaxed);
-  }
-
-  std::int64_t
-  bestspace_get_total_bytes ()
-  {
-    return bestspace_total_bytes.load (std::memory_order_relaxed);
-  }
-
   bestspace_map::bestspace_map ()
     : m_inline_persist_dirty (0)
     , m_root (nullptr)
@@ -192,12 +178,10 @@ namespace cubstorage
       }
     m_claim_floor.store (0);
     m_claim_floor_epoch.store (0);
-    bestspace_count_bytes (sizeof (bestspace_map));
   }
 
   bestspace_map::~bestspace_map ()
   {
-    bestspace_count_bytes (-static_cast<std::int64_t> (m_bytes.load (std::memory_order_relaxed)));
     free_tree (m_root.load ());
     free_radix (m_radix.load (), 0);
     bsmap_free (m_spare.mid);
@@ -1967,7 +1951,6 @@ namespace cubstorage
   bestspace_map::count_bytes (std::size_t bytes)
   {
     m_bytes.fetch_add (bytes, std::memory_order_relaxed);
-    bestspace_count_bytes (static_cast<std::int64_t> (bytes));
   }
 
   void
@@ -2007,7 +1990,7 @@ namespace cubstorage
       {
 	if (m_stripes[i].buckets != nullptr)
 	  {
-	    free_and_init (m_stripes[i].buckets);
+	    shmem_free_and_init (m_stripes[i].buckets);
 	  }
       }
   }
@@ -2044,7 +2027,7 @@ namespace cubstorage
   bestspace_sector_table::grow (stripe &s)
   {
     std::size_t nb = s.num_buckets == 0 ? INITIAL_BUCKETS : s.num_buckets * 2, old_nb = s.num_buckets, i;
-    entry **buckets = static_cast<entry **> (malloc (nb * sizeof (entry *)));
+    entry **buckets = static_cast<entry **> (shmem_alloc (SHMEM_ID_BESTSPACE, nb * sizeof (entry *)));
     entry **old = s.buckets;
 
     if (buckets == nullptr)
@@ -2068,7 +2051,7 @@ namespace cubstorage
       }
     if (old != nullptr)
       {
-	free_and_init (old);
+	shmem_free_and_init (old);
       }
   }
 
@@ -2294,7 +2277,7 @@ namespace cubstorage
     n = static_cast<std::size_t> (std::unique (out, out + n) - out);
     if (n == 0 && out != nullptr)
       {
-	free_and_init (out);
+	shmem_free_and_init (out);
       }
     groups = out;
     count = n;
@@ -2338,13 +2321,14 @@ namespace cubstorage
 #endif
     if (new_cap > 0)
       {
-	grown = static_cast<std::uint64_t *> (realloc (list, new_cap * sizeof (std::uint64_t)));
+	grown = static_cast<std::uint64_t *> (shmem_realloc (SHMEM_ID_BESTSPACE, list,
+					      new_cap * sizeof (std::uint64_t)));
       }
     if (grown == nullptr)
       {
 	if (list != nullptr)
 	  {
-	    free_and_init (list);
+	    shmem_free_and_init (list);
 	  }
 	cap = 0;
 	return false;
@@ -2435,7 +2419,7 @@ namespace cubstorage
 	  list = detach_if (m_stripes[i], 0, true);
 	  if (m_stripes[i].buckets != nullptr)
 	    {
-	      free_and_init (m_stripes[i].buckets);
+	      shmem_free_and_init (m_stripes[i].buckets);
 	    }
 	  m_stripes[i].num_buckets = 0;
 	}

@@ -25,9 +25,9 @@
 
 #include "dbtype_def.h"
 #include "db_client_type.hpp"
+#include "memory_private_allocator.hpp"
 #include "packable_object.hpp"
-
-#include <string>
+#include "memory_segment.h"
 
 /* BOOT_CLIENT_TYPE : needed for legacy code */
 typedef enum db_client_type BOOT_CLIENT_TYPE;
@@ -39,12 +39,12 @@ struct clientids : public cubpacking::packable_object
 {
   public:
     db_client_type client_type;
-    std::string client_info;
-    std::string db_user;
-    std::string program_name;
-    std::string login_name;
-    std::string host_name;
-    std::string client_ip_addr;
+    cubmem::string client_info;
+    cubmem::string db_user;
+    cubmem::string program_name;
+    cubmem::string login_name;
+    cubmem::string host_name;
+    cubmem::string client_ip_addr;
     int process_id;
 
     clientids ();
@@ -84,7 +84,7 @@ struct clientids : public cubpacking::packable_object
 typedef struct boot_client_credential BOOT_CLIENT_CREDENTIAL;
 struct boot_client_credential : public clientids
 {
-  std::string db_name;		/* DB_MAX_IDENTIFIER_LENGTH */
+  cubmem::string db_name;		/* DB_MAX_IDENTIFIER_LENGTH */
   char *preferred_hosts;	/* LINE_MAX */
   int connect_order;
 

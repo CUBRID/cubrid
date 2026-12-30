@@ -20,6 +20,8 @@
 
 #include "dbtype_def.h"
 #include "internal_lob_file.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 #include "storage_common.h"
 #include "thread_compat.hpp"
 
@@ -30,8 +32,13 @@
 class internal_lob_upload_store
 {
   public:
-    internal_lob_upload_store ();
+    explicit internal_lob_upload_store (cubmem::heap_id heap_id);
     ~internal_lob_upload_store ();
+
+    cubmem::heap_id get_heap_id () const noexcept
+    {
+      return m_heap_id;
+    }
 
     int begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT logical_length, INT64 &token);
     int append (INT64 token, const char *data, int data_size);
@@ -49,7 +56,7 @@ class internal_lob_upload_store
       internal_lob_temp_spool spool;
       int live = 0;		/* payloads with a range in spool */
     };
-    using shared_list = std::list<shared_spool>;
+    using shared_list = cubmem::list<shared_spool>;
 
     struct payload
     {
@@ -67,7 +74,7 @@ class internal_lob_upload_store
       shared_list::iterator shared;
       DB_BIGINT base = 0;
     };
-    using payload_map = std::unordered_map<INT64, payload>;
+    using payload_map = cubmem::unordered_map<INT64, payload>;
 
     /* Drops one payload with its own spool or its shared range.  Caller holds m_mutex. */
     payload_map::iterator erase (payload_map::iterator it);
@@ -76,6 +83,7 @@ class internal_lob_upload_store
     int append_to (internal_lob_temp_spool &spool, const char *data, int size);
 
     std::mutex m_mutex;
+    cubmem::heap_id m_heap_id;
     INT64 m_next_token;
     payload_map m_payloads;
     shared_list m_shared;

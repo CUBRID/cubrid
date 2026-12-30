@@ -699,7 +699,7 @@ mvcc_info::mvcc_info ()
   , id (MVCCID_NULL)
   , self_locked_mvccid (MVCCID_NULL)
   , recent_snapshot_lowest_active_mvccid (MVCCID_NULL)
-  , sub_ids ()
+  , sub_ids (shmem_heap_id (SHMEM_ID_MVCC))
 {
 }
 

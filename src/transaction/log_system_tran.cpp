@@ -30,21 +30,33 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 std::mutex systb_Mutex;
-std::forward_list<log_tdes *> systb_Free_tdes_list;
-std::forward_list<log_tdes *> systb_Claimed_nodes;	// their list nodes: to give a tdes back needs no memory
+cubmem::forward_list<log_tdes *> systb_Free_tdes_list (shmem_heap_id (SHMEM_ID_TRAN_TABLE));
+cubmem::forward_list<log_tdes *> systb_Claimed_nodes (shmem_heap_id (
+	    SHMEM_ID_TRAN_TABLE));	// their list nodes: to give a tdes back needs no memory
 TRANID systb_Next_tranid = LOG_SYSTEM_WORKER_FIRST_TRANID;
 
 // recovery - simulate the system workers from runtime
-std::map<TRANID, log_tdes *> systb_System_tdes;
+cubmem::map<TRANID, log_tdes *> systb_System_tdes (shmem_heap_id (SHMEM_ID_TRAN_TABLE));
 
 static log_tdes *
 systdes_create_tdes ()
 {
+#if defined (SERVER_MODE)
+  auto tdes_del = [] (log_tdes * p)
+  {
+    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_TRAN_TABLE), p);
+  };
+  std::unique_ptr<log_tdes, decltype (tdes_del)> tdes (cubmem::alloc_new<log_tdes> (shmem_get_heap_id (
+	      SHMEM_ID_TRAN_TABLE)), tdes_del);
+#else
   std::unique_ptr<log_tdes> tdes (new log_tdes ());	// does not throw, see memory_wrapper.hpp
+#endif
   if (tdes == NULL)
     {
       throw std::bad_alloc ();
@@ -151,7 +163,7 @@ log_system_tdes::~log_system_tdes ()
   else
     {
       logtb_finalize_tdes (NULL, m_tdes);
-      delete m_tdes;
+      shmem_delete (SHMEM_ID_TRAN_TABLE, m_tdes);
       m_tdes = NULL;
     }
 }
@@ -209,7 +221,13 @@ log_system_tdes::rv_simulate_system_tdes (TRANID trid)
   else
     {
       cubthread::entry &thread_r = cubthread::get_entry ();
-      thread_r.set_system_tdes (new log_system_tdes (it->second));
+      log_system_tdes *tdes = shmem_new (SHMEM_ID_TRAN_TABLE, log_system_tdes, it->second);
+      if (tdes == nullptr)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (log_system_tdes));
+	  return;
+	}
+      thread_r.set_system_tdes (tdes);
     }
 }
 
@@ -238,7 +256,7 @@ log_system_tdes::destroy_system_transactions ()
       systb_Free_tdes_list.pop_front ();
 
       logtb_finalize_tdes (NULL, tdes);
-      delete tdes;
+      shmem_delete (SHMEM_ID_TRAN_TABLE, tdes);
     }
   assert (systb_System_tdes.empty ());
 }

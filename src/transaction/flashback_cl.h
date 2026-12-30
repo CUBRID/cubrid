@@ -29,6 +29,7 @@
 #include "dynamic_array.h"
 #include "storage_common.h"
 #include "log_lsa.hpp"
+#include "memory_segment.h"
 
 #define FLASHBACK_FIND_SUMMARY_ENTRY(trid, summary_info, summary_entry) \
   do \
@@ -55,7 +56,7 @@ typedef struct flashback_summary_info
 } FLASHBACK_SUMMARY_INFO;
 
 // *INDENT-OFF*
-typedef std::unordered_map<TRANID, FLASHBACK_SUMMARY_INFO> FLASHBACK_SUMMARY_INFO_MAP;
+typedef cubmem::unordered_map<TRANID, FLASHBACK_SUMMARY_INFO> FLASHBACK_SUMMARY_INFO_MAP;
 // *INDENT-ON*
 
 extern int flashback_find_class_index (OID * oidlist, int list_size, OID classoid);

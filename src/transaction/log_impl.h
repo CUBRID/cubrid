@@ -54,6 +54,7 @@
 #include "porting.h"
 #include "recovery.h"
 #include "release_string.h"
+#include "memory_segment.h"
 #include "storage_common.h"
 #include "tde.h"
 #include "thread_entry.hpp"
@@ -610,7 +611,8 @@ struct log_tdes
    * fetching of a page. */
   tx_transient_class_registry m_modified_classes;	// list of classes made dirty
   // *INDENT-OFF*
-  std::vector<LOG_WRITTEN_SERIAL> m_written_serials;	// _db_serial rows inserted or updated
+  cubmem::vector<LOG_WRITTEN_SERIAL> m_written_serials =
+    cubmem::vector<LOG_WRITTEN_SERIAL> (shmem_heap_id (SHMEM_ID_TRAN_TABLE));	// _db_serial rows inserted or updated
   // *INDENT-ON*
 
   int num_transient_classnames;	/* # of transient classnames by this transaction */
@@ -627,13 +629,14 @@ struct log_tdes
   // *INDENT-OFF*
   /* HA apply only: the internal LOB chunk chains being rebuilt by this transaction, one per target
    * attribute.  See OOS_REPL_LOB_CHAIN. */
-  std::vector<OOS_REPL_LOB_CHAIN> oos_repl_lob_chains;
+  cubmem::vector<OOS_REPL_LOB_CHAIN> oos_repl_lob_chains =
+    cubmem::vector<OOS_REPL_LOB_CHAIN> (shmem_heap_id (SHMEM_ID_TRAN_TABLE));
   // *INDENT-ON*
   void *first_save_entry;	/* first save entry for the transaction */
 
   int suppress_replication;	/* suppress writing replication logs when flag is set */
 
-    std::vector < LOG_WSET_ENTRY > wset_entries;	/* writeset keys collected this transaction */
+    cubmem::vector < LOG_WSET_ENTRY > wset_entries = cubmem::vector < LOG_WSET_ENTRY > (shmem_heap_id (SHMEM_ID_WRITESET));	/* writeset keys collected this transaction */
   bool wset_fallback;		/* transaction-wide commit-order fallback; collected keys are discarded and
 				 * collection stops. Key limits, statement replication, NaN or unavailable key index
 				 * information set this flag, and so does a key that cannot be collected for want of memory
@@ -665,7 +668,7 @@ struct log_tdes
   LOG_BIND_VALUES *bind_history[MAX_NUM_EXEC_QUERY_HISTORY];	/* one block each; NULL: no values, or not kept */
   INT64 bind_bytes;		/* of all blocks */
   INT64 bind_bytes_counted;	/* the part that bind_account knows of */
-  struct rtmem_query_account *bind_account;	/* of the session, held while bind_bytes_counted > 0 */
+  struct workmem_query_account *bind_account;	/* of the session, held while bind_bytes_counted > 0 */
 
   int num_log_records_written;	/* # of log records generated */
 
@@ -998,14 +1001,18 @@ typedef struct cdc_producer
   CDC_TEMP_LOGBUF temp_logbuf[2];
 
 /* *INDENT-OFF* */
-  std::unordered_map <TRANID, char *> tran_user; /*to clear when log producer ends suddenly */
-  std::unordered_map<TRANID, int > tran_ignore;
+  cubmem::unordered_map<TRANID, char *> tran_user =
+    cubmem::unordered_map<TRANID, char *> (shmem_heap_id (SHMEM_ID_CDC)); /*to clear when log producer ends suddenly */
+  cubmem::unordered_map<TRANID, int> tran_ignore =
+    cubmem::unordered_map<TRANID, int> (shmem_heap_id (SHMEM_ID_CDC));
   /* For each transaction, its first log since its last DML or DDL supplemental record: the oldest log cdc may read
    * for the next DML of the transaction (its heap record, its OOS values and the supplemental copies of them). */
-  std::unordered_map<TRANID, LOG_LSA> dml_pending_lsa;
+  cubmem::unordered_map<TRANID, LOG_LSA> dml_pending_lsa =
+    cubmem::unordered_map<TRANID, LOG_LSA> (shmem_heap_id (SHMEM_ID_CDC));
   /* For each running transaction, its first RVOOS_INSERT into an Internal LOB file: a later DML of it may name a value
    * whose chain it wrote before its previous DML, such as an Internal LOB a driver sent ahead of the row. */
-  std::unordered_map<TRANID, LOG_LSA> oos_insert_lsa;
+  cubmem::unordered_map<TRANID, LOG_LSA> oos_insert_lsa =
+    cubmem::unordered_map<TRANID, LOG_LSA> (shmem_heap_id (SHMEM_ID_CDC));
   /* The changes to tran_user and tran_ignore, with the log that made them, oldest first: producing again from a position
    * (cdc_restart_call) takes back those of the logs after it. A user taken out of tran_user is kept here. */
   struct tran_change
@@ -1015,7 +1022,7 @@ typedef struct cdc_producer
     int kind;
     char *user;
   };
-  std::deque<tran_change> tran_changes;
+  cubmem::deque<tran_change> tran_changes = cubmem::deque<tran_change> (shmem_heap_id (SHMEM_ID_CDC));
   /* *INDENT-ON* */
   /* When the producer restarts at pending_rebuild_to_lsa, it re-reads the log from pending_rebuild_from_lsa to fill
    * dml_pending_lsa again. NULL when what was pending there is not known. */
@@ -1350,6 +1357,10 @@ extern int logtb_find_interrupt (int tran_index, bool * interrupt);
 extern TRAN_ISOLATION logtb_find_isolation (int tran_index);
 extern TRAN_ISOLATION logtb_find_current_isolation (THREAD_ENTRY * thread_p);
 extern bool logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool set);
+#if defined (SERVER_MODE)
+extern bool logtb_set_tran_index_interrupt_for_client (THREAD_ENTRY * thread_p, int tran_index, int client_id,
+						       bool set);
+#endif /* SERVER_MODE */
 extern bool logtb_set_suppress_repl_on_transaction (THREAD_ENTRY * thread_p, int tran_index, int set);
 extern bool logtb_is_interrupted (THREAD_ENTRY * thread_p, bool clear, bool * continue_checking);
 extern bool logtb_is_query_deadline_passed (const LOG_TDES * tdes, INT64 * now);
@@ -1526,5 +1537,52 @@ logtb_is_system_worker_tranid (TRANID trid)
 {
   return trid < NULL_TRANID;
 }
+
+static inline void *
+log_thread_scratch_alloc (THREAD_ENTRY * thread_p, size_t size)
+{
+#if defined (SERVER_MODE)
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  assert (thread_p != NULL && thread_p->own_heap_id != 0);
+  return memseg_alloc (thread_p->own_heap_id, size);
+#else
+  (void) thread_p;
+  return malloc (size);
+#endif
+}
+
+static inline void
+log_thread_scratch_free (THREAD_ENTRY * thread_p, void *ptr)
+{
+  if (ptr == NULL)
+    {
+      return;
+    }
+#if defined (SERVER_MODE)
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  assert (thread_p != NULL && thread_p->own_heap_id != 0);
+#if !defined (NDEBUG)
+  assert (workmem_thread_heap_owned_by_self (thread_p->own_heap_id));
+#endif
+  memseg_free (thread_p->own_heap_id, ptr);
+#else
+  (void) thread_p;
+  free (ptr);
+#endif
+}
+
+#define log_thread_scratch_free_and_init(thread_p, ptr) \
+  do \
+    { \
+      log_thread_scratch_free ((thread_p), (ptr)); \
+      (ptr) = NULL; \
+    } \
+  while (0)
 
 #endif /* _LOG_IMPL_H_ */

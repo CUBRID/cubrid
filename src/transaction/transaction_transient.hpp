@@ -22,6 +22,7 @@
 #include "lob_locator.hpp"
 #include "dbtype_def.h"
 #include "log_lsa.hpp"
+#include "memory_segment.h"
 #include "storage_common.h"
 
 #include <forward_list>
@@ -41,11 +42,13 @@ namespace cubthread
 // Modified classes
 //
 
+using tx_transient_string = cubmem::string;
+
 struct tx_transient_class_entry
 {
   OID m_class_oid;
   LOG_LSA m_last_modified_lsa;
-  std::string m_class_name;
+  tx_transient_string m_class_name = tx_transient_string (shmem_heap_id (SHMEM_ID_TRAN_TABLE));
 
   tx_transient_class_entry () = default;
   tx_transient_class_entry (const char *class_name, const OID &class_oid, const LOG_LSA &lsa);
@@ -56,8 +59,8 @@ struct tx_transient_class_entry
 class tx_transient_class_registry
 {
   private:
-    using list_type = std::forward_list<tx_transient_class_entry>;
-    list_type m_list;
+    using list_type = cubmem::forward_list<tx_transient_class_entry>;
+    list_type m_list = list_type (shmem_heap_id (SHMEM_ID_TRAN_TABLE));
 
   public:
     using map_func_type = std::function<void (const tx_transient_class_entry &, bool &)>;

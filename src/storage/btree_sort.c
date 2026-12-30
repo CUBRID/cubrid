@@ -44,7 +44,7 @@
 #include "error_manager.h"
 #include "system_parameter.h"
 #include "memory_alloc.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "work_memory.h"
 #include "btree.h"
 #include "btree_sort.h"
@@ -73,6 +73,8 @@
 #include "xasl_unpack_info.hpp"
 #include "ftab_set.hpp"
 #include <functional>
+#include "perf_monitor.h"
+#include "scope_exit.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -122,8 +124,27 @@ static_assert (BTSORT_MAX_PARALLEL <= BTSORT_PX_LEADER_FANIN, "the workers may l
     do {                          \
 	for (int i = 0; i < num; i++) {				\
 	    parallel_query::callable_task * task =		\
-	       new parallel_query::callable_task (sort_param->px_worker_manager, std::		\
-	          bind (function, std::placeholders::_1, &px_sort_param[i]));	\
+	       shmem_new (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, sort_param->px_worker_manager, \
+	          [p = &px_sort_param[i]] (THREAD_ENTRY &thrd) { \
+	            if (p->qctx != NULL) { workmem_qctx_attach (p->qctx); } \
+	            auto px_qctx_guard = make_scope_exit ([p] () { \
+	              if (p->qctx != NULL) { workmem_qctx_detach (p->qctx); } \
+	              if (p->ori_sort_param != NULL && p->ori_sort_param->px_active_workers != NULL) { \
+	                p->ori_sort_param->px_active_workers->fetch_sub (1, std::memory_order_release); \
+	              } \
+	            }); \
+	            function (thrd, p); \
+	          });	\
+	    if (task == NULL) {					\
+	        er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (parallel_query::callable_task)); \
+	        pthread_mutex_lock (sort_param->px_mtx);	\
+	        for (int j = i; j < num; j++) {			\
+	            px_sort_param[j].px_status = BTSORT_PX_ERR_FAILED; \
+	        }						\
+	        pthread_mutex_unlock (sort_param->px_mtx);	\
+	        break;						\
+	    }							\
+	    sort_param->px_active_workers->fetch_add (1, std::memory_order_relaxed); \
 	    sort_param->px_worker_manager->push_task(task);	\
 	  }	\
     } while (0)
@@ -155,6 +176,7 @@ static_assert (BTSORT_MAX_PARALLEL <= BTSORT_PX_LEADER_FANIN, "the workers may l
 	} \
       pthread_mutex_unlock (sort_param->px_mtx); \
       sort_param->px_worker_manager->wait_workers (); \
+      assert (sort_param->px_active_workers->load (std::memory_order_acquire) == 0); \
     } while (0)
 
 enum btsort_px_status
@@ -289,9 +311,12 @@ struct btsort_param
   UINT64 *px_stats;		/* statistics of the workers that ran on this slot (sort, then index-leaf), handed over
 				 * as each ends; btsort's cleanup merges them into the main thread once all are done */
 #if defined(SERVER_MODE)
+  workmem_query_ctx_t *qctx;
+  std::atomic<int> *px_active_workers;
   pthread_mutex_t *px_mtx;	/* px_status mutex */
   pthread_cond_t *complete_cond;	/* complete condition */
 #endif
+  HL_HEAPID qctx_hid;
 };
 
 /* One input of the external merge phase: the first run of a temp file, a window of sectsize pages over it, and the
@@ -513,7 +538,7 @@ static int btsort_read_area (THREAD_ENTRY * thread_p, VFID * vfid, FILE_FIND_NTH
 			     INT32 num_pages, char *area_start);
 static int btsort_get_num_data_sectors (THREAD_ENTRY * thread_p, const BTSORT_PARAM * sort_param, int *n_sects);
 static int btsort_get_num_half_tmpfiles (int tot_buffers, int data_sects);
-static int btsort_run_add_new (BTSORT_FILE_CONTENTS * file_contents, int num_pages);
+static int btsort_run_add_new (HL_HEAPID qctx_hid, BTSORT_FILE_CONTENTS * file_contents, int num_pages);
 static void btsort_run_remove_first (BTSORT_FILE_CONTENTS * file_contents);
 static int btsort_run_count (const BTSORT_FILE_CONTENTS * file_contents);
 
@@ -1053,6 +1078,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
 #if defined(SERVER_MODE)
   pthread_mutex_t px_mtx;	/* px_status mutex */
   pthread_cond_t complete_cond;	/* complete condition */
+  std::atomic<int> px_active_workers { 0 };
 #endif
 
 #if defined(SERVER_MODE)
@@ -1071,7 +1097,10 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
     }
   sort_param->px_mtx = &px_mtx;
   sort_param->complete_cond = &complete_cond;
+  sort_param->qctx = sort_args->qctx;
+  sort_param->px_active_workers = &px_active_workers;
 #endif /* SERVER_MODE */
+  sort_param->qctx_hid = sort_args->qctx_hid;
 
   sort_param->cmp_fn = btsort_pick_compare (sort_args, &cmp_arg);
   sort_param->cmp_arg = &cmp_arg;
@@ -1119,7 +1148,11 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
   {
     size_t floor_bytes = (size_t) min_buffers * (size_t) DB_PAGESIZE;
     size_t ceiling_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
-    workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+    workmem_query_account_t *acc =
+#if defined (SERVER_MODE)
+      (sort_param->qctx != NULL) ? workmem_qctx_get_account (sort_param->qctx) :
+#endif
+      ((thread_p != NULL) ? workmem_heap_get_account (thread_p->private_heap_id) : NULL);
     size_t grant_bytes = workmem_area_acquire (&sort_param->wm_area, false, true, floor_bytes, ceiling_bytes, acc);
     int granted_buffers = (int) (grant_bytes / (size_t) DB_PAGESIZE);
     if (granted_buffers < min_buffers)
@@ -1224,7 +1257,9 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
     }
   else
     {
-      px_sort_param = (BTSORT_PARAM *) malloc (sizeof (BTSORT_PARAM) * sort_param->px_parallel_num);
+      px_sort_param =
+	(BTSORT_PARAM *) bt_load_alloc (sort_param->qctx_hid,
+					sizeof (BTSORT_PARAM) * sort_param->px_parallel_num);
       if (px_sort_param == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1292,7 +1327,8 @@ cleanup:
 	      if (px_sort_param[i].px_stats != NULL)
 		{
 		  perfmon_add_values_to_local (thread_p, px_sort_param[i].px_stats);
-		  free_and_init (px_sort_param[i].px_stats);
+		  perfmon_free_values (px_sort_param[i].px_stats);
+		  px_sort_param[i].px_stats = NULL;
 		}
 	      btsort_return_used_resources (thread_p, &px_sort_param[i], BTSORT_PX_THREAD_IN_PARALLEL);
 	    }
@@ -1300,7 +1336,8 @@ cleanup:
 
       btsort_return_used_resources (thread_p, sort_param, BTSORT_PX_MAIN_IN_PARALLEL);
       sort_param->px_worker_manager->release_workers ();
-      free_and_init (px_sort_param);
+      bt_load_free (sort_param->qctx_hid, px_sort_param);
+      px_sort_param = NULL;
     }
   else
 #endif
@@ -1432,9 +1469,11 @@ btsort_return_used_resources (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param
 	  if (sort_args_p->ftab_sets != NULL)
 	    {
 	      sort_args_p->ftab_sets->~vector ();
-	      free_and_init (sort_args_p->ftab_sets);
+	      bt_load_free (sort_param->qctx_hid, sort_args_p->ftab_sets);
+	      sort_args_p->ftab_sets = NULL;
 	    }
-	  free_and_init (sort_param->get_arg);
+	  bt_load_free (sort_param->qctx_hid, sort_param->get_arg);
+	  sort_param->get_arg = NULL;
 	}
 #endif /* SERVER_MODE */
     }
@@ -1936,7 +1975,7 @@ btsort_run_flush (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param, int out_fi
     }
 
   /* Record the insertion of the new pages of the file to global parameters */
-  error = btsort_run_add_new (&sort_param->file_contents[out_file], run_size);
+  error = btsort_run_add_new (sort_param->qctx_hid, &sort_param->file_contents[out_file], run_size);
   if (error != NO_ERROR)
     {
       return error;
@@ -2072,8 +2111,9 @@ btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param,
   int error = NO_ERROR;
   int parallel_num = sort_param->px_parallel_num;
   SORT_ARGS *sort_args_p = (SORT_ARGS *) sort_param->get_arg, *px_sort_args_p;
-  std::vector < ftab_set > ftab_sets (parallel_num);
-  ftab_set temp;
+  cubmem::heap_id hid (bt_load_effective_hid (sort_param->qctx_hid));
+  ftab_set::ftab_vector ftab_sets (hid);
+  ftab_set temp (hid);
   FILE_FTAB_COLLECTOR collector;
 
   /* copy sort_param for parallel sort */
@@ -2090,13 +2130,15 @@ btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param,
 
   for (int i = 0; i < parallel_num; i++)
     {
-      px_sort_args_p = (SORT_ARGS *) malloc (sizeof (SORT_ARGS));
+      px_sort_args_p = (SORT_ARGS *) bt_load_alloc (sort_param->qctx_hid, sizeof (SORT_ARGS));
       if (px_sort_args_p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SORT_ARGS));
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
       memcpy (px_sort_args_p, sort_param->get_arg, sizeof (SORT_ARGS));
+      px_sort_args_p->qctx = sort_param->qctx;
+      px_sort_args_p->qctx_hid = sort_param->qctx_hid;
       px_sort_param[i].get_arg = px_sort_args_p;
       px_sort_param[i].get_fn = &btree_sort_get_next_parallel;
       px_sort_args_p->ftab_sets = NULL;
@@ -2119,20 +2161,20 @@ btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param,
 	}
       temp.convert (&collector);
       db_private_free_and_init (thread_p, collector.partsect_ftab);
-      ftab_sets = temp.split (parallel_num);
+      ftab_sets = temp.split (parallel_num, hid);
       for (int j = 0; j < parallel_num; j++)
 	{
 	  px_sort_args_p = (SORT_ARGS *) px_sort_param[j].get_arg;
 	  if (px_sort_args_p->ftab_sets == NULL)
 	    {
-	      px_sort_args_p->ftab_sets = (std::vector < ftab_set > *)malloc (sizeof (std::vector < ftab_set >));
+	      using ftab_vec_t = cubmem::vector < ftab_set >;
+	      px_sort_args_p->ftab_sets = (ftab_vec_t *) bt_load_alloc (sort_param->qctx_hid, sizeof (ftab_vec_t));
 	      if (px_sort_args_p->ftab_sets == NULL)
 		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			  sizeof (std::vector < ftab_set >));
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (ftab_vec_t));
 		  return ER_OUT_OF_VIRTUAL_MEMORY;
 		}
-	      placement_new (px_sort_args_p->ftab_sets);
+	      placement_new (px_sort_args_p->ftab_sets, hid);
 	    }
 	  /* Always push (even if empty) to keep ftab_sets index aligned with cur_class.
 	   * An empty ftab_set causes get_next_vpid() to return S_END immediately. */
@@ -2279,7 +2321,8 @@ btsort_px_hand_over_stats (THREAD_ENTRY * thread_p, BTSORT_PARAM * sort_param)
   else
     {
       perfmon_merge_values (sort_param->px_stats, stats);
-      free_and_init (stats);
+      perfmon_free_values (stats);
+      stats = NULL;
     }
 }
 
@@ -3117,7 +3160,8 @@ btsort_merge_close_run (BTSORT_MERGE_CTX * ctx)
       btsort_run_remove_first (&sort_param->file_contents[i]);
     }
 
-  error = btsort_run_add_new (&sort_param->file_contents[ctx->out.file_idx], ctx->out.run_written_pages);
+  error = btsort_run_add_new (sort_param->qctx_hid, &sort_param->file_contents[ctx->out.file_idx],
+			      ctx->out.run_written_pages);
   if (error != NO_ERROR)
     {
       return error;
@@ -3149,7 +3193,7 @@ btsort_merge_copy_run (THREAD_ENTRY * thread_p, BTSORT_MERGE_CTX * ctx, BTSORT_M
   int read_pages;
   int error;
 
-  error = btsort_run_add_new (&sort_param->file_contents[out_file_idx], cp_pages);
+  error = btsort_run_add_new (sort_param->qctx_hid, &sort_param->file_contents[out_file_idx], cp_pages);
   if (error != NO_ERROR)
     {
       return error;
@@ -4744,7 +4788,7 @@ btsort_px_construct_index_leaf (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_
       est_ovf_pages = (int) MIN (ovf_upper, MIN (cap, (INT64) INT_MAX));
     }
   error = bt_load_provider_open (thread_p, &provider, sort_args->btid->sys_btid, n_shards, est_main_pages,
-				 est_ovf_pages, true);
+				 est_ovf_pages, true, sort_param->qctx_hid);
   if (error != NO_ERROR)
     {
       goto cleanup;
@@ -4829,9 +4873,11 @@ btsort_alloc_temp_slots (BTSORT_PARAM * sort_param)
   int n = sort_param->tot_tempfiles;
   int i;
 
-  sort_param->temp = (VFID *) malloc ((size_t) n * sizeof (VFID));
-  sort_param->temp_cursor = (FILE_FIND_NTH_CURSOR *) malloc ((size_t) n * sizeof (FILE_FIND_NTH_CURSOR));
-  sort_param->file_contents = (BTSORT_FILE_CONTENTS *) calloc ((size_t) n, sizeof (BTSORT_FILE_CONTENTS));
+  sort_param->temp = (VFID *) bt_load_alloc (sort_param->qctx_hid, (size_t) n * sizeof (VFID));
+  sort_param->temp_cursor =
+    (FILE_FIND_NTH_CURSOR *) bt_load_alloc (sort_param->qctx_hid, (size_t) n * sizeof (FILE_FIND_NTH_CURSOR));
+  sort_param->file_contents =
+    (BTSORT_FILE_CONTENTS *) bt_load_calloc (sort_param->qctx_hid, (size_t) n, sizeof (BTSORT_FILE_CONTENTS));
   sort_param->temp_slots = n;
   if (sort_param->temp == NULL || sort_param->temp_cursor == NULL || sort_param->file_contents == NULL)
     {
@@ -4847,7 +4893,8 @@ btsort_alloc_temp_slots (BTSORT_PARAM * sort_param)
       VFID_SET_NULL (&sort_param->temp[i]);
       file_find_nth_cursor_reset (&sort_param->temp_cursor[i]);
 
-      sort_param->file_contents[i].num_pages = (int *) calloc (BTSORT_INITIAL_DYN_ARRAY_SIZE, sizeof (int));
+      sort_param->file_contents[i].num_pages =
+	(int *) bt_load_calloc (sort_param->qctx_hid, BTSORT_INITIAL_DYN_ARRAY_SIZE, sizeof (int));
       if (sort_param->file_contents[i].num_pages == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -4879,18 +4926,22 @@ btsort_free_temp_slots (BTSORT_PARAM * sort_param)
 	{
 	  if (sort_param->file_contents[i].num_pages != NULL)
 	    {
-	      free_and_init (sort_param->file_contents[i].num_pages);
+	      bt_load_free (sort_param->qctx_hid, sort_param->file_contents[i].num_pages);
+	      sort_param->file_contents[i].num_pages = NULL;
 	    }
 	}
-      free_and_init (sort_param->file_contents);
+      bt_load_free (sort_param->qctx_hid, sort_param->file_contents);
+      sort_param->file_contents = NULL;
     }
   if (sort_param->temp != NULL)
     {
-      free_and_init (sort_param->temp);
+      bt_load_free (sort_param->qctx_hid, sort_param->temp);
+      sort_param->temp = NULL;
     }
   if (sort_param->temp_cursor != NULL)
     {
-      free_and_init (sort_param->temp_cursor);
+      bt_load_free (sort_param->qctx_hid, sort_param->temp_cursor);
+      sort_param->temp_cursor = NULL;
     }
   sort_param->temp_slots = 0;
 }
@@ -5219,7 +5270,7 @@ btsort_get_num_half_tmpfiles (int tot_buffers, int data_sects)
  *   num_pages(in): pages of the new run
  */
 static int
-btsort_run_add_new (BTSORT_FILE_CONTENTS * file_contents, int num_pages)
+btsort_run_add_new (HL_HEAPID qctx_hid, BTSORT_FILE_CONTENTS * file_contents, int num_pages)
 {
   int new_total_elements;
   int *new_num_pages;
@@ -5231,7 +5282,9 @@ btsort_run_add_new (BTSORT_FILE_CONTENTS * file_contents, int num_pages)
   if (new_run >= file_contents->num_slots)
     {
       new_total_elements = ((int) (((float) file_contents->num_slots * BTSORT_EXPAND_DYN_ARRAY_RATIO) + 0.5));
-      new_num_pages = (int *) realloc (file_contents->num_pages, (size_t) new_total_elements * sizeof (int));
+      new_num_pages =
+	(int *) bt_load_realloc (qctx_hid, file_contents->num_pages,
+				 (size_t) new_total_elements * sizeof (int));
       if (new_num_pages == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

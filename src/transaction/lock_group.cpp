@@ -30,6 +30,7 @@
 #include "thread_manager.hpp"
 
 #include <stdlib.h>
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -266,7 +267,7 @@ lock_group::leave (THREAD_ENTRY *thread_p)
 					    release->lock);
 	      break;
 	    }
-	  free_and_init (release);
+	  shmem_free_and_init (release);
 	}
       m_depth = 0;
     }
@@ -664,7 +665,7 @@ lock_group::clear ()
   for (; release != NULL; release = next)
     {
       next = release->next;
-      free_and_init (release);
+      shmem_free_and_init (release);
     }
   if (sections != 0 || owner != NULL || guest != NULL)
     {
@@ -762,7 +763,7 @@ lock_group::enter (THREAD_ENTRY *thread_p, LK_GROUP_REQUEST request, const LK_RE
   if (release != NULL && pgbuf_has_perm_pages_fixed (thread_p))
     {
       /* allocated before the mutex, under which no other lock is taken */
-      handed = (LK_PENDING_RELEASE *) malloc (sizeof (LK_PENDING_RELEASE));
+      handed = (LK_PENDING_RELEASE *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (LK_PENDING_RELEASE));
       if (handed != NULL)
 	{
 	  *handed = *release;
@@ -806,7 +807,7 @@ lock_group::enter (THREAD_ENTRY *thread_p, LK_GROUP_REQUEST request, const LK_RE
 	    {
 	      /* the owner's sleep is another transaction's to end; a conditional request does not share it */
 	      pthread_mutex_unlock (&m_mutex);
-	      free_and_init (handed);
+	      shmem_free_and_init (handed);
 	      return LK_NOTGRANTED_DUE_TIMEOUT;
 	    }
 	  /* the deadlock detector would not see a page fixed while waiting for an owner asleep */
@@ -835,7 +836,7 @@ lock_group::enter (THREAD_ENTRY *thread_p, LK_GROUP_REQUEST request, const LK_RE
     }
   assert (m_guest.load (std::memory_order_relaxed) == NULL || m_owner.load (std::memory_order_acquire) != NULL);
   pthread_mutex_unlock (&m_mutex);
-  free_and_init (handed);
+  shmem_free_and_init (handed);
   return LK_GRANTED;
 }
 

@@ -38,6 +38,7 @@
 #include <math.h>
 #include <stdlib.h>
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -309,8 +310,13 @@ stats_alloc_partition_ndv (CLASS_ATTR_NDV * class_attr_ndv, int part_cnt, int at
   assert (part_cnt > 0 && attr_cnt >= 0);
 
   class_attr_ndv->part_cnt = part_cnt;
-  class_attr_ndv->part_oids = (OID *) malloc ((size_t) part_cnt * sizeof (OID));
-  class_attr_ndv->part_ndv = (INT64 *) malloc (ndv_size);
+#if defined (SERVER_MODE)
+  class_attr_ndv->part_oids = (OID *) db_private_alloc (NULL, (size_t) part_cnt * sizeof (OID));
+  class_attr_ndv->part_ndv = (INT64 *) db_private_alloc (NULL, ndv_size);
+#else
+  class_attr_ndv->part_oids = (OID *) shmem_alloc (SHMEM_ID_CATALOG_REPR, (size_t) part_cnt * sizeof (OID));
+  class_attr_ndv->part_ndv = (INT64 *) shmem_alloc (SHMEM_ID_CATALOG_REPR, ndv_size);
+#endif
   if (class_attr_ndv->part_oids == NULL || class_attr_ndv->part_ndv == NULL)
     {
       stats_free_partition_ndv (class_attr_ndv);
@@ -329,11 +335,19 @@ stats_free_partition_ndv (CLASS_ATTR_NDV * class_attr_ndv)
 {
   if (class_attr_ndv->part_oids != NULL)
     {
-      free_and_init (class_attr_ndv->part_oids);
+#if defined (SERVER_MODE)
+      db_private_free_and_init (NULL, class_attr_ndv->part_oids);
+#else
+      shmem_free_and_init (class_attr_ndv->part_oids);
+#endif
     }
   if (class_attr_ndv->part_ndv != NULL)
     {
-      free_and_init (class_attr_ndv->part_ndv);
+#if defined (SERVER_MODE)
+      db_private_free_and_init (NULL, class_attr_ndv->part_ndv);
+#else
+      shmem_free_and_init (class_attr_ndv->part_ndv);
+#endif
     }
   class_attr_ndv->part_cnt = 0;
 }

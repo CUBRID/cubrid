@@ -52,6 +52,9 @@
 #include "query_executor.h"
 #include "query_opfunc.h"
 #include "server_support.h"
+#if defined (SERVER_MODE)
+#include "session.h"
+#endif
 #include "stream_to_xasl.h"
 #include "thread_manager.hpp"
 #include "thread_entry_task.hpp"
@@ -63,6 +66,7 @@
 #ifndef NDEBUG
 #include "db_value_printer.hpp"
 #endif
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -136,6 +140,7 @@ struct load_args
   MVCCID build_mvccid;
 
   SORT_ARGS *sort_args;		/* Leader's sort arguments; read by the parallel join to build the non-leaf levels. */
+  HL_HEAPID qctx_hid;		/* Query context heap ID owning LOAD_ARGS buffers; 0 falls back to FILE_MGR. */
   BT_LOAD_PROVIDER *provider;	/* Shared page provider of the parallel build; NULL on a serial put. */
   int worker_idx;		/* Shard index of this worker; -1 for the transaction thread (serial or px leader). */
   /* Vacuum notifications a shard worker made and has not mailed yet: a chain through LOG_PRIOR_NODE.next, oldest
@@ -239,6 +244,7 @@ struct bt_load_worker_slot
 
 struct bt_load_provider
 {
+  HL_HEAPID qctx_hid;
   BT_LOAD_VPID_POOL main_pool;
   BT_LOAD_VPID_POOL ovf_pool;
   VFID main_vfid;
@@ -290,10 +296,23 @@ class index_builder_loader_context : public cubthread::entry_manager
   public:
     std::atomic_bool m_has_error;			/* set by a failed task; cleared only when the build starts */
     std::atomic<std::uint64_t> m_tasks_executed;	/* a failed task sets m_has_error before it adds itself here */
+    std::atomic<int> m_first_error { NO_ERROR };
+    std::atomic<size_t> m_first_error_size { 0 };
+    std::atomic<int> m_active_workers { 0 };
+    workmem_query_ctx_t *m_qctx { NULL };
     const TP_DOMAIN *m_key_type;
     css_conn_entry *m_conn;
 
     index_builder_loader_context () = default;
+
+    void record_error (int err, size_t sz)
+    {
+      int expected = NO_ERROR;
+      if (m_first_error.compare_exchange_strong (expected, err, std::memory_order_acq_rel))
+	{
+	  m_first_error_size.store (sz, std::memory_order_relaxed);
+	}
+    }
 
   protected:
     void on_create (context_type &context) override;
@@ -304,6 +323,7 @@ class index_builder_loader_context : public cubthread::entry_manager
 class index_builder_loader_task: public cubthread::entry_task
 {
   private:
+    HL_HEAPID m_heap_id;
     BTID m_btid;
     OID m_class_oid;
     int m_unique_pk;
@@ -325,16 +345,19 @@ class index_builder_loader_task: public cubthread::entry_task
 
     index_builder_loader_task () = delete;
 
-    index_builder_loader_task (const BTID *btid, const OID *class_oid, int unique_pk,
+    index_builder_loader_task (HL_HEAPID heap_id, const BTID *btid, const OID *class_oid, int unique_pk,
                                index_builder_loader_context &load_context, std::atomic<int> &num_keys,
 			       std::atomic<int> &num_oids, std::atomic<int> &num_nulls);
     ~index_builder_loader_task ();
+
+    HL_HEAPID get_heap_id () const { return m_heap_id; }
 
     // add key to key set and return true if task is ready for execution, false otherwise
     batch_key_status add_key (const DB_VALUE *key, const OID &oid);
     bool has_keys () const;
 
     void execute (cubthread::entry &thread_ref);
+    void retire () override;
 
   private:
     void clear_keys ();
@@ -385,9 +408,9 @@ static int btree_index_sort (THREAD_ENTRY * thread_p, SORT_ARGS * sort_args, BTS
 			     void *out_args);
 static BTSORT_STATUS btree_sort_get_next (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg);
 static bool btree_sort_peeks_record (const SORT_ARGS * sort_args);
-static int list_add (BTREE_NODE ** list, VPID * pageid);
-static void list_remove_first (BTREE_NODE ** list);
-static void list_clear (BTREE_NODE * list);
+static int list_add (HL_HEAPID qctx_hid, BTREE_NODE ** list, VPID * pageid);
+static void list_remove_first (HL_HEAPID qctx_hid, BTREE_NODE ** list);
+static void list_clear (HL_HEAPID qctx_hid, BTREE_NODE * list);
 static int list_length (const BTREE_NODE * this_list);
 #if defined(CUBRID_DEBUG)
 static void list_print (const BTREE_NODE * this_list);
@@ -465,7 +488,8 @@ bt_load_key_clear (BTREE_KEY * key)
 {
   if (key->mode == BTREE_KEY_COPY && key->storage != NULL)
     {
-      free_and_init (key->storage);
+      bt_load_free (key->heap_id, key->storage);
+      key->storage = NULL;
     }
   key->capacity = 0;
   key->data = NULL;
@@ -524,7 +548,7 @@ bt_load_key_reserve (BTREE_KEY * key, int length)
       return NO_ERROR;
     }
 
-  storage = (char *) malloc ((size_t) length);
+  storage = (char *) bt_load_alloc (key->heap_id, (size_t) length);
   if (storage == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
@@ -535,7 +559,8 @@ bt_load_key_reserve (BTREE_KEY * key, int length)
     {
       key->data = NULL;
       key->length = 0;
-      free_and_init (key->storage);
+      bt_load_free (key->heap_id, key->storage);
+      key->storage = NULL;
     }
 
   key->storage = storage;
@@ -1330,6 +1355,10 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   BTID btid_global_stats = BTID_INITIALIZER;
   OID *notification_class_oid;
   bool is_sysop_started = false;
+#if defined (SERVER_MODE)
+  workmem_query_ctx_t *qctx = NULL;
+#endif
+  HL_HEAPID qctx_hid = 0;
 
   /* Check for robustness */
   if (!btid || !hfids || !class_oids || !attr_ids || !key_type)
@@ -1340,6 +1369,27 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 
   sort_args = &sort_args_info;
   load_args = &load_args_info;
+
+#if defined (SERVER_MODE)
+  {
+    SESSION_ID sid = DB_EMPTY_SESSION;
+    (void) session_get_session_id (thread_p, &sid);
+    qctx =
+      (sid != DB_EMPTY_SESSION)
+        ? workmem_qctx_create_with_session_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p), sid)
+        : workmem_qctx_create_with_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+    if (qctx == NULL)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	return NULL;
+      }
+    workmem_qctx_attach (qctx);
+    qctx_hid = workmem_qctx_to_heap_id (qctx);
+  }
+  sort_args->qctx = qctx;
+#endif /* SERVER_MODE */
+  sort_args->qctx_hid = qctx_hid;
+  load_args->qctx_hid = qctx_hid;
 
   /* Initialize pointers which might be used in case of error */
   load_args->nleaf.pgptr = NULL;
@@ -1433,7 +1483,9 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   btid_int.nonleaf_key_type = btree_generate_prefix_domain (&btid_int);
 
   BTREE_KEY_INIT (&load_args->cur_key, btid_int.key_type);
+  load_args->cur_key.heap_id = load_args->qctx_hid;
   BTREE_KEY_INIT (&load_args->nleaf_key, btid_int.nonleaf_key_type);
+  load_args->nleaf_key.heap_id = load_args->qctx_hid;
 
   /* Initialize the fields of sorting argument structures */
   sort_args->oldest_visible_mvccid = log_Gl.mvcc_table.get_global_oldest_visible ();
@@ -1541,7 +1593,8 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   load_args->leaf_nleaf_recdes.area_size = BTREE_MAX_KEYLEN_INPAGE + BTREE_MAX_OIDLEN_INPAGE;
   load_args->leaf_nleaf_recdes.length = 0;
   load_args->leaf_nleaf_recdes.type = REC_HOME;
-  load_args->leaf_nleaf_recdes.data = (char *) os_malloc (load_args->leaf_nleaf_recdes.area_size);
+  load_args->leaf_nleaf_recdes.data =
+    (char *) bt_load_alloc (load_args->qctx_hid, load_args->leaf_nleaf_recdes.area_size);
   if (load_args->leaf_nleaf_recdes.data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, load_args->leaf_nleaf_recdes.area_size);
@@ -1550,7 +1603,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   load_args->ovf_recdes.area_size = DB_PAGESIZE;
   load_args->ovf_recdes.length = 0;
   load_args->ovf_recdes.type = REC_HOME;
-  load_args->ovf_recdes.data = (char *) os_malloc (load_args->ovf_recdes.area_size);
+  load_args->ovf_recdes.data = (char *) bt_load_alloc (load_args->qctx_hid, load_args->ovf_recdes.area_size);
   if (load_args->ovf_recdes.data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, load_args->ovf_recdes.area_size);
@@ -1622,9 +1675,12 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 	{
 	  goto error;
 	}
-      os_free_and_init (load_args->leaf_nleaf_recdes.data);
-      os_free_and_init (load_args->ovf_recdes.data);
-      free_and_init (load_args->ovf_dir_entries);
+      bt_load_free (load_args->qctx_hid, load_args->leaf_nleaf_recdes.data);
+      load_args->leaf_nleaf_recdes.data = NULL;
+      bt_load_free (load_args->qctx_hid, load_args->ovf_recdes.data);
+      load_args->ovf_recdes.data = NULL;
+      bt_load_free (load_args->qctx_hid, load_args->ovf_dir_entries);
+      load_args->ovf_dir_entries = NULL;
       bt_load_clear_keys (load_args);
 #if !defined(NDEBUG)
       (void) btree_verify_tree (thread_p, &class_oids[0], &btid_int, bt_name);
@@ -1666,9 +1722,12 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       /* There is at least one leaf page */
 
       /* Release the memory area */
-      os_free_and_init (load_args->leaf_nleaf_recdes.data);
-      os_free_and_init (load_args->ovf_recdes.data);
-      free_and_init (load_args->ovf_dir_entries);
+      bt_load_free (load_args->qctx_hid, load_args->leaf_nleaf_recdes.data);
+      load_args->leaf_nleaf_recdes.data = NULL;
+      bt_load_free (load_args->qctx_hid, load_args->ovf_recdes.data);
+      load_args->ovf_recdes.data = NULL;
+      bt_load_free (load_args->qctx_hid, load_args->ovf_dir_entries);
+      load_args->ovf_dir_entries = NULL;
       bt_load_clear_keys (load_args);
 
       if (prm_get_bool_value (PRM_ID_LOG_BTREE_OPS))
@@ -1696,9 +1755,12 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       log_sysop_abort (thread_p);
       is_sysop_started = false;
 
-      os_free_and_init (load_args->leaf_nleaf_recdes.data);
-      os_free_and_init (load_args->ovf_recdes.data);
-      free_and_init (load_args->ovf_dir_entries);
+      bt_load_free (load_args->qctx_hid, load_args->leaf_nleaf_recdes.data);
+      load_args->leaf_nleaf_recdes.data = NULL;
+      bt_load_free (load_args->qctx_hid, load_args->ovf_recdes.data);
+      load_args->ovf_recdes.data = NULL;
+      bt_load_free (load_args->qctx_hid, load_args->ovf_dir_entries);
+      load_args->ovf_dir_entries = NULL;
       bt_load_clear_keys (load_args);
 
       BTID_SET_NULL (btid);
@@ -1746,6 +1808,14 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 		     btid_int.sys_btid->root_pageid, btid_int.sys_btid->vfid.volid, btid_int.sys_btid->vfid.fileid);
     }
 
+#if defined (SERVER_MODE)
+  if (qctx != NULL)
+    {
+      workmem_qctx_detach (qctx);
+      workmem_qctx_destroy (qctx, false);
+    }
+#endif
+
   return btid;
 
 error:
@@ -1773,13 +1843,16 @@ error:
   btid->root_pageid = NULL_PAGEID;
   if (load_args->leaf_nleaf_recdes.data)
     {
-      os_free_and_init (load_args->leaf_nleaf_recdes.data);
+      bt_load_free (load_args->qctx_hid, load_args->leaf_nleaf_recdes.data);
+      load_args->leaf_nleaf_recdes.data = NULL;
     }
   if (load_args->ovf_recdes.data)
     {
-      os_free_and_init (load_args->ovf_recdes.data);
+      bt_load_free (load_args->qctx_hid, load_args->ovf_recdes.data);
+      load_args->ovf_recdes.data = NULL;
     }
-  free_and_init (load_args->ovf_dir_entries);
+  bt_load_free (load_args->qctx_hid, load_args->ovf_dir_entries);
+  load_args->ovf_dir_entries = NULL;
   bt_load_clear_keys (load_args);
 
   pgbuf_unfix_and_init_after_check (thread_p, load_args->leaf.pgptr);
@@ -1788,12 +1861,12 @@ error:
 
   if (load_args->push_list != NULL)
     {
-      list_clear (load_args->push_list);
+      list_clear (load_args->qctx_hid, load_args->push_list);
       load_args->push_list = NULL;
     }
   if (load_args->pop_list != NULL)
     {
-      list_clear (load_args->pop_list);
+      list_clear (load_args->qctx_hid, load_args->pop_list);
       load_args->pop_list = NULL;
     }
 
@@ -1805,6 +1878,14 @@ error:
     {
       log_sysop_abort (thread_p);
     }
+
+#if defined (SERVER_MODE)
+  if (qctx != NULL)
+    {
+      workmem_qctx_detach (qctx);
+      workmem_qctx_destroy (qctx, true);
+    }
+#endif
 
   return NULL;
 }
@@ -2021,7 +2102,7 @@ btree_connect_page (THREAD_ENTRY * thread_p, DB_VALUE * key, int max_key_len, VP
       load_args->nleaf.pgptr = NULL;
 
       /* Insert the pageid to the linked list */
-      if (list_add (&load_args->push_list, &load_args->nleaf.vpid) != NO_ERROR)
+      if (list_add (load_args->qctx_hid, &load_args->push_list, &load_args->nleaf.vpid) != NO_ERROR)
 	{
 	  return NULL;
 	}
@@ -2320,7 +2401,7 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
     }
 
   /* Insert the pageid to the linked list */
-  ret = list_add (&load_args->push_list, &load_args->nleaf.vpid);
+  ret = list_add (load_args->qctx_hid, &load_args->push_list, &load_args->nleaf.vpid);
   if (ret != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -2426,7 +2507,7 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
 	  pgbuf_unfix_and_init (thread_p, cur_nleafpgptr);
 
 	  /* Remove this pageid from the pop list */
-	  list_remove_first (&load_args->pop_list);
+	  list_remove_first (load_args->qctx_hid, &load_args->pop_list);
 
 	  btree_clear_key_value (&clear_first_key, &first_key);
 	}
@@ -2456,7 +2537,7 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
 	}
 
       /* Insert the pageid to the linked list */
-      ret = list_add (&load_args->push_list, &load_args->nleaf.vpid);
+      ret = list_add (load_args->qctx_hid, &load_args->push_list, &load_args->nleaf.vpid);
       if (ret != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -2470,7 +2551,7 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
     }
 
   /* Deallocate the last node (only one exists) */
-  list_remove_first (&load_args->pop_list);
+  list_remove_first (load_args->qctx_hid, &load_args->pop_list);
 
   /******************************************
       PHASE III: Update the root page
@@ -2923,7 +3004,8 @@ bt_load_provider_drain_mail (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provide
 }
 
 static int
-bt_load_allocate_span_start (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_ovf, int npages, VPID ** vpids_out)
+bt_load_allocate_span_start (THREAD_ENTRY * thread_p, HL_HEAPID qctx_hid, const VFID * vfid, bool is_ovf, int npages,
+			     VPID ** vpids_out)
 {
   VPID *vpids;
   PAGE_TYPE ptype = PAGE_OVERFLOW;
@@ -2933,7 +3015,7 @@ bt_load_allocate_span_start (THREAD_ENTRY * thread_p, const VFID * vfid, bool is
     {
       return ER_FAILED;
     }
-  vpids = (VPID *) malloc ((size_t) npages * sizeof (VPID));
+  vpids = (VPID *) bt_load_alloc (qctx_hid, (size_t) npages * sizeof (VPID));
   if (vpids == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) npages * sizeof (VPID));
@@ -2945,7 +3027,7 @@ bt_load_allocate_span_start (THREAD_ENTRY * thread_p, const VFID * vfid, bool is
   if (error != NO_ERROR)
     {
       log_sysop_abort (thread_p);
-      free_and_init (vpids);
+      bt_load_free (qctx_hid, vpids);
       return error;
     }
   *vpids_out = vpids;
@@ -2953,9 +3035,10 @@ bt_load_allocate_span_start (THREAD_ENTRY * thread_p, const VFID * vfid, bool is
 }
 
 static int
-bt_load_allocate_span (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_ovf, int npages, VPID ** vpids_out)
+bt_load_allocate_span (THREAD_ENTRY * thread_p, HL_HEAPID qctx_hid, const VFID * vfid, bool is_ovf, int npages,
+		       VPID ** vpids_out)
 {
-  int error = bt_load_allocate_span_start (thread_p, vfid, is_ovf, npages, vpids_out);
+  int error = bt_load_allocate_span_start (thread_p, qctx_hid, vfid, is_ovf, npages, vpids_out);
   if (error == NO_ERROR)
     {
       /* commit the allocation as the serial load does: the file is destroyed if the load is aborted */
@@ -2965,7 +3048,8 @@ bt_load_allocate_span (THREAD_ENTRY * thread_p, const VFID * vfid, bool is_ovf, 
 }
 
 static BT_LOAD_ALLOCATION_LEDGER *
-bt_load_make_ledger_entry (const VFID * vfid, const VPID * vpids, int n, BT_LOAD_ALLOCATION_ORIGIN origin)
+bt_load_make_ledger_entry (HL_HEAPID qctx_hid, const VFID * vfid, const VPID * vpids, int n,
+			   BT_LOAD_ALLOCATION_ORIGIN origin)
 {
   BT_LOAD_ALLOCATION_LEDGER *entry;
 
@@ -2973,15 +3057,15 @@ bt_load_make_ledger_entry (const VFID * vfid, const VPID * vpids, int n, BT_LOAD
     {
       return NULL;
     }
-  entry = (BT_LOAD_ALLOCATION_LEDGER *) malloc (sizeof (*entry));
+  entry = (BT_LOAD_ALLOCATION_LEDGER *) bt_load_alloc (qctx_hid, sizeof (*entry));
   if (entry == NULL)
     {
       return NULL;
     }
-  entry->vpids = (VPID *) malloc ((size_t) n * sizeof (*entry->vpids));
+  entry->vpids = (VPID *) bt_load_alloc (qctx_hid, (size_t) n * sizeof (*entry->vpids));
   if (entry->vpids == NULL)
     {
-      free_and_init (entry);
+      bt_load_free (qctx_hid, entry);
       return NULL;
     }
   entry->vfid = *vfid;
@@ -3001,19 +3085,19 @@ bt_load_append_ledger_entry (BT_LOAD_PROVIDER * provider, BT_LOAD_ALLOCATION_LED
 }
 
 static void
-bt_load_free_ledger_entry (BT_LOAD_ALLOCATION_LEDGER * entry)
+bt_load_free_ledger_entry (HL_HEAPID qctx_hid, BT_LOAD_ALLOCATION_LEDGER * entry)
 {
   if (entry != NULL)
     {
-      free_and_init (entry->vpids);
-      free_and_init (entry);
+      bt_load_free (qctx_hid, entry->vpids);
+      bt_load_free (qctx_hid, entry);
     }
 }
 
 static BT_LOAD_SPAN *
-bt_load_make_span (VPID * vpids, int n, bool owns_vpids, bool is_ovf)
+bt_load_make_span (HL_HEAPID qctx_hid, VPID * vpids, int n, bool owns_vpids, bool is_ovf)
 {
-  BT_LOAD_SPAN *span = (BT_LOAD_SPAN *) malloc (sizeof (*span));
+  BT_LOAD_SPAN *span = (BT_LOAD_SPAN *) bt_load_alloc (qctx_hid, sizeof (*span));
   if (span != NULL)
     {
       span->vpids = vpids;
@@ -3027,7 +3111,7 @@ bt_load_make_span (VPID * vpids, int n, bool owns_vpids, bool is_ovf)
 }
 
 static int
-bt_load_claim_pool_span (BT_LOAD_VPID_POOL * pool, bool is_ovf, BT_LOAD_SPAN ** out)
+bt_load_claim_pool_span (HL_HEAPID qctx_hid, BT_LOAD_VPID_POOL * pool, bool is_ovf, BT_LOAD_SPAN ** out)
 {
   int current = pool->cursor.load (std::memory_order_relaxed);
   while (current < pool->n_published)
@@ -3036,7 +3120,7 @@ bt_load_claim_pool_span (BT_LOAD_VPID_POOL * pool, bool is_ovf, BT_LOAD_SPAN ** 
       if (pool->cursor.compare_exchange_weak (current, current + take, std::memory_order_acq_rel,
 					      std::memory_order_relaxed))
 	{
-	  *out = bt_load_make_span (&pool->vpids[current], take, false, is_ovf);
+	  *out = bt_load_make_span (qctx_hid, &pool->vpids[current], take, false, is_ovf);
 	  return *out == NULL ? ER_OUT_OF_VIRTUAL_MEMORY : NO_ERROR;
 	}
     }
@@ -3082,7 +3166,7 @@ bt_load_provider_claim_page (BT_LOAD_PROVIDER * provider, int worker_idx, bool i
 	    }
 	  return NO_ERROR;
 	}
-      error = bt_load_claim_pool_span (pool, is_ovf, &span);
+      error = bt_load_claim_pool_span (provider->qctx_hid, pool, is_ovf, &span);
       if (error == NO_ERROR)
 	{
 	  bt_load_add_span (list, span);
@@ -3134,7 +3218,7 @@ bt_load_provider_claim_page (BT_LOAD_PROVIDER * provider, int worker_idx, bool i
 
 int
 bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const BTID * btid, int n_workers,
-		       int est_main_pages, int est_ovf_pages, bool need_ovf_file)
+		       int est_main_pages, int est_ovf_pages, bool need_ovf_file, HL_HEAPID qctx_hid)
 {
   BT_LOAD_PROVIDER *provider;
   int error;
@@ -3150,7 +3234,11 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
     {
       return error;
     }
-  provider = new BT_LOAD_PROVIDER ();
+#if defined (SERVER_MODE)
+  provider = cubmem::alloc_new<BT_LOAD_PROVIDER> (bt_load_effective_hid (qctx_hid));
+#else
+  provider = new (std::nothrow) BT_LOAD_PROVIDER ();
+#endif
   if (provider == NULL)
     {
       /* SERVER_MODE routes operator new through cub_alloc (), which is noexcept, so a failed allocation yields
@@ -3158,6 +3246,7 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (BT_LOAD_PROVIDER));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+  provider->qctx_hid = qctx_hid;
   provider->main_pool.vpids = NULL;
   /*
    * Publish only a small bootstrap pool (one 64-page span per worker) and leave the rest to the service loop's
@@ -3180,14 +3269,21 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
   VFID_SET_NULL (&provider->ovf_vfid);
   provider->est_ovf_pages = need_ovf_file ? MAX (est_ovf_pages, 0) : 0;
   provider->n_workers = n_workers;
-  provider->slots = (BT_LOAD_WORKER_SLOT *) calloc ((size_t) n_workers, sizeof (*provider->slots));
-  provider->cond_worker = (pthread_cond_t *) malloc ((size_t) n_workers * sizeof (*provider->cond_worker));
+  provider->slots =
+    (BT_LOAD_WORKER_SLOT *) bt_load_calloc (qctx_hid, (size_t) n_workers, sizeof (*provider->slots));
+  provider->cond_worker = (pthread_cond_t *) bt_load_alloc (qctx_hid, (size_t) n_workers * sizeof (*provider->cond_worker));
   provider->mail_capacity = n_workers * BT_LOAD_MAIL_PER_WORKER;
-  provider->mails = (BT_LOAD_MAIL *) malloc ((size_t) provider->mail_capacity * sizeof (*provider->mails));
+  provider->mails =
+    (BT_LOAD_MAIL *) bt_load_alloc (qctx_hid, (size_t) provider->mail_capacity * sizeof (*provider->mails));
   provider->mail_head = 0;
   provider->mail_count = 0;
   provider->first_error = NO_ERROR;
-  provider->first_error_msg = new cuberr::er_message (bt_load_er_message_logging);
+#if defined (SERVER_MODE)
+  provider->first_error_msg = cubmem::alloc_new<cuberr::er_message> (bt_load_effective_hid (qctx_hid),
+								     bt_load_er_message_logging);
+#else
+  provider->first_error_msg = new (std::nothrow) cuberr::er_message (bt_load_er_message_logging);
+#endif
   provider->main_inline_spans = NULL;
   provider->main_inline_current = NULL;
   provider->ovf_inline_spans = NULL;
@@ -3200,23 +3296,25 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
   if (provider->slots == NULL || provider->cond_worker == NULL || provider->mails == NULL
       || provider->first_error_msg == NULL)
     {
-      if (provider->slots != NULL)
-	{
-	  free_and_init (provider->slots);
-	}
-      if (provider->cond_worker != NULL)
-	{
-	  free_and_init (provider->cond_worker);
-	}
-      if (provider->mails != NULL)
-	{
-	  free_and_init (provider->mails);
-	}
+      bt_load_free (qctx_hid, provider->slots);
+      provider->slots = NULL;
+      bt_load_free (qctx_hid, provider->cond_worker);
+      provider->cond_worker = NULL;
+      bt_load_free (qctx_hid, provider->mails);
+      provider->mails = NULL;
+#if defined (SERVER_MODE)
+      cubmem::alloc_delete (bt_load_effective_hid (qctx_hid), provider->first_error_msg);
+#else
       delete provider->first_error_msg;
+#endif
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      (size_t) n_workers * (sizeof (BT_LOAD_WORKER_SLOT) + sizeof (pthread_cond_t))
 	      + (size_t) provider->mail_capacity * sizeof (BT_LOAD_MAIL));
+#if defined (SERVER_MODE)
+      cubmem::alloc_delete (bt_load_effective_hid (qctx_hid), provider);
+#else
       delete provider;
+#endif
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   pthread_mutex_init (&provider->mtx, NULL);
@@ -3227,7 +3325,7 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
       pthread_cond_init (&provider->cond_worker[i], NULL);
       provider->slots[i].state = BT_LOAD_SLOT_IDLE;
     }
-  error = bt_load_allocate_span (thread_p, &provider->main_vfid, false, provider->main_pool.n_published,
+  error = bt_load_allocate_span (thread_p, qctx_hid, &provider->main_vfid, false, provider->main_pool.n_published,
 				 &provider->main_pool.vpids);
   if (error != NO_ERROR)
     {
@@ -3235,7 +3333,8 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
       return error;
     }
   {
-    BT_LOAD_ALLOCATION_LEDGER *entry = bt_load_make_ledger_entry (&provider->main_vfid, provider->main_pool.vpids,
+    BT_LOAD_ALLOCATION_LEDGER *entry = bt_load_make_ledger_entry (qctx_hid, &provider->main_vfid,
+								  provider->main_pool.vpids,
 								  provider->main_pool.n_published,
 								  BT_LOAD_ORIGIN_POOL_INIT);
     if (entry == NULL)
@@ -3350,11 +3449,11 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
       pthread_mutex_unlock (&provider->mtx);
 
       vfid = is_ovf ? &provider->ovf_vfid : &provider->main_vfid;
-      error = bt_load_allocate_span_start (thread_p, vfid, is_ovf, npages, &vpids);
+      error = bt_load_allocate_span_start (thread_p, provider->qctx_hid, vfid, is_ovf, npages, &vpids);
       if (error == NO_ERROR)
 	{
-	  published = bt_load_make_span (vpids, npages, true, is_ovf);
-	  ledger_entry = bt_load_make_ledger_entry (vfid, vpids, npages, BT_LOAD_ORIGIN_REFILL);
+	  published = bt_load_make_span (provider->qctx_hid, vpids, npages, true, is_ovf);
+	  ledger_entry = bt_load_make_ledger_entry (provider->qctx_hid, vfid, vpids, npages, BT_LOAD_ORIGIN_REFILL);
 	  if (published == NULL || ledger_entry == NULL)
 	    {
 	      error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -3364,12 +3463,11 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 
       if (error != NO_ERROR)
 	{
-	  if (published != NULL)
-	    {
-	      free_and_init (published);
-	    }
-	  bt_load_free_ledger_entry (ledger_entry);
-	  free_and_init (vpids);
+	  bt_load_free (provider->qctx_hid, published);
+	  published = NULL;
+	  bt_load_free_ledger_entry (provider->qctx_hid, ledger_entry);
+	  bt_load_free (provider->qctx_hid, vpids);
+	  vpids = NULL;
 	  pthread_mutex_lock (&provider->mtx);
 	  if (provider->slots[selected].state == BT_LOAD_SLOT_ALLOCATING)
 	    {
@@ -3391,9 +3489,9 @@ bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provi
 	  bt_load_provider_fail_locked (provider, NO_ERROR);
 	  pthread_mutex_unlock (&provider->mtx);
 	  log_sysop_abort (thread_p);
-	  bt_load_free_ledger_entry (ledger_entry);
-	  free_and_init (published);
-	  free_and_init (vpids);
+	  bt_load_free_ledger_entry (provider->qctx_hid, ledger_entry);
+	  bt_load_free (provider->qctx_hid, published);
+	  bt_load_free (provider->qctx_hid, vpids);
 	  continue;
 	}
       pthread_mutex_unlock (&provider->mtx);
@@ -3498,7 +3596,7 @@ bt_load_assert_ledger_has_unique_vpids (BT_LOAD_PROVIDER * provider)
     }
 
   assert (count >= 0 && (UINT64) count <= SIZE_MAX / sizeof (*vpids));
-  vpids = (VPID *) malloc ((size_t) count * sizeof (*vpids));
+  vpids = (VPID *) bt_load_alloc (provider->qctx_hid, (size_t) count * sizeof (*vpids));
   assert (vpids != NULL);
   if (vpids == NULL)
     {
@@ -3522,7 +3620,7 @@ bt_load_assert_ledger_has_unique_vpids (BT_LOAD_PROVIDER * provider)
     {
       assert (!VPID_EQ (&vpids[i - 1], &vpids[i]));
     }
-  free_and_init (vpids);
+  bt_load_free (provider->qctx_hid, vpids);
 }
 #endif
 
@@ -3641,27 +3739,28 @@ bt_load_provider_reconcile (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provider
 }
 
 static void
-bt_load_free_spans (BT_LOAD_SPAN * span)
+bt_load_free_spans (HL_HEAPID qctx_hid, BT_LOAD_SPAN * span)
 {
   while (span != NULL)
     {
       BT_LOAD_SPAN *next = span->next;
       if (span->owns_vpids)
 	{
-	  free_and_init (span->vpids);
+	  bt_load_free (qctx_hid, span->vpids);
+	  span->vpids = NULL;
 	}
-      free_and_init (span);
+      bt_load_free (qctx_hid, span);
       span = next;
     }
 }
 
 static void
-bt_load_free_ledger (BT_LOAD_ALLOCATION_LEDGER * entry)
+bt_load_free_ledger (HL_HEAPID qctx_hid, BT_LOAD_ALLOCATION_LEDGER * entry)
 {
   while (entry != NULL)
     {
       BT_LOAD_ALLOCATION_LEDGER *next = entry->next;
-      bt_load_free_ledger_entry (entry);
+      bt_load_free_ledger_entry (qctx_hid, entry);
       entry = next;
     }
 }
@@ -3673,35 +3772,49 @@ bt_load_provider_close (BT_LOAD_PROVIDER * provider)
     {
       return;
     }
+  HL_HEAPID qctx_hid = provider->qctx_hid;
 #if !defined (NDEBUG)
   bt_load_assert_ledger_has_unique_vpids (provider);
 #endif
   for (int i = 0; i < provider->n_workers; i++)
     {
-      bt_load_free_spans (provider->slots[i].main_spans);
-      bt_load_free_spans (provider->slots[i].ovf_spans);
-      bt_load_free_spans (provider->slots[i].ready_span);
+      bt_load_free_spans (qctx_hid, provider->slots[i].main_spans);
+      bt_load_free_spans (qctx_hid, provider->slots[i].ovf_spans);
+      bt_load_free_spans (qctx_hid, provider->slots[i].ready_span);
       pthread_cond_destroy (&provider->cond_worker[i]);
     }
-  free_and_init (provider->slots);
+  bt_load_free (qctx_hid, provider->slots);
+  provider->slots = NULL;
   /* records still mailed belong to a failed build; nobody appends them */
   assert (provider->mail_count == 0 || provider->first_error != NO_ERROR);
   for (int i = 0; i < provider->mail_count; i++)
     {
       bt_load_free_prior_chain (provider->mails[(provider->mail_head + i) % provider->mail_capacity].node);
     }
-  free_and_init (provider->mails);
-  free_and_init (provider->main_pool.vpids);
-  free_and_init (provider->ovf_pool.vpids);
-  bt_load_free_spans (provider->main_inline_spans);
-  bt_load_free_spans (provider->ovf_inline_spans);
-  bt_load_free_ledger (provider->ledger);
-  free_and_init (provider->cond_worker);
+  bt_load_free (qctx_hid, provider->mails);
+  provider->mails = NULL;
+  bt_load_free (qctx_hid, provider->main_pool.vpids);
+  provider->main_pool.vpids = NULL;
+  bt_load_free (qctx_hid, provider->ovf_pool.vpids);
+  provider->ovf_pool.vpids = NULL;
+  bt_load_free_spans (qctx_hid, provider->main_inline_spans);
+  bt_load_free_spans (qctx_hid, provider->ovf_inline_spans);
+  bt_load_free_ledger (qctx_hid, provider->ledger);
+  bt_load_free (qctx_hid, provider->cond_worker);
+  provider->cond_worker = NULL;
+#if defined (SERVER_MODE)
+  cubmem::alloc_delete (bt_load_effective_hid (qctx_hid), provider->first_error_msg);
+#else
   delete provider->first_error_msg;
+#endif
   pthread_cond_destroy (&provider->cond_main);
   pthread_cond_destroy (&provider->cond_mail);
   pthread_mutex_destroy (&provider->mtx);
+#if defined (SERVER_MODE)
+  cubmem::alloc_delete (bt_load_effective_hid (qctx_hid), provider);
+#else
   delete provider;
+#endif
 }
 
 static int
@@ -3777,24 +3890,25 @@ bt_load_new_page_main_inline (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, BT
 
   if (span == NULL || span->used == span->n)
     {
-      error = bt_load_claim_pool_span (&provider->main_pool, false, &span);
+      error = bt_load_claim_pool_span (provider->qctx_hid, &provider->main_pool, false, &span);
       if (error != NO_ERROR)
 	{
 	  VPID *vpids = NULL;
-	  error = bt_load_allocate_span (thread_p, &provider->main_vfid, false, 64, &vpids);
+	  error = bt_load_allocate_span (thread_p, provider->qctx_hid, &provider->main_vfid, false, 64, &vpids);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
 	    }
 	  {
 	    BT_LOAD_ALLOCATION_LEDGER *entry =
-	      bt_load_make_ledger_entry (&provider->main_vfid, vpids, 64, BT_LOAD_ORIGIN_MAIN_INLINE);
-	    span = bt_load_make_span (vpids, 64, true, false);
+	      bt_load_make_ledger_entry (provider->qctx_hid, &provider->main_vfid, vpids, 64,
+					 BT_LOAD_ORIGIN_MAIN_INLINE);
+	    span = bt_load_make_span (provider->qctx_hid, vpids, 64, true, false);
 	    if (span == NULL || entry == NULL)
 	      {
-		free_and_init (span);
-		bt_load_free_ledger_entry (entry);
-		free_and_init (vpids);
+		bt_load_free (provider->qctx_hid, span);
+		bt_load_free_ledger_entry (provider->qctx_hid, entry);
+		bt_load_free (provider->qctx_hid, vpids);
 		return ER_OUT_OF_VIRTUAL_MEMORY;
 	      }
 	    bt_load_append_ledger_entry (provider, entry);
@@ -4630,8 +4744,8 @@ bt_load_capture_ovf_dir_entry (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, c
       BTREE_OVF_DIR_ENTRY *new_entries;
 
       new_entries =
-	(BTREE_OVF_DIR_ENTRY *) realloc (load_args->ovf_dir_entries,
-					 (size_t) new_capacity * sizeof (BTREE_OVF_DIR_ENTRY));
+	(BTREE_OVF_DIR_ENTRY *) bt_load_realloc (load_args->qctx_hid, load_args->ovf_dir_entries,
+						 (size_t) new_capacity * sizeof (BTREE_OVF_DIR_ENTRY));
       if (new_entries == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -5143,6 +5257,7 @@ btree_construct_leafs (THREAD_ENTRY * thread_p, const RECDES * in_recdes, void *
   sparam.orig_class_oid = oid_Null_oid;
   db_make_null (&sparam.this_key);
   BTREE_KEY_INIT (&sparam.key, load_args->btid->key_type);
+  sparam.key.heap_id = load_args->qctx_hid;
 
 #if defined (SERVER_MODE)
   assert (load_args->build_mvccid != MVCCID_NULL);
@@ -5254,25 +5369,26 @@ bt_load_claim_ovf_page (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, VPID * v
   span = provider->ovf_inline_current;
   if (span == NULL || span->used == span->n)
     {
-      error = bt_load_claim_pool_span (&provider->ovf_pool, true, &span);
+      error = bt_load_claim_pool_span (provider->qctx_hid, &provider->ovf_pool, true, &span);
       if (error != NO_ERROR)
 	{
 	  VPID *vpids = NULL;
-	  error = bt_load_allocate_span (thread_p, &provider->ovf_vfid, true, BT_LOAD_POOL_SPAN_NPAGES, &vpids);
+	  error = bt_load_allocate_span (thread_p, provider->qctx_hid, &provider->ovf_vfid, true,
+					 BT_LOAD_POOL_SPAN_NPAGES, &vpids);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
 	    }
 	  {
 	    BT_LOAD_ALLOCATION_LEDGER *entry =
-	      bt_load_make_ledger_entry (&provider->ovf_vfid, vpids, BT_LOAD_POOL_SPAN_NPAGES,
+	      bt_load_make_ledger_entry (provider->qctx_hid, &provider->ovf_vfid, vpids, BT_LOAD_POOL_SPAN_NPAGES,
 					 BT_LOAD_ORIGIN_MAIN_INLINE);
-	    span = bt_load_make_span (vpids, BT_LOAD_POOL_SPAN_NPAGES, true, true);
+	    span = bt_load_make_span (provider->qctx_hid, vpids, BT_LOAD_POOL_SPAN_NPAGES, true, true);
 	    if (span == NULL || entry == NULL)
 	      {
-		free_and_init (span);
-		bt_load_free_ledger_entry (entry);
-		free_and_init (vpids);
+		bt_load_free (provider->qctx_hid, span);
+		bt_load_free_ledger_entry (provider->qctx_hid, entry);
+		bt_load_free (provider->qctx_hid, vpids);
 		return ER_OUT_OF_VIRTUAL_MEMORY;
 	      }
 	    bt_load_append_ledger_entry (provider, entry);
@@ -5308,7 +5424,7 @@ bt_load_store_overflow_key (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, cons
     {
       npages += CEIL_PTVDIV (remaining, DB_PAGESIZE - (int) offsetof (OVERFLOW_REST_PART, data));
     }
-  vpids = (VPID *) malloc ((size_t) (npages + 1) * sizeof (VPID));
+  vpids = (VPID *) bt_load_alloc (load_args->qctx_hid, (size_t) (npages + 1) * sizeof (VPID));
   if (vpids == NULL)
     {
       error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -5370,7 +5486,8 @@ bt_load_store_overflow_key (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, cons
 end:
   if (vpids != NULL)
     {
-      free_and_init (vpids);
+      bt_load_free (load_args->qctx_hid, vpids);
+      vpids = NULL;
     }
   return error;
 }
@@ -5437,14 +5554,15 @@ bt_load_alloc_shard_load_args (THREAD_ENTRY * thread_p, const LOAD_ARGS * src, B
 	  provider->ovf_pool.n_published =
 	    MIN (MAX (provider->est_ovf_pages, BT_LOAD_OVF_REFILL_NPAGES),
 		 provider->n_workers * BT_LOAD_OVF_REFILL_NPAGES);
-	  error = bt_load_allocate_span (thread_p, &provider->ovf_vfid, true, provider->ovf_pool.n_published,
-					 &provider->ovf_pool.vpids);
+	  error = bt_load_allocate_span (thread_p, provider->qctx_hid, &provider->ovf_vfid, true,
+					 provider->ovf_pool.n_published, &provider->ovf_pool.vpids);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
 	    }
 	  {
-	    BT_LOAD_ALLOCATION_LEDGER *entry = bt_load_make_ledger_entry (&provider->ovf_vfid, provider->ovf_pool.vpids,
+	    BT_LOAD_ALLOCATION_LEDGER *entry = bt_load_make_ledger_entry (provider->qctx_hid, &provider->ovf_vfid,
+									  provider->ovf_pool.vpids,
 									  provider->ovf_pool.n_published,
 									  BT_LOAD_ORIGIN_POOL_INIT);
 	    if (entry == NULL)
@@ -5456,12 +5574,13 @@ bt_load_alloc_shard_load_args (THREAD_ENTRY * thread_p, const LOAD_ARGS * src, B
 	}
     }
 
-  load_args = (LOAD_ARGS *) malloc (sizeof (*load_args));
+  load_args = (LOAD_ARGS *) bt_load_alloc (src->qctx_hid, sizeof (*load_args));
   if (load_args == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   memcpy (load_args, src, sizeof (*load_args));
+  load_args->qctx_hid = src->qctx_hid;
   load_args->provider = provider;
   load_args->worker_idx = worker_idx;
   load_args->new_page_fn = bt_load_new_page_from_provider;
@@ -5500,12 +5619,15 @@ bt_load_alloc_shard_load_args (THREAD_ENTRY * thread_p, const LOAD_ARGS * src, B
   load_args->ovf_dir_count = 0;
   load_args->ovf_dir_capacity = 0;
   BTREE_KEY_INIT (&load_args->cur_key, load_args->btid->key_type);
+  load_args->cur_key.heap_id = load_args->qctx_hid;
   BTREE_KEY_INIT (&load_args->nleaf_key, load_args->btid->nonleaf_key_type);
+  load_args->nleaf_key.heap_id = load_args->qctx_hid;
 
   load_args->leaf_nleaf_recdes.data = NULL;
   load_args->ovf_recdes.data = NULL;
-  load_args->leaf_nleaf_recdes.data = (char *) os_malloc (src->leaf_nleaf_recdes.area_size);
-  load_args->ovf_recdes.data = (char *) os_malloc (src->ovf_recdes.area_size);
+  load_args->leaf_nleaf_recdes.data =
+    (char *) bt_load_alloc (load_args->qctx_hid, src->leaf_nleaf_recdes.area_size);
+  load_args->ovf_recdes.data = (char *) bt_load_alloc (load_args->qctx_hid, src->ovf_recdes.area_size);
   if (load_args->leaf_nleaf_recdes.data == NULL || load_args->ovf_recdes.data == NULL)
     {
       bt_load_free_shard_load_args (thread_p, load_args);
@@ -5525,16 +5647,20 @@ bt_load_free_shard_load_args (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
     {
       return;
     }
+  HL_HEAPID qctx_hid = load_args->qctx_hid;
   pgbuf_unfix_and_init_after_check (thread_p, load_args->leaf.pgptr);
   pgbuf_unfix_and_init_after_check (thread_p, load_args->ovf.pgptr);
   pgbuf_unfix_and_init_after_check (thread_p, load_args->nleaf.pgptr);
-  os_free_and_init (load_args->leaf_nleaf_recdes.data);
-  os_free_and_init (load_args->ovf_recdes.data);
-  free_and_init (load_args->ovf_dir_entries);
+  bt_load_free (qctx_hid, load_args->leaf_nleaf_recdes.data);
+  load_args->leaf_nleaf_recdes.data = NULL;
+  bt_load_free (qctx_hid, load_args->ovf_recdes.data);
+  load_args->ovf_recdes.data = NULL;
+  bt_load_free (qctx_hid, load_args->ovf_dir_entries);
+  load_args->ovf_dir_entries = NULL;
   bt_load_clear_keys (load_args);
   /* bt_load_worker_epilogue () mailed or dropped the chain */
   assert (load_args->mail_chain == NULL);
-  free_and_init (load_args);
+  bt_load_free (qctx_hid, load_args);
 }
 
 int
@@ -6584,13 +6710,13 @@ nofit:
  * Note: This function adds a new node to the end of the given list.
  */
 static int
-list_add (BTREE_NODE ** list, VPID * pageid)
+list_add (HL_HEAPID qctx_hid, BTREE_NODE ** list, VPID * pageid)
 {
   BTREE_NODE *new_node;
   BTREE_NODE *next_node;
   int ret = NO_ERROR;
 
-  new_node = (BTREE_NODE *) os_malloc (sizeof (BTREE_NODE));
+  new_node = (BTREE_NODE *) bt_load_alloc (qctx_hid, sizeof (BTREE_NODE));
   if (new_node == NULL)
     {
       goto exit_on_error;
@@ -6629,7 +6755,7 @@ exit_on_error:
  * Note: This function removes the first node of the given list (if it has one).
  */
 static void
-list_remove_first (BTREE_NODE ** list)
+list_remove_first (HL_HEAPID qctx_hid, BTREE_NODE ** list)
 {
   BTREE_NODE *temp;
 
@@ -6637,7 +6763,7 @@ list_remove_first (BTREE_NODE ** list)
     {
       temp = *list;
       *list = (*list)->next;
-      os_free_and_init (temp);
+      bt_load_free (qctx_hid, temp);
     }
 }
 
@@ -6647,15 +6773,14 @@ list_remove_first (BTREE_NODE ** list)
  *   list(in):
  */
 static void
-list_clear (BTREE_NODE * list)
+list_clear (HL_HEAPID qctx_hid, BTREE_NODE * list)
 {
   BTREE_NODE *p, *next;
 
   for (p = list; p != NULL; p = next)
     {
       next = p->next;
-
-      os_free_and_init (p);
+      bt_load_free (qctx_hid, p);
     }
 }
 
@@ -6923,7 +7048,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	    }
 	}
 
-      partitions = (BTREE_SCAN_PART *) malloc (part_count * sizeof (BTREE_SCAN_PART));
+      partitions = (BTREE_SCAN_PART *) db_private_alloc (thread_p, part_count * sizeof (BTREE_SCAN_PART));
       if (partitions == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (ret);
@@ -7209,7 +7334,7 @@ end:
 	  pgbuf_unfix_and_init_after_check (thread_p, partitions[i].bt_scan.C_page);
 	}
 
-      free (partitions);
+      db_private_free_and_init (thread_p, partitions);
     }
 
   pgbuf_unfix_and_init_after_check (thread_p, old_page);
@@ -7564,7 +7689,7 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
   /* Alloc memory for btid list for unique indexes. */
   if (BTREE_IS_UNIQUE (unique_pk))
     {
-      list_btid = (BTID *) malloc (n_classes * sizeof (BTID));
+      list_btid = (BTID *) db_private_alloc (thread_p, n_classes * sizeof (BTID));
       if (list_btid == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, n_classes * sizeof (BTID));
@@ -7759,8 +7884,7 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
 
   if (list_btid != NULL)
     {
-      free (list_btid);
-      list_btid = NULL;
+      db_private_free_and_init (thread_p, list_btid);
     }
 
   logpb_force_flush_pages (thread_p);
@@ -7780,7 +7904,7 @@ error:
 
   if (list_btid != NULL)
     {
-      free (list_btid);
+      db_private_free_and_init (thread_p, list_btid);
     }
 
   /* Invalidate snapshot. */
@@ -7819,9 +7943,49 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
   bool is_parallel = ib_thread_count > 0;
   std::atomic<int> num_keys = {0}, num_oids = {0}, num_nulls = {0};
 
-  std::unique_ptr<index_builder_loader_task> load_task = NULL;
+  struct index_builder_loader_task_deleter
+  {
+    void operator () (index_builder_loader_task *task) const
+    {
+#if defined (SERVER_MODE)
+      if (task != nullptr)
+        {
+          cubmem::alloc_delete (task->get_heap_id (), task);
+        }
+#else
+      delete task;
+#endif
+    }
+  };
+  std::unique_ptr<index_builder_loader_task, index_builder_loader_task_deleter> load_task;
 
   assert (ib_thread_count <= 16);
+
+#if defined (SERVER_MODE)
+  SESSION_ID sid = DB_EMPTY_SESSION;
+  (void) session_get_session_id (thread_p, &sid);
+  workmem_query_ctx_t *qctx =
+    (sid != DB_EMPTY_SESSION)
+      ? workmem_qctx_create_with_session_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p), sid)
+      : workmem_qctx_create_with_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  if (qctx == NULL)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  workmem_qctx_attach (qctx);
+  HL_HEAPID qctx_hid = workmem_qctx_to_heap_id (qctx);
+  load_context.m_qctx = qctx;
+#else
+  HL_HEAPID qctx_hid = 0;
+#endif
+
+  load_context.m_has_error = false;
+  load_context.m_tasks_executed = 0UL;
+  load_context.m_first_error = NO_ERROR;
+  load_context.m_first_error_size = 0;
+  load_context.m_active_workers = 0;
+  load_context.m_key_type = key_type;
+  load_context.m_conn = thread_p->conn_entry;
 
   // a worker pool is built only of loading is done in parallel
   worker_pool_type<> *ib_workpool =
@@ -7838,11 +8002,6 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 
   /* Do not let the page fixed after an extract. */
   scancache->cache_last_fix_page = false;
-
-  load_context.m_has_error = false;
-  load_context.m_tasks_executed = 0UL;
-  load_context.m_key_type = key_type;
-  load_context.m_conn = thread_p->conn_entry;
 
   PERF_UTIME_TRACKER time_online_index = PERF_UTIME_TRACKER_INITIALIZER;
 
@@ -7913,16 +8072,44 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
       /* Dispatch the insert operation */
       if (load_task == NULL)
         {
-          // create a new task
-	  load_task.reset (new index_builder_loader_task (btid_int->sys_btid, &class_oids[cur_class], unique_pk,
-							  load_context, num_keys, num_oids, num_nulls));
+	  // create a new task
+#if defined (SERVER_MODE)
+	  load_task.reset (cubmem::alloc_new<index_builder_loader_task> (qctx_hid, qctx_hid, btid_int->sys_btid,
+									  &class_oids[cur_class], unique_pk,
+									  load_context, num_keys, num_oids, num_nulls));
+#else
+	  load_task.reset (new index_builder_loader_task (qctx_hid, btid_int->sys_btid, &class_oids[cur_class],
+							  unique_pk, load_context, num_keys, num_oids, num_nulls));
+#endif
+	  if (load_task == NULL)
+	    {
+	      pr_clear_value (p_dbvalue);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      sizeof (index_builder_loader_task));
+	      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+	      break;
+	    }
         }
-      if (load_task->add_key (p_dbvalue, cur_oid) == index_builder_loader_task::BATCH_FULL)
+      try
         {
-          // send task to worker pool for execution
-	  thread_get_manager ()->push_task (ib_workpool, load_task.release ());
-	  /* Increment tasks started. */
-	  tasks_started++;
+          if (load_task->add_key (p_dbvalue, cur_oid) == index_builder_loader_task::BATCH_FULL)
+            {
+              // send task to worker pool for execution
+              thread_get_manager ()->push_task (ib_workpool, load_task.release ());
+              /* Increment tasks started. */
+              tasks_started++;
+            }
+        }
+      catch (const std::bad_alloc &)
+        {
+          pr_clear_value (p_dbvalue);
+          ret = er_errid ();
+          if (ret == NO_ERROR)
+            {
+              er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (key_oid));
+              ret = ER_OUT_OF_VIRTUAL_MEMORY;
+            }
+          break;
         }
 
       /* Clear index key. */
@@ -7932,8 +8119,18 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
       if (load_context.m_has_error)
 	{
 	  /* Also stop all threads. */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
-	  ret = ER_IB_ERROR_ABORT;
+	  int werr = load_context.m_first_error.load (std::memory_order_acquire);
+	  if (werr == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      load_context.m_first_error_size.load (std::memory_order_relaxed));
+	      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
+	      ret = ER_IB_ERROR_ABORT;
+	    }
 	  break;
 	}
     }
@@ -7955,8 +8152,18 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	  if (load_context.m_has_error)
 	    {
 	      /* Also stop all threads. */
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
-	      ret = ER_IB_ERROR_ABORT;
+	      int werr = load_context.m_first_error.load (std::memory_order_acquire);
+	      if (werr == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			  load_context.m_first_error_size.load (std::memory_order_relaxed));
+		  ret = ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      else
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
+		  ret = ER_IB_ERROR_ABORT;
+		}
 	      break;
 	    }
 
@@ -7977,14 +8184,32 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
        * before it reads the flag again. A task sets the flag before it counts itself, so the flag is set by now. */
       if (ret == NO_ERROR && load_context.m_has_error)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
-	  ret = ER_IB_ERROR_ABORT;
+	  int werr = load_context.m_first_error.load (std::memory_order_acquire);
+	  if (werr == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      load_context.m_first_error_size.load (std::memory_order_relaxed));
+	      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
+	  else
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IB_ERROR_ABORT, 0);
+	      ret = ER_IB_ERROR_ABORT;
+	    }
 	}
     }
 
   PERF_UTIME_TRACKER_TIME (thread_p, &time_online_index, PSTAT_BT_ONLINE_LOAD);
 
   thread_get_manager ()->destroy_worker_pool (ib_workpool);
+#if defined (SERVER_MODE)
+  assert (load_context.m_active_workers.load (std::memory_order_acquire) == 0);
+  load_task.reset ();
+  workmem_qctx_detach (qctx);
+  workmem_qctx_destroy (qctx, ret != NO_ERROR);
+#else
+  load_task.reset ();
+#endif
 
   if (BTREE_IS_UNIQUE (btid_int->unique_pk))
     {
@@ -8005,11 +8230,19 @@ index_builder_loader_context::on_create (context_type &context)
 {
   context.claim_system_worker ();
   context.conn_entry = m_conn;
+#if defined (SERVER_MODE)
+  m_active_workers.fetch_add (1, std::memory_order_relaxed);
+  workmem_qctx_attach (m_qctx);
+#endif
 }
 
 void
 index_builder_loader_context::on_retire (context_type &context)
 {
+#if defined (SERVER_MODE)
+  workmem_qctx_detach (m_qctx);
+  m_active_workers.fetch_sub (1, std::memory_order_release);
+#endif
   context.retire_system_worker ();
   context.conn_entry = NULL;
 }
@@ -8020,12 +8253,13 @@ index_builder_loader_context::on_recycle (context_type &context)
   context.tran_index = LOG_SYSTEM_TRAN_INDEX;
 }
 
-index_builder_loader_task::index_builder_loader_task (const BTID *btid, const OID *class_oid, int unique_pk,
-						      index_builder_loader_context &load_context,
+index_builder_loader_task::index_builder_loader_task (HL_HEAPID heap_id, const BTID *btid, const OID *class_oid,
+						      int unique_pk, index_builder_loader_context &load_context,
 						      std::atomic<int> &num_keys, std::atomic<int> &num_oids,
 						      std::atomic<int> &num_nulls)
-  : m_load_context (load_context)
-  , m_insert_list (load_context.m_key_type)
+  : m_heap_id (heap_id)
+  , m_load_context (load_context)
+  , m_insert_list (load_context.m_key_type, heap_id)
   , m_num_keys (num_keys)
   , m_num_oids (num_oids)
   , m_num_nulls (num_nulls)
@@ -8038,7 +8272,23 @@ index_builder_loader_task::index_builder_loader_task (const BTID *btid, const OI
 
 index_builder_loader_task::~index_builder_loader_task ()
 {
+#if defined (SERVER_MODE)
+  HL_HEAPID save_id = db_change_private_heap (NULL, m_heap_id);
+  clear_keys ();
+  (void) db_change_private_heap (NULL, save_id);
+#else
   cubmem::switch_to_global_allocator_and_call ([this] { clear_keys (); });
+#endif
+}
+
+void
+index_builder_loader_task::retire ()
+{
+#if defined (SERVER_MODE)
+  cubmem::alloc_delete (m_heap_id, this);
+#else
+  delete this;
+#endif
 }
 
 index_builder_loader_task::batch_key_status
@@ -8096,7 +8346,18 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
   PERF_UTIME_TRACKER time_prepare_task = PERF_UTIME_TRACKER_INITIALIZER;
   PERF_UTIME_TRACKER_START (&thread_ref, &time_prepare_task);
 
-  m_insert_list.prepare_list ();
+  try
+    {
+      m_insert_list.prepare_list ();
+    }
+  catch (const std::bad_alloc &)
+    {
+      PERF_UTIME_TRACKER_TIME (&thread_ref, &time_prepare_task, PSTAT_BT_ONLINE_PREPARE_TASK);
+      m_load_context.record_error (ER_OUT_OF_VIRTUAL_MEMORY, m_insert_list.m_keys_oids.size () * sizeof (key_oid *));
+      m_load_context.m_has_error = true;
+      m_load_context.m_tasks_executed++;
+      return;
+    }
 
   PERF_UTIME_TRACKER_TIME (&thread_ref, &time_prepare_task, PSTAT_BT_ONLINE_PREPARE_TASK);
 
@@ -8112,6 +8373,10 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
       if (ret != NO_ERROR)
 	{
 	  // TODO: We need a mechanism to also copy the error code and message!!
+	  if (ret == ER_OUT_OF_VIRTUAL_MEMORY || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      m_load_context.record_error (ER_OUT_OF_VIRTUAL_MEMORY, 0);
+	    }
 	  m_load_context.m_has_error = true;
 	  break;
 	}

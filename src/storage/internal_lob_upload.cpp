@@ -31,8 +31,11 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-internal_lob_upload_store::internal_lob_upload_store ()
-  : m_next_token (1)
+internal_lob_upload_store::internal_lob_upload_store (cubmem::heap_id heap_id)
+  : m_heap_id (heap_id)
+  , m_next_token (1)
+  , m_payloads (heap_id)
+  , m_shared (heap_id)
   , m_shared_writer (0)
   , m_staged_bytes (0)
 {

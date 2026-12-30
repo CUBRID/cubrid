@@ -39,6 +39,7 @@
 #include "system_parameter.h"
 #include "thread_manager.hpp"
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -115,14 +116,14 @@ internal_lob_reverse_writer_clear (INTERNAL_LOB_REVERSE_WRITER &writer)
 {
   if (writer.unit_buffer != NULL)
     {
-      free_and_init (writer.unit_buffer);
+      shmem_free_and_init (writer.unit_buffer);
     }
 
   VFID_SET_NULL (&writer.lob_vfid);
   writer.unit_capacity = 0;
   writer.chunk_payload = 0;
   writer.compress = false;
-  std::vector<char> ().swap (writer.encoded);
+  decltype (writer.encoded) (writer.encoded.get_heap_id ()).swap (writer.encoded);
   writer.total_bytes = 0;
   writer.logical_length = 0;
   writer.expected_offset = 0;
@@ -368,7 +369,7 @@ internal_lob_reverse_allocate_unit (INTERNAL_LOB_REVERSE_WRITER &writer)
    * unit until the head is written.
    * Not db_private_alloc (request-thread scoped): the writer survives across STREAM_SEND_DATA requests and a
    * later request may free this buffer on another thread. */
-  writer.unit_buffer = (char *) malloc ((std::size_t) payload_size);
+  writer.unit_buffer = (char *) shmem_alloc (SHMEM_ID_FILE_IO, (std::size_t) payload_size);
   if (writer.unit_buffer == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (std::size_t) payload_size);
@@ -381,7 +382,7 @@ internal_lob_reverse_allocate_unit (INTERNAL_LOB_REVERSE_WRITER &writer)
     }
   catch (std::bad_alloc &)
     {
-      free_and_init (writer.unit_buffer);
+      shmem_free_and_init (writer.unit_buffer);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      (std::size_t) INTERNAL_LOB_UNIT_HEADER_SIZE + (std::size_t) cubcompress::bound<cubcompress::LZ4> ((int) payload_size));
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -499,8 +500,8 @@ internal_lob_reverse_flush_unit (THREAD_ENTRY *thread_p, INTERNAL_LOB_REVERSE_WR
     }
   if (is_head)
     {
-      free_and_init (writer.unit_buffer);
-      std::vector<char> ().swap (writer.encoded);
+      shmem_free_and_init (writer.unit_buffer);
+      decltype (writer.encoded) (writer.encoded.get_heap_id ()).swap (writer.encoded);
       return NO_ERROR;
     }
 
@@ -689,8 +690,9 @@ int
 internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE lob_type,
 		    const INTERNAL_LOB_LOCATOR &source_locator, INTERNAL_LOB_LOCATOR &target_locator)
 {
-  std::vector<oos_chain_ref> chunks;	/* each chunk's OID and its own identity stamp */
-  std::vector<int> chunk_indexes;	/* and its chunk_index */
+  cubmem::vector<oos_chain_ref> chunks (cubmem::req_heap_id (
+      SHMEM_ID_FILE_MGR));	/* each chunk's OID and its own identity stamp */
+  cubmem::vector<int> chunk_indexes (cubmem::req_heap_id (SHMEM_ID_FILE_MGR));	/* and its chunk_index */
   DB_BIGINT expected_payload_bytes;
   DB_BIGINT index_count;
   OOS_CHAIN_WRITER chain;
@@ -816,7 +818,11 @@ internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE
       return internal_lob_set_generic_error ();
     }
 
+#if defined (SERVER_MODE)
+  payload = (char *) db_private_alloc (thread_p, (std::size_t) chunk_capacity);
+#else
   payload = (char *) malloc ((std::size_t) chunk_capacity);
+#endif
   if (payload == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (std::size_t) chunk_capacity);
@@ -838,32 +844,52 @@ internal_lob_clone (THREAD_ENTRY *thread_p, const VFID &target_lob_vfid, DB_TYPE
       if (error != NO_ERROR || !LSA_EQ (&header.identity_stamp, &chunks[index].identity_stamp))
 	{
 	  /* a chunk pass 1 proved is the same one only while it carries the same stamp */
+#if defined (SERVER_MODE)
+	  db_private_free_and_init (thread_p, payload);
+#else
 	  free_and_init (payload);
+#endif
 	  return (error == NO_ERROR || error == ER_HEAP_OOS_CORRUPTED_RECORD) ? internal_lob_set_value_gone () : error;
 	}
       if (header.chunk_index != chunk_indexes[index] || payload_len < 0 || payload_len > chunk_capacity)
 	{
+#if defined (SERVER_MODE)
+	  db_private_free_and_init (thread_p, payload);
+#else
 	  free_and_init (payload);
+#endif
 	  return internal_lob_set_generic_error ();
 	}
 
       error = oos_chain_insert_skip_to (chain, header.chunk_index);
       if (error != NO_ERROR)
 	{
+#if defined (SERVER_MODE)
+	  db_private_free_and_init (thread_p, payload);
+#else
 	  free_and_init (payload);
+#endif
 	  return error;
 	}
       error = oos_chain_insert_next (thread_p, chain, oos_buffer (payload_len > 0 ? payload : NULL,
 				     (std::size_t) payload_len), target_current_oid, &target_identity_stamp);
       if (error != NO_ERROR)
 	{
+#if defined (SERVER_MODE)
+	  db_private_free_and_init (thread_p, payload);
+#else
 	  free_and_init (payload);
+#endif
 	  return error;
 	}
       target_next_oid = target_current_oid;
     }
 
+#if defined (SERVER_MODE)
+  db_private_free_and_init (thread_p, payload);
+#else
   free_and_init (payload);
+#endif
 
   if (!oos_chain_insert_done (chain))
     {
@@ -1544,12 +1570,13 @@ internal_lob_delete (THREAD_ENTRY *thread_p, const VFID &lob_vfid, const INTERNA
   /* One ordinary OOS chain. In a user transaction it is reclaimed when the transaction commits (reclaim intent). */
   if (at_commit)
     {
-      std::vector<oos_chain_ref> refs (1, internal_lob_chain_ref (locator));
+      oos_chain_ref ref = internal_lob_chain_ref (locator);
       if (outcome_out != NULL)
 	{
 	  *outcome_out = OOS_DELETE_RECLAIMED;
 	}
-      return oos_log_reclaim_intent (thread_p, lob_vfid, oid_Null_oid, 0, "internal lob", refs);
+      return oos_log_reclaim_intent (thread_p, lob_vfid, oid_Null_oid, 0, "internal lob",
+				     cubbase::span<const oos_chain_ref> (&ref, 1));
     }
   return oos_delete (thread_p, lob_vfid, internal_lob_chain_ref (locator), outcome_out);
 }

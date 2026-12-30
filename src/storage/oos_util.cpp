@@ -47,7 +47,7 @@ oos_refs_contain_head_oid (cubbase::span<const oos_chain_ref> refs, const OID *h
 }
 
 bool
-oos_refs_contain_head_oid (const std::vector<oos_chain_ref> &refs, const OID *head_oid)
+oos_refs_contain_head_oid (const OOS_REF_VECTOR &refs, const OID *head_oid)
 {
   return oos_refs_contain_head_oid (cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()), head_oid);
 }

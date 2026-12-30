@@ -83,6 +83,7 @@
 #include "tde.h"
 #include "porting.h"
 #include "log_manager.h"
+#include "log_prior_inflight.hpp"
 #include "catalog_class.h"
 #include "system_metadata_version.h"
 #include "work_memory.h"
@@ -110,6 +111,8 @@
 #endif /* CCI_XA */
 #include "domain_rules.h"
 
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -958,7 +961,7 @@ boot_make_temp_volume_fullname (char *temp_vol_fullname, VOLID temp_volid)
 
   temp_vol_fullname[0] = '\0';
 
-  alloc_tempath = (char *) malloc (strlen (boot_Db_full_name) + 1);
+  alloc_tempath = (char *) shmem_alloc (SHMEM_ID_BOOT_CONFIG, strlen (boot_Db_full_name) + 1);
   if (alloc_tempath == NULL)
     {
       return;
@@ -974,7 +977,7 @@ boot_make_temp_volume_fullname (char *temp_vol_fullname, VOLID temp_volid)
 
   if (alloc_tempath)
     {
-      free_and_init (alloc_tempath);
+      shmem_free_and_init (alloc_tempath);
     }
 }
 
@@ -1162,7 +1165,7 @@ boot_remove_temp_volumes (THREAD_ENTRY * thread_p)
    */
 
   /* Use the directory where the primary volume is located */
-  alloc_tempath = (char *) malloc (strlen (boot_Db_full_name) + 1);
+  alloc_tempath = (char *) shmem_alloc (SHMEM_ID_BOOT_CONFIG, strlen (boot_Db_full_name) + 1);
   if (alloc_tempath == NULL)
     {
       return;
@@ -1185,7 +1188,7 @@ boot_remove_temp_volumes (THREAD_ENTRY * thread_p)
 
   if (alloc_tempath)
     {
-      free_and_init (alloc_tempath);
+      shmem_free_and_init (alloc_tempath);
     }
 }
 
@@ -2485,6 +2488,10 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
    */
 
   log_initialize (thread_p, boot_Db_full_name, log_path, log_prefix, from_backup, r_args);
+#if defined (SERVER_MODE)
+  shmem_trim_all_free ();
+  log_prior_pool_trim ();
+#endif
 
   error_code = disk_stab_cache_load_all_volumes (thread_p);
   if (error_code != NO_ERROR)
@@ -2544,7 +2551,6 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
-  workmem_initialize ();
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
       error_code = ER_FAILED;
@@ -2802,6 +2808,20 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
   logtb_set_to_system_tran_index (thread_p);
 #endif /* SERVER_MODE && CCI_XA */
 
+#if defined (SERVER_MODE)
+  shmem_trim_all_free ();
+  log_prior_pool_trim ();
+#endif
+  error_code = shmem_initialize ();
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+  workmem_initialize ();
+#if defined (SERVER_MODE)
+  shmem_evict_start ();
+#endif
+
   cfg_free_directory (dir);
 
   if (print_restart)
@@ -2841,9 +2861,9 @@ error:
   prev_err_msg = (char *) er_msg ();
   if (prev_err_msg != NULL)
     {
-      prev_err_msg = strdup (prev_err_msg);
+      prev_err_msg = shmem_strdup (SHMEM_ID_BOOT_CONFIG, prev_err_msg);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_RESTART_SERVER, 1, prev_err_msg);
-      free_and_init (prev_err_msg);
+      shmem_free_and_init (prev_err_msg);
     }
   else
     {
@@ -2895,6 +2915,11 @@ error:
 #endif
 
   log_final (thread_p);
+  /* Match xboot_shutdown_server (): tear down DWB before boot_server_all_finalize () destroys dwb_slots_Ts. */
+  (void) dwb_destroy (thread_p);
+#if defined (SERVER_MODE)
+  shmem_evict_stop ();
+#endif
   fpcache_finalize (thread_p);
   qfile_finalize_list_cache (thread_p);
   xcache_finalize (thread_p);
@@ -3202,6 +3227,10 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 
   /* before removing temp vols */
   (void) logtb_reflect_global_unique_stats_to_btree (thread_p);
+#if defined (SERVER_MODE)
+  /* Two-phase stop: active transactions rolled back above before stopping evict daemon and finalizing caches. */
+  shmem_evict_stop ();
+#endif
   qfile_finalize_list_cache (thread_p);
   xcache_finalize (thread_p);
   fpcache_finalize (thread_p);
@@ -3306,15 +3335,17 @@ boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * c
 {
   CSS_CONN_ENTRY *conn = thread_p->conn_entry;
   int client_type = client_credential->client_type;
-  bool proven, proven_dba_group;
+  bool proven = false, proven_dba_group = false;
   bool writes_on_standby = BOOT_ADMIN_CLIENT_TYPE (client_type) && BOOT_WRITE_ON_STANDY_CLIENT_TYPE (client_type);
+  bool on_emergency = (conn != NULL && __atomic_load_n (&conn->is_emergency_dba_slot, __ATOMIC_ACQUIRE));
+  int rc = ER_AU_INVALID_PASSWORD;
 
   if (!BOOT_IS_DEFINED_CLIENT_TYPE (client_type))
     {
       /* a value no client sends: refused as a wrong password is, so as to tell nothing more */
       er_log_debug (ARG_FILE_LINE, "boot_check_client_admission: undefined client type %d\n", client_type);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
-      return ER_AU_INVALID_PASSWORD;
+      goto finish;
     }
 
   proven = css_consume_auth_proof (conn, client_credential->get_db_user (), &proven_dba_group);
@@ -3324,22 +3355,25 @@ boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * c
     {
       if (proven)
 	{
-	  return NO_ERROR;
+	  rc = NO_ERROR;
+	  goto finish;
 	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
-      return ER_AU_INVALID_PASSWORD;
+      goto finish;
     }
 
   /* an admin client with the proof goes in from anywhere */
   if (BOOT_ADMIN_CLIENT_TYPE (client_type) && proven && (!writes_on_standby || proven_dba_group))
     {
-      return NO_ERROR;
+      rc = NO_ERROR;
+      goto finish;
     }
 
   /* from this host or an HA node, an admin or log replicator client goes in without the proof */
   if (conn != NULL && (css_peer_is_this_host (conn->fd) || css_is_ha_node_address (conn->fd)))
     {
-      return NO_ERROR;
+      rc = NO_ERROR;
+      goto finish;
     }
 
   if (BOOT_LOG_REPLICATOR_TYPE (client_type))
@@ -3353,18 +3387,50 @@ boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * c
 	  snprintf (ip_str, sizeof (ip_str), "%d.%d.%d.%d", ip[0], ip[1], ip[2], ip[3]);
 	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INACCESSIBLE_IP, 1, ip_str);
-      return ER_INACCESSIBLE_IP;
+      rc = ER_INACCESSIBLE_IP;
+      goto finish;
     }
 
   if (proven)
     {
       /* the password is right, but lifting the standby's read-only state is for the DBA group alone */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "write on standby");
-      return ER_AU_DBA_ONLY;
+      rc = ER_AU_DBA_ONLY;
+      goto finish;
     }
 
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_INVALID_PASSWORD, 0);
-  return ER_AU_INVALID_PASSWORD;
+
+finish:
+  {
+    bool is_dba_or_local_admin = (proven && (proven_dba_group
+					     || strcasecmp (client_credential->get_db_user (), "DBA") == 0))
+      || (BOOT_ADMIN_CLIENT_TYPE (client_type) && conn != NULL
+	  && (css_peer_is_this_host (conn->fd) || css_is_ha_node_address (conn->fd)));
+    if (conn != NULL)
+      {
+	__atomic_store_n (&conn->is_dba_admin, (rc == NO_ERROR && is_dba_or_local_admin), __ATOMIC_RELEASE);
+	__atomic_store_n (&conn->emergency_admission_checked, true, __ATOMIC_RELEASE);
+      }
+    if (on_emergency)
+      {
+	if (rc == NO_ERROR && is_dba_or_local_admin)
+	  {
+	    css_confirm_emergency_dba_slot (conn);
+	  }
+	else
+	  {
+	    size_t req_bytes = __atomic_load_n (&conn->emergency_alloc_bytes, __ATOMIC_ACQUIRE);
+	    css_release_emergency_dba_slot (conn);
+	    if (rc == NO_ERROR)
+	      {
+		shmem_set_limit_error (ARG_FILE_LINE, (req_bytes > 0U) ? req_bytes : sizeof (CSS_CONN_ENTRY));
+		return ER_OUT_OF_VIRTUAL_MEMORY;
+	      }
+	  }
+      }
+  }
+  return rc;
 }
 #endif /* SERVER_MODE */
 
@@ -3428,11 +3494,11 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
 {
   // *INDENT-OFF*
   int tran_index;
-  std::string db_user_save;
+  char db_user_save[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   char db_user_upper[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   bool skip_vacuum = false;
 #if defined(SA_MODE)
-  std::string adm_prg_file_name;
+  const char *adm_prg_file_name = "";
   CHECK_ARGS check_coll_and_timezone = { true, true };
 #endif /* SA_MODE */
   // *INDENT-ON*
@@ -3441,23 +3507,17 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
   if (client_credential != NULL && !client_credential->program_name.empty ()
       && client_credential->client_type == DB_CLIENT_TYPE_ADMIN_UTILITY)
     {
-      auto const sep_index = client_credential->program_name.find_last_of (PATH_SEPARATOR);
-      if (sep_index != client_credential->program_name.npos)
-	{
-	  adm_prg_file_name = client_credential->program_name.substr (sep_index + 1);
-	}
-      else
-	{
-	  adm_prg_file_name = client_credential->program_name;
-	}
+      const char *prg = client_credential->program_name.c_str ();
+      const char *sep = strrchr (prg, PATH_SEPARATOR);
+      adm_prg_file_name = (sep != NULL) ? (sep + 1) : prg;
     }
-  if (!adm_prg_file_name.empty ())
+  if (adm_prg_file_name[0] != '\0')
     {
-      if (strncasecmp (adm_prg_file_name.c_str (), "synccolldb", strlen ("synccolldb")) == 0)
+      if (strncasecmp (adm_prg_file_name, "synccolldb", strlen ("synccolldb")) == 0)
 	{
 	  check_coll_and_timezone.check_db_coll = false;
 	}
-      if (strncasecmp (adm_prg_file_name.c_str (), "gen_tz", strlen ("gen_tz")) == 0)
+      if (strncasecmp (adm_prg_file_name, "gen_tz", strlen ("gen_tz")) == 0)
 	{
 	  check_coll_and_timezone.check_timezone = false;
 	}
@@ -3500,7 +3560,7 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
     }
 #endif /* SERVER_MODE */
 
-  db_user_save = client_credential->get_db_user ();
+  snprintf (db_user_save, sizeof (db_user_save), "%s", client_credential->get_db_user ());
   if (!client_credential->db_user.empty ())
     {
       intl_identifier_upper (client_credential->get_db_user (), db_user_upper);
@@ -4181,6 +4241,8 @@ boot_server_all_finalize (THREAD_ENTRY * thread_p, ER_FINAL_CODE is_er_final,
   qmgr_finalize (thread_p);
   workmem_finalize ();
   (void) heap_manager_finalize ();
+  /* Safety net: ensure DWB is torn down before volumes dismount and lf_destroy_transaction_systems () frees dwb_slots_Ts. */
+  (void) dwb_destroy (thread_p);
   fileio_dismount_all (thread_p);
   disk_manager_final ();
   boot_server_status (BOOT_SERVER_DOWN);
@@ -5455,6 +5517,15 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
       goto error;
     }
 
+#if defined (SERVER_MODE)
+  shmem_trim_all_free ();
+  log_prior_pool_trim ();
+#endif
+  error_code = shmem_initialize ();
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
   workmem_initialize ();
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
@@ -5498,6 +5569,7 @@ error:
 	}
     }
 
+  (void) dwb_destroy (thread_p);
   er_stack_push ();
   boot_server_all_finalize (thread_p, ER_THREAD_FINAL, BOOT_SHUTDOWN_EXCEPT_COMMON_MODULES);
   er_stack_pop ();

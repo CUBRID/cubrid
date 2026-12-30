@@ -56,6 +56,7 @@
 #include <new>
 #include <vector>
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -192,6 +193,9 @@ heap_oos_needs_record_preparation (THREAD_ENTRY *thread_p, const OID *class_oid,
   return NO_ERROR;
 }
 
+template <typename T>
+using oos_req_vec = cubmem::vector<T>;
+
 /*
  * heap_oos_begin_finalize_publication () - heap_oos_begin_insert_publication () that keeps the Internal LOB
  *   entries (and their insert LSAs) the record's preparation published: its chains are already written.
@@ -200,9 +204,9 @@ static SCAN_CODE
 heap_oos_begin_finalize_publication (THREAD_ENTRY *thread_p)
 {
   LOG_TDES *tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-  std::vector<cubthread::entry::oos_published_ref> lob_oids;
-  std::vector<int> lob_attrids;
-  std::vector<LOG_LSA> lob_lsas;
+  oos_req_vec<cubthread::entry::oos_published_ref> lob_oids (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
+  oos_req_vec<int> lob_attrids (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
+  oos_req_vec<LOG_LSA> lob_lsas (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   /* the queue holds one LSA per published entry only while replication tracks the inserts */
   const bool has_lsas = (tdes != NULL && tdes->oos_insert_lsa_queue.m_head == 0
 			 && tdes->oos_insert_lsa_queue.m_queue.size () == thread_p->oos_oids.size ());
@@ -311,7 +315,11 @@ static int
 heap_oos_copy_reused_value (THREAD_ENTRY *thread_p, const heap_oos_value_ref &ref, heap_pending_record *pending,
 			    oos_buffer &copy)
 {
+#if defined (SERVER_MODE)
+  char *data = (char *) db_private_alloc (thread_p, ref.length ());
+#else
   char *data = (char *) malloc (ref.length ());
+#endif
   if (data == nullptr)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, ref.length ());
@@ -325,7 +333,11 @@ heap_oos_copy_reused_value (THREAD_ENTRY *thread_p, const heap_oos_value_ref &re
     }
   if (error != NO_ERROR)
     {
+#if defined (SERVER_MODE)
+      db_private_free_and_init (thread_p, data);
+#else
       free_and_init (data);
+#endif
       return error;
     }
   copy = oos_buffer (data, ref.length ());
@@ -533,14 +545,17 @@ struct HEAP_OOS_EXPAND_STATE
   int src_vot_bytes;
   int dst_vot_bytes;
   int fixed_bitmap_bytes;
-  std::vector<int> vot_entries;
+  cubmem::vector<int> vot_entries = cubmem::vector<int> (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   /* Indexed by variable attribute; set only for OOS-marked entries. oos_lengths come from the inline stubs and size
    * the expanded record before any chunk is read; oos_payloads are filled only once the record is known to fit. */
-  std::vector<oos_chain_ref> oos_refs;
-  std::vector<std::size_t> oos_lengths;
-  std::vector<std::vector<char>> oos_payloads;
+  cubmem::vector<oos_chain_ref> oos_refs = cubmem::vector<oos_chain_ref> (cubmem::req_heap_id (
+	      SHMEM_ID_OOS_BESTSPACE));
+  cubmem::vector<std::size_t> oos_lengths = cubmem::vector<std::size_t> (cubmem::req_heap_id (
+	      SHMEM_ID_OOS_BESTSPACE));
+  cubmem::vector<heap_oos_byte_vec> oos_payloads =
+	  cubmem::vector<heap_oos_byte_vec> (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   /* Internal LOB entries: heap_oos_parse_stubs puts the locator image in oos_payloads, and no chunk is read */
-  std::vector<bool> oos_is_lob;
+  cubmem::vector<bool> oos_is_lob = cubmem::vector<bool> (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   const OID *class_oid;		/* the record's class, named by the internal LOB locators the image carries */
   /* when set, an Internal LOB entry gets an image of the content lob_fetch gives instead of its locator */
   const heap_oos_lob_fetch *lob_fetch;
@@ -671,7 +686,7 @@ heap_oos_read_stub (const char *stub, oos_chain_ref *oos_ref, int *kind, DB_BIGI
  */
 static int
 heap_oos_make_lob_image (DB_TYPE lob_type, const oos_chain_ref &oos_ref, DB_BIGINT oos_len,
-			 const OID *class_oid, std::vector<char> &image)
+			 const OID *class_oid, heap_oos_byte_vec &image)
 {
   INTERNAL_LOB_LOCATOR locator = { oos_ref.head_oid, oos_ref.identity_stamp, 0 };
   char locator_str[128];
@@ -742,9 +757,9 @@ heap_oos_make_lob_image (DB_TYPE lob_type, const oos_chain_ref &oos_ref, DB_BIGI
  */
 static int
 heap_oos_make_lob_content_image (DB_TYPE lob_type, const oos_chain_ref &oos_ref, DB_BIGINT oos_len,
-				 const heap_oos_lob_fetch &lob_fetch, std::vector<char> &image)
+				 const heap_oos_lob_fetch &lob_fetch, heap_oos_byte_vec &image)
 {
-  std::vector<char> content;
+  heap_oos_byte_vec content (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   DB_BIGINT content_length = 0;
   DB_VALUE value;
   OR_BUF buf;
@@ -819,7 +834,7 @@ heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
 
   state->oos_refs.resize (state->n_var);
   state->oos_lengths.assign (state->n_var, 0);
-  state->oos_payloads.resize (state->n_var);
+  state->oos_payloads.resize (state->n_var, heap_oos_byte_vec (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE)));
   state->oos_is_lob.assign (state->n_var, false);
 
   const RECDES rec = { state->src_length, state->src_length, REC_HOME, (char *) state->src };
@@ -912,9 +927,9 @@ heap_oos_parse_stubs (HEAP_OOS_EXPAND_STATE *state)
 static int
 heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
 {
-  std::vector<oos_read_request> requests;
+  cubmem::vector<oos_read_request> requests (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
 
-  state->oos_payloads.resize (state->n_var);
+  state->oos_payloads.resize (state->n_var, heap_oos_byte_vec (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE)));
   for (int i = 0; i < state->n_var; ++i)
     {
       if (!OR_IS_OOS (state->vot_entries[i]) || state->oos_is_lob[i])
@@ -1136,7 +1151,7 @@ heap_oos_write_record (const HEAP_OOS_EXPAND_STATE *state, char *dst)
  *   lob_fetch(in): called once per Internal LOB stub for its plain bytes; NULL keeps the LOB's locator
  */
 int
-heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_fetch &fetch, std::vector<char> &dst,
+heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_fetch &fetch, heap_oos_byte_vec &dst,
 			     const heap_oos_lob_fetch *lob_fetch)
 {
   try
@@ -1161,7 +1176,7 @@ heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_fetch &fetc
 	  return error_code;
 	}
 
-      state.oos_payloads.resize (state.n_var);
+      state.oos_payloads.resize (state.n_var, heap_oos_byte_vec (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE)));
       for (int i = 0; i < state.n_var; ++i)
 	{
 	  /* an internal LOB entry already holds its image (heap_oos_parse_stubs), the locator or the content */
@@ -1246,7 +1261,7 @@ heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context)
   try
     {
       /* Snapshot input bytes: rec->data may be invalidated during reallocation below. */
-      std::vector<char> src_buf (rec->data, rec->data + rec->length);
+      heap_oos_byte_vec src_buf (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE), rec->data, rec->data + rec->length);
 
       HEAP_OOS_EXPAND_STATE state = { };
       state.src = src_buf.data ();
@@ -1540,7 +1555,8 @@ struct heap_oos_grouped_decoder
   {
     try
       {
-	std::vector<decoded_oos_attr> decoded (prefix_decoded, prefix_decoded + prefix_count);
+	cubmem::vector<decoded_oos_attr> decoded (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE),
+	    prefix_decoded, prefix_decoded + prefix_count);
 
 	for (int i = start_attr; i < attr_info->num_values; i++)
 	  {
@@ -1566,7 +1582,7 @@ struct heap_oos_grouped_decoder
 	*grouped_applied = true;
 	std::memset (oos_lengths.data (), 0, oos_lengths.size () * sizeof (int));
 
-	std::vector<oos_read_request> requests;
+	cubmem::vector<oos_read_request> requests (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
 	requests.reserve (decoded.size ());
 
 	for (const decoded_oos_attr &item : decoded)
@@ -2027,7 +2043,7 @@ heap_oos_reset_supplemental_old_refs (THREAD_ENTRY *thread_p)
 int
 heap_oos_capture_supplemental_old_refs (THREAD_ENTRY *thread_p, const OID *owner_oid, const RECDES *old_recdes)
 {
-  HEAP_OOS_REFERENCE_VECTOR refs;
+  HEAP_OOS_REFERENCE_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
 
   heap_oos_reset_supplemental_old_refs (thread_p);
   if (old_recdes == NULL || !heap_recdes_contains_oos (old_recdes))
@@ -2085,7 +2101,7 @@ static const int HEAP_OOS_SUPPLEMENTAL_COPY_HEADER_SIZE =
  */
 static void
 heap_oos_append_supplemental_copy_piece (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, INT64 total_length,
-    INT64 offset, int piece_length, std::vector<char> &piece, TDE_ALGORITHM tde_algo)
+    INT64 offset, int piece_length, heap_oos_byte_vec &piece, TDE_ALGORITHM tde_algo)
 {
   char *ptr = piece.data ();
 
@@ -2114,7 +2130,7 @@ heap_oos_append_supplemental_lob_copy (THREAD_ENTRY *thread_p, const heap_oos_su
   INTERNAL_LOB_LOCATOR locator;
   INTERNAL_LOB_READER reader;
   DB_BIGINT total_length = 0;
-  std::vector<char> piece;
+  heap_oos_byte_vec piece (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
 
   locator.oid = copy.ref.head_oid;
   locator.identity_stamp = copy.ref.identity_stamp;
@@ -2195,8 +2211,8 @@ heap_oos_append_supplemental_copy (THREAD_ENTRY *thread_p, const heap_oos_supple
       return error_code;
     }
 
-  std::vector<char> value;
-  std::vector<char> piece;
+  heap_oos_byte_vec value (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
+  heap_oos_byte_vec piece (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   try
     {
       value.resize ((std::size_t) length);
@@ -2245,9 +2261,9 @@ heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *class_oi
 				     const RECDES *new_recdes, bool replaces_old_version)
 {
   const int ref_entry_size = (int) (sizeof (OID) + sizeof (LOG_LSA) + sizeof (LOG_LSA));
-  HEAP_OOS_REFERENCE_VECTOR new_refs;
-  std::vector<heap_oos_supplemental_copy_value> copies;
-  std::vector<char> ref_payload;
+  HEAP_OOS_REFERENCE_VECTOR new_refs (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
+  cubmem::vector<heap_oos_supplemental_copy_value> copies (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
+  heap_oos_byte_vec ref_payload (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   int ref_count = 0;
   int error_code = NO_ERROR;
 
@@ -2546,7 +2562,7 @@ cleanup:
 
   if (classname != NULL)
     {
-      free_and_init (classname);
+      shmem_free_and_init (classname);
     }
 
   return (error == NO_ERROR) ? S_SUCCESS : S_ERROR;

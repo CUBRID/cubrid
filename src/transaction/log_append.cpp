@@ -29,6 +29,7 @@
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
 #include "vacuum.h"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1268,7 +1269,12 @@ log_append_get_zip_undo (THREAD_ENTRY *thread_p)
     {
       if (thread_p->log_zip_undo == NULL)
 	{
-	  thread_p->log_zip_undo = log_zip_alloc (IO_PAGESIZE);
+	  const UINTPTR scratch_hid = thread_p->get_or_create_log_scratch_heap ();
+	  if (scratch_hid == 0)
+	    {
+	      return NULL;
+	    }
+	  thread_p->log_zip_undo = log_zip_alloc_on (scratch_hid, IO_PAGESIZE);
 	}
       return (LOG_ZIP *) thread_p->log_zip_undo;
     }
@@ -1294,7 +1300,12 @@ log_append_get_unzip_undo (THREAD_ENTRY *thread_p)
     {
       if (thread_p->log_unzip_undo == NULL)
 	{
-	  thread_p->log_unzip_undo = log_zip_alloc (IO_PAGESIZE);
+	  const UINTPTR scratch_hid = thread_p->get_or_create_log_scratch_heap ();
+	  if (scratch_hid == 0)
+	    {
+	      return NULL;
+	    }
+	  thread_p->log_unzip_undo = log_zip_alloc_on (scratch_hid, IO_PAGESIZE);
 	}
       return (LOG_ZIP *) thread_p->log_unzip_undo;
     }
@@ -1324,7 +1335,12 @@ log_append_get_zip_redo (THREAD_ENTRY *thread_p)
     {
       if (thread_p->log_zip_redo == NULL)
 	{
-	  thread_p->log_zip_redo = log_zip_alloc (IO_PAGESIZE);
+	  const UINTPTR scratch_hid = thread_p->get_or_create_log_scratch_heap ();
+	  if (scratch_hid == 0)
+	    {
+	      return NULL;
+	    }
+	  thread_p->log_zip_redo = log_zip_alloc_on (scratch_hid, IO_PAGESIZE);
 	}
       return (LOG_ZIP *) thread_p->log_zip_redo;
     }
@@ -1361,15 +1377,26 @@ log_append_realloc_data_ptr (THREAD_ENTRY *thread_p, int length)
 
   if (thread_p->log_data_length < length)
     {
+      const UINTPTR scratch_hid = thread_p->get_or_create_log_scratch_heap ();
       alloc_len = ((int) CEIL_PTVDIV (length, IO_PAGESIZE)) * IO_PAGESIZE;
 
-      data_ptr = (char *) realloc (thread_p->log_data_ptr, alloc_len);
+      if (scratch_hid == 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) alloc_len);
+	  return false;
+	}
+
+      data_ptr = (char *) memseg_realloc (scratch_hid, thread_p->log_data_ptr, alloc_len);
       if (data_ptr == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) alloc_len);
 	  if (thread_p->log_data_ptr)
 	    {
-	      free_and_init (thread_p->log_data_ptr);
+#if !defined (NDEBUG)
+	      assert (workmem_thread_heap_owned_by_self (scratch_hid));
+#endif
+	      memseg_free (scratch_hid, thread_p->log_data_ptr);
+	      thread_p->log_data_ptr = NULL;
 	    }
 	  thread_p->log_data_length = 0;
 	  return false;
@@ -1431,14 +1458,24 @@ log_append_get_data_ptr (THREAD_ENTRY *thread_p)
     {
       if (thread_p->log_data_ptr == NULL)
 	{
-	  thread_p->log_data_length = IO_PAGESIZE * 2;
-	  thread_p->log_data_ptr = (char *) malloc (thread_p->log_data_length);
+	  const int alloc_len = IO_PAGESIZE * 2;
+	  const UINTPTR scratch_hid = thread_p->get_or_create_log_scratch_heap ();
+	  if (scratch_hid == 0)
+	    {
+	      thread_p->log_data_length = 0;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) alloc_len);
+	      return NULL;
+	    }
+	  thread_p->log_data_ptr = (char *) memseg_alloc (scratch_hid, alloc_len);
 
 	  if (thread_p->log_data_ptr == NULL)
 	    {
 	      thread_p->log_data_length = 0;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		      (size_t) thread_p->log_data_length);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) alloc_len);
+	    }
+	  else
+	    {
+	      thread_p->log_data_length = alloc_len;
 	    }
 	}
       return thread_p->log_data_ptr;

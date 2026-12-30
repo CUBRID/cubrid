@@ -31,6 +31,8 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include "file_io.h"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 #include "release_string.h"
 
 #include <stdio.h>
@@ -262,7 +264,8 @@ struct io_backup_session
 };
 
 // *INDENT-OFF*
-using FILEIO_UNLINKED_VOLINFO_MAP = std::map <int, std::pair<std::string, std::string>>;
+using FILEIO_UNLINKED_VOLINFO_STR = cubmem::string;
+using FILEIO_UNLINKED_VOLINFO_MAP = cubmem::map<int, std::pair<FILEIO_UNLINKED_VOLINFO_STR, FILEIO_UNLINKED_VOLINFO_STR>>;
 // *INDENT-ON*
 
 extern void fileio_make_temp_log_files_from_backup (char *temp_log_name, VOLID volid, FILEIO_BACKUP_LEVEL level,

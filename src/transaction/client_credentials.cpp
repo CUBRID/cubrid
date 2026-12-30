@@ -25,10 +25,10 @@
 #include "memory_wrapper.hpp"
 
 static void
-string_ncopy (std::string &dest, const char *src, size_t max_size)
+string_ncopy (cubmem::string &dest, const char *src, size_t max_size)
 {
   const char *copyupto = std::find (src, src + max_size, 0);  // find terminator
-  dest.assign (src, copyupto);
+  dest.assign (src, static_cast<size_t> (copyupto - src));
 }
 
 const char *
@@ -36,12 +36,12 @@ clientids::UNKNOWN_ID = "(unknown)";
 
 clientids::clientids ()
   : client_type (DB_CLIENT_TYPE_UNKNOWN)
-  , client_info {}
-  , db_user {}
-  , program_name {}
-  , login_name {}
-  , host_name {}
-  , client_ip_addr {}
+  , client_info (shmem_heap_id (SHMEM_ID_CONN_TABLE))
+  , db_user (shmem_heap_id (SHMEM_ID_CONN_TABLE))
+  , program_name (shmem_heap_id (SHMEM_ID_CONN_TABLE))
+  , login_name (shmem_heap_id (SHMEM_ID_CONN_TABLE))
+  , host_name (shmem_heap_id (SHMEM_ID_CONN_TABLE))
+  , client_ip_addr (shmem_heap_id (SHMEM_ID_CONN_TABLE))
   , process_id (0)
 {
 }
@@ -222,7 +222,7 @@ clientids::unpack (cubpacking::unpacker &deserializator)
 
 boot_client_credential::boot_client_credential ()
   : clientids ()
-  , db_name {}
+  , db_name (shmem_heap_id (SHMEM_ID_CONN_TABLE))
   , preferred_hosts (NULL)
   , connect_order (0)
 {

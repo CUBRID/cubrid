@@ -26,6 +26,7 @@
 #include "log_lsa.hpp"
 #include "log_record.hpp"
 #include "mem_block.hpp"
+#include "memory_segment.h"
 #include "storage_common.h"
 #include "system_parameter.h"
 
@@ -47,15 +48,7 @@ namespace cubthread
 class log_postpone_cache
 {
   public:
-    log_postpone_cache ()
-      : m_redo_data_buf ()
-      , m_redo_data_offset (0)
-      , m_is_redo_data_buf_full (false)
-      , m_max_cache_entries (static_cast<std::size_t> (prm_get_integer_value (PRM_ID_LOG_POSTPONE_CACHE_SIZE)))
-      , m_cursor (0)
-      , m_cache_entries (m_max_cache_entries)
-    {
-    }
+    log_postpone_cache ();
 
     log_postpone_cache (log_postpone_cache &&other) = delete;
     log_postpone_cache (const log_postpone_cache &other) = delete;
@@ -97,7 +90,7 @@ class log_postpone_cache
 
     std::size_t m_max_cache_entries;
     std::size_t m_cursor;
-    std::vector<cache_entry> m_cache_entries;
+    cubmem::vector<cache_entry> m_cache_entries;
 
     bool is_full () const;
 };

@@ -22,6 +22,7 @@
 #ifndef _OOS_SMALL_VECTOR_HPP_
 #define _OOS_SMALL_VECTOR_HPP_
 
+#include "memory_private_allocator.hpp"
 #include "span.hpp"
 
 #include <cassert>
@@ -45,7 +46,12 @@ class oos_small_vector
     using iterator = T *;
     using const_iterator = const T *;
 
-    oos_small_vector () noexcept = default;
+    oos_small_vector () noexcept
+      : m_heap (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE))
+    {}
+    explicit oos_small_vector (cubmem::heap_id heap_id) noexcept
+      : m_heap (heap_id)
+    {}
     ~oos_small_vector () = default;
 
     oos_small_vector (const oos_small_vector &) = delete;
@@ -54,7 +60,7 @@ class oos_small_vector
     oos_small_vector (oos_small_vector &&other) noexcept
       : m_size (0)
       , m_on_heap (other.m_on_heap)
-      , m_heap ()
+      , m_heap (other.m_heap.get_heap_id ())
     {
       if (other.m_on_heap)
 	{
@@ -152,7 +158,7 @@ class oos_small_vector
 	{
 	  return;
 	}
-      std::vector<T> tmp;
+      cubmem::vector<T> tmp (m_heap.get_heap_id ());
       tmp.reserve (cap);
       const T *src = inline_cptr ();
       for (std::size_t i = 0; i < m_size; ++i)
@@ -181,7 +187,7 @@ class oos_small_vector
 	  m_size = n;
 	  return;
 	}
-      std::vector<T> tmp;
+      cubmem::vector<T> tmp (m_heap.get_heap_id ());
       tmp.resize (n);
       if (m_size > 0)
 	{
@@ -205,7 +211,7 @@ class oos_small_vector
 	  ++m_size;
 	  return;
 	}
-      std::vector<T> tmp;
+      cubmem::vector<T> tmp (m_heap.get_heap_id ());
       tmp.reserve (InlineCapacity * 2);
       const T *src = inline_cptr ();
       for (std::size_t i = 0; i < m_size; ++i)
@@ -257,7 +263,7 @@ class oos_small_vector
     alignas (T) unsigned char m_inline[sizeof (T) * InlineCapacity];
     std::size_t m_size = 0;
     bool m_on_heap = false;
-    std::vector<T> m_heap;
+    cubmem::vector<T> m_heap;
 };
 
 #endif /* _OOS_SMALL_VECTOR_HPP_ */

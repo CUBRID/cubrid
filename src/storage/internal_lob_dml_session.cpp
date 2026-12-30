@@ -29,6 +29,8 @@
 #include <limits>
 #include <new>
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -126,7 +128,7 @@ internal_lob_repl_tracking_restore (THREAD_ENTRY *thread_p, internal_lob_repl_tr
 }
 
 internal_lob_dml_staging_context::internal_lob_dml_staging_context (
-	const std::vector<internal_lob_dml_slot_config> &slot_configs)
+	const internal_lob_dml_slot_config_vec &slot_configs)
   : m_initialized (false)
   , m_finished (false)
   , m_has_direct_slots (false)
@@ -530,7 +532,7 @@ internal_lob_dml_session::internal_lob_dml_session ()
 
 internal_lob_dml_session::~internal_lob_dml_session ()
 {
-  delete m_context;
+  shmem_delete (SHMEM_ID_SESSION_TABLE, m_context);
   m_context = NULL;
 }
 
