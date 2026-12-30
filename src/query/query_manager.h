@@ -191,7 +191,7 @@ extern bool qmgr_is_query_interrupted (THREAD_ENTRY * thread_p, QUERY_ID query_i
 
 extern void qmgr_set_query_error (THREAD_ENTRY * thread_p, QUERY_ID query_id);
 extern void qmgr_setup_empty_list_file (char *page_buf);
-extern int qmgr_get_temp_file_membuf_pages (QMGR_TEMP_FILE * temp_file_p);
+extern int qmgr_get_key_buffer_pages (void);
 extern int qmgr_get_sql_id (THREAD_ENTRY * thread_p, char **sql_id_buf, char *query, size_t sql_len);
 extern struct drand48_data *qmgr_get_rand_buf (THREAD_ENTRY * thread_p);
 extern QUERY_ID qmgr_get_current_query_id (THREAD_ENTRY * thread_p);
@@ -210,4 +210,9 @@ extern void qmgr_dblink_partial_abort (THREAD_ENTRY * thread_p, const LOG_LSA * 
 extern bool qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p);
 extern void qmgr_dblink_set_conn_dml (THREAD_ENTRY * thread_p, int conn_handle, bool has_dml);
 extern bool qmgr_dblink_conn_has_dml (THREAD_ENTRY * thread_p, int conn_handle);
+extern int qmgr_dblink_find_rewind_conn (THREAD_ENTRY * thread_p, const char *conn_url, const char *user_name,
+					 const char *password);
+extern int qmgr_dblink_add_rewind_conn (THREAD_ENTRY * thread_p, int conn_handle, const char *conn_url,
+					const char *user_name, const char *password);
+extern bool qmgr_dblink_release_rewind_conn (THREAD_ENTRY * thread_p, int conn_handle);
 #endif /* _QUERY_MANAGER_H_ */

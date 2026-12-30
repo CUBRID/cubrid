@@ -221,7 +221,9 @@ typedef enum
    * FILE_INTERNAL_LOB as the replica-side destination. Append-only on-disk value. */
   RVREPL_INTERNAL_LOB_INSERT = 151,
 
-  RV_LAST_LOGID = RVREPL_INTERNAL_LOB_INSERT,
+  RVHF_UNDO_CREATE_AUX_FILES = 152,	/* logical undo: destroy auxiliary files created in the same txn as the heap */
+
+  RV_LAST_LOGID = RVHF_UNDO_CREATE_AUX_FILES,
 
   RV_NOT_DEFINED = 999
 } LOG_RCVINDEX;
@@ -329,6 +331,7 @@ extern void rv_check_rvfuns (void);
    || (idx) == RVOOS_RECLAIM_POSTPONE \
    || (idx) == RVOOS_UPDATE_DROP_POSTPONE \
    || (idx) == RVHF_MARK_DELETED \
+   || (idx) == RVHF_UNDO_CREATE_AUX_FILES \
    || (idx) == RVFL_TRACKER_HEAP_REUSE \
    || (idx) == RVFL_TRACKER_UNREGISTER)
 

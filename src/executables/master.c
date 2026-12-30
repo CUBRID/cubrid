@@ -51,6 +51,7 @@
 #include <netinet/in.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <syslog.h>
 #include <pthread.h>
 #endif /* ! WINDOWS */
@@ -59,6 +60,7 @@
 #include "porting.h"
 #include "error_manager.h"
 #include "connection_globals.h"
+#include "connection_support.hpp"
 #include "client_support.h"
 #include "system_parameter.h"
 #if defined(WINDOWS)
@@ -118,6 +120,8 @@ static void css_free_entry (SOCKET_QUEUE_ENTRY * entry_p);
 
 #if !defined(WINDOWS)
 static void css_daemon_start (void);
+static void css_master_stop_handler (int sig);
+static int css_master_init_stop_pipe (void);
 #endif
 
 struct timeval *css_Master_timeout = NULL;
@@ -137,6 +141,11 @@ SOCKET css_Master_socket_fd[2] = { INVALID_SOCKET, INVALID_SOCKET };
 SOCKET_QUEUE_ENTRY *css_Master_socket_anchor = NULL;
 #if !defined(WINDOWS)
 pthread_mutex_t css_Master_socket_anchor_lock;
+
+/* A stop signal sets the flag and writes to the pipe. The main loop waits for the pipe too, then ends. */
+static volatile sig_atomic_t css_Master_stop_requested = 0;
+static pid_t css_Master_pid = -1;
+static int css_Master_stop_pipe[2] = { -1, -1 };
 #endif
 pthread_mutex_t css_Master_er_log_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_mutex_t css_Master_er_log_enable_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -231,7 +240,9 @@ css_master_timeout (void)
  *   return: none
  *   sig(in)
  *
- * Note: It will not be called if we are killed by an outside process
+ * Note: It ends the process with exit (), which runs the destructors of the global objects. One of them takes a mutex
+ *       and joins the thread of the server monitor, so this function is not a signal handler, except on Windows, which
+ *       has no server monitor. See css_master_stop_handler ().
  */
 void
 css_master_cleanup (int sig)
@@ -248,6 +259,85 @@ css_master_cleanup (int sig)
 #endif
   exit (1);
 }
+
+/*
+ * css_master_is_stop_requested() - check if a signal has asked the master to end
+ *   return: true if so
+ *
+ * Note: The main loop can wait long for a server to stop or for a peer that sends nothing. These waits call this
+ *       function and give up. The signal interrupts them, as the kernel gives it to the main thread if it can. On
+ *       Windows the signal handler ends the process itself.
+ */
+bool
+css_master_is_stop_requested (void)
+{
+#if defined(WINDOWS)
+  return false;
+#else
+  return css_Master_stop_requested != 0;
+#endif
+}
+
+#if !defined(WINDOWS)
+/*
+ * css_master_stop_handler() - signal handler which makes css_master_loop() end
+ *   return: none
+ *   sig(in)
+ *
+ * Note: Any thread can run it at any point, also with a mutex locked. It only calls async-signal-safe functions.
+ *       A signal does not interrupt a wait that the main thread is about to begin, or that is in another thread. The
+ *       alarm runs the handler again every second until the process ends, so that such a wait also gives up.
+ */
+static void
+css_master_stop_handler (int sig)
+{
+  int saved_errno = errno;
+
+  if (getpid () != css_Master_pid)
+    {
+      /* a child that has not started its program yet: it shares the pipe with the master, but has no main loop */
+      _exit (1);
+    }
+
+  css_Master_stop_requested = 1;
+  if (write (css_Master_stop_pipe[1], "", 1) < 0)
+    {
+      /* the pipe is full: the main loop has enough to read */
+    }
+  (void) alarm (1);
+
+  errno = saved_errno;
+}
+
+/*
+ * css_master_init_stop_pipe() - open the pipe between css_master_stop_handler() and css_master_loop()
+ *   return: NO_ERROR if success, otherwise ER_FAILED
+ *
+ * Note: The handler must not wait for the pipe, and the processes that the master starts must not inherit it.
+ */
+static int
+css_master_init_stop_pipe (void)
+{
+  int i;
+
+  css_Master_pid = getpid ();
+  if (pipe (css_Master_stop_pipe) != 0)
+    {
+      return ER_FAILED;
+    }
+
+  for (i = 0; i < 2; i++)
+    {
+      if (fcntl (css_Master_stop_pipe[i], F_SETFL, O_NONBLOCK) < 0
+	  || fcntl (css_Master_stop_pipe[i], F_SETFD, FD_CLOEXEC) < 0)
+	{
+	  return ER_FAILED;
+	}
+    }
+
+  return NO_ERROR;
+}
+#endif /* !WINDOWS */
 
 /*
  * crash_handler() - print call stack for occurring crash
@@ -284,9 +374,11 @@ css_master_init (int cport, SOCKET * clientfd)
       return (0);
     }
 #else /* ! WINDOWS */
-  (void) os_set_signal_handler (SIGSTOP, css_master_cleanup);
-  if (os_set_signal_handler (SIGTERM, css_master_cleanup) == SIG_ERR
-      || os_set_signal_handler (SIGINT, css_master_cleanup) == SIG_ERR
+  css_register_abort_server_wait_fn (css_master_is_stop_requested);
+  if (css_master_init_stop_pipe () != NO_ERROR
+      || os_set_signal_handler (SIGALRM, css_master_stop_handler) == SIG_ERR
+      || os_set_signal_handler (SIGTERM, css_master_stop_handler) == SIG_ERR
+      || os_set_signal_handler (SIGINT, css_master_stop_handler) == SIG_ERR
       || os_set_signal_handler (SIGPIPE, SIG_IGN) == SIG_ERR || os_set_signal_handler (SIGCHLD, SIG_IGN) == SIG_ERR)
     {
       MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -1396,11 +1488,21 @@ css_master_loop (void)
       max_fd3 = css_enroll_master_exception_sockets (&exception_fd);
 
       max_fd = MAX (MAX (max_fd1, max_fd2), max_fd3);
+#if !defined(WINDOWS)
+      FD_SET (css_Master_stop_pipe[0], &read_fd);
+      max_fd = MAX (max_fd, css_Master_stop_pipe[0]);
+#endif
 
       timeout.tv_sec = css_Master_timeout_value_in_seconds;
       timeout.tv_usec = css_Master_timeout_value_in_microseconds;
 
       rc = select (max_fd + 1, &read_fd, &write_fd, &exception_fd, &timeout);
+#if !defined(WINDOWS)
+      if (css_Master_stop_requested)
+	{
+	  break;
+	}
+#endif
       switch (rc)
 	{
 	case 0:
@@ -1510,11 +1612,6 @@ main (int argc, char **argv)
       css_master_error (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MASTER, MASTER_MSG_PROCESS_ERROR));
       status = EXIT_FAILURE;
       goto cleanup;
-    }
-
-  if (envvar_get ("NO_DAEMON") != NULL)
-    {
-      (void) os_set_signal_handler (SIGINT, css_master_cleanup);
     }
 
 #if !defined(WINDOWS)

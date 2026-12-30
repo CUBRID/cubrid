@@ -38,6 +38,7 @@
 #include <fcntl.h>
 #include <time.h>
 #include <limits.h>
+#include <signal.h>
 #if defined(SOLARIS)
 /* for MAXHOSTNAMELEN */
 #include <netdb.h>
@@ -346,18 +347,6 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
   /*
    * Notify other modules of new number of transaction indices
    */
-#if defined(ENABLE_UNUSED_FUNCTION)
-  error_code = wfg_alloc_nodes (thread_p, total_indices);
-  if (error_code != NO_ERROR)
-    {
-      /* *INDENT-OFF* */
-      delete [] area->tdesarea;
-      /* *INDENT-ON* */
-      free_and_init (area);
-      goto error;
-    }
-#endif
-
   if (qmgr_allocate_tran_entries (thread_p, total_indices) != NO_ERROR)
     {
       /* *INDENT-OFF* */
@@ -743,10 +732,6 @@ logtb_undefine_trantable (THREAD_ENTRY * thread_p)
 	      logtb_finalize_tdes (thread_p, tdes);
 	    }
 	}
-
-#if defined(ENABLE_UNUSED_FUNCTION)
-      wfg_free_nodes (thread_p);
-#endif
 
       if (log_Gl.trantable.all_tdes != NULL)
 	{
@@ -6589,24 +6574,21 @@ xlogtb_does_active_user_exist (THREAD_ENTRY * thread_p, const char *user_name)
 }
 
 #if !defined (NDEBUG) && !defined (WINDOWS)
-int
-logtb_collect_local_clients (int **local_clients_pids)
+/*
+ * logtb_kill_local_clients () - send a signal to the clients of the server which run on this host
+ *   return: none
+ *
+ *   signo(in): signal to send
+ *
+ * Note: The signal handler for an abort calls this, so it takes no lock and allocates no memory.
+ */
+void
+logtb_kill_local_clients (int signo)
 {
   LOG_TDES *tdes;		/* Transaction descriptor */
-  int i, num_client;
-  int *table;
+  int i;
 
-  *local_clients_pids = NULL;
-
-  table = (int *) malloc (NUM_TOTAL_TRAN_INDICES * sizeof (int));
-  if (table == NULL)
-    {
-      return ER_FAILED;
-    }
-
-  memset (table, 0, NUM_TOTAL_TRAN_INDICES * sizeof (int));
-
-  for (i = 0, num_client = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
+  for (i = 0; i < NUM_TOTAL_TRAN_INDICES; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
       /* a freed index keeps the client of its last transaction until it is assigned again */
@@ -6614,12 +6596,9 @@ logtb_collect_local_clients (int **local_clients_pids)
 	  && (strcmp (tdes->client.get_host_name (), boot_Host_name) == 0
 	      || strcmp (tdes->client.get_host_name (), "localhost") == 0))
 	{
-	  table[num_client++] = tdes->client.process_id;
+	  (void) kill (tdes->client.process_id, signo);
 	}
     }
-
-  *local_clients_pids = table;
-  return num_client;
 }
 #endif /* !defined (NDEBUG) && !defined (WINDOWS) */
 

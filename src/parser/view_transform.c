@@ -417,6 +417,7 @@ static void mq_invert_insert_values (PARSER_CONTEXT * parser, PT_NODE * attr, PT
 static void mq_invert_insert_subquery (PARSER_CONTEXT * parser, PT_NODE ** attr, PT_NODE * subquery);
 static void mq_invert_insert_defaults (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int mq_invert_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
+static int mq_check_derived_assignments (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * assignments);
 static PT_NODE *mq_push_arg2 (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * dot_arg2);
 static PT_NODE *mq_lambda_node_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *continue_walk);
 static PT_NODE *mq_lambda_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
@@ -1172,10 +1173,12 @@ mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE
   PT_NODE *new_from = info->new_from;
   PT_NODE *node_next, *data_type, *temp;
   PT_TYPE_ENUM type;
+  const char *alias;
   int line_no, col_no, is_hidden_column;
   int i;
 
   node_next = node->next;
+  alias = node->alias_print;
   type = node->type_enum;
   data_type = parser_copy_tree_list (parser, node->data_type);
 
@@ -1198,6 +1201,11 @@ mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE
   node->flag.is_hidden_column = is_hidden_column;
 
   mq_insert_symbol (parser, &new_from->info.spec.as_attr_list, node);
+
+  if (info->keep_alias)
+    {
+      node->alias_print = alias;
+    }
 
   return node;
 }
@@ -2159,6 +2167,8 @@ mq_substitute_spec_in_method_and_hints (PARSER_CONTEXT * parser, PT_NODE * node,
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.use_nl, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.use_idx, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ss, info);
+      MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ss_asc, info);
+      MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ss_desc, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ls, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.use_merge, info);
       break;
@@ -8975,9 +8985,11 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
  *           subquery to form accumulation on
  *   parser(in):
  *   agg_sel(in):
+ *   keep_alias(in): keep the column aliases in the select list of agg_sel, where CREATE VIEW takes the column names from.
+ *		    An alias shows in the printed query, so a caller that runs after the columns are named passes false.
  */
 PT_NODE *
-mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
+mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel, bool keep_alias)
 {
   PT_NODE *derived, *range, *spec;
   PT_AGG_REWRITE_INFO info;
@@ -9014,6 +9026,12 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
 
   derived->info.query.q.select.index_ss = agg_sel->info.query.q.select.index_ss;
   agg_sel->info.query.q.select.index_ss = NULL;
+
+  derived->info.query.q.select.index_ss_asc = agg_sel->info.query.q.select.index_ss_asc;
+  agg_sel->info.query.q.select.index_ss_asc = NULL;
+
+  derived->info.query.q.select.index_ss_desc = agg_sel->info.query.q.select.index_ss_desc;
+  agg_sel->info.query.q.select.index_ss_desc = NULL;
 
   derived->info.query.q.select.index_ls = agg_sel->info.query.q.select.index_ls;
   agg_sel->info.query.q.select.index_ls = NULL;
@@ -9083,6 +9101,7 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
   derived->flag.cannot_prepare = agg_sel->flag.cannot_prepare;
 
   /* move spec over */
+  info.keep_alias = keep_alias;
   info.from = derived->info.query.q.select.from;
   info.derived_select = derived;
   info.select_stack = pt_pointer_stack_push (parser, NULL, derived);
@@ -9273,7 +9292,7 @@ mq_translate_select (PARSER_CONTEXT * parser, PT_NODE * select_statement)
     {
       /* we can't process analytics and aggregates in the same statement; we must build a subquery for the aggregation
        * and keep the parent statement for the analytics */
-      mq_rewrite_aggregate_as_derived (parser, select_statement);
+      mq_rewrite_aggregate_as_derived (parser, select_statement, false);
       /* LIMIT was left for the analytic functions of the parent statement */
       pt_rewrite_select_limit (parser, select_statement);
       mq_reset_ids_in_statement (parser, select_statement);
@@ -9358,6 +9377,13 @@ mq_translate_update (PARSER_CONTEXT * parser, PT_NODE * update_statement)
 
   if (update_statement)
     {
+      if (!pt_has_error (parser)
+	  && mq_check_derived_assignments (parser, update_statement,
+					   update_statement->info.update.assignment) != NO_ERROR)
+	{
+	  return NULL;
+	}
+
       /* mark specs on translated tree and add oids where necessary */
       pt_mark_spec_list_for_update (parser, update_statement);
 
@@ -10570,7 +10596,7 @@ mq_translate_local (PARSER_CONTEXT * parser, PT_NODE * statement, void *void_arg
 	      /* We need to push class methods or correlated subqueries from the select list into the derived table
 	       * because we have no other way of generating correct XASL for correlated subqueries on aggregate
 	       * queries. */
-	      statement = mq_rewrite_aggregate_as_derived (parser, statement);
+	      statement = mq_rewrite_aggregate_as_derived (parser, statement, false);
 	      aggregate_rewrote_as_derived = true;
 	    }
 	}
@@ -19612,12 +19638,14 @@ mq_copy_view_error_msgs (PARSER_CONTEXT * parser, PARSER_CONTEXT * query_cache)
 static void
 mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_NODE * src_query)
 {
-  bool is_index_ss, is_index_ls, is_use_hash, is_no_use_hash;
+  bool is_index_ss, is_index_ss_asc, is_index_ss_desc, is_index_ls, is_use_hash, is_no_use_hash;
   PT_HINT_ENUM src_hint;
 
   if (dest_query->node_type == PT_SELECT)
     {
       is_index_ss = dest_query->info.query.q.select.hint & PT_HINT_INDEX_SS;
+      is_index_ss_asc = dest_query->info.query.q.select.hint & PT_HINT_INDEX_SS_ASC;
+      is_index_ss_desc = dest_query->info.query.q.select.hint & PT_HINT_INDEX_SS_DESC;
       is_index_ls = dest_query->info.query.q.select.hint & PT_HINT_INDEX_LS;
 
       /* src_query can be the cached definition of a view, which later uses of the view read again. Hints are dropped
@@ -19659,6 +19687,20 @@ mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_NODE * src_q
 	  dest_query->info.query.q.select.index_ss =
 	    parser_append_node (parser_copy_tree_list (parser, src_query->info.query.q.select.index_ss),
 				dest_query->info.query.q.select.index_ss);
+	}
+
+      if (!is_index_ss_asc || dest_query->info.query.q.select.index_ss_asc != NULL)
+	{
+	  dest_query->info.query.q.select.index_ss_asc =
+	    parser_append_node (parser_copy_tree_list (parser, src_query->info.query.q.select.index_ss_asc),
+				dest_query->info.query.q.select.index_ss_asc);
+	}
+
+      if (!is_index_ss_desc || dest_query->info.query.q.select.index_ss_desc != NULL)
+	{
+	  dest_query->info.query.q.select.index_ss_desc =
+	    parser_append_node (parser_copy_tree_list (parser, src_query->info.query.q.select.index_ss_desc),
+				dest_query->info.query.q.select.index_ss_desc);
 	}
 
       if (!is_index_ls || dest_query->info.query.q.select.index_ls != NULL)
