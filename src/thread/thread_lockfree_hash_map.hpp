@@ -45,7 +45,7 @@ namespace cubthread
       int init_as_old (lf_tran_system &transys, int hash_size, int freelist_block_count, int freelist_block_size,
 		       lf_entry_descriptor &edesc, int entry_idx);
       int init_as_new (lockfree::tran::system &transys, size_t hash_size, size_t freelist_block_size,
-		       size_t freelist_block_count, lf_entry_descriptor &edesc);
+		       size_t freelist_block_count, lf_entry_descriptor &edesc, std::uintptr_t heap_id = 0);
       void destroy ();
 
       T *find (cubthread::entry *thread_p, Key &key);
@@ -134,7 +134,7 @@ namespace cubthread
     if (prm_get_bool_value (PRM_ID_ENABLE_NEW_LFHASH))
       {
 	return init_as_new (get_thread_entry_lftransys (), (size_t) hash_size, (size_t) freelist_block_size,
-			    (size_t) freelist_block_count, edesc);
+			    (size_t) freelist_block_count, edesc, (std::uintptr_t) transys.heap_id);
       }
     else
       {
@@ -155,10 +155,11 @@ namespace cubthread
   template <class Key, class T>
   int
   lockfree_hashmap<Key, T>::init_as_new (lockfree::tran::system &transys, size_t hash_size, size_t freelist_block_size,
-					 size_t freelist_block_count, lf_entry_descriptor &edesc)
+					 size_t freelist_block_count, lf_entry_descriptor &edesc,
+					 std::uintptr_t heap_id)
   {
     m_type = NEW;
-    return m_new_hash.init (transys, hash_size, freelist_block_size, freelist_block_count, edesc);
+    return m_new_hash.init (transys, hash_size, freelist_block_size, freelist_block_count, edesc, heap_id);
   }
 
 #define lockfree_hashmap_forward_func(f_, tp_, ...) \

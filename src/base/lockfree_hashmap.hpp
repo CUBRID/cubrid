@@ -52,7 +52,7 @@ namespace lockfree
       ~hashmap ();
 
       int init (tran::system &transys, size_t hash_size, size_t freelist_block_size, size_t freelist_block_count,
-		lf_entry_descriptor &edesc);
+		lf_entry_descriptor &edesc, std::uintptr_t heap_id = 0);
       void destroy ();
 
       T *find (tran::index tran_index, Key &key);
@@ -283,16 +283,16 @@ namespace lockfree
   template <class Key, class T>
   int
   hashmap<Key, T>::init (tran::system &transys, size_t hash_size, size_t freelist_block_size,
-			 size_t freelist_block_count, lf_entry_descriptor &edesc)
+			 size_t freelist_block_count, lf_entry_descriptor &edesc, std::uintptr_t heap_id)
   {
-    m_heap_id = transys.get_heap_id ();
+    m_heap_id = (heap_id != 0) ? heap_id : transys.get_heap_id ();
     // answer ER_OUT_OF_VIRTUAL_MEMORY as lf_hash_init () does: a bad_alloc would unwind through C callers -
     // xcache_initialize (), spage_boot (), catalog_initialize () - and end in std::terminate
 #if defined (SERVER_MODE)
     try
       {
 	m_freelist = cubmem::alloc_new<freelist_type> ((HL_HEAPID) m_heap_id, transys, freelist_block_size,
-		     freelist_block_count, entry_uninit { &edesc });
+		     freelist_block_count, entry_uninit { &edesc }, m_heap_id);
       }
     catch (const std::bad_alloc &)
       {

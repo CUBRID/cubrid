@@ -84,12 +84,6 @@ namespace cubthread
     context.private_lru_index = -1;
     context.m_is_private_lru_enabled = false;
 #if defined (SERVER_MODE)
-    context.free_log_scratch ();
-    workmem_heap_bind_account (context.private_heap_id, NULL);
-    workmem_heap_release_all (context.private_heap_id);
-    shmem_tcache_flush (context.shared_tcache);
-    log_prior_chunk_close (context.log_chunk);
-    log_prior_release_reserve (&context, false);
     context.m_status = entry::status::TS_FREE;
     context.resume_status = THREAD_RESUME_NONE;
     context.m_px_orig_thread_entry = NULL;

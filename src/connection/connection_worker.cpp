@@ -1298,6 +1298,8 @@ namespace cubconn::connection
     if (tran_index != NULL_TRAN_INDEX)
       {
 	net_server_conn_down (m_entry, tran_index);
+	m_entry->free_log_scratch ();
+	workmem_heap_clear (m_entry->private_heap_id);
       }
 
     this->end_connection_close ();

@@ -38,6 +38,7 @@
 #include "lockfree_transaction_def.hpp"
 
 #include <atomic>
+#include <cstdint>
 #include <mutex>
 
 // forward definitions
@@ -58,7 +59,7 @@ namespace lockfree
     class table
     {
       public:
-	table (system &sys, reclaimable_owner &owner);
+	table (system &sys, reclaimable_owner &owner, std::uintptr_t heap_id = 0);
 	~table ();
 
 	descriptor &get_descriptor (const index &tran_index);
@@ -95,6 +96,7 @@ namespace lockfree
 	id compute_min_active_tranid ();
 
 	system &m_sys;
+	std::uintptr_t m_heap_id;
 	descriptor *m_all;
 	std::atomic<id> m_global_tranid;      /* global delete ID for all delete operations */
 	std::atomic<id> m_min_active_tranid;  /* minimum curr_delete_id of all used LF_DTRAN_ENTRY entries */

@@ -35,10 +35,11 @@ namespace lockfree
     //
     // table
     //
-    table::table (system &sys, reclaimable_owner &owner)
+    table::table (system &sys, reclaimable_owner &owner, std::uintptr_t heap_id)
       : m_sys (sys)
+      , m_heap_id ((heap_id != 0) ? heap_id : sys.get_heap_id ())
 #if defined (SERVER_MODE)
-      , m_all (cubmem::alloc_new_array<descriptor> ((HL_HEAPID) m_sys.get_heap_id (), m_sys.get_max_transaction_count ()))
+      , m_all (cubmem::alloc_new_array<descriptor> ((HL_HEAPID) m_heap_id, m_sys.get_max_transaction_count ()))
 #else
       , m_all (new descriptor[m_sys.get_max_transaction_count ()] ())
 #endif
@@ -66,7 +67,7 @@ namespace lockfree
     table::~table ()
     {
 #if defined (SERVER_MODE)
-      cubmem::alloc_delete_array ((HL_HEAPID) m_sys.get_heap_id (), m_all);
+      cubmem::alloc_delete_array ((HL_HEAPID) m_heap_id, m_all);
 #else
       delete [] m_all;
 #endif

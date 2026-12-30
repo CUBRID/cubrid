@@ -68,7 +68,8 @@ namespace lockfree
 
 
       freelist () = delete;
-      freelist (tran::system &transys, size_t block_size, size_t initial_block_count = 1, R reclaim = R ());
+      freelist (tran::system &transys, size_t block_size, size_t initial_block_count = 1, R reclaim = R (),
+		std::uintptr_t heap_id = 0);
       ~freelist ();
 
       free_node *claim (tran::descriptor &tdes);
@@ -91,6 +92,7 @@ namespace lockfree
 
     private:
       tran::system &m_transys;
+      std::uintptr_t m_heap_id;
       tran::table *m_trantable;
       R m_node_reclaim;                               // see no_node_reclaim above: a member, never a virtual
 
@@ -153,10 +155,12 @@ namespace lockfree
   // freelist
   //
   template <class T, class R>
-  freelist<T, R>::freelist (tran::system &transys, size_t block_size, size_t initial_block_count, R reclaim)
+  freelist<T, R>::freelist (tran::system &transys, size_t block_size, size_t initial_block_count, R reclaim,
+			    std::uintptr_t heap_id)
     : m_transys (transys)
+    , m_heap_id ((heap_id != 0) ? heap_id : transys.get_heap_id ())
 #if defined (SERVER_MODE)
-    , m_trantable (cubmem::alloc_new<tran::table> ((HL_HEAPID) transys.get_heap_id (), transys, *this))
+    , m_trantable (cubmem::alloc_new<tran::table> ((HL_HEAPID) m_heap_id, transys, *this, m_heap_id))
 #else
     , m_trantable (new tran::table (transys, *this))
 #endif
@@ -221,7 +225,7 @@ namespace lockfree
 	// fail the statement. throwing from here would unwind through a started lock-free transaction that
 	// nothing ends, pinning the minimum active id and stopping reclamation for this table for good.
 #if defined (SERVER_MODE)
-	node = cubmem::alloc_new<free_node> ((HL_HEAPID) m_transys.get_heap_id ());
+	node = cubmem::alloc_new<free_node> ((HL_HEAPID) m_heap_id);
 #else
 	node = new (std::nothrow) free_node ();
 #endif
@@ -252,7 +256,7 @@ namespace lockfree
       {
 	save_next = node->get_freelist_next ();
 #if defined (SERVER_MODE)
-	cubmem::alloc_delete ((HL_HEAPID) m_transys.get_heap_id (), node);
+	cubmem::alloc_delete ((HL_HEAPID) m_heap_id, node);
 #else
 	delete node;
 #endif
@@ -267,7 +271,7 @@ namespace lockfree
     // Safe from ~freelist ()'s body: reclamation reaches the entry through m_node_reclaim, a member, which
     // outlives this body. It used to reach it through a virtual, and a derived override was already gone.
 #if defined (SERVER_MODE)
-    cubmem::alloc_delete ((HL_HEAPID) m_transys.get_heap_id (), m_trantable);
+    cubmem::alloc_delete ((HL_HEAPID) m_heap_id, m_trantable);
 #else
     delete m_trantable;
 #endif

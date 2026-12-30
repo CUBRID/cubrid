@@ -39,6 +39,10 @@
 // project includes
 #include "error_manager.h"
 #include "log_impl.h"
+#if defined (SERVER_MODE)
+#include "log_prior_inflight.hpp"
+#include "memory_segment.h"
+#endif // SERVER_MODE
 #include "lock_free.h"
 #include "lockfree_transaction_system.hpp"
 #include "resource_shared_pool.hpp"
@@ -277,6 +281,15 @@ namespace cubthread
   manager::retire_entry (entry &entry_p)
   {
     assert (tl_Entry_p == &entry_p);
+
+#if defined (SERVER_MODE)
+    entry_p.free_log_scratch ();
+    workmem_heap_bind_account (entry_p.private_heap_id, NULL);
+    workmem_heap_release_all (entry_p.private_heap_id);
+    shmem_tcache_flush (entry_p.shared_tcache);
+    log_prior_chunk_close (entry_p.log_chunk);
+    log_prior_release_reserve (&entry_p, false);
+#endif // SERVER_MODE
 
     tl_Entry_p = NULL;
     m_entry_dispatcher->retire (entry_p);

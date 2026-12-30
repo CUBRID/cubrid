@@ -32307,8 +32307,9 @@ retry:
 	    }
 	  else
 	    {
-	      /* only the lock_group entrance fails a conditional request so: the transaction is interrupted */
-	      assert (er_errid () == ER_INTERRUPTED);
+	      /* the lock_group entrance fails a conditional request when interrupted, or when shared_memory_limit
+	       * refuses the lock entry allocation */
+	      assert (er_errid () == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 	    }
 #endif
 	  break;		/* go to error case */
