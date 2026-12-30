@@ -76,15 +76,13 @@ namespace test_thread
   static struct timespec
   deadline_after_ms (long msec)
   {
+    auto deadline = std::chrono::system_clock::now () + std::chrono::milliseconds (msec);
+    auto secs = std::chrono::floor<std::chrono::seconds> (deadline);
+    auto nsecs = std::chrono::duration_cast<std::chrono::nanoseconds> (deadline - secs);
+
     struct timespec to;
-    clock_gettime (CLOCK_REALTIME, &to);
-    to.tv_sec += msec / 1000;
-    to.tv_nsec += (msec % 1000) * 1000000L;
-    if (to.tv_nsec >= 1000000000L)
-      {
-	to.tv_sec++;
-	to.tv_nsec -= 1000000000L;
-      }
+    to.tv_sec = static_cast<time_t> (secs.time_since_epoch ().count ());
+    to.tv_nsec = static_cast<long> (nsecs.count ());
     return to;
   }
 
