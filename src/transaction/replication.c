@@ -31,6 +31,7 @@
 #include "heap_file.h"
 #include "log_lsa.hpp"
 #include "log_manager.h"
+#include "log_prior_inflight.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "schema_system_catalog_constants.h"
@@ -56,9 +57,12 @@
 static const int REPL_LOG_INFO_ALLOC_SIZE = 100;
 
 #if defined(SERVER_MODE) || defined(SA_MODE)
-static int repl_log_info_alloc (LOG_TDES * tdes, int arr_size, bool need_realloc);
+static int repl_log_info_alloc (LOG_TDES * tdes);
+static char *repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec);
+static void repl_free_data (LOG_REPL_RECORD * repl_rec);
 static bool repl_is_oos_item (LOG_RCVINDEX rcvindex);
 static void repl_oos_items_follow_row (LOG_TDES * tdes, int row_idx);
+static void repl_remove_oos_items_without_row (LOG_TDES * tdes, int from);
 #endif /* SERVER_MODE || SA_MODE */
 
 #if defined(SERVER_MODE) || defined(SA_MODE)
@@ -93,9 +97,16 @@ repl_data_insert_log_dump (FILE * fp, int length, void *data)
     }
   else
     {
-      repl_key_describe_digest (metadata, metadata_length, description, sizeof (description));
+      repl_key_describe_digest (metadata, REPL_KEY_DIGEST_SIZE, description, sizeof (description));
     }
-  fprintf (fp, "      class_name: %s\n      RK: %s\n      key_value: ", class_name, description);
+  fprintf (fp, "      class_name: %s\n      RK: %s\n", class_name, description);
+  const char *layout_digest = REPL_METADATA_LAYOUT_DIGEST (metadata, metadata_length);
+  if (layout_digest != NULL)
+    {
+      repl_key_describe_digest (layout_digest, REPL_LAYOUT_DIGEST_SIZE, description, sizeof (description));
+      fprintf (fp, "      layout: %s\n", description);
+    }
+  fprintf (fp, "      key_value: ");
   db_value_print (&key);
   pr_clear_value (&key);
   fprintf (fp, "\n");
@@ -166,61 +177,94 @@ repl_schema_log_dump (FILE * fp, int length, void *data)
 }
 
 /*
- * repl_log_info_alloc - log info area allocation
+ * repl_log_info_alloc - make room for more replication records
  *
  * return: Error Code
  *
  *   tdes(in): transaction descriptor
- *   arr_size(in): array size to be allocated
- *   need_realloc(in): 0-> initial allocation (malloc), otherwise "realloc"
  *
- * NOTE:This function allocates the memory for the log info area of the
- *       target transaction. It is called when the transaction tries to to
- *   insert/update/delete operation. If the transaction do read operation
- *   only, no memory is allocated.
- *
- *   The allocation size is defined by a constant - REPL_LOG_INFO_ALLOC_SIZE
- *   We need to set the size for the user request ?
+ * NOTE: Called when the transaction logs its first change and whenever the array is full. It grows by half, so that a
+ *	 long transaction does not copy it for every hundred rows.
  */
 static int
-repl_log_info_alloc (LOG_TDES * tdes, int arr_size, bool need_realloc)
+repl_log_info_alloc (LOG_TDES * tdes)
 {
-  int i = 0, k;
-  int error = NO_ERROR;
+  int size = tdes->num_repl_records + MAX (REPL_LOG_INFO_ALLOC_SIZE, tdes->num_repl_records / 2);
+  LOG_REPL_RECORD *records;
 
-  if (need_realloc == false)
+  records = (LOG_REPL_RECORD *) realloc (tdes->repl_records, size * DB_SIZEOF (LOG_REPL_RECORD));
+  if (records == NULL)
     {
-      i = arr_size * DB_SIZEOF (LOG_REPL_RECORD);
-      tdes->repl_records = (LOG_REPL_RECORD *) malloc (i);
-      if (tdes->repl_records == NULL)
-	{
-	  error = ER_REPL_ERROR;
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
-	  return error;
-	}
-      tdes->num_repl_records = arr_size;
-      k = 0;
-    }
-  else
-    {
-      i = tdes->num_repl_records + arr_size;
-      tdes->repl_records = (LOG_REPL_RECORD *) realloc (tdes->repl_records, i * DB_SIZEOF (LOG_REPL_RECORD));
-      if (tdes->repl_records == NULL)
-	{
-	  error = ER_REPL_ERROR;
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
-	  return error;
-	}
-      k = tdes->num_repl_records;
-      tdes->num_repl_records = i;
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
+      return ER_REPL_ERROR;
     }
 
-  for (i = k; i < tdes->num_repl_records; i++)
+  for (int i = tdes->num_repl_records; i < size; i++)
     {
-      tdes->repl_records[i].repl_data = NULL;
+      records[i].repl_data = NULL;
+      records[i].is_in_chunk = false;
     }
+  tdes->repl_records = records;
+  tdes->num_repl_records = size;
 
-  return error;
+  return NO_ERROR;
+}
+
+/*
+ * repl_alloc_data - memory for the content of the replication record that is logged now
+ *
+ * return: NULL with an error set when there is none
+ *
+ * NOTE: The first records of a transaction have blocks of their own. A transaction with more cuts them from chunks,
+ *	 which leave no holes behind: tens of MB would stay with the server after a large one.
+ */
+static char *
+repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec)
+{
+  repl_rec->is_in_chunk = tdes->cur_repl_record >= REPL_LOG_INFO_ALLOC_SIZE;
+  repl_rec->repl_data = (repl_rec->is_in_chunk ? log_prior_chunk_list_alloc (tdes->repl_chunks, repl_rec->length)
+			 : (char *) malloc (repl_rec->length));
+  /* in a flush mark the log record is written at the end of the system operation, where nothing can fail */
+  if (repl_rec->repl_data != NULL && tdes->fl_mark_repl_recidx != -1
+      && log_prior_reserve_record (NULL, repl_rec->length) != NO_ERROR)
+    {
+      repl_free_data (repl_rec);
+    }
+  if (repl_rec->repl_data == NULL)
+    {
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
+    }
+  return repl_rec->repl_data;
+}
+
+static void
+repl_free_data (LOG_REPL_RECORD * repl_rec)
+{
+  if (repl_rec->repl_data != NULL && !repl_rec->is_in_chunk)
+    {
+      free (repl_rec->repl_data);
+    }
+  repl_rec->repl_data = NULL;
+}
+
+/*
+ * repl_clear_records - drop the replication records of a transaction that ends
+ */
+void
+repl_clear_records (LOG_TDES * tdes)
+{
+  for (int i = 0; i < tdes->cur_repl_record; i++)
+    {
+      repl_free_data (&tdes->repl_records[i]);
+    }
+  tdes->cur_repl_record = 0;
+  log_prior_chunk_list_free (tdes->repl_chunks);
+
+  if (tdes->num_repl_records > 10 * REPL_LOG_INFO_ALLOC_SIZE)
+    {
+      free_and_init (tdes->repl_records);
+      tdes->num_repl_records = 0;
+    }
 }
 
 /*
@@ -340,6 +384,45 @@ end:
   return error;
 }
 
+// *INDENT-OFF*
+/*
+ * repl_cached_digest_get() - copy a digest cached in a representation word
+ *   return: true if the digest was computed before; the word is 0 until then
+ *   cache(in): word in OR_INDEX or OR_CLASSREP, zeroed when the representation is built
+ *   digest(out): 8 bytes
+ */
+static bool
+repl_cached_digest_get (const std::atomic<UINT64> &cache, char *digest)
+{
+  static_assert (REPL_KEY_DIGEST_SIZE == sizeof (UINT64) && REPL_LAYOUT_DIGEST_SIZE == sizeof (UINT64),
+		 "a digest must fit in the cached word");
+
+  UINT64 cached = cache.load ();
+  if (cached == 0)
+    {
+      return false;
+    }
+
+  memcpy (digest, &cached, sizeof (cached));
+  return true;
+}
+
+/*
+ * repl_cached_digest_set() - cache a digest in a representation word
+ *   cache(in/out): word in OR_INDEX or OR_CLASSREP
+ *   digest(in): 8 bytes
+ */
+static void
+repl_cached_digest_set (std::atomic<UINT64> &cache, const char *digest)
+{
+  UINT64 cached;
+
+  /* threads that race here compute the same value, so the last store wins harmlessly */
+  memcpy (&cached, digest, sizeof (cached));
+  cache.store (cached);
+}
+// *INDENT-ON*
+
 /*
  * repl_get_key_digest() - digest of an RK, computed once per class representation
  *   return: NO_ERROR or an error code
@@ -354,14 +437,8 @@ end:
 int
 repl_get_key_digest (const OR_INDEX * index, char *digest)
 {
-  // *INDENT-OFF*
-  static_assert (REPL_KEY_DIGEST_SIZE == sizeof (UINT64), "the RK digest must fit in the cached word");
-  // *INDENT-ON*
-
-  UINT64 cached = index->repl_key_digest.load ();
-  if (cached != 0)
+  if (repl_cached_digest_get (index->repl_key_digest, digest))
     {
-      memcpy (digest, &cached, REPL_KEY_DIGEST_SIZE);
       return NO_ERROR;
     }
 
@@ -376,9 +453,65 @@ repl_get_key_digest (const OR_INDEX * index, char *digest)
   repl_key_digest (data, length, digest);
   free_and_init (data);
 
-  /* threads that race here compute the same value, so the last store wins harmlessly */
-  memcpy (&cached, digest, REPL_KEY_DIGEST_SIZE);
-  index->repl_key_digest.store (cached);
+  repl_cached_digest_set (index->repl_key_digest, digest);
+
+  return NO_ERROR;
+}
+
+/*
+ * repl_get_layout_digest() - digest of the column layout of a class representation, computed once per representation
+ *   return: NO_ERROR or an error code
+ *   rep(in): representation a row image is written in
+ *   digest(out): REPL_LAYOUT_DIGEST_SIZE bytes
+ *
+ * Note: the slave stamps a replicated row image with its own latest representation id and reads it in that layout,
+ *	 so it applies the image only if its layout digest is this one (CBRD-28300).
+ */
+int
+repl_get_layout_digest (const OR_CLASSREP * rep, char *digest)
+{
+  if (repl_cached_digest_get (rep->repl_layout_digest, digest))
+    {
+      return NO_ERROR;
+    }
+
+  REPL_LAYOUT_COLUMN *columns = NULL;
+  if (rep->n_attributes > 0)
+    {
+      columns = (REPL_LAYOUT_COLUMN *) calloc (rep->n_attributes, sizeof (*columns));
+      if (columns == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) rep->n_attributes * sizeof (*columns));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+    }
+
+  for (int i = 0; i < rep->n_attributes; i++)
+    {
+      const OR_ATTRIBUTE *a = &rep->attributes[i];
+      columns[i].name = a->name;
+      columns[i].domain = a->domain;
+      columns[i].is_fixed = a->is_fixed;
+      columns[i].location = a->location;
+    }
+
+  char *data = NULL;
+  int length = 0;
+  int error = repl_layout_pack (rep->fixed_length, rep->n_variable, rep->n_attributes, columns, &data, &length);
+  if (columns != NULL)
+    {
+      free_and_init (columns);
+    }
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  repl_key_digest (data, length, digest);
+  free_and_init (data);
+
+  repl_cached_digest_set (rep->repl_layout_digest, digest);
 
   return NO_ERROR;
 }
@@ -404,7 +537,8 @@ repl_get_key_digest (const OR_INDEX * index, char *digest)
 static int
 repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * inst_oid, LOG_RECTYPE log_type,
 			  LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const OR_INDEX * index,
-			  REPL_INFO_TYPE repl_info, DB_VALUE * prior_dbvalue, bool serial_issue, int oos_attrid)
+			  const OR_CLASSREP * image_rep, REPL_INFO_TYPE repl_info, DB_VALUE * prior_dbvalue,
+			  bool serial_issue, int oos_attrid)
 {
   int tran_index;
   LOG_TDES *tdes;
@@ -441,14 +575,8 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
     }
 
   /* check the replication log array status, if we need to alloc? */
-  if (REPL_LOG_IS_NOT_EXISTS (tran_index)
-      && ((error = repl_log_info_alloc (tdes, REPL_LOG_INFO_ALLOC_SIZE, false)) != NO_ERROR))
-    {
-      return error;
-    }
-  /* the replication log array is full? re-alloc? */
-  else if (REPL_LOG_IS_FULL (tran_index)
-	   && (error = repl_log_info_alloc (tdes, REPL_LOG_INFO_ALLOC_SIZE, true)) != NO_ERROR)
+  if ((REPL_LOG_IS_NOT_EXISTS (tran_index) || REPL_LOG_IS_FULL (tran_index))
+      && (error = repl_log_info_alloc (tdes)) != NO_ERROR)
     {
       return error;
     }
@@ -481,8 +609,11 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
     {
       char *ptr_to_packed_key_value_size = NULL;
       int packed_key_len = 0;
-      int metadata_length = REPL_KEY_DIGEST_SIZE;
-      char key_digest[REPL_KEY_DIGEST_SIZE];
+      /* every INSERT or UPDATE row log carries the layout digest of its image; only a _db_serial log goes without */
+      assert (image_rep != NULL || (rcvindex != RVREPL_DATA_INSERT && rcvindex != RVREPL_DATA_UPDATE)
+	      || prior_dbvalue != NULL || serial_issue);
+      int metadata_length = image_rep != NULL ? REPL_ROW_METADATA_SIZE : REPL_KEY_DIGEST_SIZE;
+      char metadata[REPL_ROW_METADATA_SIZE];
       char *ptr_to_packed_prior_value_size = NULL;
       int packed_prior_len = 0;
 
@@ -510,7 +641,12 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 
       /* the row log carries the digest of the descriptor, not the descriptor: the slave only needs to know
        * whether its own descriptor is the same one */
-      error = repl_get_key_digest (index, key_digest);
+      error = repl_get_key_digest (index, metadata);
+      if (error == NO_ERROR && image_rep != NULL)
+	{
+	  /* digested now, while the caller still holds the representation: the record waits for the commit */
+	  error = repl_get_layout_digest (image_rep, metadata + REPL_KEY_DIGEST_SIZE);
+	}
       if (error != NO_ERROR)
 	{
 	  free_and_init (class_name);
@@ -537,19 +673,15 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 	  repl_rec->length += 2 * OR_INT_SIZE;	/* metadata magic and target attrid */
 	}
 
-      ptr = (char *) malloc (repl_rec->length);
+      ptr = repl_alloc_data (tdes, repl_rec);
       if (ptr == NULL)
 	{
-	  error = ER_REPL_ERROR;
-	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
 	  free_and_init (class_name);
-	  return error;
+	  return ER_REPL_ERROR;
 	}
 
       /* the alignment slack is read by an applier looking for the marker after a _db_serial key */
       memset (ptr, 0, repl_rec->length);
-
-      repl_rec->repl_data = ptr;
 
       /* first 4 bytes are for packed_key_len which will be filled after packing the value. */
       ptr_to_packed_key_value_size = ptr;
@@ -558,7 +690,7 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
       ptr = or_pack_string_with_length (ptr, class_name, strlen);
       ptr = or_pack_mem_value (ptr, key_dbvalue, &packed_key_len);
       ptr = or_pack_int (ptr, metadata_length);
-      memcpy (ptr, key_digest, metadata_length);
+      memcpy (ptr, metadata, metadata_length);
       ptr += metadata_length;
       if (is_oos_repl)
 	{
@@ -638,10 +770,7 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 	  /* every OOS insert pushes its LSA before its replication record is added; without one this record would
 	   * keep the LSA of an earlier use of the slot, and the applier would read another log record as the chunk */
 	  assert (false);
-	  if (repl_rec->repl_data != NULL)
-	    {
-	      free_and_init (repl_rec->repl_data);
-	    }
+	  repl_free_data (repl_rec);
 	  repl_rec->length = 0;
 	  if (class_name != NULL)
 	    {
@@ -719,7 +848,7 @@ repl_log_insert_oos (THREAD_ENTRY * thread_p, const OID * class_oid, const OID *
     }
 
   return repl_log_insert_internal (thread_p, class_oid, inst_oid, LOG_REPLICATION_DATA, rcvindex, key_dbvalue,
-				   index, repl_info, NULL, false, attrid);
+				   index, NULL, repl_info, NULL, false, attrid);
 }
 
 /*
@@ -733,12 +862,15 @@ repl_log_insert_oos (THREAD_ENTRY * thread_p, const OID * class_oid, const OID *
  *   rcvindex(in): recovery index (INSERT or DELETE or UPDATE)
  *   key_dbvalue(in): Primary Key value
  *   index(in): RK index whose digest is logged after the key value
+ *   image_rep(in): representation of the row image the slave applies, whose layout digest is logged after the RK
+ *		    digest; NULL for a DELETE or an OOS item, whose OOS record does not depend on the column layout
  */
 int
 repl_log_insert (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * inst_oid, LOG_RECTYPE log_type,
-		 LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const OR_INDEX * index, REPL_INFO_TYPE repl_info)
+		 LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const OR_INDEX * index, const OR_CLASSREP * image_rep,
+		 REPL_INFO_TYPE repl_info)
 {
-  return repl_log_insert_internal (thread_p, class_oid, inst_oid, log_type, rcvindex, key_dbvalue, index,
+  return repl_log_insert_internal (thread_p, class_oid, inst_oid, log_type, rcvindex, key_dbvalue, index, image_rep,
 				   repl_info, NULL, false, NULL_ATTRID);
 }
 
@@ -771,7 +903,7 @@ repl_log_insert_serial_write_back (THREAD_ENTRY * thread_p, const OID * serial_o
   tdes->suppress_replication = 0;
 
   error = repl_log_insert_internal (thread_p, oid_Serial_class_oid, serial_oidp, LOG_REPLICATION_DATA,
-				    RVREPL_DATA_UPDATE, key_dbvalue, index, REPL_INFO_TYPE_RBR_NORMAL,
+				    RVREPL_DATA_UPDATE, key_dbvalue, index, NULL, REPL_INFO_TYPE_RBR_NORMAL,
 				    prior_dbvalue, false, NULL_ATTRID);
   if (error == NO_ERROR)
     {
@@ -802,8 +934,8 @@ repl_log_insert_serial_issue (THREAD_ENTRY * thread_p, const OID * serial_class_
   int error;
 
   error = repl_log_insert_internal (thread_p, serial_class_oidp, serial_oidp, LOG_REPLICATION_DATA,
-				    RVREPL_DATA_UPDATE, key_dbvalue, index, REPL_INFO_TYPE_RBR_NORMAL, NULL, true,
-				    NULL_ATTRID);
+				    RVREPL_DATA_UPDATE, key_dbvalue, index, NULL, REPL_INFO_TYPE_RBR_NORMAL, NULL,
+				    true, NULL_ATTRID);
   if (error == NO_ERROR)
     {
       error = repl_add_update_lsa (thread_p, serial_oidp);
@@ -849,14 +981,8 @@ repl_log_insert_statement (THREAD_ENTRY * thread_p, REPL_INFO_SBR * repl_info)
   wset_switch_to_commit_order (tdes, WSET_FALLBACK_STATEMENT_REPLICATION);
 
   /* check the replication log array status, if we need to alloc? */
-  if (REPL_LOG_IS_NOT_EXISTS (tran_index)
-      && ((error = repl_log_info_alloc (tdes, REPL_LOG_INFO_ALLOC_SIZE, false)) != NO_ERROR))
-    {
-      return error;
-    }
-  /* the replication log array is full? re-alloc? */
-  else if (REPL_LOG_IS_FULL (tran_index)
-	   && (error = repl_log_info_alloc (tdes, REPL_LOG_INFO_ALLOC_SIZE, true)) != NO_ERROR)
+  if ((REPL_LOG_IS_NOT_EXISTS (tran_index) || REPL_LOG_IS_FULL (tran_index))
+      && (error = repl_log_info_alloc (tdes)) != NO_ERROR)
     {
       return error;
     }
@@ -876,14 +1002,11 @@ repl_log_insert_statement (THREAD_ENTRY * thread_p, REPL_INFO_SBR * repl_info)
 		      + or_packed_string_length (repl_info->db_user, &strlen3)
 		      + or_packed_string_length (repl_info->sys_prm_context, &strlen4));
 
-  repl_rec->repl_data = (char *) malloc (repl_rec->length);
-  if (repl_rec->repl_data == NULL)
+  ptr = repl_alloc_data (tdes, repl_rec);
+  if (ptr == NULL)
     {
-      error = ER_REPL_ERROR;
-      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
-      return error;
+      return ER_REPL_ERROR;
     }
-  ptr = repl_rec->repl_data;
   ptr = or_pack_int (ptr, repl_info->statement_type);
   ptr = or_pack_string_with_length (ptr, repl_info->name, strlen1);
   ptr = or_pack_string_with_length (ptr, repl_info->stmt_text, strlen2);
@@ -1031,7 +1154,7 @@ repl_prepare_sysop (THREAD_ENTRY * thread_p, LOG_TDES * tdes, REPL_SYSOP_INFO * 
       info->source = repl_get_sysop_source (tdes, start_index);
 
       /* Preserve the flush point before postpone processing. */
-      log_append_repl_info (thread_p, tdes, false);
+      log_append_repl_info (thread_p, tdes);
       info->flushed_item_count = info->item_count;
       for (int item_index = start_index; item_index < tdes->cur_repl_record; item_index++)
 	{
@@ -1218,7 +1341,7 @@ repl_end_flush_mark (THREAD_ENTRY * thread_p, bool need_undo)
       for (i = tdes->fl_mark_repl_recidx; i < tdes->cur_repl_record; i++)
 	{
 	  /* initialize repl records to be marked as flush */
-	  free_and_init (recsp[i].repl_data);
+	  repl_free_data (&recsp[i]);
 	}
       tdes->cur_repl_record = tdes->fl_mark_repl_recidx;
       if (tdes->topops.last >= 0)
@@ -1279,13 +1402,11 @@ repl_log_abort_after_lsa (LOG_TDES * tdes, LOG_LSA * start_lsa)
 	}
     }
 
-  /* An OOS item follows its row, whatever its own LSA: a reuse marker has none. OOS items left without a row, by a
-   * statement that failed before logging the row, are never written. */
-  for (i = tdes->cur_repl_record - 1; i >= 0 && repl_is_oos_item (repl_rec_arr[i].rcvindex); i--)
-    {
-      repl_rec_arr[i].must_flush = LOG_REPL_DONT_NEED_FLUSH;
-    }
-  for (; i >= 0; i--)
+  /* OOS items left without a row by a statement that failed before logging the row */
+  repl_remove_oos_items_without_row (tdes, 0);
+
+  /* An OOS item follows its row, whatever its own LSA: a reuse marker has none. */
+  for (i = tdes->cur_repl_record - 1; i >= 0; i--)
     {
       if (!repl_is_oos_item (repl_rec_arr[i].rcvindex))
 	{
@@ -1353,10 +1474,7 @@ repl_cancel_unfilled_update (THREAD_ENTRY * thread_p, int from)
     }
 
   /* the OOS items of a row the failed update did not log */
-  for (i = tdes->cur_repl_record - 1; i >= from && repl_is_oos_item (repl_rec_arr[i].rcvindex); i--)
-    {
-      repl_rec_arr[i].must_flush = LOG_REPL_DONT_NEED_FLUSH;
-    }
+  repl_remove_oos_items_without_row (tdes, from);
 #if !defined (NDEBUG)
   repl_assert_oos_items_follow_row (tdes, from, true);
 #endif
@@ -1397,6 +1515,27 @@ repl_oos_items_follow_row (LOG_TDES * tdes, int row_idx)
   for (i = row_idx - 1; i >= 0 && repl_is_oos_item (repl_rec_arr[i].rcvindex); i--)
     {
       repl_rec_arr[i].must_flush = repl_rec_arr[row_idx].must_flush;
+    }
+}
+
+/*
+ * repl_remove_oos_items_without_row - remove the last records, if they are OOS items whose row was not logged
+ *
+ * return: nothing
+ *
+ *   tdes(in/out):
+ *   from(in): index of the first record that may go
+ *
+ * NOTE: To mark them as not to be written is not enough: they immediately precede the next row that is logged, which
+ *	 takes them for its own. The replica stops at such a row.
+ */
+static void
+repl_remove_oos_items_without_row (LOG_TDES * tdes, int from)
+{
+  while (tdes->cur_repl_record > from && repl_is_oos_item (tdes->repl_records[tdes->cur_repl_record - 1].rcvindex))
+    {
+      tdes->cur_repl_record--;
+      repl_free_data (&tdes->repl_records[tdes->cur_repl_record]);
     }
 }
 

@@ -98,7 +98,7 @@ SET_SOURCE_FILES_PROPERTIES(
 if(WIN32)
   list(APPEND CUB_SAINFO_SOURCES ${CMAKE_BINARY_DIR}/version.rc)
 endif(WIN32)
-add_executable(cub_sainfo ${CUB_JOBSA_SOURCES})
+add_executable(cub_sainfo ${CUB_SAINFO_SOURCES})
 target_link_libraries(cub_sainfo cubridsa)
 
 install(TARGETS cmstat cmdep cub_jobsa cub_sainfo

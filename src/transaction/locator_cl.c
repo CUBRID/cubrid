@@ -167,6 +167,7 @@ static LC_FIND_CLASSNAME locator_find_class_by_oid (MOP * class_mop, const char 
 static LIST_MOPS *locator_fun_get_all_mops (MOP class_mop, DB_FETCH_MODE purpose, int (*fun) (MOBJ class_obj),
 					    LC_FETCH_VERSION_TYPE * force_fetch_version_type);
 static int locator_internal_flush_instance (MOP inst_mop, bool decache);
+static bool locator_class_has_lobfile_attribute (MOBJ class_obj);
 
 static int locator_add_to_oidset_when_temp_oid (MOP mop, void *data);
 
@@ -4100,6 +4101,13 @@ locator_mflush_set_dirty (MOP mop, MOBJ ignore_object, void *ignore_argument)
       return;
     }
 
+  if (ws_class_mop (mop) != sm_Root_class_mop && OID_ISTEMP (ws_oid (mop)))
+    {
+      /* locator_mflush () may have dropped the lock, but the server cannot lock an instance it did not insert:
+       * cache X_LOCK again, as locator_add_instance () does */
+      ws_set_lock (mop, X_LOCK);
+    }
+
   /* the changes of the object are not counted as flushed, so it keeps the trigger bit of its changes */
   ws_dirty_keep_trigger_involved (mop);
 }
@@ -4596,6 +4604,39 @@ locator_mem_to_disk (LOCATOR_MFLUSH_CACHE * mflush, MOBJ object, bool * has_inde
 }
 
 /*
+ * locator_class_has_lobfile_attribute () - Whether the instances of a class have a BFILE or CFILE attribute
+ *   return: true if so
+ *   class_obj(in): class
+ *
+ * Note: The server moves (or copies) a LOB an instance flush carries into a column directory of the class
+ *       (of its partitioned class for a partition, heap_lob_owner_class ()) and stores the row with the new
+ *       locator (heap_relocate_workspace_lobs (), or heap_relocate_workspace_lob_values () for a row that also has
+ *       a BLOB or CLOB to rebuild), so the flushed instance in the workspace may be stale: decache it to fetch the
+ *       row again. The log applier does not handle BFILE/CFILE files, so this is false for it.
+ */
+static bool
+locator_class_has_lobfile_attribute (MOBJ class_obj)
+{
+  SM_CLASS *class_ = (SM_CLASS *) class_obj;
+  SM_ATTRIBUTE *att;
+
+  if (db_get_client_type () == DB_CLIENT_TYPE_LOG_APPLIER)
+    {
+      return false;
+    }
+
+  for (att = class_->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (TP_IS_LOBFILE_TYPE (att->type->id))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * locator_mem_has_lob_upload () - true if an instance holds a BLOB/CLOB as an upload token
  *
  * return: bool
@@ -4647,6 +4688,7 @@ locator_mflush (MOP mop, void *mf)
   bool has_unique_index;	/* is an unique maintained on the instances? */
   int status;
   bool decache;
+  bool decache_lob = false;
   WS_MAP_STATUS map_status;
   int class_type = DB_NOT_PARTITIONED_CLASS;
   int wasted_length;
@@ -4893,15 +4935,19 @@ locator_mflush (MOP mop, void *mf)
 	    {
 	      return WS_MAP_FAIL;
 	    }
+	  /* a pinned object is in use (obt_apply_assignments ()) and stays dirty, so it is flushed again */
+	  decache_lob = !WS_ISPINNED (mop) && locator_class_has_lobfile_attribute (mflush->class_obj);
 	}
     }
 
-  if (mflush->decache || operation == LC_FLUSH_DELETE || decache_upload)
+  if (mflush->decache || operation == LC_FLUSH_DELETE || decache_upload || decache_lob)
     {
       ws_decache (mop);
-      if (decache_upload)
+      if (decache_upload || decache_lob)
 	{
-	  /* an inserted row holds no lock on the server: the next fetch asks for the lock it needs */
+	  /* the server may hold no lock on the row this flush leaves: it takes none on a row it inserts, which an update
+	   * that moves a row to another partition does too. With the X_LOCK cached on the mop, the next fetch would ask
+	   * for the dirty version without a lock: drop it, so that the fetch asks for the lock it needs */
 	  ws_set_lock (mop, NULL_LOCK);
 	}
     }
@@ -5211,7 +5257,10 @@ retry:
 		  if (mflush.mobjs->num_objs != 0)
 		    {
 		      error_code = locator_mflush_force (&mflush);
-		      if (error_code == NO_ERROR && chn != CHN_UNKNOWN_ATCLIENT && chn == WS_CHN (inst))
+		      /* the flush may have decached the instance (decache, or a LOB the server relocated), which frees
+		       * inst; a decached instance was flushed, so it needs no retry */
+		      if (error_code == NO_ERROR && chn != CHN_UNKNOWN_ATCLIENT && inst_mop->object != NULL
+			  && chn == WS_CHN (inst_mop->object))
 			{
 			  locator_mflush_end (&mflush);
 			  /*
@@ -5735,7 +5784,10 @@ locator_create_heap_if_needed (MOP class_mop, bool reuse_oid)
 	{
 	  return NULL;
 	}
-      au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_NONE);
+      if (au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_NONE) != NO_ERROR)
+	{
+	  return NULL;
+	}
 
       if (locator_lob_process_dir (class_, NULL, hfid) != NO_ERROR)
 	{
