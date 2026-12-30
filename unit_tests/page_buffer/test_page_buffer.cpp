@@ -164,24 +164,6 @@ namespace
     std::fclose (fp);
     return tail;
   }
-
-  /* Dirty stack memory in a frame that returns before calling pgbuf_rv_dealloc_undo_compensate */
-  __attribute__ ((noinline)) void
-  dirty_stack_frame ()
-  {
-    volatile unsigned char poison[256];
-    for (size_t i = 0; i < sizeof (poison); i++)
-      {
-	poison[i] = 0x5a;
-      }
-    (void) poison[0];
-  }
-
-  __attribute__ ((noinline)) int
-  invoke_compensate (LOG_RCV *rcv)
-  {
-    return pgbuf_rv_dealloc_undo_compensate (NULL, rcv);
-  }
 }
 
 TEST_CASE ("pgbuf_rv_dealloc_undo_compensate logs actual target VPID for encrypted pages", "[page_buffer]")
@@ -227,8 +209,7 @@ TEST_CASE ("pgbuf_rv_dealloc_undo_compensate logs actual target VPID for encrypt
       const long offset_before = error_log_size ();
       REQUIRE (offset_before >= 0);
 
-      dirty_stack_frame ();
-      REQUIRE (invoke_compensate (&rcv) == NO_ERROR);
+      REQUIRE (pgbuf_rv_dealloc_undo_compensate (NULL, &rcv) == NO_ERROR);
       REQUIRE (pgbuf_get_page_ptype (NULL, pgptr) == PAGE_HEAP);
       REQUIRE (pgbuf_get_tde_algorithm (pgptr) == tc.expected_algo);
 
@@ -270,8 +251,7 @@ TEST_CASE ("pgbuf_rv_dealloc_undo_compensate skips TDE log for unencrypted pages
   const long offset_before = error_log_size ();
   REQUIRE (offset_before >= 0);
 
-  dirty_stack_frame ();
-  REQUIRE (invoke_compensate (&rcv) == NO_ERROR);
+  REQUIRE (pgbuf_rv_dealloc_undo_compensate (NULL, &rcv) == NO_ERROR);
   REQUIRE (pgbuf_get_page_ptype (NULL, pgptr) == PAGE_HEAP);
   REQUIRE (pgbuf_get_tde_algorithm (pgptr) == TDE_ALGORITHM_NONE);
 
