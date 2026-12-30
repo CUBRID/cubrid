@@ -171,6 +171,30 @@ namespace test_oos_utils
     return spage_get_free_space (thread_p, page_ptr);
   }
 
+  /* Makes the page that holds oid unreadable, as a medium error would (CBRD-29065): takes the page out of the buffer,
+   * flushing it first, and fails every later read of it from its volume with ER_IO_READ until
+   * pgbuf_test_clear_read_failures (). Returns false when the page could not be taken out of the buffer. */
+  inline bool
+  make_oid_page_unreadable (THREAD_ENTRY *thread_p, const OID &oid)
+  {
+    VPID vpid = {oid.pageid, oid.volid};
+    PAGE_PTR page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+    if (page_ptr == nullptr || pgbuf_invalidate (thread_p, page_ptr) != NO_ERROR)
+      {
+	return false;
+      }
+    pgbuf_test_fail_reads_of_page (&vpid);
+    page_ptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE_IF_IN_BUFFER, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+    if (page_ptr != nullptr)
+      {
+	/* Still in the buffer, so a fix would not read it. */
+	pgbuf_unfix_and_init (thread_p, page_ptr);
+	return false;
+      }
+    er_clear ();
+    return true;
+  }
+
 } /* namespace test_oos_utils */
 
 #endif /* _TEST_OOS_UTILS_HPP_ */

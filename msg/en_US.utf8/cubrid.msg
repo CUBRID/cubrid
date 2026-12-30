@@ -1633,9 +1633,13 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1471 EXECUTE authorization failure on %1$s '%2$s'.
 
-1472 This server is active, so it does not apply replicated changes: the log of another node has changes that this server did not apply, and applying them now could overwrite newer changes. Compare the data and rebuild the other node from this one before this server restarts or becomes standby, as it would then apply them. Until then, applylogdb waits and the copied log grows.
+1472 Vacuum is late: its buffer of log blocks is full, and more blocks wait in memory. No block is lost.
 
-1473 Last Error
+1473 Vacuum stopped taking new log blocks at block %1$lld: out of memory. Archive logs pile up until the server restarts. Restart it with the TDE key file (_keys) in place; vacuum then processes those blocks.
+
+1474 This server is active, so it does not apply replicated changes: the log of another node has changes that this server did not apply, and applying them now could overwrite newer changes. Compare the data and rebuild the other node from this one before this server restarts or becomes standby, as it would then apply them. Until then, applylogdb waits and the copied log grows.
+
+1475 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -2258,6 +2262,7 @@ $set 9 MSGCAT_SET_PARSER_RUNTIME
 81 '%1$s' is an 'auto_increment' object, which is not allowed to be altered as a serial.
 82 Invalid JSON: '%1$s'.
 83 Vclass %1$s is not updatable. Please check if any of its related classes are marked as REUSE_OID.
+84 Column %1$s cannot be updated: it is an expression of a view that is not merged into the statement (e.g. a view with LIMIT or ROWNUM).
 
 $set 11 MSGCAT_SET_AUTHORIZATION
 1 *** invalid cache ***

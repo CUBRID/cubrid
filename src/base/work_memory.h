@@ -55,6 +55,8 @@ typedef struct workmem_area
   size_t reserved_bytes;	/* atomic: its part of granted_bytes, at most grant_bytes */
   size_t used_bytes;		/* exact operator-reported used bytes */
   size_t reported_used_bytes;	/* atomic: last byte count flushed to global/account atomics */
+  size_t gap_from;		/* the part of its buffer nobody has written yet, which is not in used_bytes: */
+  size_t gap_to;		/* offsets, both 0 when all of the buffer is counted */
   rtmem_query_account_t *account;
 } workmem_area_t;
 
@@ -88,10 +90,18 @@ extern void *workmem_buf_alloc (workmem_area_t * area, size_t size);
 #if defined (SERVER_MODE) && !defined (NDEBUG)
 /* purpose: a string literal, what a leak of the buffer is written to the error log with */
 #define workmem_buf_alloc_for(area, size, purpose) (RESTRACK_HERE (purpose), workmem_buf_alloc (area, size))
+#define workmem_buf_alloc_ends_for(area, size, purpose) (RESTRACK_HERE (purpose), workmem_buf_alloc_ends (area, size))
 #else
 #define workmem_buf_alloc_for(area, size, purpose) workmem_buf_alloc (area, size)
+#define workmem_buf_alloc_ends_for(area, size, purpose) workmem_buf_alloc_ends (area, size)
 #endif
 extern void workmem_buf_free (workmem_area_t * area, void *ptr, size_t size);
+
+/* A buffer that is filled from its two ends. Its middle is counted step by step, before it is written: the owner calls
+ * workmem_buf_extend () with the end of what it writes at the low side and the start of what it writes at the high side.
+ * After an error the statement has to end; what was counted goes back with the buffer. */
+extern void *workmem_buf_alloc_ends (workmem_area_t * area, size_t size);
+extern int workmem_buf_extend (workmem_area_t * area, void *ptr, size_t low_end, size_t high_start);
 
 #if defined (SERVER_MODE)
 extern void workmem_pay_growth_debt (THREAD_ENTRY * thread_p);

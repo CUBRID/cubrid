@@ -1631,9 +1631,13 @@ $ LOADDB
 
 1471 %1$s '%2$s'에 대한 EXECUTE 권한이 없습니다.
 
-1472 이 서버는 active이므로 복제된 변경을 적용하지 않습니다. 다른 노드의 로그에 이 서버가 적용하지 않은 변경이 있으며, 지금 적용하면 더 새로운 변경을 덮어쓸 수 있습니다. 데이터를 비교한 뒤 이 노드를 기준으로 그 노드를 재구축하십시오. 그 전에 이 서버가 다시 시작하거나 standby가 되면 그 변경이 적용됩니다. 재구축할 때까지 applylogdb는 기다리고 복사된 로그가 늘어납니다.
+1472 vacuum이 밀려 로그 block 버퍼가 가득 찼습니다. 이후 block은 메모리에 보관하며 유실되지 않습니다.
 
-1473 마지막 에러
+1473 메모리 부족으로 로그 block %1$lld부터 vacuum이 멈췄습니다. 재시작 전까지 보관 로그가 쌓입니다. TDE 키 파일 (_keys)이 있는 상태로 재시작하면 처리됩니다.
+
+1474 이 서버는 active이므로 복제된 변경을 적용하지 않습니다. 다른 노드의 로그에 이 서버가 적용하지 않은 변경이 있으며, 지금 적용하면 더 새로운 변경을 덮어쓸 수 있습니다. 데이터를 비교한 뒤 이 노드를 기준으로 그 노드를 재구축하십시오. 그 전에 이 서버가 다시 시작하거나 standby가 되면 그 변경이 적용됩니다. 재구축할 때까지 applylogdb는 기다리고 복사된 로그가 늘어납니다.
+
+1475 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -2256,6 +2260,7 @@ $set 9 MSGCAT_SET_PARSER_RUNTIME
 81 '%1$s'은 auto_increment 객체로서 serial 객체처럼 변경할 수 없습니다.
 82 유효하지 않은 JSON: '%1$s'.
 83 Vclass %1$s is not updatable. Please check if any of its related classes are marked as REUSE_OID.
+84 컬럼 %1$s 은(는) 문장에 병합되지 않는 뷰(예: LIMIT 또는 ROWNUM 이 있는 뷰)의 식이므로 갱신할 수 없습니다.
 
 $set 11 MSGCAT_SET_AUTHORIZATION
 1 *** 잘못된 캐시 ***

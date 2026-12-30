@@ -86,6 +86,7 @@ struct scopes
   unsigned short correlation_level;
   /* how far up the stack was a name found? */
   short location;		/* for outer join */
+  bool is_same_level;		/* specs of the same query level as the previous scope, only looked up after it */
 };
 
 typedef struct pt_bind_names_arg PT_BIND_NAMES_ARG;
@@ -270,7 +271,10 @@ static void pt_resolve_group_having_alias_pt_sort_spec (PARSER_CONTEXT * parser,
 
 static void pt_resolve_group_having_alias_pt_name (PARSER_CONTEXT * parser, PT_NODE ** node_p, PT_NODE * select_list);
 
-static void pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * select_list);
+static int pt_get_operator_precedence (PT_OP_TYPE op);
+static void pt_parenthesize_alias_expr (PT_NODE * parent, PT_NODE * expr, PT_NODE * arg, bool is_left);
+static void pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * parent,
+						   PT_NODE * select_list);
 
 static void pt_resolve_group_having_alias_internal (PARSER_CONTEXT * parser, PT_NODE ** node_p, PT_NODE * select_list);
 
@@ -995,7 +999,10 @@ pt_bind_name_or_path_in_scope (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind
 	      /* give up; it is resolved as an alias of the select list, which comes before a column of an outer query */
 	      break;
 	    }
-	  level++;
+	  if (scope->next == NULL || !scope->next->is_same_level)
+	    {
+	      level++;
+	    }
 	}
       if (node && er_errid () == ER_OBJ_INVALID_ATTRIBUTE)
 	{
@@ -2316,6 +2323,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
   scopestack.specs = NULL;
   scopestack.correlation_level = 0;
   scopestack.location = 0;
+  scopestack.is_same_level = false;
 
   /* prepend local scope to scopestack and then bind names */
   switch (node->node_type)
@@ -3495,9 +3503,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	  if (PT_IS_SELECT (value_list))
 	    {
 	      /* Some assignments may reference attributes from the select query that need to be resolved too. Add the
-	       * specs from the select statement as a scope in the stack. */
+	       * specs from the select statement as a scope in the stack. A subquery of an assignment runs for a row of
+	       * both, so the scope is at the level of the target. */
 	      extended_scope.next = bind_arg->scopes->next;
 	      extended_scope.specs = value_list->info.query.q.select.from;
+	      extended_scope.correlation_level = 0;
+	      extended_scope.location = 0;
+	      extended_scope.is_same_level = true;
 	      scopestack.correlation_level = 0;
 	      scopestack.location = 0;
 	      bind_arg->scopes->next = &extended_scope;
@@ -9391,19 +9403,27 @@ static int
 pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   PT_HINT_ENUM hint;
+  PT_HINT_ENUM *hint_flags = NULL;
   PT_NODE **leading = NULL, **use_nl = NULL, **use_idx = NULL;
   PT_NODE **use_merge = NULL, **index_ss = NULL, **index_ls = NULL;
+  PT_NODE **index_ss_asc = NULL, **index_ss_desc = NULL;
   PT_NODE **no_use_hash = NULL, **use_hash = NULL;
   PT_NODE *spec_list = NULL;
+  const PT_HINT_ENUM ss_hints[] = { PT_HINT_INDEX_SS, PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC };
+  PT_NODE **ss_lists[3];
+  int i;
 
   switch (node->node_type)
     {
     case PT_SELECT:
       hint = node->info.query.q.select.hint;
+      hint_flags = &node->info.query.q.select.hint;
       leading = &node->info.query.q.select.leading;
       use_nl = &node->info.query.q.select.use_nl;
       use_idx = &node->info.query.q.select.use_idx;
       index_ss = &node->info.query.q.select.index_ss;
+      index_ss_asc = &node->info.query.q.select.index_ss_asc;
+      index_ss_desc = &node->info.query.q.select.index_ss_desc;
       index_ls = &node->info.query.q.select.index_ls;
       use_merge = &node->info.query.q.select.use_merge;
       no_use_hash = &node->info.query.q.select.no_use_hash;
@@ -9412,9 +9432,13 @@ pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     case PT_DELETE:
       hint = node->info.delete_.hint;
+      hint_flags = &node->info.delete_.hint;
       leading = &node->info.delete_.leading_hint;
       use_nl = &node->info.delete_.use_nl_hint;
       use_idx = &node->info.delete_.use_idx_hint;
+      index_ss = &node->info.delete_.index_ss_hint;
+      index_ss_asc = &node->info.delete_.index_ss_asc_hint;
+      index_ss_desc = &node->info.delete_.index_ss_desc_hint;
       use_merge = &node->info.delete_.use_merge_hint;
       no_use_hash = &node->info.delete_.no_use_hash_hint;
       use_hash = &node->info.delete_.use_hash_hint;
@@ -9422,9 +9446,13 @@ pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     case PT_UPDATE:
       hint = node->info.update.hint;
+      hint_flags = &node->info.update.hint;
       leading = &node->info.update.leading_hint;
       use_nl = &node->info.update.use_nl_hint;
       use_idx = &node->info.update.use_idx_hint;
+      index_ss = &node->info.update.index_ss_hint;
+      index_ss_asc = &node->info.update.index_ss_asc_hint;
+      index_ss_desc = &node->info.update.index_ss_desc_hint;
       use_merge = &node->info.update.use_merge_hint;
       no_use_hash = &node->info.update.no_use_hash_hint;
       use_hash = &node->info.update.use_hash_hint;
@@ -9464,18 +9492,24 @@ pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
     }
 
-  /* *index_ss == NULL means apply index skip scan to each table */
-  if ((hint & PT_HINT_INDEX_SS) && *index_ss != NULL)
+  /* a NULL list applies the index skip scan hint to each table */
+  ss_lists[0] = index_ss;
+  ss_lists[1] = index_ss_asc;
+  ss_lists[2] = index_ss_desc;
+  for (i = 0; i < 3; i++)
     {
-      if (pt_resolve_hint_args (parser, index_ss, spec_list, DISCARD_NO_MATCH) != NO_ERROR)
+      if ((hint & ss_hints[i]) && *ss_lists[i] != NULL)
 	{
-	  goto exit_on_error;
-	}
+	  if (pt_resolve_hint_args (parser, ss_lists[i], spec_list, DISCARD_NO_MATCH) != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
 
-      /* clear hint if no matched any item */
-      if (*index_ss == NULL)
-	{
-	  node->info.query.q.select.hint = (PT_HINT_ENUM) (node->info.query.q.select.hint & ~PT_HINT_INDEX_SS);
+	  /* clear hint if no matched any item */
+	  if (*ss_lists[i] == NULL)
+	    {
+	      *hint_flags &= ~ss_hints[i];
+	    }
 	}
     }
 
@@ -9575,6 +9609,14 @@ exit_on_error:
     {
       parser_free_tree (parser, *index_ss);
     }
+  if (index_ss_asc != NULL && *index_ss_asc != NULL)
+    {
+      parser_free_tree (parser, *index_ss_asc);
+    }
+  if (index_ss_desc != NULL && *index_ss_desc != NULL)
+    {
+      parser_free_tree (parser, *index_ss_desc);
+    }
   if (index_ls != NULL && *index_ls != NULL)
     {
       parser_free_tree (parser, *index_ls);
@@ -9599,6 +9641,8 @@ exit_on_error:
       node->info.query.q.select.use_nl = NULL;
       node->info.query.q.select.use_idx = NULL;
       node->info.query.q.select.index_ss = NULL;
+      node->info.query.q.select.index_ss_asc = NULL;
+      node->info.query.q.select.index_ss_desc = NULL;
       node->info.query.q.select.index_ls = NULL;
       node->info.query.q.select.use_merge = NULL;
       node->info.query.q.select.no_use_hash = NULL;
@@ -9611,6 +9655,9 @@ exit_on_error:
       node->info.delete_.use_merge_hint = NULL;
       node->info.delete_.no_use_hash_hint = NULL;
       node->info.delete_.use_hash_hint = NULL;
+      node->info.delete_.index_ss_hint = NULL;
+      node->info.delete_.index_ss_asc_hint = NULL;
+      node->info.delete_.index_ss_desc_hint = NULL;
       break;
     case PT_UPDATE:
       node->info.update.leading_hint = NULL;
@@ -9619,6 +9666,9 @@ exit_on_error:
       node->info.update.use_merge_hint = NULL;
       node->info.update.no_use_hash_hint = NULL;
       node->info.update.use_hash_hint = NULL;
+      node->info.update.index_ss_hint = NULL;
+      node->info.update.index_ss_asc_hint = NULL;
+      node->info.update.index_ss_desc_hint = NULL;
       break;
     default:
       break;
@@ -10115,6 +10165,7 @@ pt_quick_resolve_names (PARSER_CONTEXT * parser, PT_NODE ** spec_p, PT_NODE ** n
   scopestack.specs = spec;
   scopestack.correlation_level = 0;
   scopestack.location = 0;
+  scopestack.is_same_level = false;
 
   bind_arg.scopes = &scopestack;
   spec_frame.next = bind_arg.spec_frames;
@@ -11335,14 +11386,180 @@ pt_resolve_group_having_alias_pt_name (PARSER_CONTEXT * parser, PT_NODE ** node_
 }
 
 /*
+ * pt_get_operator_precedence () - how tightly an operator binds its operands in the printed text
+ *   return: a larger number binds tighter; PT_PRECEDENCE_NONE if op is printed as a function call, CASE and so on, which
+ *	     delimits its operands by itself
+ *   op(in):
+ *
+ * Note: the order follows the grammar, from expression_strcat to factor_ (csql_grammar.y). The operators of predicates
+ *       and of logical expressions are not told apart: one of them inside another is always put in parentheses.
+ */
+#define PT_PRECEDENCE_NONE 0
+#define PT_PRECEDENCE_PREDICATE 1
+
+static int
+pt_get_operator_precedence (PT_OP_TYPE op)
+{
+  switch (op)
+    {
+    case PT_AND:
+    case PT_OR:
+    case PT_XOR:
+    case PT_NOT:
+    case PT_IS:
+    case PT_IS_NOT:
+    case PT_EXISTS:
+    case PT_BETWEEN:
+    case PT_NOT_BETWEEN:
+    case PT_BETWEEN_AND:
+    case PT_LIKE:
+    case PT_NOT_LIKE:
+    case PT_LIKE_ESCAPE:
+    case PT_RLIKE:
+    case PT_NOT_RLIKE:
+    case PT_RLIKE_BINARY:
+    case PT_NOT_RLIKE_BINARY:
+    case PT_IS_IN:
+    case PT_IS_NOT_IN:
+    case PT_IS_NULL:
+    case PT_IS_NOT_NULL:
+    case PT_EQ:
+    case PT_EQ_SOME:
+    case PT_EQ_ALL:
+    case PT_NULLSAFE_EQ:
+    case PT_NE:
+    case PT_NE_SOME:
+    case PT_NE_ALL:
+    case PT_GE:
+    case PT_GE_SOME:
+    case PT_GE_ALL:
+    case PT_GT:
+    case PT_GT_SOME:
+    case PT_GT_ALL:
+    case PT_LT:
+    case PT_LT_SOME:
+    case PT_LT_ALL:
+    case PT_LE:
+    case PT_LE_SOME:
+    case PT_LE_ALL:
+    case PT_SETEQ:
+    case PT_SETNEQ:
+    case PT_SUBSET:
+    case PT_SUBSETEQ:
+    case PT_SUPERSET:
+    case PT_SUPERSETEQ:
+    case PT_DEFINE_VARIABLE:
+      return PT_PRECEDENCE_PREDICATE;
+
+    case PT_STRCAT:
+      return 2;
+
+    case PT_BIT_OR:
+      return 3;
+
+    case PT_BIT_AND:
+      return 4;
+
+    case PT_BITSHIFT_LEFT:
+    case PT_BITSHIFT_RIGHT:
+      return 5;
+
+    case PT_PLUS:
+    case PT_MINUS:
+      return 6;
+
+    case PT_TIMES:
+    case PT_DIVIDE:
+    case PT_DIV:
+    case PT_MOD:
+      return 7;
+
+    case PT_BIT_XOR:
+      return 8;
+
+    case PT_UNARY_MINUS:
+    case PT_BIT_NOT:
+    case PT_PRIOR:
+    case PT_QPRIOR:
+    case PT_CONNECT_BY_ROOT:
+      return 9;
+
+    default:
+      return PT_PRECEDENCE_NONE;
+    }
+}
+
+/*
+ * pt_parenthesize_alias_expr () - put parentheses around the expression that replaced an alias, if the text of the outer
+ *				   expression would be read in another order without them
+ *   return:
+ *   parent(in): the expression that has expr as its operand, or NULL
+ *   expr(in): the outer expression
+ *   arg(in/out): the operand of expr that replaced an alias
+ *   is_left(in): true if arg is the left operand of a binary operator
+ *
+ * Note: with k as an alias of b - a, b - k is b - (b - a). A view and the plan cache use the printed text.
+ *       The parentheses are left out where they change nothing: ORDER BY and GROUP BY expressions are matched to the
+ *       select list by their text, so k + 1 has to print the same as b - a + 1.
+ */
+static void
+pt_parenthesize_alias_expr (PT_NODE * parent, PT_NODE * expr, PT_NODE * arg, bool is_left)
+{
+  int outer, inner;
+
+  if (arg == NULL || arg->node_type != PT_EXPR)
+    {
+      return;
+    }
+
+  /* the operand and the search value of DECODE and of a simple CASE are kept in the comparison of arg3, but they are
+   * printed as decode(operand, value, ... and case operand when value ..., without the comparison operator */
+  if (parent != NULL && expr == parent->info.expr.arg3
+      && (parent->info.expr.op == PT_DECODE
+	  || (parent->info.expr.op == PT_CASE && parent->info.expr.qualifier == PT_SIMPLE_CASE)))
+    {
+      return;
+    }
+
+  /* the same operator on the right of ||, &, | and ^ gives the same value in either order */
+  if (!is_left && expr->info.expr.op == arg->info.expr.op
+      && (expr->info.expr.op == PT_STRCAT || expr->info.expr.op == PT_BIT_AND || expr->info.expr.op == PT_BIT_OR
+	  || expr->info.expr.op == PT_BIT_XOR))
+    {
+      return;
+    }
+
+  outer = pt_get_operator_precedence (expr->info.expr.op);
+  inner = pt_get_operator_precedence (arg->info.expr.op);
+  if (outer == PT_PRECEDENCE_NONE || inner == PT_PRECEDENCE_NONE)
+    {
+      return;
+    }
+
+  /* unary - takes a unary operator after it without parentheses: -~a is read as -(~a). ~, PRIOR and CONNECT_BY_ROOT
+   * take a primary, so ~(-a) keeps them. The printer puts -(-a) for - -a itself. */
+  if (expr->info.expr.op == PT_UNARY_MINUS && inner == outer)
+    {
+      return;
+    }
+
+  /* the binary operators are left-associative; predicates are not associative */
+  if (inner < outer || (inner == outer && (!is_left || inner == PT_PRECEDENCE_PREDICATE)))
+    {
+      arg->info.expr.paren_type = 1;
+    }
+}
+
+/*
  * pt_resolve_group_having_alias_pt_expr () -
  *   return:
  *   parser(in):
  *   node(in/out):
+ *   parent(in): the expression that has node as its operand, or NULL
  *   select_list(in):
  */
 static void
-pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * select_list)
+pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * parent, PT_NODE * select_list)
 {
   if (node == NULL || node->node_type != PT_EXPR)
     {
@@ -11353,10 +11570,11 @@ pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, 
   if (node->info.expr.arg1 != NULL && node->info.expr.arg1->node_type == PT_NAME)
     {
       pt_resolve_group_having_alias_pt_name (parser, &node->info.expr.arg1, select_list);
+      pt_parenthesize_alias_expr (parent, node, node->info.expr.arg1, node->info.expr.arg2 != NULL);
     }
   else if (node->info.expr.arg1 != NULL && node->info.expr.arg1->node_type == PT_EXPR)
     {
-      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg1, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg1, node, select_list);
     }
   else
     {
@@ -11367,10 +11585,11 @@ pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, 
   if (node->info.expr.arg2 != NULL && node->info.expr.arg2->node_type == PT_NAME)
     {
       pt_resolve_group_having_alias_pt_name (parser, &node->info.expr.arg2, select_list);
+      pt_parenthesize_alias_expr (parent, node, node->info.expr.arg2, false);
     }
   else if (node->info.expr.arg2 != NULL && node->info.expr.arg2->node_type == PT_EXPR)
     {
-      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg2, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg2, node, select_list);
     }
   else
     {
@@ -11381,10 +11600,11 @@ pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, 
   if (node->info.expr.arg3 != NULL && node->info.expr.arg3->node_type == PT_NAME)
     {
       pt_resolve_group_having_alias_pt_name (parser, &node->info.expr.arg3, select_list);
+      pt_parenthesize_alias_expr (parent, node, node->info.expr.arg3, false);
     }
   else if (node->info.expr.arg3 != NULL && node->info.expr.arg3->node_type == PT_EXPR)
     {
-      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg3, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg3, node, select_list);
     }
   else
     {
@@ -11411,7 +11631,7 @@ pt_resolve_group_having_alias_internal (PARSER_CONTEXT * parser, PT_NODE ** node
       pt_resolve_group_having_alias_pt_name (parser, node_p, select_list);
       break;
     case PT_EXPR:
-      pt_resolve_group_having_alias_pt_expr (parser, *node_p, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, *node_p, NULL, select_list);
       break;
     case PT_SORT_SPEC:
       pt_resolve_group_having_alias_pt_sort_spec (parser, *node_p, select_list);
@@ -13983,8 +14203,30 @@ pt_set_attr_list_types (PARSER_CONTEXT * parser, PT_NODE * as_attr_list, PT_MISC
 	  return;
 	}
 
-      /* select_list attributes must match derived columns in number */
+      /* select_list attributes must match derived columns in number. Derived columns match the attributes by position,
+       * so hidden attributes after the last derived column, for ORDER BY or for the sort specs of analytic functions,
+       * need no derived columns: a view read as a derived table or a derived table whose unused columns were removed
+       * has none for them when the statement is resolved again, e.g. to execute it with the values of its host
+       * variables bound (CBRD-29396) */
       attr_cnt = pt_length_of_select_list (select_list, INCLUDE_HIDDEN_COLUMNS);
+      if (col_cnt < attr_cnt)
+	{
+	  PT_NODE *att;
+	  int i;
+
+	  for (att = select_list, i = 0; att && i < col_cnt; att = att->next, i++)
+	    {
+	      ;
+	    }
+	  while (att && att->flag.is_hidden_column)
+	    {
+	      att = att->next;
+	    }
+	  if (att == NULL)
+	    {
+	      attr_cnt = col_cnt;
+	    }
+	}
       if (col_cnt != attr_cnt)
 	{
 	  PT_ERRORmf3 (parser, parent_spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_ATT_CNT_NE_DERIVED_C,
