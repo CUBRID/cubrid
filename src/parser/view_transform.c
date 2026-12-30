@@ -7553,6 +7553,46 @@ mq_dblink_is_bare_col_name (PT_DBLINK_INFO * dinfo, const char *col_name)
 }
 
 /*
+ * mq_dblink_key_type_binds () - whether an outer key value of this type can be bound to the remote
+ *   return: true if dblink_bind_dbval_to_param () binds a value of this type
+ *   type(in): type of the outer side of the correlated equality
+ *
+ * Note: A pushed key is bound with the outer row's value at each rescan.
+ *   The bind refuses the other types (MONETARY, ENUM, the collections, NCHAR and the LOBs).
+ *   A key of such a type fails the statement there, so it stays local.
+ *   Keep this list in step with the cases of dblink_bind_dbval_to_param ().
+ */
+static bool
+mq_dblink_key_type_binds (PT_TYPE_ENUM type)
+{
+  switch (pt_type_enum_to_db (type))
+    {
+    case DB_TYPE_BIT:
+    case DB_TYPE_VARBIT:
+    case DB_TYPE_JSON:
+    case DB_TYPE_SHORT:
+    case DB_TYPE_INTEGER:
+    case DB_TYPE_BIGINT:
+    case DB_TYPE_NUMERIC:
+    case DB_TYPE_FLOAT:
+    case DB_TYPE_DOUBLE:
+    case DB_TYPE_STRING:
+    case DB_TYPE_CHAR:
+    case DB_TYPE_DATE:
+    case DB_TYPE_TIME:
+    case DB_TYPE_DATETIME:
+    case DB_TYPE_TIMESTAMP:
+    case DB_TYPE_TIMESTAMPTZ:
+    case DB_TYPE_TIMESTAMPLTZ:
+    case DB_TYPE_DATETIMETZ:
+    case DB_TYPE_DATETIMELTZ:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
  * mq_dblink_push_corr_key () - push the correlated key of each DBLink spec of a SELECT
  *   parser(in): parser context
  *   select_node(in/out): the SELECT about to be planned
@@ -7610,7 +7650,7 @@ mq_dblink_push_corr_key (PARSER_CONTEXT * parser, PT_NODE * select_node)
 
       corr_col = mq_dblink_extract_col_name (parser, remote_expr);
       if (corr_col == NULL || !pt_dblink_is_remote_col_name (dblink_table, corr_col)
-	  || !mq_dblink_is_bare_col_name (dinfo, corr_col))
+	  || !mq_dblink_is_bare_col_name (dinfo, corr_col) || !mq_dblink_key_type_binds (outer_expr->type_enum))
 	{
 	  continue;
 	}
