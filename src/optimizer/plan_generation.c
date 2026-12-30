@@ -3919,6 +3919,7 @@ qo_to_xasl (QO_PLAN * plan, xasl_node * xasl)
 {
   QO_ENV *env;
   XASL_NODE *lastxasl;
+  PT_NODE *term, *next;
 
   if (plan && xasl && (env = (plan->info)->env))
     {
@@ -3949,6 +3950,18 @@ qo_to_xasl (QO_PLAN * plan, xasl_node * xasl)
 	    }
 	}
       (void) pt_set_dptr (env->parser, env->pt_tree->info.query.q.select.list, lastxasl, MATCH_ALL);
+
+      /* a term with a row number is evaluated where the select list is, so are its correlated subqueries */
+      for (term = env->pt_tree->info.query.q.select.where; term != NULL; term = next)
+	{
+	  next = term->next;
+	  if (pt_term_has_inst_num (env->parser, term))
+	    {
+	      term->next = NULL;
+	      pt_set_dptr (env->parser, term, lastxasl, MATCH_ALL);
+	      term->next = next;
+	    }
+	}
 
       xasl = preserve_info (env, plan, xasl);
       if (xasl != NULL)
@@ -5665,6 +5678,12 @@ qo_check_terms_for_multiple_range_opt (QO_PLAN * plan, int first_sort_col_idx, b
 	  && BITSET_MEMBER (QO_TERM_NODES (termp), QO_NODE_IDX (node_of_plan)))
 	{
 	  /* a term of this node that is no key filter: the rows it drops are dropped after the keys are counted */
+	  return NO_ERROR;
+	}
+
+      if (QO_TERM_CLASS (termp) == QO_TC_TOTALLY_AFTER_JOIN)
+	{
+	  /* it drops rows after the scan kept the first ones of the ORDER BY */
 	  return NO_ERROR;
 	}
 
