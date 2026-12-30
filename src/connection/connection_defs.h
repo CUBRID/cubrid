@@ -59,6 +59,14 @@
 
 #define NUM_MASTER_CHANNEL 1
 
+#if defined(SERVER_MODE)
+#define WORKMEM_CONN_OWNER_IDLE    ((uint64_t) 0ULL)
+#define WORKMEM_CONN_OWNER_CLOSING (~(uint64_t) 0ULL)
+#define WORKMEM_CONN_HEAP_PRIMARY  0
+#define WORKMEM_CONN_HEAP_NESTED   1
+#define WORKMEM_CONN_HEAP_SLOTS    2
+#endif
+
 /*
  * These are the types of top-level commands sent to the master server
  * from the client when initiating a connection. They distinguish the
@@ -568,6 +576,38 @@ struct css_conn_entry
   void end_method_callback ();
   bool has_outstanding_method_callback () const;
   void init_method_callback ();
+
+  // per-connection workmem pool single-holder claim (primary slot, optional nested callback slot)
+  void init_workmem_heaps ()
+  {
+    for (int s = 0; s < WORKMEM_CONN_HEAP_SLOTS; s++)
+      {
+	workmem_heaps[s].heap_id = 0;
+	workmem_heaps[s].owner.store (WORKMEM_CONN_OWNER_IDLE, std::memory_order_relaxed);
+      }
+  }
+  bool try_claim_workmem_slot_at (int slot, uint64_t owner)
+  {
+    uint64_t expected = WORKMEM_CONN_OWNER_IDLE;
+    return workmem_heaps[slot].owner.compare_exchange_strong (expected, owner, std::memory_order_acq_rel,
+							      std::memory_order_relaxed);
+  }
+  int try_claim_workmem_slot (uint64_t owner, bool allow_nested)
+  {
+    int max_slots = allow_nested ? WORKMEM_CONN_HEAP_SLOTS : 1;
+    for (int s = 0; s < max_slots; s++)
+      {
+	if (try_claim_workmem_slot_at (s, owner))
+	  {
+	    return s;
+	  }
+      }
+    return -1;
+  }
+  void release_workmem_slot (int slot)
+  {
+    workmem_heaps[slot].owner.store (WORKMEM_CONN_OWNER_IDLE, std::memory_order_release);
+  }
 #endif
 
   void release_packet (void *buffer);
@@ -584,6 +624,20 @@ private:
   std::atomic<size_t> method_callback_count;
 #endif
   // *INDENT-ON*
+#if defined(SERVER_MODE)
+public:
+  struct workmem_heap_slot
+  {
+    UINTPTR heap_id;
+    // *INDENT-OFF*
+    std::atomic<uint64_t> owner;
+    // *INDENT-ON*
+  };
+  /* Dedicated 64-byte cache line isolated from connection mutexes and request queues. */
+  // *INDENT-OFF*
+  alignas (64) workmem_heap_slot workmem_heaps[WORKMEM_CONN_HEAP_SLOTS];
+  // *INDENT-ON*
+#endif
 #else				// not c++ = c
   int transaction_id;
   int owned_tran_index;

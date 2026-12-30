@@ -380,7 +380,7 @@ area_alloc_blockset (AREA * area)
 /*
  * area_track - Remember an element until it is freed; one that is not freed by the end of the request is a leak
  *
- * Note: Only what is made while the thread works on its own heap: what outlives a request (a plan clone, a cached
+ * Note: Only what is made while the thread works on its request heap: what outlives a request (a plan clone, a cached
  *       partition or result) is made on heap 0, an arena or a query context. A domain is forgotten when it is cached.
  */
 static void
@@ -388,7 +388,7 @@ area_track (AREA * area, const void *ptr)
 {
   THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
 
-  if (thread_p == NULL || thread_p->private_heap_id == 0 || thread_p->private_heap_id != thread_p->own_heap_id)
+  if (thread_p == NULL || thread_p->private_heap_id == 0 || thread_p->private_heap_id != thread_p->request_heap_id)
     {
       return;
     }

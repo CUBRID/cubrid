@@ -983,6 +983,8 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
   int error_code;
   int lost_tran_index;
   CSS_CONN_ENTRY *conn;
+  int claimed_slot = -1;
+  UINTPTR claimed_heap_id = 0;
 
   conn = thread_p->conn_entry;
   assert (conn != NULL);
@@ -998,6 +1000,44 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
   if (!net_server_request_runs_alongside (request))
     {
       logtb_exec_begin (thread_p);
+    }
+
+  /* Bind the connection workmem pool only at request entry so copied conn_entry pointers keep own_heap_id. The client may
+   * send its next request before this one is cleaned up: under the token the heap changes hands only after that. */
+  if (!net_server_request_runs_alongside (request))
+    {
+      bool allow_nested = false;
+      int slot = conn->try_claim_workmem_slot (workmem_self_tid (), allow_nested);
+      if (slot >= 0)
+	{
+	  UINTPTR conn_hid = __atomic_load_n (&conn->workmem_heaps[slot].heap_id, __ATOMIC_RELAXED);
+	  if (__builtin_expect (conn_hid == 0, 0))
+	    {
+	      conn_hid = workmem_heap_create ();
+	      __atomic_store_n (&conn->workmem_heaps[slot].heap_id, conn_hid, __ATOMIC_RELEASE);
+	    }
+	  if (__builtin_expect (conn_hid > MEMSEG_EMERGENCY_SYS_HEAP_ID, 1))
+	    {
+	      assert (thread_p->private_heap_id == thread_p->own_heap_id);
+	      thread_p->private_heap_id = conn_hid;
+	      thread_p->request_heap_id = conn_hid;
+	      claimed_slot = slot;
+	      claimed_heap_id = conn_hid;
+	      if (slot == WORKMEM_CONN_HEAP_PRIMARY)
+		{
+		  thread_p->workmem_conn_claim_ok++;
+		}
+	    }
+	  else
+	    {
+	      conn->release_workmem_slot (slot);
+	    }
+	}
+      else if (!allow_nested)
+	{
+	  /* The next request arrived before the previous worker cleared and released the heap. */
+	  thread_p->workmem_conn_claim_busy++;
+	}
     }
 
   if (buffer == NULL && size > 0)
@@ -1143,15 +1183,31 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
     }
 
 end:
-  logtb_exec_end (thread_p);
-
   if (buffer != NULL && size > 0)
     {
       thread_p->release_packet (buffer);
     }
 
   /* clear memory to be used at request handling */
-  db_clear_private_heap (thread_p, 0);
+  if (claimed_slot >= 0)
+    {
+      assert (thread_p->private_heap_id == claimed_heap_id);
+      db_clear_private_heap (thread_p, claimed_heap_id);
+      workmem_heap_bind_account (claimed_heap_id, NULL);
+      thread_p->request_heap_id = thread_p->own_heap_id;
+      thread_p->private_heap_id = thread_p->own_heap_id;
+      conn->release_workmem_slot (claimed_slot);
+    }
+  else
+    {
+      assert (thread_p->private_heap_id == thread_p->own_heap_id);
+      db_clear_private_heap (thread_p, thread_p->own_heap_id);
+      workmem_heap_bind_account (thread_p->own_heap_id, NULL);
+      thread_p->private_heap_id = thread_p->own_heap_id;
+    }
+
+  /* after the heap of the connection is clean and free again */
+  logtb_exec_end (thread_p);
 
   return (status);
 }
@@ -1285,6 +1341,8 @@ net_server_conn_down (THREAD_ENTRY * thread_p, int tran_index)
 
   (void) xboot_unregister_client (thread_p, tran_index);
   session_remove_query_entry_all (thread_p);
+  /* Connection worker never runs net_server_request or idle trim; drop spliced qctx segments now. */
+  workmem_heap_release_all (thread_p->private_heap_id);
 
   return NO_ERROR;
 }

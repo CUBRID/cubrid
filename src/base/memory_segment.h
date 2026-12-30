@@ -505,6 +505,9 @@ extern workmem_query_account_t *workmem_heap_get_account (UINTPTR heap_id);
 
 /* Thread-local runtime heap API: one thread uses a heap */
 extern UINTPTR workmem_heap_create (void);
+#if defined (SERVER_MODE)
+extern uint64_t workmem_self_tid (void);
+#endif
 #if !defined (SERVER_MODE)
 extern UINTPTR workmem_heap_create_long_lived (void);
 extern void workmem_heap_trim_long_lived (UINTPTR heap_id);

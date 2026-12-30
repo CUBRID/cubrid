@@ -367,8 +367,11 @@ namespace cubthread
 
       HL_HEAPID own_heap_id;	/* the heap of this entry for its whole life; private_heap_id names another allocator for a
 				 * while (db_change_private_heap ()) */
+      HL_HEAPID request_heap_id;	/* active request heap; equals own_heap_id when no connection heap is bound */
 #if defined (SERVER_MODE)
       shmem_tcache *shared_tcache;	/* thread-local small-block cache for hot shared heaps */
+      uint64_t workmem_conn_claim_ok;	/* per-thread primary connection heap claims */
+      uint64_t workmem_conn_claim_busy;	/* per-thread non-nested claims that found the connection heap held */
 #endif
 
 #if !defined(NDEBUG)

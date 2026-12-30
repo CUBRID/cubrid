@@ -191,8 +191,11 @@ namespace cubthread
     , serial_restart (false)
     , serial_repl_apply (NULL)
     , is_cdc_daemon (false)
+    , request_heap_id (0)
 #if defined (SERVER_MODE)
     , shared_tcache (NULL)
+    , workmem_conn_claim_ok (0)
+    , workmem_conn_claim_busy (0)
 #endif
 #if !defined (NDEBUG)
     , fi_test_array (NULL)
@@ -270,6 +273,7 @@ namespace cubthread
 
     private_heap_id = db_create_private_heap ();
     own_heap_id = private_heap_id;
+    request_heap_id = private_heap_id;
 
     struct timeval t;
     gettimeofday (&t, NULL);
@@ -445,9 +449,10 @@ namespace cubthread
     m_cleared = true;
     shmem_tcache_destroy (&shared_tcache);
 #endif
-    assert (private_heap_id == own_heap_id);
+    assert (private_heap_id == own_heap_id && request_heap_id == own_heap_id);
     db_destroy_private_heap (this, private_heap_id);
     own_heap_id = 0;
+    request_heap_id = 0;
 #if defined (SERVER_MODE)
     if (log_scratch_heap_id != 0)
       {

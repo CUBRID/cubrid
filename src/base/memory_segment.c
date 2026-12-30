@@ -509,9 +509,9 @@ workmem_tid_from_heap (const workmem_heap_t * heap)
   if (__builtin_expect (heap == NULL, 0))
     {
       const THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
-      if (thread_p != NULL && thread_p->own_heap_id > MEMSEG_EMERGENCY_SYS_HEAP_ID)
+      if (thread_p != NULL && thread_p->request_heap_id > MEMSEG_EMERGENCY_SYS_HEAP_ID)
 	{
-	  heap = (const workmem_heap_t *) thread_p->own_heap_id;
+	  heap = (const workmem_heap_t *) thread_p->request_heap_id;
 	}
     }
   return (heap != NULL) ? heap->heap_tid : memseg_self_tid ();
@@ -1038,6 +1038,14 @@ workmem_current_thread_heap (void)
     }
   return (workmem_heap_t *) hid;
 }
+
+#if defined (SERVER_MODE)
+uint64_t
+workmem_self_tid (void)
+{
+  return memseg_self_tid ();
+}
+#endif
 
 /* ==========================================================================
  * Query Account Lifecycle & Two-Stage Hard-Limit Enforcement
@@ -5045,6 +5053,7 @@ workmem_heap_release_all (UINTPTR heap_id)
   heap->last_qctx = NULL;
   heap->last_qctx_gen = 0;
   heap->last_shard = NULL;
+  assert (heap->workbufs_head == NULL);
   workmem_heap_clear_internal (heap, true, true, false);
   assert (heap->segments_head == NULL);
   assert (heap->decommitted_seg_cnt == 0U && heap->decommitted_va_bytes == 0U && heap->decommitted_nonempty_mask == 0U);

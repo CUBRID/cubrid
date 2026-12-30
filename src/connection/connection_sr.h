@@ -208,5 +208,6 @@ extern char *css_get_exec_path (void);
 extern char **css_get_argv (void);
 extern void css_request_shutdown_conn (css_conn_entry * conn, uint8_t ignore, bool retry, int wait_time);
 extern void css_request_release_packet (css_conn_entry * conn, void *buffer);
+extern void css_sum_conn_workmem_stats (uint64_t * sum_out, uint64_t * largest_out);
 
 #endif /* _CONNECTION_SR_H_ */

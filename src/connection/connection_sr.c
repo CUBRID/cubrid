@@ -463,6 +463,10 @@ css_initialize_conn (CSS_CONN_ENTRY * conn, SOCKET fd)
   conn->context = nullptr;
   conn->session_p = NULL;
   conn->client_type = DB_CLIENT_TYPE_UNKNOWN;
+  for (int s = 0; s < WORKMEM_CONN_HEAP_SLOTS; s++)
+    {
+      assert (conn->workmem_heaps[s].owner.load (std::memory_order_relaxed) == WORKMEM_CONN_OWNER_IDLE);
+    }
 #endif
 
   err = css_initialize_list (&conn->request_queue, 0);
@@ -622,8 +626,8 @@ css_init_conn_list (void)
    *  conn entries
    */
   css_Num_max_conn = css_Num_max_client * 2;
-  css_Conn_array = (CSS_CONN_ENTRY *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE,
-							sizeof (CSS_CONN_ENTRY) * (css_Num_max_conn));
+  css_Conn_array = (CSS_CONN_ENTRY *) shmem_heap_alloc_aligned (SHMEM_ID_CONN_TABLE, alignof (CSS_CONN_ENTRY),
+								sizeof (CSS_CONN_ENTRY) * (css_Num_max_conn));
   if (css_Conn_array == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -642,6 +646,7 @@ css_init_conn_list (void)
     {
       conn = &css_Conn_array[i];
       placement_new (conn);
+      conn->init_workmem_heaps ();
       conn->idx = i;
       err = css_initialize_conn (conn, -1);
       if (err != NO_ERROR)
@@ -739,6 +744,14 @@ css_final_conn_list (void)
 
 #if defined(SERVER_MODE)
 	  assert (conn->idx == i);
+	  for (int s = 0; s < WORKMEM_CONN_HEAP_SLOTS; s++)
+	    {
+	      if (conn->workmem_heaps[s].heap_id > MEMSEG_EMERGENCY_SYS_HEAP_ID)
+		{
+		  workmem_heap_destroy (conn->workmem_heaps[s].heap_id);
+		  conn->workmem_heaps[s].heap_id = 0;
+		}
+	    }
 #endif
 	  (void) rmutex_finalize (&conn->rmutex);
 	  (void) rmutex_finalize (&conn->cmutex);
@@ -1102,12 +1115,80 @@ css_free_conn (CSS_CONN_ENTRY * conn)
       CSS_LOG_STACK ("css_free_conn - not found conn = %p in " CSS_ACTIVE_CONN_MSG, conn, CSS_ACTIVE_CONN_ARGS);
     }
 
+  BOOT_CLIENT_TYPE client_type = conn->client_type;
+
   css_release_emergency_dba_slot (conn);
   css_shutdown_conn (conn);
-  css_dealloc_conn (conn);
-  css_decrement_num_conn (conn->client_type);
 
   END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+
+#if defined(SERVER_MODE)
+  /* Release connection heaps after dropping ACTIVE_CONN_ANCHOR so munmap never holds the rwlock. */
+  for (int s = 0; s < WORKMEM_CONN_HEAP_SLOTS; s++)
+    {
+      UINTPTR conn_hid = __atomic_load_n (&conn->workmem_heaps[s].heap_id, __ATOMIC_ACQUIRE);
+      if (conn_hid > MEMSEG_EMERGENCY_SYS_HEAP_ID)
+	{
+	  if (conn->try_claim_workmem_slot_at (s, WORKMEM_CONN_OWNER_CLOSING))
+	    {
+	      workmem_heap_bind_account (conn_hid, NULL);
+	      workmem_heap_release_all (conn_hid);
+	      conn->release_workmem_slot (s);
+	    }
+	  else
+	    {
+	      assert (css_is_shutdowning_server ());
+	    }
+	}
+    }
+#endif
+
+  css_dealloc_conn (conn);
+  /* Decrement only after the slot is back on css_Free_conn_anchor. */
+  css_decrement_num_conn (client_type);
+}
+
+/*
+ * css_sum_conn_workmem_stats() - sum resident and freeable bytes held in connection workmem heaps
+ */
+void
+css_sum_conn_workmem_stats (uint64_t * sum_out, uint64_t * largest_out)
+{
+  uint64_t sum = 0;
+  uint64_t largest = 0;
+#if defined(SERVER_MODE)
+  if (css_Conn_array != NULL)
+    {
+      for (int i = 0; i < css_Num_max_conn; i++)
+	{
+	  uint64_t b = 0;
+	  for (int s = 0; s < WORKMEM_CONN_HEAP_SLOTS; s++)
+	    {
+	      UINTPTR hid = __atomic_load_n (&css_Conn_array[i].workmem_heaps[s].heap_id, __ATOMIC_ACQUIRE);
+	      if (hid > MEMSEG_EMERGENCY_SYS_HEAP_ID)
+		{
+		  uint64_t u = 0;
+		  uint64_t f = 0;
+		  workmem_heap_get_stats (hid, &u, &f);
+		  b += u + f;
+		}
+	    }
+	  sum += b;
+	  if (b > largest)
+	    {
+	      largest = b;
+	    }
+	}
+    }
+#endif
+  if (sum_out != NULL)
+    {
+      *sum_out = sum;
+    }
+  if (largest_out != NULL)
+    {
+      *largest_out = largest;
+    }
 }
 
 /*

@@ -35,6 +35,7 @@
 #include <unistd.h>
 #include "log_impl.h"
 #include "log_prior_inflight.hpp"
+#include "connection_sr.h"
 #include "thread_manager.hpp"
 #include "vacuum.h"
 #endif
@@ -796,6 +797,15 @@ mmon_collect_summary (mmon_summary &out, int top_n)
   {
     visit_entry (e);
   });
+
+  uint64_t conn_sum = 0;
+  uint64_t conn_largest = 0;
+  css_sum_conn_workmem_stats (&conn_sum, &conn_largest);
+  out.tk[0].sum += conn_sum;
+  if (conn_largest > out.tk[0].largest)
+    {
+      out.tk[0].largest = conn_largest;
+    }
 
   out.n_sess = 0;
   out.n_qry = 0;
