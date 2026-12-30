@@ -23,6 +23,7 @@
 
 #include <cstring>
 #include <cstddef>
+#include <iterator>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -65,41 +66,51 @@ namespace cubbase
   void DMRBMemoryPool::restore (cubbase::span<std::byte> &mem)
   {
     std::uint64_t order, size;
-    free_map_type::iterator it, prev;
+    free_list_type::iterator it;
 
     order = m_tail + ((m_size - (m_tail & m_mask) + ((reinterpret_cast<std::uintptr_t> (mem.data ()) -
 		       reinterpret_cast<std::uintptr_t> (m_base)) & m_mask)) & m_mask);
     size = mem.size ();
 
-#if !defined (NDEBUG)
-    it = m_free.lower_bound (order);
-    if (it != m_free.begin ())
-      {
-	prev = std::prev (it);
-	assert (prev->first + prev->second <= order);
-      }
-    if (it != m_free.end ())
-      {
-	assert (order + size <= it->first);
-      }
-#endif
-
     if (order != m_tail)
       {
-	m_free.emplace (order, size);
+	/* packets are mostly freed in the order in which they came: look from the end */
+	for (it = m_free.end (); it != m_free.begin () && std::prev (it)->first > order; --it)
+	  {
+	  }
+	assert (it == m_free.begin () || std::prev (it)->first + std::prev (it)->second <= order);
+	assert (it == m_free.end () || order + size <= it->first);
+
+	/* join it with both neighbours: each entry then has a packet in use in front of it, which bounds the list */
+	bool joins_prev = it != m_free.begin () && std::prev (it)->first + std::prev (it)->second == order;
+	bool joins_next = it != m_free.end () && order + size == it->first;
+	if (joins_prev && joins_next)
+	  {
+	    std::prev (it)->second += size + it->second;
+	    m_free.erase (it);
+	  }
+	else if (joins_prev)
+	  {
+	    std::prev (it)->second += size;
+	  }
+	else if (joins_next)
+	  {
+	    it->first = order;
+	    it->second += size;
+	  }
+	else
+	  {
+	    m_free.emplace (it, order, size);
+	  }
 	return ;
       }
 
-    assert (order == m_tail);
-
-    for (it = m_free.begin (); it != m_free.end (); )
+    it = m_free.begin ();
+    assert (it == m_free.end () || order + size <= it->first);
+    if (it != m_free.end () && order + size == it->first)
       {
-	if (it->first != order + size)
-	  {
-	    break;
-	  }
 	size += it->second;
-	it = m_free.erase (it);
+	m_free.erase (it);
       }
 
     this->consume (size);
