@@ -12550,6 +12550,16 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
 	   * it is better to be written to a subquery */
 	  node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_dblink_as_subquery, NULL);
 
+	  /* the join elimination must see the tables inside a view or a derived table that FOR UPDATE locks */
+	  if (node->node_type == PT_SELECT && PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_FOR_UPDATE))
+	    {
+	      err = pt_for_update_prepare_query_internal (parser, node);
+	      if (err != NO_ERROR)
+		{
+		  goto exit_on_error;
+		}
+	    }
+
 	  /* mq_optimize works for queries only. Queries generated for update, insert or delete will go thru this path
 	   * when mq_translate is called, so will still get this optimization step applied. */
 	  node = mq_rewrite (parser, node);
