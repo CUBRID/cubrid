@@ -37,9 +37,6 @@ build only in `cubridcs`, and `boot_cl.c`, `locator_cl.c`, and `transaction_cl.c
 | Vacuum | `src/query/vacuum.c`, `src/query/vacuum_oos.cpp` (outside this directory) |
 | Boot | `boot_sr.c` (`boot_restart_server()`, `xboot_initialize_server()`), `boot_cl.c` (client) |
 
-`wait_for_graph.c/h` is compiled out in full (`#if defined(ENABLE_UNUSED_FUNCTION)`). Fix deadlock behavior in
-`lock_manager.c`.
-
 ## MVCC
 
 - The row header is `MVCC_REC_HEADER` (`mvcc.h`): `mvcc_ins_id`, `mvcc_del_id`, and `prev_version_lsa`.

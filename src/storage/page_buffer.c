@@ -2002,6 +2002,9 @@ pgbuf_finalize (void)
 	{
 	  bufptr = PGBUF_FIND_BCB_PTR (i);
 	  pthread_mutex_destroy (&bufptr->mutex);
+	  // *INDENT-OFF*
+	  bufptr->~pgbuf_bcb ();
+	  // *INDENT-ON*
 	}
       free_and_init (pgbuf_Pool.BCB_table);
       pgbuf_Pool.num_buffers = 0;
@@ -6515,12 +6518,12 @@ pgbuf_initialize_bcb_table (void)
   for (i = 0; i < pgbuf_Pool.num_buffers; i++)
     {
       bufptr = PGBUF_FIND_BCB_PTR (i);
+      placement_new (bufptr);
       pthread_mutex_init (&bufptr->mutex, NULL);
 #if defined (SERVER_MODE)
       bufptr->owner_mutex = -1;
 #endif /* SERVER_MODE */
       VPID_SET_NULL (&bufptr->vpid);
-      placement_new (&bufptr->atomic_latch, 0);
       bufptr->atomic_latch.store (impl.raw);
 
 #if defined(SERVER_MODE)
@@ -16332,6 +16335,8 @@ pgbuf_peek_stats (UINT64 * fixed_cnt, UINT64 * dirty_cnt, UINT64 * lru1_cnt, UIN
   *avoid_victim_cnt = 0;
   *private_cnt = 0;
   *victim_candidates = 0;
+  *lfcq_big_prv_num = 0;
+  *lfcq_prv_num = 0;
 
   for (i = 0; i < pgbuf_Pool.num_buffers; i++)
     {
@@ -19442,6 +19447,17 @@ bridge_pgbuf_get_oldest_unflush_lsa (PAGE_PTR pgptr)
   LSA_COPY (&lsa, &bufptr->oldest_unflush_lsa);
   PGBUF_BCB_UNLOCK (bufptr);
   return lsa;
+}
+
+/*
+ * bridge_pgbuf_private_queues_are_null () - check whether private victim LFCQs are unallocated
+ *
+ * return : true when both private queues are NULL
+ */
+bool
+bridge_pgbuf_private_queues_are_null (void)
+{
+  return pgbuf_Pool.private_lrus_with_victims == NULL && pgbuf_Pool.big_private_lrus_with_victims == NULL;
 }
 #endif /* CUBRID_UNIT_TEST_ENABLED && SERVER_MODE */
 

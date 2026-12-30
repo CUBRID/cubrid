@@ -4730,15 +4730,16 @@ pt_alloc_packing_buf (int size)
     }
   else if (packing_heap_num_slot == packing_level - 1)
     {
-      packing_heap_num_slot += PACKING_MMGR_BLOCK_SIZE;
+      size_t new_size = (packing_heap_num_slot + PACKING_MMGR_BLOCK_SIZE) * sizeof (HL_HEAPID);
+      HL_HEAPID *new_packing_heap = (HL_HEAPID *) realloc (packing_heap, new_size);
 
-      packing_heap = (HL_HEAPID *) realloc (packing_heap, packing_heap_num_slot * sizeof (HL_HEAPID));
-      if (packing_heap == NULL)
+      if (new_packing_heap == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  PACKING_MMGR_BLOCK_SIZE * sizeof (HL_HEAPID));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_size);
 	  return NULL;
 	}
+      packing_heap = new_packing_heap;
+      packing_heap_num_slot += PACKING_MMGR_BLOCK_SIZE;
 
       for (i = 0; i < PACKING_MMGR_BLOCK_SIZE; i++)
 	{
@@ -4788,7 +4789,8 @@ pt_free_packing_buf (int slot)
       sig->~pl_signature ();
     }
 
-  if (packing_heap && slot >= 0 && packing_heap[slot])
+  /* a level that allocated nothing, or could not get its slot, can be above the last slot */
+  if (packing_heap && slot >= 0 && slot < packing_heap_num_slot && packing_heap[slot])
     {
       db_destroy_ostk_heap (packing_heap[slot]);
       packing_heap[slot] = 0;
@@ -9740,6 +9742,19 @@ pt_split_delete_stmt (PARSER_CONTEXT * parser, PT_NODE * delete_stmt)
 	  if (last_new_del_stmt != NULL)
 	    {
 	      last_new_del_stmt->info.delete_.hint = delete_stmt->info.delete_.hint;
+	      /* the table lists stay behind: an index skip scan hint that names tables must not reach the others */
+	      if (delete_stmt->info.delete_.index_ss_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS;
+		}
+	      if (delete_stmt->info.delete_.index_ss_asc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_ASC;
+		}
+	      if (delete_stmt->info.delete_.index_ss_desc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_DESC;
+		}
 	      last_new_del_stmt->flag.recompile = delete_stmt->flag.recompile;
 	      if ((last_new_del_stmt->info.delete_.hint & PT_HINT_LK_TIMEOUT)
 		  && delete_stmt->info.delete_.waitsecs_hint != NULL)

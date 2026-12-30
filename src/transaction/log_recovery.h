@@ -35,6 +35,8 @@ extern int log_rv_get_unzip_and_diff_redo_log_data (THREAD_ENTRY * thread_p, log
 						    LOG_RCV * rcv, LOG_RCVINDEX rcvindex, int undo_length,
 						    const char *undo_data, LOG_ZIP & redo_unzip);
 extern bool log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat);
+extern void log_recovery_set_volume_relocation (const char *db_fullname);
+extern const char *log_recovery_relocate_volume_label (const char *logged_label, char *buf);
 extern LOG_LSA *log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr);
 extern int log_rv_undoredo_record_partial_changes (THREAD_ENTRY * thread_p, char *rcv_data, int rcv_data_length,
 						   RECDES * record, bool is_undo);
