@@ -1196,6 +1196,18 @@ end:
       workmem_heap_bind_account (claimed_heap_id, NULL);
       thread_p->request_heap_id = thread_p->own_heap_id;
       thread_p->private_heap_id = thread_p->own_heap_id;
+      if (claimed_slot == WORKMEM_CONN_HEAP_PRIMARY)
+	{
+	  /* Execution token orders outer and nested exits, so one clear of slot 1 here suffices. */
+	  UINTPTR nested_hid =
+	    __atomic_load_n (&conn->workmem_heaps[WORKMEM_CONN_HEAP_NESTED].heap_id, __ATOMIC_ACQUIRE);
+	  if (__builtin_expect (nested_hid > MEMSEG_EMERGENCY_SYS_HEAP_ID, 0)
+	      && conn->try_claim_workmem_slot_at (WORKMEM_CONN_HEAP_NESTED, workmem_self_tid ()))
+	    {
+	      workmem_heap_clear (nested_hid);
+	      conn->release_workmem_slot (WORKMEM_CONN_HEAP_NESTED);
+	    }
+	}
       conn->release_workmem_slot (claimed_slot);
     }
   else
