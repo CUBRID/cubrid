@@ -305,6 +305,7 @@ struct qo_sort_limit_analytic_check
 static bool qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
 static bool qo_is_window_col_of_order_by (PARSER_CONTEXT * parser, PT_NODE * select_list, PT_NODE * window_col,
 					  PT_NODE * query_col);
+static bool qo_is_analytic_of_preceding_rows (const PT_NODE * func);
 static PT_NODE *qo_check_sort_limit_analytic_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 						  int *continue_walk);
 static void qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * nodep, BITSET * order_nodes, BITSET * dep_nodes);
@@ -13105,6 +13106,38 @@ qo_is_window_col_of_order_by (PARSER_CONTEXT * parser, PT_NODE * select_list, PT
 }
 
 /*
+ * qo_is_analytic_of_preceding_rows () - check if an analytic function reads no row that sorts after the current one
+ * return : true if it reads only the current row of the partition and the rows before it
+ * func (in) : analytic function
+ */
+static bool
+qo_is_analytic_of_preceding_rows (const PT_NODE * func)
+{
+  const PT_NODE *offset;
+
+  switch (func->info.function.function_type)
+    {
+    case PT_ROW_NUMBER:
+    case PT_RANK:
+    case PT_DENSE_RANK:
+      return true;
+
+    case PT_FIRST_VALUE:
+      /* IGNORE NULLS can go on to a row which sorts equal to the current one */
+      return !func->info.function.analytic.ignore_nulls;
+
+    case PT_LAG:
+      /* a negative offset reads the rows after the current one */
+      offset = func->info.function.analytic.offset;
+      return (offset->node_type == PT_VALUE && offset->type_enum == PT_TYPE_INTEGER
+	      && offset->info.value.data_value.i >= 0);
+
+    default:
+      return false;
+    }
+}
+
+/*
  * qo_check_sort_limit_analytic_pre () - check if an analytic function needs rows that a SORT-LIMIT plan drops
  * return : node
  * parser (in) : parser context
@@ -13112,16 +13145,15 @@ qo_is_window_col_of_order_by (PARSER_CONTEXT * parser, PT_NODE * select_list, PT
  * arg (in/out) : QO_SORT_LIMIT_ANALYTIC_CHECK
  * continue_walk (in/out) :
  *
- * Note: A SORT-LIMIT plan keeps every row which sorts before the last row it keeps. ROW_NUMBER, RANK and DENSE_RANK
- *  read only the rows of the partition which sort before the current one, so they need no dropped row if the ORDER BY
- *  of the query sorts a partition as their own ORDER BY does.
+ * Note: A SORT-LIMIT plan keeps every row which sorts before the last row it keeps. The functions of
+ *  qo_is_analytic_of_preceding_rows () need no dropped row if the ORDER BY of the query sorts a partition as their own
+ *  ORDER BY does.
  */
 static PT_NODE *
 qo_check_sort_limit_analytic_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   QO_SORT_LIMIT_ANALYTIC_CHECK *check = (QO_SORT_LIMIT_ANALYTIC_CHECK *) arg;
   PT_NODE *window_col, *query_col, *partition_col;
-  FUNC_CODE func_type;
 
   if (PT_IS_QUERY_NODE_TYPE (node->node_type))
     {
@@ -13133,9 +13165,8 @@ qo_check_sort_limit_analytic_pre (PARSER_CONTEXT * parser, PT_NODE * node, void 
       return node;
     }
 
-  func_type = node->info.function.function_type;
   window_col = node->info.function.analytic.order_by;
-  if ((func_type == PT_ROW_NUMBER || func_type == PT_RANK || func_type == PT_DENSE_RANK) && window_col != NULL)
+  if (qo_is_analytic_of_preceding_rows (node) && window_col != NULL)
     {
       for (query_col = check->order_by; window_col != NULL && query_col != NULL; query_col = query_col->next)
 	{
