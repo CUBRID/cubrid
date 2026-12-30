@@ -13504,7 +13504,7 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		      {
 			PT_NODE *arg = node->info.expr.arg1;
 			PT_NODE *arg_node = arg;
-			bool enum_to_string;
+			bool enum_to_string, arg_converts;
 
 			/* an analytic function of a select list is behind a reference pointer, which
 			 * CAST_POINTER_TO_NODE () does not follow */
@@ -13516,9 +13516,10 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 			assert (domain->collation_id == PT_GET_COLLATION_MODIFIER (node));
 			/* COLLATE modifier eliminates extra T_CAST operator with some exceptions: 1. argument is
 			 * PT_NAME; attributes may be fetched from shared DB_VALUEs, and we may end up overwriting
-			 * collation of the same attribute used in another context; 2. argument is a normal CAST
-			 * (without COLLATE modifier) : normal CAST should be executed normally if that CAST is
-			 * changing the charset of its argument; 3. the CAST turns an ENUM into a string, as COLLATE
+			 * collation of the same attribute used in another context; 2. argument is a CAST that
+			 * converts its value: a normal CAST, which can change the charset, or the inner one of two
+			 * COLLATEs, when it is an exception itself. The flag set on that CAST would make it label
+			 * the value and leave out the conversion; 3. the CAST turns an ENUM into a string, as COLLATE
 			 * on the result of an aggregate or analytic function of an ENUM column does: the value is
 			 * not a string until the CAST makes one. A CAST that keeps the ENUM type, which a
 			 * comparison with COLLATE puts on its ENUM operand, only labels the value: the operand can
@@ -13526,10 +13527,12 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 			 * ENUM domain takes that value */
 			enum_to_string = (arg_node != NULL && arg_node->type_enum == PT_TYPE_ENUMERATION
 					  && TP_DOMAIN_TYPE (domain) != DB_TYPE_ENUMERATION);
-			if (arg != NULL
-			    && (arg->node_type == PT_NAME || enum_to_string
-				|| (arg->node_type == PT_EXPR && arg->info.expr.op == PT_CAST
-				    && !PT_EXPR_INFO_IS_FLAGED (arg, PT_EXPR_INFO_CAST_COLL_MODIFIER))))
+			arg_converts = (r2 != NULL && r2->type == TYPE_INARITH
+					&& (r2->value.arithptr->opcode == T_CAST
+					    || r2->value.arithptr->opcode == T_CAST_NOFAIL
+					    || r2->value.arithptr->opcode == T_CAST_WRAP)
+					&& !REGU_VARIABLE_IS_FLAGED (r2, REGU_VARIABLE_APPLY_COLLATION));
+			if (arg != NULL && (arg->node_type == PT_NAME || enum_to_string || arg_converts))
 			  {
 			    regu = pt_make_regu_arith (r1, r2, NULL, op, domain);
 			  }
