@@ -1274,7 +1274,8 @@ static int btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR 
 			     PAGE_PTR next_page, INT16 p_slot_id, VPID * child_vpid, BTREE_MERGE_STATUS status);
 static int btree_node_size_uncompressed (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr);
 static BTREE_MERGE_STATUS btree_node_mergeable (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR L, PAGE_PTR R);
-static int btree_leaf_prefix_bytes (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int prefix);
+static int btree_leaf_prefix_bytes (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int prefix,
+				    int *compressible_prefix);
 static int btree_leaf_slot_restore_growth (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int slot_id,
 					   int prefix_bytes);
 static int btree_split_record_space (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int slot_id,
@@ -17368,9 +17369,11 @@ btree_get_prefix_separator (const DB_VALUE * key1, const DB_VALUE * key2, DB_VAL
  * btid (in)	   : B-tree info.
  * page_ptr (in)   : Compressed leaf. Its lower fence holds the whole key.
  * prefix (in)	   : Common prefix (columns) of the leaf.
+ * compressible_prefix (out) : Columns of the prefix that pr_midxkey_compressible_prefix () allows. May be NULL.
  */
 static int
-btree_leaf_prefix_bytes (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int prefix)
+btree_leaf_prefix_bytes (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int prefix,
+			 int *compressible_prefix)
 {
   RECDES rec;
   DB_VALUE key;
@@ -17395,6 +17398,10 @@ btree_leaf_prefix_bytes (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page
 
   midx_key = db_get_midxkey (&key);
   bytes = pr_midxkey_get_element_offset (midx_key, prefix) - pr_midxkey_get_element_offset (midx_key, 0);
+  if (compressible_prefix != NULL)
+    {
+      *compressible_prefix = pr_midxkey_compressible_prefix (btid->key_type, midx_key, prefix);
+    }
   btree_clear_key_value (&clear_key, &key);
 
   return bytes;
@@ -17492,7 +17499,8 @@ btree_split_record_space (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pag
 static bool
 btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int new_data_size)
 {
-  int prefix, prefix_bytes, prefix_space, key_cnt, i, growth;
+  int prefix, compressible_prefix, prefix_bytes, prefix_space, key_cnt, i, growth;
+  bool is_every_separator_fence;
   int max_size, fences_size, records_size, cap, restored_size;
   const int max_entry_size = LEAF_ENTRY_MAX_SIZE (BTREE_MAX_KEYLEN_INPAGE) + SPAGE_SLOT_SIZE;
   const int max_record_size = LEAF_ENTRY_MAX_SIZE (BTREE_MAX_KEYLEN_INPAGE) + BTREE_MAX_OIDLEN_INPAGE + SPAGE_SLOT_SIZE;
@@ -17503,10 +17511,20 @@ btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, 
       return false;
     }
 
-  if (VFID_ISNULL (&btid->ovfid) && prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY)
-      && pr_midxkey_compressible_prefix (btid->key_type, prefix) == prefix)
+  /* Read the lower fence only if the types and collations alone do not allow the prefix. */
+  is_every_separator_fence = VFID_ISNULL (&btid->ovfid) && prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY);
+  if (is_every_separator_fence && pr_midxkey_compressible_prefix (btid->key_type, NULL, prefix) == prefix)
     {
-      /* Every separator can be a fence key. */
+      return false;
+    }
+
+  prefix_bytes = btree_leaf_prefix_bytes (thread_p, btid, page_ptr, prefix, &compressible_prefix);
+  if (prefix_bytes < 0)
+    {
+      return true;
+    }
+  if (is_every_separator_fence && compressible_prefix == prefix)
+    {
       return false;
     }
 
@@ -17516,12 +17534,6 @@ btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, 
   fences_size += spage_get_space_for_record (thread_p, page_ptr, key_cnt);
   records_size = max_size - spage_get_free_space (thread_p, page_ptr) - fences_size;
   cap = 2 * max_size - fences_size - 3 * max_entry_size - max_record_size;
-
-  prefix_bytes = btree_leaf_prefix_bytes (thread_p, btid, page_ptr, prefix);
-  if (prefix_bytes < 0)
-    {
-      return true;
-    }
 
   prefix_space = (int) DB_ALIGN (prefix_bytes, INT_ALIGNMENT);
 
@@ -18853,7 +18865,7 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
       LEAF_REC leaf_pnt;
       bool fits;
 
-      prefix_bytes = btree_leaf_prefix_bytes (thread_p, btid, Q, q_prefix);
+      prefix_bytes = btree_leaf_prefix_bytes (thread_p, btid, Q, q_prefix, NULL);
       if (prefix_bytes < 0 || spage_get_record (thread_p, Q, 1, &peek_rec, PEEK) != S_SUCCESS)
 	{
 	  ASSERT_ERROR_AND_SET (ret);

@@ -354,7 +354,7 @@ extern int pr_midxkey_unique_prefix (const DB_VALUE * db_midxkey1, const DB_VALU
 extern int pr_midxkey_get_element_offset (const DB_MIDXKEY * midxkey, int index);
 extern int pr_midxkey_add_prefix (DB_VALUE * result, DB_VALUE * prefix, DB_VALUE * postfix, int n_prefix);
 extern int pr_midxkey_remove_prefix (DB_VALUE * key, int prefix);
-extern int pr_midxkey_compressible_prefix (const struct tp_domain *domain, int prefix);
+extern int pr_midxkey_compressible_prefix (const struct tp_domain *domain, const DB_MIDXKEY * lower_fence, int prefix);
 extern int pr_midxkey_common_prefix (DB_VALUE * key1, DB_VALUE * key2);
 
 #if !defined (SERVER_MODE)
