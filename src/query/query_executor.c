@@ -6911,10 +6911,11 @@ exit_on_error:
  *
  * When the order of the groups does not reach the result -- the block's own DISTINCT sorts its rows on every
  * column again, or agg_hash_respect_order is off -- the lists are hashed instead: split by the key's hash into
- * partitions that each fit the budget (max_agg_hash_size: what one table may hold, a worker's table too), and
- * each partition's groups built in one table and written out the way the table's own groups are when nothing was
- * let go.  When the order reaches the result but the unsorted list holds several rows per group, the partitions
- * are collapsed to one first tuple and one partial entry per group, and the sort takes those instead.
+ * partitions that each fit the budget (max_agg_hash_size, or less when the work memory is short: what one table may
+ * hold, a worker's table too), and each partition's groups built in one table and written out the way the table's own
+ * groups are when nothing was let go.  When the order reaches the result but the unsorted list holds several rows per
+ * group, the partitions are collapsed to one first tuple and one partial entry per group, and the sort takes those
+ * instead.
  *
  * A split makes at most QEXEC_GBY_MERGE_MAX_PARTS partitions, so a partition may still hold more groups than the
  * budget: one that the estimate, or the table while it is folded, shows to outgrow the budget is split once more
@@ -7072,7 +7073,9 @@ qexec_gby_merge_free_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID ** list)
  * chunks bumped through, MAX_ALIGNMENT-aligned, all returned at destroy.  Its public API has no rewind, so a
  * rewind destroys the heap and the next allocation makes a new one: one free and one chunk allocation per
  * partition where an arena of its own kept its first block (CBRD-27361 review). */
-#define QEXEC_GBY_ARENA_BLOCK (256 * 1024)	/* a block over 1 MB would be mapped and unmapped at each partition */
+/* a block over 1 MB would be mapped and unmapped at each partition; the headers it gets stay within 256 KB, so that the
+ * private heap's extents hold whole blocks */
+#define QEXEC_GBY_ARENA_BLOCK (256 * 1024 - 64)
 
 typedef struct qexec_gby_arena QEXEC_GBY_ARENA;
 struct qexec_gby_arena
@@ -7128,6 +7131,7 @@ struct qexec_gby_slot
 };
 
 #define QEXEC_GBY_MTABLE_SLOTS (256)	/* the slots a table starts with (and is back to after a rewind) */
+#define QEXEC_GBY_MTABLE_REPORT (64 * 1024)	/* a table tells its work area each time it grew by this much */
 
 typedef struct qexec_gby_mtable QEXEC_GBY_MTABLE;
 struct qexec_gby_mtable
@@ -7139,6 +7143,13 @@ struct qexec_gby_mtable
   int n_keys;
   int n_funcs;
   UINT64 bytes;			/* the table's memory: the slots, and what the groups carved from the arena */
+  workmem_area_t area;		/* the table's own: one thread makes, fills and frees it */
+  UINT64 budget;		/* max_agg_hash_size */
+  UINT64 limit;			/* what the fold may bring bytes to: at most the budget and the grant, until the
+				 * grant is asked for more (qexec_gby_mtable_over ()) */
+  UINT64 next_report;		/* the bytes at which the work area is told next */
+  INT64 n_entries;		/* the entries of the partition being folded */
+  bool may_exceed;		/* the fold may go over the budget: a sub-partition of the second split */
 };
 
 /* what a group takes in the table besides its first tuple: its key and values, its accumulators, and two slots
@@ -7172,6 +7183,107 @@ qexec_gby_mtable_hash_of (unsigned int h)
   return h;
 }
 
+/*
+ * qexec_gby_mtable_report () - tell the work area what the table has taken; the limit goes down with the grant
+ *   return:
+ *   t(in/out): the table
+ */
+static void
+qexec_gby_mtable_report (QEXEC_GBY_MTABLE * t)
+{
+  const size_t held = ((size_t) t->mask + 1) * sizeof (QEXEC_GBY_SLOT) + db_get_ostk_heap_size (t->arena.heap);
+  UINT64 grant;
+
+  (void) workmem_area_set_used (&t->area, held);
+  grant = (UINT64) workmem_area_check_grant (&t->area, held + QEXEC_GBY_MTABLE_REPORT);
+  t->limit = MIN (t->limit, grant);
+  t->next_report = t->bytes + QEXEC_GBY_MTABLE_REPORT;
+}
+
+/*
+ * qexec_gby_mtable_acquire () - the table's work area
+ *   return:
+ *   t(in/out): the table
+ *
+ * It may be granted QEXEC_GBY_MERGE_SORT_FACTOR budgets, also with work_memory_policy=manual: the table itself keeps to
+ * one (limit).
+ */
+static void
+qexec_gby_mtable_acquire (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
+{
+  workmem_query_account_t *account = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+
+  (void) workmem_area_acquire (&t->area, true, false, (size_t) MIN (t->budget, (UINT64) (256 * 1024)),
+			       (size_t) (t->budget * QEXEC_GBY_MERGE_SORT_FACTOR), account);
+}
+
+/*
+ * qexec_gby_mtable_begin () - set an empty table's limit for the next partition
+ *   return:
+ *   t(in/out): the table
+ *   n_entries(in): the partition's entries
+ *   may_exceed(in): it may take more than the budget, when the grant allows
+ */
+static void
+qexec_gby_mtable_begin (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t, INT64 n_entries, bool may_exceed)
+{
+  const size_t grant = t->area.grant_bytes;
+
+  assert (t->count == 0);
+  /* A lowered grant never goes up again: only a new area gets what has become free.  Half as much again, as the shares
+   * move a little all the time. */
+  if (grant < t->area.op_max_bytes && workmem_area_get_fresh_grant (&t->area) > grant + grant / 2)
+    {
+      workmem_area_release (&t->area);
+      qexec_gby_mtable_acquire (thread_p, t);
+    }
+  t->limit = t->budget;
+  t->n_entries = n_entries;
+  t->may_exceed = may_exceed;
+  qexec_gby_mtable_report (t);
+}
+
+/*
+ * qexec_gby_mtable_over () - whether the partition has outgrown what the table may take
+ *   return: true when the fold is to stop
+ *   t(in/out): the table, a group just added
+ *   n_read(in): the partition's entries read so far
+ *
+ * A fold that may exceed the budget asks for the whole partition when it gets there: a short grant leaves it to the sort
+ * then, not after more of it was folded for nothing.
+ */
+static inline bool
+qexec_gby_mtable_over (QEXEC_GBY_MTABLE * t, INT64 n_read)
+{
+  UINT64 need;
+
+  if (t->bytes >= t->next_report)
+    {
+      qexec_gby_mtable_report (t);
+    }
+  if (t->bytes <= t->limit)
+    {
+      return false;
+    }
+  if (!t->may_exceed || t->bytes > (UINT64) t->area.op_max_bytes)
+    {
+      return true;
+    }
+  need = (UINT64) ((double) t->bytes * ((double) t->n_entries / (double) MAX (n_read, (INT64) 1)));
+  need = MIN (MAX (need, t->bytes + QEXEC_GBY_MTABLE_REPORT), (UINT64) t->area.op_max_bytes);
+  if ((UINT64) workmem_area_check_grant (&t->area, (size_t) need) < need)
+    {
+      return true;
+    }
+  t->limit = need;
+  return false;
+}
+
+/*
+ * qexec_gby_mtable_init () - make an empty table with a work area of its own
+ *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
+ *   t(out): the table
+ */
 static int
 qexec_gby_mtable_init (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t, int n_keys, int n_funcs)
 {
@@ -7186,6 +7298,9 @@ qexec_gby_mtable_init (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t, int n_keys
   t->n_keys = n_keys;
   t->n_funcs = n_funcs;
   t->bytes = QEXEC_GBY_MTABLE_SLOTS * sizeof (QEXEC_GBY_SLOT);
+  t->budget = (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
+  qexec_gby_mtable_acquire (thread_p, t);
+  qexec_gby_mtable_begin (thread_p, t, 0, false);
   return NO_ERROR;
 }
 
@@ -7285,6 +7400,7 @@ qexec_gby_mtable_rewind (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
       rtmem_heap_give_back_free (thread_p->private_heap_id);
     }
   t->bytes = (t->mask + 1) * sizeof (QEXEC_GBY_SLOT);
+  (void) workmem_area_set_used (&t->area, (size_t) t->bytes);
 }
 
 static void
@@ -7296,6 +7412,7 @@ qexec_gby_mtable_free (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
       db_private_free_and_init (thread_p, t->slots);
     }
   qexec_gby_arena_free (&t->arena);
+  workmem_area_release (&t->area);
   memset (t, 0, sizeof (*t));
 }
 
@@ -7563,11 +7680,11 @@ qexec_gby_merge_sample_groups (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate,
 /* the unsorted rows of a partition into the table: a new key's row is its group's first tuple (aggregated when
  * the group is written out, as the table's own first tuples are -- or at once, rd->first_aggregated), any other
  * row is aggregated into its group.  layout: the unsorted list's, which outlives the partition the first tuples are
- * read back after.  limit: the table bytes past which the fold stops, *over set, the rows so far counted in
- * *n_read (0: none); the table then holds a part of the partition, which the caller rewinds */
+ * read back after.  *n_read: counts the rows.  *over: set when the partition outgrew the table's limit and the fold
+ * stopped (qexec_gby_mtable_over ()); the table then holds a part of the partition, which the caller rewinds */
 static int
 qexec_gby_merge_rows (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_MTABLE * t, QFILE_LIST_ID * rows,
-		      const QFILE_TUPLE_VALUE_TYPE_LIST * layout, UINT64 limit, INT64 * n_read, bool * over)
+		      const QFILE_TUPLE_VALUE_TYPE_LIST * layout, INT64 * n_read, bool * over)
 {
   VAL_DESCR *vd = &rd->xasl_state->vd;
   QFILE_LIST_SCAN_ID scan;
@@ -7600,10 +7717,7 @@ qexec_gby_merge_rows (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_
 	{
 	  break;
 	}
-      if (n_read != NULL)
-	{
-	  (*n_read)++;
-	}
+      (*n_read)++;
       h = qexec_gby_mtable_hash (rd->temp_key);
       s = qexec_gby_mtable_find (t, rd->temp_key, h);
       if (s->key == NULL)
@@ -7613,7 +7727,7 @@ qexec_gby_merge_rows (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_
 	    {
 	      break;
 	    }
-	  if (limit > 0 && t->bytes > limit)
+	  if (qexec_gby_mtable_over (t, *n_read))
 	    {
 	      *over = true;
 	      break;
@@ -7650,11 +7764,11 @@ qexec_gby_merge_rows (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_
 }
 
 /* the partial entries of a partition into the groups their first tuples made; without first tuples
- * (rd->no_first_tuple) an entry whose key has no group yet makes one.  limit, *n_read, *over: as
- * qexec_gby_merge_rows () takes them */
+ * (rd->no_first_tuple) an entry whose key has no group yet makes one.  *n_read, *over: as qexec_gby_merge_rows ()
+ * takes them */
 static int
 qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_GBY_MTABLE * t,
-			  QFILE_LIST_ID * partials, UINT64 limit, INT64 * n_read, bool * over)
+			  QFILE_LIST_ID * partials, INT64 * n_read, bool * over)
 {
   VAL_DESCR *vd = &rd->xasl_state->vd;
   QFILE_LIST_SCAN_ID scan;
@@ -7686,10 +7800,7 @@ qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_
 	  rc = ER_FAILED;
 	  break;
 	}
-      if (n_read != NULL)
-	{
-	  (*n_read)++;
-	}
+      (*n_read)++;
       /* the entry's key hashed once, by the table that made the group (a spilled partition's), or here */
       assert (!rd->hashed || h == qdata_hash_agg_hkey (rd->temp_part_key));
       h = rd->hashed ? qexec_gby_mtable_hash_of (h) : qexec_gby_mtable_hash (rd->temp_part_key);
@@ -7703,7 +7814,7 @@ qexec_gby_merge_partials (THREAD_ENTRY * thread_p, QEXEC_GBY_READER * rd, QEXEC_
 	    {
 	      break;
 	    }
-	  if (limit > 0 && t->bytes > limit)
+	  if (qexec_gby_mtable_over (t, *n_read))
 	    {
 	      *over = true;
 	      break;
@@ -8071,7 +8182,6 @@ struct qexec_gby_merge_job
   QFILE_LIST_ID *sort_partials_like;	/* the layout of the partial entries the sort is left, when not
 					 * partials_like's */
   QUERY_ID query_id;
-  UINT64 budget;		/* max_agg_hash_size: what one table may grow to */
   double per_entry;		/* the table bytes an entry of the lists is estimated to bring */
   int (*leaf) (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, QEXEC_GBY_MTABLE * t);	/* a folded table out; it
 												 * empties the table */
@@ -8102,22 +8212,21 @@ qexec_gby_merge_job_sort_lists (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * j
 }
 
 /* the pieces of a partition into the table: every piece's rows first (each group's first tuple is in one of
- * them before any partial entry comes), then every piece's partial entries.  limit, *n_read, *over: as
+ * them before any partial entry comes), then every piece's partial entries.  *n_read, *over: as
  * qexec_gby_merge_rows () and qexec_gby_merge_partials () take them */
 static int
 qexec_gby_merge_fold (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, QFILE_LIST_ID ** rows,
-		      QFILE_LIST_ID ** partials, int n_pieces, UINT64 limit, INT64 * n_read, bool * over)
+		      QFILE_LIST_ID ** partials, int n_pieces, INT64 * n_read, bool * over)
 {
   int i, rc = NO_ERROR;
 
   for (i = 0; i < n_pieces && rc == NO_ERROR && !*over; i++)
     {
-      rc = qexec_gby_merge_rows (thread_p, job->rd, job->table, rows[i], &job->rows_like->type_list, limit, n_read,
-				 over);
+      rc = qexec_gby_merge_rows (thread_p, job->rd, job->table, rows[i], &job->rows_like->type_list, n_read, over);
     }
   for (i = 0; i < n_pieces && rc == NO_ERROR && !*over; i++)
     {
-      rc = qexec_gby_merge_partials (thread_p, job->rd, job->table, partials[i], limit, n_read, over);
+      rc = qexec_gby_merge_partials (thread_p, job->rd, job->table, partials[i], n_read, over);
     }
   return rc;
 }
@@ -8152,9 +8261,10 @@ qexec_gby_merge_partition (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, Q
       return NO_ERROR;
     }
   est = job->per_entry * (double) n_entries;
-  if (est <= (double) job->budget)
+  qexec_gby_mtable_begin (thread_p, job->table, n_entries, false);
+  if (est <= (double) job->table->limit)
     {
-      rc = qexec_gby_merge_fold (thread_p, job, rows, partials, n_pieces, job->budget, &n_read, &over);
+      rc = qexec_gby_merge_fold (thread_p, job, rows, partials, n_pieces, &n_read, &over);
       if (rc != NO_ERROR)
 	{
 	  return rc;
@@ -8163,11 +8273,12 @@ qexec_gby_merge_partition (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, Q
 	{
 	  return job->leaf (thread_p, job, job->table);
 	}
-      /* the estimate missed: the table reached the budget after n_read of the entries */
+      /* the estimate missed, or the grant went down: the table reached its limit after n_read of the entries */
       est = (double) job->table->bytes * ((double) n_entries / (double) MAX (n_read, (INT64) 1));
       qexec_gby_mtable_rewind (thread_p, job->table);
+      qexec_gby_mtable_begin (thread_p, job->table, n_entries, false);
     }
-  n_sub = MAX (qexec_gby_merge_n_parts (est, job->budget), 2);
+  n_sub = MAX (qexec_gby_merge_n_parts (est, job->table->limit), 2);
   job->split_again = true;
 
   rc = qexec_gby_merge_open_parts (thread_p, job->rows_like, job->partials_like, job->query_id, n_sub, &sub_rows,
@@ -8184,8 +8295,8 @@ qexec_gby_merge_partition (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, Q
     {
       n_read = 0;
       over = false;
-      rc = qexec_gby_merge_fold (thread_p, job, &sub_rows[q], &sub_partials[q], 1,
-				 job->budget * QEXEC_GBY_MERGE_SORT_FACTOR, &n_read, &over);
+      qexec_gby_mtable_begin (thread_p, job->table, sub_rows[q]->tuple_cnt + sub_partials[q]->tuple_cnt, true);
+      rc = qexec_gby_merge_fold (thread_p, job, &sub_rows[q], &sub_partials[q], 1, &n_read, &over);
       if (rc == NO_ERROR && over)
 	{
 	  /* too many groups for a table still: the sort takes this one as it is */
@@ -8477,7 +8588,6 @@ struct qexec_gby_px
   QFILE_LIST_ID **out_partials;
   QFILE_LIST_ID **sort_rows;			/* per worker: the sub-partitions it left to the sort, or NULL */
   QFILE_LIST_ID **sort_partials;
-  UINT64 budget;				/* what a worker's table may grow to (qexec_gby_merge_job) */
   double per_entry;
   std::atomic<bool> split_again;		/* a worker split a partition a second time */
   std::atomic<int> sorted_parts;		/* the sub-partitions the workers left to the sort */
@@ -8758,7 +8868,6 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
       job.rows_like = px->rows_in;
       job.partials_like = px->partials_in;
       job.query_id = query_id;
-      job.budget = px->budget;
       job.per_entry = px->per_entry;
       job.leaf = qexec_gby_px_emit;
       job.leaf_arg = &out;
@@ -8970,8 +9079,8 @@ qexec_gby_px_finish (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIS
 
 /* the leader's lists split and merged by up to n_workers workers (two rounds of tasks); *workers: how many ran
  * (0: none could be reserved, or the GROUP BY reads in a form a worker does not copy -- nothing was done).
- * job: the leader's -- its budget and estimate are the workers' too, and what the workers left to the sort is
- * appended to its lists, its split_again and sorted_parts told */
+ * job: the leader's -- its estimate is the workers' too, its table is freed when they start, what they left to the
+ * sort is appended to its lists, its split_again and sorted_parts told */
 static int
 qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST_ID * list_id,
 		    QFILE_LIST_ID * partials, int n_parts, int n_workers, QEXEC_GBY_MERGE_JOB * job, int *workers,
@@ -9042,7 +9151,6 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
   px->layout = &list_id->type_list;
   px->next_part.store (0);
   px->failed.store (false);
-  px->budget = job->budget;
   px->per_entry = job->per_entry;
   px->split_again.store (false);
   px->sorted_parts.store (0);
@@ -9103,6 +9211,9 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
     }
   px->rows_sec = rows_sec;
   px->partials_sec = partials_sec;
+
+  /* the workers' tables have the leader's share of the work memory */
+  qexec_gby_mtable_free (thread_p, job->table);
 
   for (round = 0; round < 2 && !px->failed.load (); round++)
     {
@@ -9554,13 +9665,16 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
     }
 
 fold:
+  if (qexec_gby_mtable_init (thread_p, &table, xasl->proc.buildlist.g_hkey_size, xasl->proc.buildlist.g_func_count)
+      != NO_ERROR)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   /* the budget is one table's: a worker's table too, when workers merge, since each holds one partition at a
    * time (the scan's tables each had it as well).  A sub-partition of the second split is folded up to
-   * QEXEC_GBY_MERGE_SORT_FACTOR budgets before it goes to the sort, so one table may reach that many, and with
-   * workers merging each may at once: QEXEC_GBY_MERGE_SORT_FACTOR x workers x the budget at the worst */
-  budget = (ctx != NULL && ctx->wm_area.registered)
-    ? (UINT64) MAX (workmem_area_check_grant (&ctx->wm_area, SIZE_MAX), (size_t) 1)
-    : (UINT64) MAX (prm_get_bigint_value (PRM_ID_MAX_AGG_HASH_SIZE), (INT64) 1);
+   * QEXEC_GBY_MERGE_SORT_FACTOR budgets, if the grant allows, before it goes to the sort: with workers merging,
+   * QEXEC_GBY_MERGE_SORT_FACTOR x workers x the budget at the worst */
+  budget = table.limit;
   /* a group's memory: its first tuple, its key, its accumulators, the table's slots */
   bytes = (UINT64) (groups * (row_bytes + (double) qexec_gby_mtable_group_bytes (xasl->proc.buildlist.g_hkey_size,
 										 xasl->proc.buildlist.g_func_count)));
@@ -9571,11 +9685,6 @@ fold:
       n_parts = MIN (MAX (n_parts, px_degree * 4), QEXEC_GBY_MERGE_MAX_PARTS);
     }
 
-  if (qexec_gby_mtable_init (thread_p, &table, xasl->proc.buildlist.g_hkey_size, xasl->proc.buildlist.g_func_count)
-      != NO_ERROR)
-    {
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
   qfile_close_list (thread_p, list_id);
   qfile_close_list (thread_p, partials);
   qexec_gby_reader_init (gbstate, &reader);
@@ -9595,7 +9704,6 @@ fold:
       reader.hashed = true;
     }
   job.query_id = query_id;
-  job.budget = budget;
   job.per_entry = (double) bytes / (double) MAX (n_entries, (INT64) 1);
   job.leaf = order_free ? qexec_gby_merge_leaf_write : qexec_gby_merge_leaf_collapse;
   job.collapse = !order_free;

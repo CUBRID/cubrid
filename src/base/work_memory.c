@@ -570,6 +570,31 @@ workmem_area_check_grant (workmem_area_t * area, size_t want_bytes)
 }
 
 /*
+ * workmem_area_get_fresh_grant () - the grant a new work area would have in the place of this one, which is growing
+ *   return: bytes
+ *   area(in): the work area
+ *
+ * Note: Nothing is reserved: workmem_area_acquire () may give less when others take it first.
+ */
+size_t
+workmem_area_get_fresh_grant (const workmem_area_t * area)
+{
+  size_t target = workmem_get_reservable_bytes ();
+  if (!area->counted || target == 0	/* MANUAL */
+      || !__atomic_load_n (&g_wm_cfg.initialized, __ATOMIC_ACQUIRE))
+    {
+      return area->op_max_bytes;
+    }
+  int64_t granted = __atomic_load_n (&g_wm_grant.granted_bytes, __ATOMIC_ACQUIRE);	/* first, as in workmem_reserve () */
+  int64_t untunable = workmem_get_non_workarea_untunable_bytes ();
+  int64_t committed = untunable + granted - (int64_t) __atomic_load_n (&area->reserved_bytes, __ATOMIC_RELAXED);
+  int64_t active = __atomic_load_n (&g_wm_grant.active_workareas, __ATOMIC_RELAXED);
+  size_t share = (target > (size_t) untunable) ? (target - (size_t) untunable) / (size_t) MAX (active, 1) : 0;
+  size_t avail = (committed < 0) ? target : (target > (size_t) committed) ? target - (size_t) committed : 0;
+  return MIN (area->op_max_bytes, MAX (MIN (share, avail), area->floor_bytes));
+}
+
+/*
  * workmem_area_finish_growth () - the operator will not grow again: what it holds is all it needs until it is released
  *
  * Note: Not with other lanes at work on the area. What it holds on a runtime heap is counted there from now on, as any
