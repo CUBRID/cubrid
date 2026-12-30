@@ -21,6 +21,7 @@
 
 #include "px_query_executor.hpp"
 #include "error_manager.h"
+#include "lock_manager.h"		/* lock_group_has_open_section, lock_group_clear_interrupt */
 #include "xasl.h"
 #include "xasl_cache.h"
 #include "xasl_iteration.hpp"
@@ -104,10 +105,8 @@ namespace parallel_query_execute
 		|| code == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD))
 	  {
 	    /* a CTE or late child executor raised a px-internal error without the root's run_jobs () clearing
-	     * the tran/pl_session interrupt. One call clears it, as in step 6 of run_jobs (): past the query
-	     * timeout a loop until logtb_is_interrupted_tran () answers false does not end (CBRD-28503). */
-	    bool continue_checking = false;
-	    (void) logtb_is_interrupted_tran (m_root_thread_p, true, &continue_checking, m_root_thread_p->tran_index);
+	     * the tran/pl_session interrupt: clear it, as in step 6 of run_jobs () */
+	    lock_group_clear_interrupt (m_root_thread_p, m_root_thread_p->tran_index);
 	    session_clear_pl_session_interrupt (m_root_thread_p);
 	  }
 	m_job_execution_queue->push_last();
@@ -153,6 +152,67 @@ namespace parallel_query_execute
     m_wake_event_p->wake_all();
     return true;
   }
+  /*
+   * end_jobs_on_error () - the block of this executor failed before run_jobs (): its jobs are stopped, and this thread
+   *			    waits until none of them runs, as the clear of the block reaches the subqueries of the jobs
+   *			    (an aptr run inline on this thread is cleared with its own aptrs)
+   */
+  void query_executor::end_jobs_on_error (THREAD_ENTRY *thread_p)
+  {
+    job j;
+
+    if (m_has_job)
+      {
+	/* the pre-popped job was counted but never ran */
+	m_has_job = false;
+	m_job = job ();
+	m_join_context.sub_running_jobs();
+      }
+
+    if (m_join_context.get_running_jobs() == 0)
+      {
+	return;
+      }
+
+    /* a job not started yet ends at once. For an error, a running one sees the interrupt of the transaction, as when
+     * a job fails (execute_job_internal ()), which the root executor clears (~query_executor ()); a cancel has set it
+     * already. */
+    if (m_interrupt_p->get_code () == interrupt::interrupt_code::NO_INTERRUPT)
+      {
+	if (er_errid () == ER_INTERRUPTED)
+	  {
+	    m_interrupt_p->set_code (interrupt::interrupt_code::USER_INTERRUPTED_FROM_MAIN_THREAD);
+	  }
+	else
+	  {
+	    m_interrupt_p->set_code (interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD);
+	    logtb_set_tran_index_interrupt (thread_p, m_root_thread_p->tran_index, true);
+	  }
+      }
+
+    /* as step 4 of run_jobs (): a queued job may have no worker to run it. It is only ended, as
+     * execute_job_internal () ends a job under an interrupt, without its ER_INTERRUPTED: that would replace the error
+     * this thread holds. */
+    while (m_join_context.get_running_jobs() > 0)
+      {
+	if (m_job_execution_queue->try_pop (j))
+	  {
+	    j.m_join_context->sub_running_jobs();
+	    continue;
+	  }
+	std::uint64_t seen_epoch = m_wake_event_p->get_epoch();
+	if (m_join_context.get_running_jobs() == 0)
+	  {
+	    break;
+	  }
+	if (!m_job_execution_queue->is_empty())
+	  {
+	    continue;
+	  }
+	m_wake_event_p->wait (seen_epoch);
+      }
+  }
+
   int query_executor::run_jobs (THREAD_ENTRY *thread_p)
   {
     job j;
@@ -230,13 +290,6 @@ namespace parallel_query_execute
 	  {
 	    if (m_is_root_executor)
 	      {
-		/* this function set interrupt when session got pl_session, so we need to clear interrupt before set error.
-		 * One call clears it, as task_manager::clear_interrupt () does: past the query timeout
-		 * logtb_is_interrupted_tran () answers true whatever the flag, and leaves continue_checking as it was,
-		 * which another transaction's raised interrupt keeps true, so a loop until it answers false did not end
-		 * (CBRD-28503). */
-		bool continue_checking = false;
-		(void) logtb_is_interrupted_tran (thread_p, true, &continue_checking, thread_p->tran_index);
 		if (m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD
 		    || m_interrupt_p->get_code() == interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD)
 		  {
@@ -271,6 +324,12 @@ namespace parallel_query_execute
 	    if (!found_error && fallback_msg != nullptr)
 	      {
 		cuberr::context::get_thread_local_context ().get_current_error_level ().swap (*fallback_msg);
+	      }
+	    /* an error of a job raised the interrupt for the other jobs, which are done. A cancel stays set while an outer
+	     * section is open, as in task_manager::clear_interrupt () */
+	    if (m_is_root_executor && (found_error || !lock_group_has_open_section (thread_p->tran_index)))
+	      {
+		lock_group_clear_interrupt (thread_p, thread_p->tran_index);
 	      }
 	    err_code = ER_FAILED;
 	  }
@@ -390,6 +449,7 @@ extern "C" {
     std::function<bool (xasl_node *)> executor_iter = [thread_p, worker_manager_p,
 						parallelism, estimated_jobs, &on_trace, &executor_p, xasl_state] (xasl_node *xasl_p) -> bool
     {
+      xasl_p->is_px_job = false;
       if (xasl_p->px_executor == NULL && !XASL_IS_FLAGED (xasl_p, XASL_NO_PARALLEL_SUBQUERY) && (xasl_p->type == BUILDLIST_PROC || xasl_p->type == BUILDVALUE_PROC || xasl_p->type == UNION_PROC
 	  || xasl_p->type == INTERSECTION_PROC || xasl_p->type == DIFFERENCE_PROC || xasl_p->type == MERGELIST_PROC || xasl_p->type == HASHBUILD_PROC))
 	{

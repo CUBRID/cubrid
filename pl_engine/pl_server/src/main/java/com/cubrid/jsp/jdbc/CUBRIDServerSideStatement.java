@@ -31,6 +31,7 @@
 
 package com.cubrid.jsp.jdbc;
 
+import com.cubrid.jsp.ExecuteThread;
 import com.cubrid.jsp.exception.TypeMismatchException;
 import com.cubrid.jsp.impl.SUStatement;
 import cubrid.jdbc.jci.CUBRIDCommandType;
@@ -187,6 +188,10 @@ public class CUBRIDServerSideStatement implements Statement {
         if (!closed) {
             closed = true;
             completeResultSet();
+            if (statementHandler != null && !invalidated) {
+                // after a commit or rollback, the handler ID may be that of another statement
+                ExecuteThread.addClosedHandlerOnCurrentThread(statementHandler.getHandlerId());
+            }
             boolean b = connection.removeStatement(this);
             assert b;
             connection = null; // detach with connection
