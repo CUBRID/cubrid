@@ -39347,6 +39347,11 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
 	{
 	  return 0;
 	}
+      /* the rows of one key of a prefix length index are not in the order of the column */
+      if (qo_is_prefix_index (qo_plan->plan_un.scan.index->head))
+	{
+	  return 0;
+	}
       if (QO_ENV_PT_TREE (env)->info.query.q.select.connect_by != NULL)
 	{
 	  return 0;
