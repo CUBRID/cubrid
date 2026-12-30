@@ -2499,8 +2499,9 @@ css_stop_non_log_writer (THREAD_ENTRY & thread_ref, bool & stop_mapper, THREAD_E
     {
       thread_lock_entry (&thread_ref);
 
+      // checked again with the entry locked: a thread in a rollback must not be woken
       if (thread_ref.tran_index != NULL_TRAN_INDEX && thread_ref.m_status == cubthread::entry::status::TS_WAIT
-          && thread_ref.lockwait == NULL && thread_ref.check_interrupt)
+          && thread_ref.lockwait == NULL && thread_ref.check_interrupt && logtb_is_current_active (&thread_ref))
         {
           thread_ref.interrupted = true;
           thread_wakeup_already_had_mutex (&thread_ref, THREAD_RESUME_DUE_TO_INTERRUPT);
