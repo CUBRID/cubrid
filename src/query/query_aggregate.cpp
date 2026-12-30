@@ -3712,7 +3712,7 @@ qdata_slab_free_chunks (cubthread::entry *thread_p, agg_group_slab *slab)
  *   thread_p(in): thread
  *   slab(in): the slab, its groups freed, or NULL
  */
-void
+static void
 qdata_slab_destroy (cubthread::entry *thread_p, agg_group_slab *slab)
 {
   int i;
@@ -4273,7 +4273,7 @@ qdata_group_table_clear (cubthread::entry *thread_p, agg_group_table *table)
 }
 
 /*
- * qdata_group_table_destroy () - free the groups and the table
+ * qdata_group_table_destroy () - free the groups, their slab and the table
  *   return:
  *   thread_p(in): thread
  *   table(in): the table, or NULL
@@ -4289,6 +4289,9 @@ qdata_group_table_destroy (cubthread::entry *thread_p, agg_group_table *table)
     {
       qdata_group_table_clear (thread_p, table);
     }
+  /* every group is back in the slab now */
+  qdata_slab_destroy (thread_p, table->slab);
+  table->slab = NULL;
   if (table->slots != NULL)
     {
       db_private_free_and_init (thread_p, table->slots);

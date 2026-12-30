@@ -180,7 +180,6 @@ namespace cubquery
     aggregate_hash_value *temp_part_value;	/* temporary partial value */
     int sorted_count;
 
-    struct agg_group_slab *slab;	/* the groups' blocks (qdata_slab_new_group ()), or NULL */
     workmem_area_t wm_area;	/* tunable work memory reservation for hash GROUP BY */
     /* distinct keys the table saw (qdata_key_sketch_*): what hashing the leftovers would fold them to
      * (qexec_gby_hash_merge ()); a parallel scan's workers merge theirs into the leader's */
@@ -271,7 +270,6 @@ int qdata_load_agg_hvalue_in_agg_list (cubquery::aggregate_hash_value *value, cu
  * tuple up to inline_cap bytes */
 agg_group_slab *qdata_slab_create (cubthread::entry *thread_p, const cubquery::aggregate_hash_key *key,
 				   const cubxasl::aggregate_list_node *g_agg_list, int n_funcs, int inline_cap);
-void qdata_slab_destroy (cubthread::entry *thread_p, agg_group_slab *slab);
 int qdata_slab_new_group (cubthread::entry *thread_p, agg_group_slab *slab, const cubquery::aggregate_hash_key *key,
 			  int tuple_size, UINT64 budget, cubquery::agg_group **out_group);
 void qdata_slab_free_group (cubthread::entry *thread_p, agg_group_slab *slab, cubquery::agg_group *group);

@@ -5916,13 +5916,11 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
   group = qdata_group_table_find (context->hash_table, key);
   if (group == NULL)
     {
+      AGG_GROUP *new_group;
+
       /* the sketch counts distinct keys and a key it has is a no-op: a group's key went in when the group was made
        * (again if it was evicted and comes back), so the rows of a group the table has need not touch it */
       qdata_key_sketch_add_hashed (context->key_sketch, h);
-    }
-  if (group == NULL)
-    {
-      AGG_GROUP *new_group;
 
       if (!context->batch_pending)
 	{
@@ -5937,20 +5935,19 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	      goto done;
 	    }
 	}
-      if (context->slab == NULL)
+      if (context->hash_table->slab == NULL)
 	{
-	  context->slab =
+	  context->hash_table->slab =
 	    qdata_slab_create (thread_p, key, proc->g_agg_list, proc->g_func_count,
 			       keep_first ? MIN (2 * tpldesc->tpl_size, 512) : 0);
-	  if (context->slab == NULL)
+	  if (context->hash_table->slab == NULL)
 	    {
 	      ASSERT_ERROR_AND_SET (rc);
 	      return rc;
 	    }
-	  context->hash_table->slab = context->slab;
 	}
 
-      rc = qdata_slab_new_group (thread_p, context->slab, key, keep_first ? tpldesc->tpl_size : 0,
+      rc = qdata_slab_new_group (thread_p, context->hash_table->slab, key, keep_first ? tpldesc->tpl_size : 0,
 				 qexec_hash_gby_budget (context), &new_group);
       if (rc != NO_ERROR)
 	{
@@ -5958,11 +5955,11 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	}
       if (keep_first)
 	{
-	  char *tpl = qdata_group_first_tuple (context->slab, new_group);
+	  char *tpl = qdata_group_first_tuple (context->hash_table->slab, new_group);
 
 	  if (qfile_save_tuple (&groupby_list->type_list, tpldesc, T_NORMAL, tpl, tpldesc->tpl_size) != NO_ERROR)
 	    {
-	      qdata_slab_free_group (thread_p, context->slab, new_group);
+	      qdata_slab_free_group (thread_p, context->hash_table->slab, new_group);
 	      return ER_FAILED;
 	    }
 #if !defined(NDEBUG)
@@ -5972,7 +5969,7 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
       rc = qdata_group_table_put (thread_p, context->hash_table, new_group);
       if (rc != NO_ERROR)
 	{
-	  qdata_slab_free_group (thread_p, context->slab, new_group);
+	  qdata_slab_free_group (thread_p, context->hash_table->slab, new_group);
 	  return rc;
 	}
       context->tuple_count++;
@@ -6034,8 +6031,8 @@ qexec_hash_gby_agg_tuple (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE 
 	{
 	  rc =
 	    qdata_evaluate_aggregate_list (thread_p, proc->g_agg_list, &xasl_state->vd,
-					   qdata_group_accumulators (context->slab, group), false,
-					   qdata_slab_cells (context->slab));
+					   qdata_group_accumulators (context->hash_table->slab, group), false,
+					   qdata_slab_cells (context->hash_table->slab));
 	}
 
       qdata_group_table_measure (context->hash_table, group);
@@ -6102,7 +6099,7 @@ qexec_hash_gby_evict_group (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * co
 			    QFILE_LIST_ID * groupby_list, bool keep_first)
 {
   AGGREGATE_HASH_KEY *key;
-  AGGREGATE_HASH_VALUE *value = qdata_group_view (context->slab, group, &groupby_list->type_list, &key);
+  AGGREGATE_HASH_VALUE *value = qdata_group_view (context->hash_table->slab, group, &groupby_list->type_list, &key);
   /* where this group goes: its first tuple goes where its accumulators went, though the check after them may
    * turn the partitions on for the next groups */
   const bool to_parts = (context->spill != NULL && context->spill->active);
@@ -18657,6 +18654,7 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
   int *saved_sel = batch->sel;
   int saved_n_sel = batch->n_sel;
   const int n = st->n_pend;
+  const agg_group_slab *slab;
   int t, k, n_groups = 0, rc = NO_ERROR;
 
   if (n == 0)
@@ -18664,6 +18662,7 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
       return NO_ERROR;
     }
   st->n_flushes++;
+  slab = ctx->hash_table->slab;
 
   /* the rows' groups, numbered in first-row order (the group's batch_mark names its number while it is valid) */
   for (t = 0; t < n; t++)
@@ -18703,8 +18702,8 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
 	  batch->sel = &st->grp_rows[g->pos - g->count];
 	  batch->n_sel = g->count;
 	  rc = qdata_evaluate_aggregate_batch (thread_p, st->xasl->proc.buildlist.g_agg_list, st->vd, plan, batch,
-					       false, qdata_group_accumulators (ctx->slab, g->group),
-					       qdata_slab_cells (ctx->slab));
+					       false, qdata_group_accumulators (slab, g->group),
+					       qdata_slab_cells (slab));
 	  if (rc == NO_ERROR)
 	    {
 	      g->group->tuple_count += g->count;
@@ -18718,11 +18717,11 @@ qexec_batch_gby_flush (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EXPR_BATCH
     {
       for (t = 0; t < n; t++)
 	{
-	  st->accs[t] = qdata_group_accumulators (ctx->slab, st->pend_group[t]);
+	  st->accs[t] = qdata_group_accumulators (slab, st->pend_group[t]);
 	  st->grown[t] = 0;
 	}
       rc = qdata_evaluate_aggregate_scatter (thread_p, st->xasl->proc.buildlist.g_agg_list, plan, batch,
-					     st->pend_row, st->accs, qdata_slab_cells (ctx->slab), n, st->grown);
+					     st->pend_row, st->accs, qdata_slab_cells (slab), n, st->grown);
       if (rc == NO_ERROR)
 	{
 	  for (t = 0; t < n; t++)
@@ -18857,7 +18856,7 @@ qexec_batch_gby_consume_chunk (THREAD_ENTRY * thread_p, QEXEC_BATCH_GBY * st, EX
   unsigned int hash = 0;
   int j, rc;
 
-  if (ctx == NULL || ctx->state != HS_ACCEPT_ALL)
+  if (ctx->state != HS_ACCEPT_ALL)
     {
       st->off = true;
     }
@@ -43099,7 +43098,6 @@ qexec_alloc_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * pro
   proc->agg_hash_context->key_compares = NULL;
   proc->agg_hash_context->accumulator_domains = NULL;
   proc->agg_hash_context->temp_dbval_array = NULL;
-  proc->agg_hash_context->slab = NULL;
   proc->agg_hash_context->part_list_id = NULL;
   proc->agg_hash_context->sorted_part_list_id = NULL;
   proc->agg_hash_context->hash_table = NULL;
@@ -43399,9 +43397,6 @@ qexec_free_agg_hash_context (THREAD_ENTRY * thread_p, BUILDLIST_PROC_NODE * proc
       proc->agg_hash_context->hash_table = NULL;
     }
   workmem_area_release (&proc->agg_hash_context->wm_area);
-  /* every group is back in the slab now */
-  qdata_slab_destroy (thread_p, proc->agg_hash_context->slab);
-  proc->agg_hash_context->slab = NULL;
 
   /* close scan */
   qfile_close_scan (thread_p, &proc->agg_hash_context->part_scan_id);
