@@ -246,6 +246,9 @@ static bool log_No_logging = false;
 
 /* the checkpoint at the end of restart recovery did not complete: log_run_deferred_restart_checkpoint () runs it */
 static bool log_Restart_chkpt_deferred = false;
+/* media recovery ended but kept is_restore_incomplete, because a restart would redo the log again at the logged paths
+ * and not where restoredb -u moved the volumes: the deferred checkpoint or the shutdown clears the mark */
+static bool log_Restore_mark_until_chkpt = false;
 
 #define LOG_TDES_LAST_SYSOP(tdes) (&(tdes)->topops.stack[(tdes)->topops.last])
 #define LOG_TDES_LAST_SYSOP_PARENT_LSA(tdes) (&LOG_TDES_LAST_SYSOP(tdes)->lastparent_lsa)
@@ -1229,6 +1232,14 @@ log_run_deferred_restart_checkpoint (THREAD_ENTRY * thread_p)
 
   if (done)
     {
+      if (log_Restore_mark_until_chkpt)
+	{
+	  LOG_CS_ENTER (thread_p);
+	  log_Restore_mark_until_chkpt = false;
+	  log_Gl.hdr.is_restore_incomplete = 0;
+	  logpb_flush_header (thread_p);
+	  LOG_CS_EXIT (thread_p);
+	}
       snprintf (text, sizeof (text),
 		"the checkpoint deferred at the end of restart recovery completed during the boot in %lld ms",
 		(long long) msec);
@@ -1275,6 +1286,7 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
 
   /* an SA mode process can restart a database more than once */
   log_Restart_chkpt_deferred = false;
+  log_Restore_mark_until_chkpt = false;
 
 #if !defined (NDEBUG)
   /* Make sure that the recovery function array is synchronized.. */
@@ -1624,6 +1636,7 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
 #if defined (SERVER_MODE)
       shmem_post_recovery_reset ();
 #endif
+      log_Restore_mark_until_chkpt = (log_Gl.hdr.is_restore_incomplete != 0);
     }
   else
     {
@@ -2022,6 +2035,7 @@ log_final (THREAD_ENTRY * thread_p)
   LOG_TDES *tdes;		/* Transaction descriptor */
   int save_tran_index;
   bool anyloose_ends = false;
+  bool is_redo_point_moved;
   int error_code = NO_ERROR;
 
 #if defined(SERVER_MODE)
@@ -2127,11 +2141,18 @@ log_final (THREAD_ENTRY * thread_p)
       log_Gl.hdr.is_shutdown = true;
       log_Gl.hdr.chkpt_lsa = log_Gl.hdr.append_lsa;
       LSA_COPY (&log_Gl.hdr.smallest_lsa_at_last_chkpt, &log_Gl.hdr.chkpt_lsa);
+      is_redo_point_moved = true;
     }
   else
     {
-      (void) logpb_checkpoint (thread_p);
+      is_redo_point_moved = (logpb_checkpoint (thread_p) != NULL_PAGEID);
     }
+
+  if (is_redo_point_moved && log_Restore_mark_until_chkpt)
+    {
+      log_Gl.hdr.is_restore_incomplete = 0;
+    }
+  log_Restore_mark_until_chkpt = false;
 
   logpb_flush_header (thread_p);
 
