@@ -17663,6 +17663,16 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	  PT_NODE head;
 	  PT_NODE *last = &head;
 	  PT_NODE *order_by = query->info.query.order_by;
+	  bool has_aggregate_out_of_order_by;
+
+	  /* An aggregate function of ORDER BY is removed only when the query has one elsewhere. When ORDER BY has the only
+	   * ones, the query without them is no aggregate query any more: its text, which a view keeps as its definition,
+	   * would return every row. */
+	  query->info.query.order_by = NULL;
+	  PT_SELECT_INFO_CLEAR_FLAG (query, PT_SELECT_INFO_HAS_AGG);
+	  has_aggregate_out_of_order_by = pt_has_aggregate (parser, query);
+	  query->info.query.order_by = order_by;
+	  PT_SELECT_INFO_SET_FLAG (query, PT_SELECT_INFO_HAS_AGG);
 
 	  last->next = NULL;
 	  while (order_by != NULL)
@@ -17672,7 +17682,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 
 	      if (order_by->info.sort_spec.expr->node_type == PT_NAME
 		  || order_by->info.sort_spec.expr->node_type == PT_EXPR
-		  || order_by->info.sort_spec.expr->node_type == PT_FUNCTION)
+		  || (order_by->info.sort_spec.expr->node_type == PT_FUNCTION && has_aggregate_out_of_order_by))
 		{
 		  parser_free_node (parser, order_by);
 		  skip_orderby_num = true;
