@@ -250,6 +250,12 @@ struct or_classrep
   unsigned has_partition_info:1;	/* flag indicating if class has partition info */
   unsigned has_oos_force_outline:1;	/* flag indicating if any variable attribute uses FORCE_OUTLINE */
   unsigned has_internal_lob:1;	/* flag indicating if any variable attribute is a BLOB/CLOB type */
+
+  /* Not read from disk: the digest of the column layout a row log carries, computed on first use by
+   * repl_get_layout_digest (); 0 = not yet. A DDL builds a new representation, which starts without it. */
+  // *INDENT-OFF*
+  mutable std::atomic<UINT64> repl_layout_digest;
+  // *INDENT-ON*
 };
 
 typedef struct or_class OR_CLASS;
@@ -300,6 +306,7 @@ extern int orc_superclasses_from_record (RECDES * record, int *array_size, OID *
 extern OR_CLASSREP **or_get_all_representation (RECDES * record, bool do_indexes, int *count);
 
 extern int or_replace_rep_id (RECDES * record, int repid);
+extern int or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue);
 
 extern int or_mvcc_get_header (RECDES * record, MVCC_REC_HEADER * mvcc_rec_header);
 extern int or_mvcc_set_header (RECDES * record, MVCC_REC_HEADER * mvcc_rec_header);

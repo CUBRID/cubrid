@@ -37,6 +37,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <assert.h>
+#include <algorithm>
 
 #include "chartype.h"
 #include "db.h"
@@ -76,6 +77,8 @@
 #define PROCEDURE_SUFFIX      "_procedure"
 #define PROCEDURE_BODY_SUFFIX "_procedure_body"
 #define SENSITIVITY_LABEL_SUFFIX "_sensitivity_label"
+#define PACKAGE_SUFFIX        "_package"
+#define PACKAGE_BODY_SUFFIX   "_package_body"
 #define SERIAL_SUFFIX         "_serial"
 #define SERVER_SUFFIX         "_server"
 #define SYNONYM_SUFFIX        "_synonym"
@@ -245,6 +248,7 @@ static void emit_primary_and_unique_def (extract_context & ctxt, print_output & 
 static void emit_reverse_unique_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * class_);
 static int emit_index_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * class_);
 static void emit_domain_def (extract_context & ctxt, print_output & output_ctx, DB_DOMAIN * domains);
+static void emit_quoted_string (print_output & output_ctx, const char *str, size_t size);
 static int emit_autoincrement_def (print_output & output_ctx, DB_ATTRIBUTE * attribute);
 static void emit_method_def (extract_context & ctxt, print_output & output_ctx, DB_METHOD * method,
 			     METHOD_QUALIFIER qualifier);
@@ -255,6 +259,8 @@ static void emit_partition_info (extract_context & ctxt, print_output & output_c
 static int emit_stored_procedure_pre (extract_context & ctxt, print_output & output_ctx);
 static int emit_stored_procedure_post (extract_context & ctxt, print_output & output_ctx);
 static int emit_stored_procedure_args (print_output & output_ctx, int arg_cnt, DB_SET * arg_set);
+static int emit_package_specs (extract_context & ctxt, print_output & output_ctx);
+static int emit_package_bodies (extract_context & ctxt, print_output & output_ctx);
 static int emit_stored_procedure_code (extract_context & ctxt, print_output & output_ctx, const char *code_name,
 				       const char *owner_name, DB_VALUE * comment);
 
@@ -278,6 +284,10 @@ static int extract_serial (extract_context & ctxt);
 static int extract_synonym (extract_context & ctxt);
 static int extract_procedure (extract_context & ctxt);
 static int extract_procedure_body (extract_context & ctxt);
+static int extract_package_file (extract_context & ctxt, const char *suffix,
+				 int (*emit) (extract_context &, print_output &));
+static int extract_package (extract_context & ctxt);
+static int extract_package_body (extract_context & ctxt);
 static int extract_server (extract_context & ctxt);
 static int extract_class (extract_context & ctxt);
 static int extract_vclass (extract_context & ctxt);
@@ -1544,6 +1554,11 @@ extract_schema (extract_context & ctxt, print_output & schema_output_ctx)
       err_count++;
     }
 
+  if (required_class_only == false && emit_package_specs (ctxt, schema_output_ctx) != NO_ERROR)
+    {
+      err_count++;
+    }
+
   if (ctxt.classes != NULL
       && (emit_class_query_spec (ctxt, schema_output_ctx, EXTRACT_VCLASS), er_errid () != NO_ERROR))
     {
@@ -1551,6 +1566,11 @@ extract_schema (extract_context & ctxt, print_output & schema_output_ctx)
     }
 
   if (required_class_only == false && emit_stored_procedure_post (ctxt, schema_output_ctx) != NO_ERROR)
+    {
+      err_count++;
+    }
+
+  if (required_class_only == false && emit_package_bodies (ctxt, schema_output_ctx) != NO_ERROR)
     {
       err_count++;
     }
@@ -1866,16 +1886,45 @@ emit_schema (extract_context & ctxt, print_output & output_ctx, EXTRACT_CLASS_TY
 	  emit_class_meta (output_ctx, cl->op);
 	}
     }
-}
 
-static void
-emit_class_query_spec (extract_context & ctxt, print_output & output_ctx, EXTRACT_CLASS_TYPE extract_class)
-{
-  DB_OBJLIST *cl = NULL;
-  int is_vclass = 0;
-  const char *class_type = NULL;
-  const char *name = NULL;
-  int is_partitioned = 0;
+  /*
+   * Emit the columns and then the superclasses here, with the shells, before the methods and the query specs.
+   * A package spec may refer to the columns of a view, including the inherited ones, and the query spec of a view
+   * may call the package, so the package specs are emitted between the two (CBRD-26487). The classes are emitted
+   * in the same way.
+   */
+  for (cl = ctxt.classes; cl != NULL; cl = cl->next)
+    {
+      is_vclass = db_is_vclass (cl->op);
+      if (extract_class == EXTRACT_CLASS_ALL)
+	{
+	  class_type = (is_vclass > 0) ? "VCLASS" : "CLASS";
+	}
+      else
+	{
+	  if (is_vclass == TRUE && extract_class == EXTRACT_VCLASS)
+	    {
+	      class_type = "VCLASS";
+	    }
+	  else if (is_vclass == FALSE && extract_class == EXTRACT_CLASS)
+	    {
+	      class_type = "CLASS";
+	    }
+	  else
+	    {
+	      continue;
+	    }
+	}
+
+      name = db_get_class_name (cl->op);
+      if (do_is_partitioned_subclass (&is_partitioned, name, NULL))
+	{
+	  continue;
+	}
+
+      output_ctx ("\n");
+      (void) emit_all_attributes (ctxt, output_ctx, cl->op, class_type, &ctxt.has_indexes, ctxt.storage_order);
+    }
 
   /* emit super classes without resolutions for non-proxies */
   for (cl = ctxt.classes; cl != NULL; cl = cl->next)
@@ -1904,6 +1953,23 @@ emit_class_query_spec (extract_context & ctxt, print_output & output_ctx, EXTRAC
 
       (void) emit_superclasses (ctxt, output_ctx, cl->op, class_type);
     }
+
+  if (er_errid () == ER_OBJ_NO_COMPONENTS)
+    {
+      er_clear ();
+    }
+}
+
+static void
+emit_class_query_spec (extract_context & ctxt, print_output & output_ctx, EXTRACT_CLASS_TYPE extract_class)
+{
+  DB_OBJLIST *cl = NULL;
+  int is_vclass = 0;
+  const char *class_type = NULL;
+  const char *name = NULL;
+  int is_partitioned = 0;
+
+  /* the columns and the superclasses are emitted with the shells by emit_schema () */
 
   /*
    * Now fill out the class definitions for the non-proxy classes.
@@ -1937,13 +2003,6 @@ emit_class_query_spec (extract_context & ctxt, print_output & output_ctx, EXTRAC
       if (do_is_partitioned_subclass (&is_partitioned, name, NULL))
 	{
 	  continue;
-	}
-
-      output_ctx ("\n");
-
-      if (emit_all_attributes (ctxt, output_ctx, cl->op, class_type, &ctxt.has_indexes, ctxt.storage_order))
-	{
-	  found = true;
 	}
 
       if (emit_methods (ctxt, output_ctx, cl->op, class_type))
@@ -3929,6 +3988,27 @@ emit_index_def (extract_context & ctxt, print_output & output_ctx, DB_OBJECT * c
 
 
 /*
+ * emit_quoted_string - emit a string literal, doubling each single quote in it
+ *    return: void
+ *    str(in): string to emit
+ *    size(in): byte size of str
+ */
+static void
+emit_quoted_string (print_output & output_ctx, const char *str, size_t size)
+{
+  const char *end = str + size;
+  const char *quote;
+
+  output_ctx ("'");
+  while ((quote = (const char *) memchr (str, '\'', end - str)) != NULL)
+    {
+      output_ctx ("%.*s''", (int) (quote - str), str);
+      str = quote + 1;
+    }
+  output_ctx ("%.*s'", (int) (end - str), str);
+}
+
+/*
  * emit_domain_def - emit a domain defintion part
  *    return: void
  *    domains(in): domain list
@@ -4006,13 +4086,17 @@ emit_domain_def (extract_context & ctxt, print_output & output_ctx, DB_DOMAIN * 
 		  }
 
 		output_ctx ("(");
-		for (i = 1; i < count; i++)
+		for (i = 1; i <= count; i++)
 		  {
+		    if (i > 1)
+		      {
+			output_ctx (", ");
+		      }
 		    elem = &DOM_GET_ENUM_ELEM (domain, i);
-		    output_ctx ("'%s', ", DB_GET_ENUM_ELEM_STRING (elem));
+		    emit_quoted_string (output_ctx, DB_GET_ENUM_ELEM_STRING (elem),
+					DB_GET_ENUM_ELEM_STRING_SIZE (elem));
 		  }
-		elem = &DOM_GET_ENUM_ELEM (domain, count);
-		output_ctx ("'%s')", DB_GET_ENUM_ELEM_STRING (elem));
+		output_ctx (")");
 		has_collation = 1;
 		break;
 	      }
@@ -4036,7 +4120,9 @@ emit_domain_def (extract_context & ctxt, print_output & output_ctx, DB_DOMAIN * 
 	      json_schema = db_domain_raw_json_schema (domain);
 	      if (json_schema != NULL)
 		{
-		  output_ctx ("('%s')", json_schema);
+		  output_ctx ("(");
+		  emit_quoted_string (output_ctx, json_schema, strlen (json_schema));
+		  output_ctx (")");
 		}
 	      break;
 
@@ -4461,8 +4547,8 @@ emit_stored_procedure_pre (extract_context & ctxt, print_output & output_ctx)
 {
   MOP cls, obj, owner;
   DB_OBJLIST *sp_list = NULL, *cur_sp;
-  DB_VALUE unique_name_val, sp_name_val, pkg_name_val, sp_type_val, arg_cnt_val, lang_val, generated_val, args_val,
-    rtn_type_val, class_val, method_val, directive_val, comment_val;
+  DB_VALUE unique_name_val, sp_name_val, pkg_of_val, sp_type_val, arg_cnt_val, lang_val, generated_val,
+    args_val, rtn_type_val, class_val, method_val, directive_val, comment_val;
   DB_VALUE owner_val, owner_name_val;
   int sp_lang, sp_type, rtn_type, arg_cnt, directive, save;
   DB_SET *arg_set;
@@ -4475,7 +4561,7 @@ emit_stored_procedure_pre (extract_context & ctxt, print_output & output_ctx)
 
   AU_SAVE_AND_DISABLE (save);
 
-  cls = db_find_class (SP_CLASS_NAME);
+  cls = db_find_class (CT_STORED_PROC_NAME);
   if (cls == NULL)
     {
       AU_RESTORE (save);
@@ -4489,13 +4575,20 @@ emit_stored_procedure_pre (extract_context & ctxt, print_output & output_ctx)
 
       if ((err = db_get (obj, SP_ATTR_IS_SYSTEM_GENERATED, &generated_val)) != NO_ERROR
 	  || (err = db_get (obj, SP_ATTR_LANG, &lang_val)) != NO_ERROR
-	  || (err = db_get (obj, SP_ATTR_OWNER, &owner_val)) != NO_ERROR)
+	  || (err = db_get (obj, SP_ATTR_OWNER, &owner_val)) != NO_ERROR
+	  || (err = db_get (obj, SP_ATTR_PKG_OF, &pkg_of_val)) != NO_ERROR)
 	{
 	  err_count++;
 	  continue;
 	}
 
       if (db_get_int (&generated_val) == 1)
+	{
+	  continue;
+	}
+
+      /* a routine of a package is emitted with the package (emit_package_specs ()) */
+      if (!DB_IS_NULL (&pkg_of_val))
 	{
 	  continue;
 	}
@@ -4521,7 +4614,6 @@ emit_stored_procedure_pre (extract_context & ctxt, print_output & output_ctx)
       if ((err = db_get (obj, SP_ATTR_SP_TYPE, &sp_type_val)) != NO_ERROR
 	  || (err = db_get (obj, SP_ATTR_UNIQUE_NAME, &unique_name_val)) != NO_ERROR
 	  || (err = db_get (obj, SP_ATTR_SP_NAME, &sp_name_val)) != NO_ERROR
-	  || (err = db_get (obj, SP_ATTR_PKG_NAME, &pkg_name_val)) != NO_ERROR
 	  || (err = db_get (obj, SP_ATTR_ARG_COUNT, &arg_cnt_val)) != NO_ERROR
 	  || (err = db_get (obj, SP_ATTR_ARGS, &args_val)) != NO_ERROR
 	  || (err = db_get (obj, SP_ATTR_RETURN_TYPE, &rtn_type_val)) != NO_ERROR
@@ -4544,16 +4636,7 @@ emit_stored_procedure_pre (extract_context & ctxt, print_output & output_ctx)
       PRINT_OWNER_NAME (owner_name, (ctxt.is_dba_user || ctxt.is_dba_group_member), output_owner,
 			sizeof (output_owner));
 
-      if (!DB_IS_NULL (&pkg_name_val))
-	{
-	  const char *pkg_name = db_get_string (&pkg_name_val);
-	  output_ctx (" %s%s%s.%s%s%s (", PRINT_IDENTIFIER (pkg_name), PRINT_IDENTIFIER (sp_name));
-	  db_value_clear (&pkg_name_val);
-	}
-      else
-	{
-	  output_ctx (" %s%s%s%s (", output_owner, PRINT_IDENTIFIER (sp_name));
-	}
+      output_ctx (" %s%s%s%s (", output_owner, PRINT_IDENTIFIER (sp_name));
 
       arg_cnt = db_get_int (&arg_cnt_val);
       arg_set = db_get_set (&args_val);
@@ -4660,7 +4743,7 @@ emit_stored_procedure_post (extract_context & ctxt, print_output & output_ctx)
 {
   MOP cls, obj, owner;
   DB_OBJLIST *sp_list = NULL, *cur_sp;
-  DB_VALUE lang_val, owner_val, owner_name_val, generated_val, class_val, comment_val;
+  DB_VALUE lang_val, owner_val, owner_name_val, generated_val, class_val, comment_val, pkg_of_val;
   int save;
   int err;
   int err_count = 0;
@@ -4668,7 +4751,7 @@ emit_stored_procedure_post (extract_context & ctxt, print_output & output_ctx)
 
   AU_SAVE_AND_DISABLE (save);
 
-  cls = db_find_class (SP_CLASS_NAME);
+  cls = db_find_class (CT_STORED_PROC_NAME);
   if (cls == NULL)
     {
       AU_RESTORE (save);
@@ -4683,7 +4766,8 @@ emit_stored_procedure_post (extract_context & ctxt, print_output & output_ctx)
       if ((err = db_get (obj, SP_ATTR_IS_SYSTEM_GENERATED, &generated_val)) != NO_ERROR
 	  || (err = db_get (obj, SP_ATTR_LANG, &lang_val)) != NO_ERROR
 	  || (err = db_get (obj, SP_ATTR_OWNER, &owner_val)) != NO_ERROR
-	  || (err = db_get (obj, SP_ATTR_COMMENT, &comment_val)) != NO_ERROR)
+	  || (err = db_get (obj, SP_ATTR_COMMENT, &comment_val)) != NO_ERROR
+	  || (err = db_get (obj, SP_ATTR_PKG_OF, &pkg_of_val)) != NO_ERROR)
 	{
 	  err_count++;
 	  continue;
@@ -4691,6 +4775,13 @@ emit_stored_procedure_post (extract_context & ctxt, print_output & output_ctx)
 
       if (db_get_int (&generated_val) == 1)
 	{
+	  continue;
+	}
+
+      /* a routine of a package is emitted with the package (emit_package_bodies ()) */
+      if (!DB_IS_NULL (&pkg_of_val))
+	{
+	  db_value_clear (&comment_val);
 	  continue;
 	}
 
@@ -4766,7 +4857,7 @@ emit_stored_procedure_code (extract_context & ctxt, print_output & output_ctx, c
   AU_SAVE_AND_DISABLE (save);
 
   db_make_string (&value, code_name);
-  obj = db_find_unique (db_find_class (SP_CODE_CLASS_NAME), SP_CODE_ATTR_NAME, &value);
+  obj = db_find_unique (db_find_class (CT_STORED_PROC_CODE_NAME), SP_CODE_ATTR_NAME, &value);
   if (obj == NULL)
     {
       err = ER_FAILED;
@@ -4847,6 +4938,296 @@ exit:
   AU_RESTORE (save);
 
   return err;
+}
+
+/*
+ * unload_package - a package to emit, with its unique name to sort the packages by
+ */
+struct unload_package
+{
+  MOP pkg;
+    std::string unique_name;
+};
+
+/*
+ * get_packages - get the packages to emit in the order of their unique names
+ *    return: 0 if success, error count otherwise
+ *    pkg_list(out): all the _db_package objects. It keeps the MOPs in packages, and is freed by db_objlist_free ()
+ *    packages(out): the packages to emit
+ *
+ * Note: A spec cannot refer to another package yet, and the bodies are loaded after all the specs, so the packages
+ *       can be loaded in any order. Once a spec can refer to another package (CBRD-27519), they have to be sorted
+ *       by their dependencies instead. The system generated packages and, for a non-DBA user, the packages of
+ *       the other users are not emitted.
+ */
+static int
+get_packages (extract_context & ctxt, DB_OBJLIST ** pkg_list, std::vector < unload_package > &packages)
+{
+  MOP cls;
+  DB_OBJLIST *cur;
+  DB_VALUE flags_val, owner_val, owner_name_val, unique_name_val;
+  int save;
+  int err_count = 0;
+
+  *pkg_list = NULL;
+
+  AU_SAVE_AND_DISABLE (save);
+
+  cls = db_find_class (CT_PACKAGE_NAME);
+  if (cls == NULL)
+    {
+      AU_RESTORE (save);
+      return 1;
+    }
+
+  *pkg_list = db_get_all_objects (cls);
+  for (cur = *pkg_list; cur != NULL; cur = cur->next)
+    {
+      if (db_get (cur->op, PKG_ATTR_FLAGS, &flags_val) != NO_ERROR
+	  || db_get (cur->op, PKG_ATTR_OWNER, &owner_val) != NO_ERROR
+	  || db_get (cur->op, PKG_ATTR_UNIQUE_NAME, &unique_name_val) != NO_ERROR)
+	{
+	  err_count++;
+	  continue;
+	}
+
+      if (!DB_IS_NULL (&flags_val) && (db_get_int (&flags_val) & PKG_FLAGS_SYSTEM_GENERATED))
+	{
+	  db_value_clear (&unique_name_val);
+	  continue;
+	}
+
+      if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
+	{
+	  if (db_get (db_get_object (&owner_val), "name", &owner_name_val) != NO_ERROR)
+	    {
+	      db_value_clear (&unique_name_val);
+	      err_count++;
+	      continue;
+	    }
+
+	  bool is_mine = (strcasecmp (ctxt.login_user, db_get_string (&owner_name_val)) == 0);
+	  db_value_clear (&owner_name_val);
+	  if (!is_mine)
+	    {
+	      db_value_clear (&unique_name_val);
+	      continue;
+	    }
+	}
+
+      unload_package p;
+      p.pkg = cur->op;
+      p.unique_name = db_get_string (&unique_name_val);
+      packages.push_back (p);
+
+      db_value_clear (&unique_name_val);
+    }
+
+  AU_RESTORE (save);
+
+  // *INDENT-OFF*
+  std::sort (packages.begin (), packages.end (), [] (const unload_package & a, const unload_package & b)
+    {
+      return a.unique_name < b.unique_name;
+    });
+  // *INDENT-ON*
+
+  return err_count;
+}
+
+/*
+ * emit_package_code - emit the spec or the body of a package
+ *    return: NO_ERROR if success, error code otherwise
+ *    pkg(in): _db_package object
+ *    for_body(in): true for the body, false for the spec
+ *
+ * Note: The saved code is CREATE OR REPLACE PACKAGE [BODY] without the owner name and the comment (jsp_cl.cpp).
+ *       As for stored procedures (emit_stored_procedure_code ()), it is parsed and printed again with the owner name,
+ *       and the comment of the catalog is added to the spec. Nothing is emitted for the body of a package without one.
+ */
+static int
+emit_package_code (extract_context & ctxt, print_output & output_ctx, MOP pkg, bool for_body)
+{
+  MOP code_obj, owner;
+  DB_VALUE code_val, scode_val, owner_val, owner_name_val, comment_val;
+  PARSER_CONTEXT *parser = NULL;
+  PT_NODE **scode_ptr;
+  const char *scode;
+  char *result = NULL;
+  char downcase_owner_name[DB_MAX_USER_LENGTH] = { '\0' };
+  int save, err = NO_ERROR;
+
+  db_make_null (&scode_val);
+  db_make_null (&owner_name_val);
+  db_make_null (&comment_val);
+
+  AU_SAVE_AND_DISABLE (save);
+
+  if ((err = db_get (pkg, PKG_ATTR_CODE, &code_val)) != NO_ERROR)
+    {
+      goto exit;
+    }
+  if (DB_IS_NULL (&code_val))
+    {
+      err = ER_FAILED;
+      goto exit;
+    }
+  code_obj = db_get_object (&code_val);
+
+  if ((err = db_get (code_obj, for_body ? PKG_CODE_ATTR_SCODE_BODY : PKG_CODE_ATTR_SCODE_SPEC, &scode_val)) != NO_ERROR)
+    {
+      goto exit;
+    }
+  if (DB_IS_NULL (&scode_val))
+    {
+      /* a package without a body */
+      goto exit;
+    }
+  scode = db_get_string (&scode_val);
+
+  if ((err = db_get (pkg, PKG_ATTR_OWNER, &owner_val)) != NO_ERROR)
+    {
+      goto exit;
+    }
+  owner = db_get_object (&owner_val);
+  if ((err = db_get (owner, "name", &owner_name_val)) != NO_ERROR)
+    {
+      goto exit;
+    }
+
+  parser = parser_create_parser ();
+  if (parser == NULL)
+    {
+      err = ER_FAILED;
+      goto exit;
+    }
+
+  scode_ptr = parser_parse_string (parser, scode);
+  if (scode_ptr != NULL && *scode_ptr != NULL && (*scode_ptr)->node_type == PT_CREATE_PACKAGE)
+    {
+      if (ctxt.is_dba_user == false && ctxt.is_dba_group_member == false)
+	{
+	  parser->custom_print |= PT_PRINT_NO_CURRENT_USER_NAME;
+	}
+      else
+	{
+	  PT_NODE *pkg_name = (*scode_ptr)->info.pkg.name;
+	  if (pkg_name->info.name.resolved == NULL)
+	    {
+	      sm_downcase_name (db_get_string (&owner_name_val), downcase_owner_name, DB_MAX_USER_LENGTH);
+	      pkg_name->info.name.resolved = pt_append_string (parser, NULL, downcase_owner_name);
+	    }
+	}
+
+      /* CREATE OR REPLACE PACKAGE [BODY], without the comment */
+      parser->flag.is_unloading_plcsql_def = 1;
+      result = parser_print_tree_with_quotes (parser, *scode_ptr);
+    }
+
+  if (result == NULL)
+    {
+      output_ctx ("\n/* error occurs: %s \n\n %s; \n*/\n", parser->error_buffer ? parser->error_buffer : "", scode);
+      err = ER_FAILED;
+      goto exit;
+    }
+
+  output_ctx ("\n%s", result);
+  if (!for_body)
+    {
+      if ((err = db_get (pkg, PKG_ATTR_COMMENT, &comment_val)) != NO_ERROR)
+	{
+	  output_ctx (";\n");
+	  goto exit;
+	}
+      if (!DB_IS_NULL (&comment_val))
+	{
+	  output_ctx (" COMMENT ");
+	  desc_value_print (output_ctx, &comment_val);
+	}
+    }
+  output_ctx (";\n");
+
+exit:
+  if (parser)
+    {
+      parser_free_parser (parser);
+    }
+
+  db_value_clear (&scode_val);
+  db_value_clear (&owner_name_val);
+  db_value_clear (&comment_val);
+  AU_RESTORE (save);
+
+  return err;
+}
+
+/*
+ * emit_package_specs - emit the spec of each package, and right after it the grants on the package
+ *    return: 0 if success, error count otherwise
+ *    output_ctx(in/out): output context
+ *
+ * Note: A spec is compiled with the privileges of its owner, and may refer to another package of another user.
+ *       So the grants on a package come right after its spec, before the spec of the next package.
+ */
+static int
+emit_package_specs (extract_context & ctxt, print_output & output_ctx)
+{
+  DB_OBJLIST *pkg_list = NULL;
+  std::vector < unload_package > packages;
+  int err_count;
+
+  err_count = get_packages (ctxt, &pkg_list, packages);
+
+for (const unload_package & p:packages)
+    {
+      if (emit_package_code (ctxt, output_ctx, p.pkg, false) != NO_ERROR)
+	{
+	  err_count++;
+	  continue;
+	}
+
+      if (ctxt.do_auth && au_export_grants (ctxt, output_ctx, p.pkg, DB_OBJECT_PACKAGE) != NO_ERROR)
+	{
+	  err_count++;
+	}
+    }
+
+  db_objlist_free (pkg_list);
+
+  /* extract_schema () checks er_errid () after the next step, emit_class_query_spec () */
+  if (er_errid () == ER_OBJ_NO_COMPONENTS)
+    {
+      er_clear ();
+    }
+
+  return err_count;
+}
+
+/*
+ * emit_package_bodies - emit the body of each package
+ *    return: 0 if success, error count otherwise
+ *    output_ctx(in/out): output context
+ */
+static int
+emit_package_bodies (extract_context & ctxt, print_output & output_ctx)
+{
+  DB_OBJLIST *pkg_list = NULL;
+  std::vector < unload_package > packages;
+  int err_count;
+
+  err_count = get_packages (ctxt, &pkg_list, packages);
+
+for (const unload_package & p:packages)
+    {
+      if (emit_package_code (ctxt, output_ctx, p.pkg, true) != NO_ERROR)
+	{
+	  err_count++;
+	}
+    }
+
+  db_objlist_free (pkg_list);
+
+  return err_count;
 }
 
 /*
@@ -5724,6 +6105,83 @@ extract_procedure_body (extract_context & ctxt)
   return err;
 }
 
+/*
+ * extract_package_file - write a split schema file of the packages
+ *    return: NO_ERROR if successful, error code otherwise
+ *    suffix(in): the end of the file name
+ *    emit(in): the function that writes the content
+ */
+static int
+extract_package_file (extract_context & ctxt, const char *suffix, int (*emit) (extract_context &, print_output &))
+{
+  FILE *output_file = NULL;
+  int err = NO_ERROR;
+  char output_filename[PATH_MAX * 2] = { '\0' };
+  char output_schema_info[PATH_MAX * 2] = { '\0' };
+
+  if (create_filename
+      (ctxt.output_dirname, ctxt.output_prefix, SCHEMA_NAME, suffix, output_filename, sizeof (output_filename)) != 0)
+    {
+      util_log_write_errid (MSGCAT_UTIL_GENERIC_INVALID_ARGUMENT);
+      return ER_FAILED;
+    }
+
+  if (snprintf
+      (output_schema_info, sizeof (output_schema_info) - 1, "%s%s%s", ctxt.output_prefix, SCHEMA_NAME, suffix) > 0)
+    {
+      ctxt.schema_file_list.push_back (output_schema_info);
+    }
+
+  output_file = fopen_ex (output_filename, "w");
+  if (output_file == NULL)
+    {
+      (void) fprintf (stderr, "%s: %s.\n\n", ctxt.exec_name, strerror (errno));
+      return ER_FAILED;
+    }
+
+  file_print_output output_ctx (output_file);
+
+  if (required_class_only == false)
+    {
+      err = emit (ctxt, output_ctx);
+    }
+
+  fflush (output_file);
+
+  if (ftell (output_file) == 0)
+    {
+      /* file is empty (database has no package, or no package body, to be emitted) */
+      fclose (output_file);
+      output_file = NULL;
+      remove (output_filename);
+    }
+  else
+    {
+      /* not empty */
+      if (err == NO_ERROR)
+	{
+	  output_ctx ("\n");
+	  output_ctx ("COMMIT WORK;\n");
+	}
+      fclose (output_file);
+      output_file = NULL;
+    }
+
+  return err;
+}
+
+static int
+extract_package (extract_context & ctxt)
+{
+  return extract_package_file (ctxt, PACKAGE_SUFFIX, emit_package_specs);
+}
+
+static int
+extract_package_body (extract_context & ctxt)
+{
+  return extract_package_file (ctxt, PACKAGE_BODY_SUFFIX, emit_package_bodies);
+}
+
 static int
 extract_server (extract_context & ctxt)
 {
@@ -6414,9 +6872,21 @@ emit_grant (extract_context & ctxt, print_output & output_ctx, DB_OBJLIST * clas
 	  err = au_export_grants (ctxt, output_ctx, cl->op, DB_OBJECT_CLASS);
 	}
 
-      sp_list = db_get_all_objects (db_find_class (SP_CLASS_NAME));
+      sp_list = db_get_all_objects (db_find_class (CT_STORED_PROC_NAME));
       for (cls = sp_list; cls; cls = cls->next)
 	{
+	  DB_VALUE pkg_of_val;
+	  int save, get_err;
+
+	  /* the grants on a package are emitted right after its spec (emit_package_specs ()) */
+	  AU_SAVE_AND_DISABLE (save);
+	  get_err = db_get (cls->op, SP_ATTR_PKG_OF, &pkg_of_val);
+	  AU_RESTORE (save);
+	  if (get_err == NO_ERROR && !DB_IS_NULL (&pkg_of_val))
+	    {
+	      continue;
+	    }
+
 	  if (!(ctxt.is_dba_user || ctxt.is_dba_group_member))
 	    {
 	      sp_owner = jsp_get_owner (cls->op);
@@ -6588,6 +7058,16 @@ extract_split_schema_files (extract_context & ctxt)
       err_count++;
     }
 
+  if (extract_package (ctxt) != NO_ERROR)
+    {
+      err_count++;
+    }
+
+  if (extract_package_body (ctxt) != NO_ERROR)
+    {
+      err_count++;
+    }
+
   if (extract_pk (ctxt) != NO_ERROR)
     {
       err_count++;
@@ -6664,15 +7144,9 @@ get_classes (extract_context & ctxt, print_output & output_ctx)
 
   if (ctxt.classes != NULL && !ctxt.is_dba_user && !ctxt.is_dba_group_member)
     {
+      /* No class of the user is left when the user owns none, which is not an error. The error set by now is one that
+       * get_ordered_classes () met on the classes of others, such as ER_OBJ_NO_COMPONENTS or ER_AU_SELECT_FAILURE. */
       filter_user_classes (&ctxt.classes, ctxt.login_user);
-      if (ctxt.classes == NULL)
-	{
-	  int err_code = db_error_code ();
-	  if (err_code != NO_ERROR && err_code != ER_AU_SELECT_FAILURE)
-	    {
-	      return ER_FAILED;
-	    }
-	}
     }
 
   er_clear ();
@@ -6777,8 +7251,8 @@ create_schema_info (extract_context & ctxt)
   const char *loading_order[] =
     { "_schema_user", "_schema_class", "_schema_vclass", "_schema_server", "_schema_synonym",
     "_schema_serial", "_schema_procedure",
-    "_schema_pk", "_schema_fk", "_schema_uk", "_schema_sensitivity_label", "_schema_grant", "_schema_vclass_query_spec",
-    "_schema_procedure_body"
+    "_schema_pk", "_schema_fk", "_schema_uk", "_schema_sensitivity_label", "_schema_grant", "_schema_package",
+    "_schema_vclass_query_spec", "_schema_procedure_body", "_schema_package_body"
   };
 
   const size_t len = sizeof (loading_order) / sizeof (loading_order[0]);

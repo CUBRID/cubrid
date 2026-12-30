@@ -1295,6 +1295,12 @@ log_rv_analysis_compensate (THREAD_ENTRY * thread_p, int tran_id, LOG_LSA * log_
       return ER_FAILED;
     }
 
+  /* The records that the transaction logs after the restart follow this one in its chain, and a checkpoint saves an
+   * aborting transaction with its tail as the undo point. A prepared branch that crashed in the middle of its rollback
+   * goes on after the restart: with the tail left at its prepare record, a rollback that is interrupted again would
+   * undo once more what this record compensated. */
+  LSA_COPY (&tdes->tail_lsa, log_lsa);
+
   /*
    * Need to read the compensating record to set the next undo address
    */
@@ -3458,6 +3464,7 @@ log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_
       LOG_LSA read_lsa = lsa;
       LOG_LSA next_lsa;
       LOG_REC_SYSOP_END *sysop_end;
+      LOG_REC_COMPENSATE *compensate;
       LOG_REC_UNDOREDO *undoredo = NULL;
       LOG_DATA data;
       VPID vpid;
@@ -3478,7 +3485,35 @@ log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_
 	case LOG_COMPENSATE:
 	  /* skip what a partial rollback undid: its slots may hold other rows since */
 	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_COMPENSATE), &read_lsa, log_page);
-	  next_lsa = ((LOG_REC_COMPENSATE *) (log_page->area + read_lsa.offset))->undo_nxlsa;
+	  compensate = (LOG_REC_COMPENSATE *) (log_page->area + read_lsa.offset);
+	  next_lsa = compensate->undo_nxlsa;
+	  if (compensate->data.rcvindex == RVHF_DELETE)
+	    {
+	      /* An update of a relocated row logs the delete of the old forward record right after the home. A crash in
+	       * a rollback can leave the delete undone and the home not, and the home needs the lsa of the delete: go
+	       * back to the delete, the one record that follows undo_nxlsa in the chain. */
+	      LOG_LSA undone_lsa = rec_header.prev_tranlsa;
+	      LOG_LSA home_lsa = next_lsa;
+
+	      while (LSA_GT (&undone_lsa, &home_lsa))
+		{
+		  LOG_LSA prev_lsa;
+
+		  if (log_page->hdr.logical_pageid != undone_lsa.pageid
+		      && logpb_fetch_page (thread_p, &undone_lsa, LOG_CS_FORCE_USE, log_page) != NO_ERROR)
+		    {
+		      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_2pc_restore_tran_prev_versions");
+		      return;
+		    }
+		  prev_lsa = LOG_GET_LOG_RECORD_HEADER (log_page, &undone_lsa)->prev_tranlsa;
+		  if (LSA_EQ (&prev_lsa, &home_lsa))
+		    {
+		      next_lsa = undone_lsa;
+		      break;
+		    }
+		  undone_lsa = prev_lsa;
+		}
+	    }
 	  break;
 
 	case LOG_SYSOP_END:
@@ -4216,6 +4251,12 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 		LOG_TDES *const tdes = LOG_FIND_TDES (tran_index);
 		if (tdes == NULL)
 		  {
+		    break;
+		  }
+		if (tdes->prepare_restored)
+		  {
+		    /* The analysis already read this record, from the tail that the checkpoint saved: the prepare was
+		     * logged after the start of the checkpoint and before its snapshot of the transaction table. */
 		    break;
 		  }
 		/*
@@ -5374,6 +5415,15 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		  /* Break switch to go to previous record */
 		  break;
 
+		case LOG_2PC_PREPARE:
+		  /* A prepared transaction whose rollback was interrupted before its first compensating record: a
+		   * checkpoint saves an aborting transaction with its tail as the undo point, and that tail is this
+		   * record. Skip it as log_rollback does and undo the records before it. LOG_2PC_START and
+		   * LOG_2PC_ABORT_DECISION, which log_rollback also skips, stay in the error group below: a
+		   * coordinator that is not prepared itself logs them, and its restart has to inform its participants
+		   * too, which is left to its own recovery. */
+		  break;
+
 		case LOG_COMPENSATE:
 		  /* Only for REDO .. Go to next undo record Need to read the compensating record to set the next undo
 		   * address. */
@@ -5454,7 +5504,6 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		case LOG_ABORT:
 		case LOG_START_CHKPT:
 		case LOG_END_CHKPT:
-		case LOG_2PC_PREPARE:
 		case LOG_2PC_START:
 		case LOG_2PC_ABORT_DECISION:
 		case LOG_2PC_COMMIT_DECISION:
