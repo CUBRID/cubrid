@@ -46,51 +46,47 @@ inline T *placement_new (T *ptr, Args &&... args)
  * memory_wrapper.hpp         CANNOT INCLUDE      |     CAN INCLUDE           |   END OF INCLUDE
  */
 
-/* AddressSanitizer: GCC defines __SANITIZE_ADDRESS__, and clang provides __has_feature (address_sanitizer) */
-#if defined(__SANITIZE_ADDRESS__)
-#define CUB_ADDRESS_SANITIZER
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define CUB_ADDRESS_SANITIZER
-#endif
-#endif
+#if defined(SERVER_MODE) && !defined(CUBRID_UNIT_TEST_BINARY)
+#include <cstddef>
+#include <new>
 
-/*
- * With AddressSanitizer, the overloaded new/delete below are not used.
- * Consequently, the memory monitor does not track C++ new/delete in this case
- * (while the malloc/free family is still tracked)
- */
-#if defined(SERVER_MODE) && !defined(CUB_ADDRESS_SANITIZER)
-// TODO: The usage of operator new encompasses various additional methods beyond basic usage.
-// However, as CUBRID does not currently utilize such additional methods, they are not overloaded.
-// It has been decided that overloading will be undertaken should any issues arise from
-// the discovery of the utilization of these additional methods.
-inline void *operator new (size_t size, const char *file, const int line) noexcept
+/* Server code must allocate from an owner heap in BOTH optdebug and release builds.
+ * Audited libc calls use cub_sys_* (..., reason) and are listed in cubrid/server_alloc_allowlist.txt. */
+/* *INDENT-OFF* */
+void *cub_server_malloc_forbidden (size_t) = delete; /* Use db_private_alloc, workmem_qctx_alloc, workmem_session_alloc, shmem_alloc, or cub_sys_malloc with a reason. */
+void *cub_server_calloc_forbidden (size_t, size_t) = delete; /* Use db_private_alloc + memset, shmem_calloc, or cub_sys_calloc with a reason. */
+void *cub_server_realloc_forbidden (void *, size_t) = delete; /* Use db_private_realloc, memseg_realloc, shmem_realloc, or cub_sys_realloc with a reason. */
+char *cub_server_strdup_forbidden (const char *) = delete; /* Use db_private_strdup, shmem_strdup, or cub_sys_strdup with a reason. */
+char *cub_server_strndup_forbidden (const char *, size_t) = delete; /* Use db_private_strndup, shmem_alloc + memcpy, or cub_sys_strndup with a reason. */
+void cub_server_free_forbidden (void *) = delete; /* Use db_private_free, memseg_free, shmem_free, or cub_sys_free with a reason. */
+
+namespace cubmem
 {
-  return cub_alloc (size, file, line);
+  struct forbidden_plain_new_t {};
 }
 
-inline void *operator new[] (size_t size, const char *file, const int line) noexcept
-{
-  return cub_alloc (size, file, line);
-}
+void *operator new (size_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use cubmem::alloc_new<T> (heap_id, ...), shmem_new (OWNER, T, ...), or cubmem::vector/string with heap_id. */
+void *operator new[] (size_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use cubmem::alloc_new_array<T> (heap_id, n), shmem_new_array (OWNER, T, n), or cubmem::vector with heap_id. */
+void *operator new (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use memseg_alloc_aligned or shmem_heap_alloc_aligned. */
+void *operator new[] (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use memseg_alloc_aligned or shmem_heap_alloc_aligned. */
+/* *INDENT-ON* */
 
-/* called when the constructor of a new object throws */
-inline void operator delete (void *ptr, const char *, const int) noexcept
-{
-  ::operator delete (ptr);
-}
+#undef malloc
+#undef calloc
+#undef realloc
+#undef strdup
+#undef strndup
+#undef free
+#undef new
 
-inline void operator delete[] (void *ptr, const char *, const int) noexcept
-{
-  ::operator delete[] (ptr);
-}
-
-/* The blocks above are released by the global operator delete, which is replaced in memory_wrapper.cpp
- * together with the global operator new. */
-
-#define new new(__FILE__, __LINE__)
-#endif // SERVER_MODE && !CUB_ADDRESS_SANITIZER
+#define malloc(sz) cub_server_malloc_forbidden (sz)
+#define calloc(num, sz) cub_server_calloc_forbidden (num, sz)
+#define realloc(ptr, sz) cub_server_realloc_forbidden (ptr, sz)
+#define strdup(str) cub_server_strdup_forbidden (str)
+#define strndup(str, sz) cub_server_strndup_forbidden (str, sz)
+#define free(ptr) cub_server_free_forbidden (ptr)
+#define new new (cubmem::forbidden_plain_new_t {}, __FILE__, __LINE__)
+#endif // SERVER_MODE
 #endif // !WINDOWS
 
 #endif // _MEMORY_WRAPPER_HPP_

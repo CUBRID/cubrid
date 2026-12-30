@@ -47,6 +47,10 @@ namespace cubmem
   void
   private_block_allocate (block &b, size_t size)
   {
+    if (size == 0)
+      {
+	return;
+      }
     no_refusal scope (2 * size);
 
     if (b.ptr == NULL || b.dim == 0)
