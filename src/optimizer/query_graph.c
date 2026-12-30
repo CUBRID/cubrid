@@ -9405,6 +9405,13 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
       return 0;			/* not applicable */
     }
 
+  if (pt_has_inst_num (env->parser, tree->info.query.q.select.where)
+      || pt_has_inst_num (env->parser, tree->info.query.q.select.list))
+    {
+      /* ROWNUM numbers every row the scan returns, before DISTINCT, and a loose scan skips some of them */
+      return 0;			/* not applicable */
+    }
+
   if (pt_has_analytic (env->parser, tree))
     {
       /* an analytic function of this block is computed over every row the scan returns, before DISTINCT, while a
