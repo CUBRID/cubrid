@@ -40,6 +40,7 @@ namespace cubpl
     , m_is_opened (false)
     , m_ends_query_unopened (false)
     , m_query_ended (false)
+    , m_query_closed (false)
     , m_scan_thread (nullptr)
     , m_fetch_count (1000) // FIXME: change the fixed value, 1000
     , m_query_entry_no (0)
@@ -131,6 +132,7 @@ namespace cubpl
 	clear ();
 	m_is_opened = false;
 	m_ends_query_unopened = false;
+	m_query_closed = true;
       }
   }
 
@@ -334,6 +336,16 @@ namespace cubpl
   query_cursor::is_query_ended () const
   {
     return m_query_ended;
+  }
+
+  /*
+   * holds_query () - whether the query of this cursor is still there to be read or ended by it: the cursor did not end
+   *		      it (close ()), nor did an abort or the client. Otherwise the query id may name another query now.
+   */
+  bool
+  query_cursor::holds_query () const
+  {
+    return !m_query_ended && !m_query_closed;
   }
 
   cubthread::entry *

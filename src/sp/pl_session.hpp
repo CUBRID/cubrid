@@ -188,6 +188,9 @@ namespace cubpl
       execution_stack *create_px_stack (cubthread::entry *thread_p);
       void destroy_px_stack (const PL_STACK_ID sid);
 
+      /* callers hold m_mutex_cursor */
+      bool leave_query_to_running_cursor (QUERY_ID query_id, bool sp_running);
+
       /* unlocked internals of the session parameter state; callers hold m_mutex_session_param */
       void set_session_param_unlocked (const sys_param &param);
       void set_session_params_all_required_unlocked (bool is_required);

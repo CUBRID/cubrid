@@ -615,14 +615,14 @@ namespace cubpl
 	cursor = search->second;
 	assert (cursor != nullptr);
 
-	if (!cursor->is_query_ended ())
+	if (cursor->holds_query ())
 	  {
 	    cursor->change_owner (thread_p);
 	    return cursor;
 	  }
 
-	/* an abort or the client ended the query of the cursor, which no caller received, and the query id is used
-	 * again by this new query: the cursor is of no use any more */
+	/* the cursor ended its query itself, or an abort or the client ended it, and the query id is used again by
+	 * this new query: the cursor is of no use any more */
 	delete cursor;
 	m_cursor_map.erase (search);
       }
@@ -755,29 +755,49 @@ namespace cubpl
   }
 
   /*
+   * leave_query_to_running_cursor () - whether a cursor of a running SP reads the query, and ends it itself
+   *   return: true when the query is left to the cursor
+   *   query_id(in): the query that an abort or the client ends
+   *   sp_running(in): whether an SP of the session is running
+   *
+   * Note: m_mutex_cursor is held. A cursor stays in the map until its SP ends, also after it ended its query itself
+   *	   (it read the result to the end), or an abort or the client ended it: such a cursor reads no query, and the
+   *	   id may name another query of the transaction now. A cursor a function returned and no SP received yet
+   *	   (m_session_cursors), or any cursor with no SP running, is not read by a running SP: it closes its scan and
+   *	   forgets the query, which goes with the abort or the client, and a later fetch reports it closed.
+   */
+  bool
+  session::leave_query_to_running_cursor (QUERY_ID query_id, bool sp_running)
+  {
+    auto search = m_cursor_map.find (query_id);
+    if (search == m_cursor_map.end () || search->second == nullptr || !search->second->holds_query ())
+      {
+	return false;
+      }
+
+    if (sp_running && m_session_cursors.find (query_id) == m_session_cursors.end ())
+      {
+	search->second->set_ends_query_unopened ();
+	return true;
+      }
+
+    search->second->end_scan_of_ended_query ();
+    return false;
+  }
+
+  /*
    * leave_query_to_cursor () - whether a cursor of a running SP reads the query, which an abort would end otherwise
    *   return: true when the query is left to the cursor, which ends it when it is closed or destroyed
    *
-   * Note: with no SP running, a cursor still in the map is one a function returned and no caller received. The abort
-   *	   closed the results of the client, and its query is not left either.
+   * Note: see leave_query_to_running_cursor ()
    */
   bool
   session::leave_query_to_cursor (QUERY_ID query_id)
   {
-    if (!is_sp_running ())
-      {
-	return false;
-      }
+    bool sp_running = is_sp_running ();
 
     std::lock_guard<std::mutex> lock (m_mutex_cursor);
-    auto search = m_cursor_map.find (query_id);
-    if (search == m_cursor_map.end ())
-      {
-	return false;
-      }
-
-    search->second->set_ends_query_unopened ();
-    return true;
+    return leave_query_to_running_cursor (query_id, sp_running);
   }
 
   /*
@@ -788,8 +808,8 @@ namespace cubpl
    *	   their queries, NET_DEFER_END_QUERIES_MAX at a time, ahead of the abort; also the queries of the cursors of a
    *	   running SP, whose scans are open. Such a query is left to the cursor, as an abort leaves it
    *	   (leave_query_to_cursor ()): the cursor reads it on, or, when the abort ends it, closes its scan before that
-   *	   (end_cursor_scans_before_abort ()). With no SP running, a cursor in the map is one a function returned and no
-   *	   caller received: it closes its scan and forgets the query, which the client ends.
+   *	   (end_cursor_scans_before_abort ()). The other cursors in the map close their scans and forget the query,
+   *	   which the client ends (leave_query_to_running_cursor ()).
    */
   bool
   session::leave_client_end_to_cursor (QUERY_ID query_id)
@@ -797,20 +817,7 @@ namespace cubpl
     bool sp_running = is_sp_running ();
 
     std::lock_guard<std::mutex> lock (m_mutex_cursor);
-    auto search = m_cursor_map.find (query_id);
-    if (search == m_cursor_map.end () || search->second == nullptr || search->second->is_query_ended ())
-      {
-	return false;
-      }
-
-    if (sp_running)
-      {
-	search->second->set_ends_query_unopened ();
-	return true;
-      }
-
-    search->second->end_scan_of_ended_query ();
-    return false;
+    return leave_query_to_running_cursor (query_id, sp_running);
   }
 
   /*
