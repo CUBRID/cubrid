@@ -109,6 +109,8 @@ typedef enum
   FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD = 500002,	/* hold a checkpoint after its start LSA is fixed */
   FI_TEST_LOG_2PC_PREPARE_HOLD = 500003,	/* hold an XA prepare between its LOG_2PC_PREPARE append and flush */
   FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD = 500004,	/* hold a rollback of a prepared XA branch before its undo */
+  FI_TEST_LOG_MANAGER_SYSOP_POSTPONE_HOLD = 500005,	/* hold a system operation right before its LOG_SYSOP_END */
+  FI_TEST_LOG_MANAGER_COMMIT_POSTPONE_HOLD = 500006,	/* hold a commit right after LOG_COMMIT_WITH_POSTPONE */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */

@@ -4295,6 +4295,13 @@ log_sysop_commit_internal (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * log_reco
       /* do postpone */
       log_sysop_do_postpone (thread_p, tdes, log_record, data_size, data, release);
 
+      if (!LSA_ISNULL (&tdes->rcv.sysop_start_postpone_lsa) && tdes->is_active_worker_transaction ())
+	{
+	  /* lets a test run a checkpoint after the postpones and before LOG_SYSOP_END */
+	  int hold_seconds = 30;
+	  (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_MANAGER_SYSOP_POSTPONE_HOLD, &hold_seconds, FI_INIT_STATE);
+	}
+
       append_end = true;
     }
 
@@ -4881,6 +4888,12 @@ log_append_commit_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * 
   start_posp->at_time = time (NULL);
 
   (void) prior_lsa_next_record (thread_p, node, tdes);
+
+  {
+    /* lets a test run a checkpoint between the append and the change of the state */
+    int hold_seconds = 30;
+    (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_MANAGER_COMMIT_POSTPONE_HOLD, &hold_seconds, FI_INIT_STATE);
+  }
 
   tdes->state = TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE;
 }
