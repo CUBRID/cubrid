@@ -2371,15 +2371,15 @@ qo_add_inner_dummy_join_term (QO_ENV * env, QO_NODE * head_node, QO_NODE * tail_
  *   - planner_visit_node () grows a join order along join edges only. When only the node of an ON clause connects
  *     the nodes the ON clause reads, and the node comes after them, the planner finds no join order.
  *   - These leave no join edge between the nodes an ON clause reads:
- *     a cross join, which has no ON clause;
- *     a merged view whose FROM clause is a cartesian product, which brings its tables in as PT_JOIN_NONE specs;
- *     an ON clause condition over three or more nodes, which is no join edge.
+ *       + a cross join, which has no ON clause.
+ *       + a merged view whose FROM clause is a cartesian product, which brings its tables in as PT_JOIN_NONE specs.
+ *       + an ON clause condition over three or more nodes, which is no join edge.
  *
  * Steps (for each node, as on_node):
  *   Step 1: add the node before on_node to visitable_set.
  *   Step 2: go on only when on_node comes after a node its ON clause reads.
- *   Step 3: collect dependent_set, the nodes the ON clause of on_node reads and, for a right outer join, the join
- *           expression to its left.
+ *   Step 3: collect dependent_set, the nodes before on_node that its ON clause reads and, for a right outer join, the
+ *           join expression to its left.
  *   Step 4: add dummy join terms until dependent_set is connected without going through on_node, unless on_node is
  *           an inner join node.
  */
@@ -2467,8 +2467,8 @@ qo_add_connected_dummy_join_terms (QO_ENV * env)
 	  bitset_add (&visitable_set, on_node_idx);
 	}
 
-      /* Step 3: collect dependent_set, the nodes the ON clause of on_node reads and, for a right outer join, the join
-       * expression to its left.
+      /* Step 3: collect dependent_set, the nodes before on_node that its ON clause reads and, for a right outer join, the
+       * join expression to its left.
        *
        * dependent_set = U { QO_TERM_NODES (term) : term is an ON cond term at the location of on_node }.
        *
@@ -2494,9 +2494,11 @@ qo_add_connected_dummy_join_terms (QO_ENV * env)
        *      te  ->  {tb, td} */
       bitset_remove (&dependent_set, on_node_idx);
 
-      /* The ON clause of an INNER JOIN with a merged view stays on the first table of the view, so it can also read the
-       * tables of the view after on_node. on_node does not come after them: a condition on such a table is checked
-       * when the table is joined.
+      /* dependent_set &= visitable_set, which takes out the nodes after on_node.
+       *
+       * The ON clause of an inner join with a merged view stays on the first table of the view, so it can read the later
+       * tables of the view. on_node does not come after them, as a condition on such a table is checked when the table
+       * is joined.
        *
        * e.g. create view va as select tc.ca, td.cb from tc inner join td on td.ca = tc.ca;
        *      select count(*) from ta left outer join tb on tb.ca = ta.ca inner join va on va.cb = ta.cb;
