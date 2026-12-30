@@ -5780,8 +5780,11 @@ qexec_gby_spill_unload (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * ctx, Q
 
 static int qexec_hash_gby_abandon (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context,
 				   QFILE_LIST_ID * groupby_list);
+static int qexec_hash_gby_give_back (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context);
 static int qexec_hash_gby_keep_budget (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context,
 				       QFILE_LIST_ID * groupby_list, bool keep_first, bool new_group);
+
+#define QEXEC_GBY_GIVE_BACK (1024 * 1024)	/* the memory of an emptied table larger than this goes to the OS */
 
 /* a table over its budget frees at least this part of its groups, so not every new group evicts */
 #define QEXEC_GBY_EVICT_DIV (32)
@@ -6310,8 +6313,40 @@ qexec_hash_gby_abandon (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * contex
       return rc;
     }
   /* dump hash table to list file, no need to keep it in memory */
-  return qdata_save_agg_htable_to_list (thread_p, context->hash_table, groupby_list, context->part_list_id,
-					context->temp_dbval_array);
+  rc = qdata_save_agg_htable_to_list (thread_p, context->hash_table, groupby_list, context->part_list_id,
+				      context->temp_dbval_array);
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+  return qexec_hash_gby_give_back (thread_p, context);
+}
+
+/*
+ * qexec_hash_gby_give_back () - return the memory of a dumped table that takes no more rows, and its share of the
+ *				 work memory
+ *   return: error code or NO_ERROR
+ *   context(in): the table's context
+ */
+static int
+qexec_hash_gby_give_back (THREAD_ENTRY * thread_p, AGGREGATE_HASH_CONTEXT * context)
+{
+  const UINT64 held = qdata_group_table_held (context->hash_table);
+
+  if (!context->wm_area.growing)
+    {
+      return NO_ERROR;		/* done when the hashing was given up */
+    }
+  if (qdata_group_table_shrink (thread_p, context->hash_table) != NO_ERROR)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  if (held > QEXEC_GBY_GIVE_BACK)
+    {
+      rtmem_heap_give_back_free (thread_p->private_heap_id);
+    }
+  workmem_area_finish_growth (&context->wm_area);
+  return NO_ERROR;
 }
 
 /*
@@ -7093,7 +7128,6 @@ struct qexec_gby_slot
 };
 
 #define QEXEC_GBY_MTABLE_SLOTS (256)	/* the slots a table starts with (and is back to after a rewind) */
-#define QEXEC_GBY_MTABLE_GIVE_BACK (1024 * 1024)	/* a larger table's memory goes to the OS at a rewind */
 
 typedef struct qexec_gby_mtable QEXEC_GBY_MTABLE;
 struct qexec_gby_mtable
@@ -7246,7 +7280,7 @@ qexec_gby_mtable_rewind (THREAD_ENTRY * thread_p, QEXEC_GBY_MTABLE * t)
 	}
       memset (t->slots, 0, (t->mask + 1) * sizeof (QEXEC_GBY_SLOT));
     }
-  if (t->bytes > QEXEC_GBY_MTABLE_GIVE_BACK)
+  if (t->bytes > QEXEC_GBY_GIVE_BACK)
     {
       rtmem_heap_give_back_free (thread_p->private_heap_id);
     }
@@ -10049,6 +10083,13 @@ qexec_groupby (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_stat
 
       /* close unsorted list */
       qfile_close_list (thread_p, list_id);
+    }
+
+  /* before the merge reads its budget: its workers share what this table had */
+  if (gbstate.hash_eligible && gbstate.agg_hash_context->hash_table->n_groups == 0
+      && qexec_hash_gby_give_back (thread_p, gbstate.agg_hash_context) != NO_ERROR)
+    {
+      GOTO_EXIT_ON_ERROR;
     }
 
   /* the leftovers hashed by partition rather than sorted, when the order allows (qexec_gby_hash_merge ()) */
