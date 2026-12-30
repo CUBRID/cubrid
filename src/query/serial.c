@@ -3740,17 +3740,17 @@ serial_decache_internal (THREAD_ENTRY * thread_p, const OID * oidp, bool write_b
 }
 
 /*
- * serial_note_row_write () - remember a _db_serial row the transaction inserted or updated, for
- *                            serial_decache_rolled_back ()
+ * serial_or_synonym_note_row_write () - remember a _db_serial or _db_synonym row the transaction inserted or updated,
+ *                                       for serial_or_synonym_decache_rolled_back ()
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY when the list cannot grow
- *   class_oidp(in): class of the row written; any other class than _db_serial is ignored
+ *   class_oidp(in): class of the row written; any other class than _db_serial and _db_synonym is ignored
  */
 int
-serial_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OID * oidp)
+serial_or_synonym_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OID * oidp)
 {
   LOG_TDES *tdes;
 
-  if (!oid_is_serial (class_oidp))
+  if (!oid_is_serial (class_oidp) && !oid_check_cached_class_oid (OID_CACHE_SYNONYM_CLASS_ID, class_oidp))
     {
       return NO_ERROR;
     }
@@ -3760,22 +3760,22 @@ serial_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OI
       return NO_ERROR;
     }
 
-  for (size_t i = 0; i < tdes->m_written_serials.size (); i++)
+  for (size_t i = 0; i < tdes->m_written_plan_objects.size (); i++)
     {
-      if (OID_EQ (&tdes->m_written_serials[i].oid, oidp))
+      if (OID_EQ (&tdes->m_written_plan_objects[i].oid, oidp))
 	{
-	  tdes->m_written_serials[i].last_lsa = tdes->tail_lsa;
+	  tdes->m_written_plan_objects[i].last_lsa = tdes->tail_lsa;
 	  return NO_ERROR;
 	}
     }
   /* *INDENT-OFF* */
   try
     {
-      tdes->m_written_serials.push_back ({ *oidp, tdes->tail_lsa, tdes->tail_lsa });
+      tdes->m_written_plan_objects.push_back ({ *oidp, tdes->tail_lsa, tdes->tail_lsa });
     }
   catch (const std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_WRITTEN_SERIAL));
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_WRITTEN_PLAN_OBJECT));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   /* *INDENT-ON* */
@@ -3783,26 +3783,28 @@ serial_note_row_write (THREAD_ENTRY * thread_p, const OID * class_oidp, const OI
 }
 
 /*
- * serial_decache_rolled_back () - drop the cache entries and plans of the _db_serial rows a rollback put back
+ * serial_or_synonym_decache_rolled_back () - drop the cache entries and plans of the _db_serial and _db_synonym rows a
+ *                                            rollback put back
  *   tdes(in)      : the transaction rolling back
  *   savept_lsa(in): the savepoint or system operation rolled back to, or NULL for the whole transaction
  *
- * Entries and plans made after a write hold what it let them read: the definition, the block, and the OID an undone
- * insert leaves to the next serial. Unlike xserial_decache (), the rest of the block is lost: the row is what the
- * undo left. Call it before the locks are released: until then no insert takes the OID of a removed row.
+ * Entries and plans made after a write hold what it let them read: the definition, the block, the target of the
+ * synonym, and the OID an undone insert leaves to the next row. Only a serial has a cache entry. Unlike
+ * xserial_decache (), the rest of the block is lost: the row is what the undo left. Call it before the locks are
+ * released: until then no insert takes the OID of a removed row.
  *
  * After a rollback to a savepoint or of a system operation, a row whose writes are all undone leaves the list: it is
  * back where the transaction found it, so what is cached from it later stays right. A row with a write left takes the
  * rollback point as its last write, so a later rollback to that point does not drop what was cached since.
  */
 void
-serial_decache_rolled_back (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * savept_lsa)
+serial_or_synonym_decache_rolled_back (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_LSA * savept_lsa)
 {
   size_t kept = 0;
 
-  for (size_t i = 0; i < tdes->m_written_serials.size (); i++)
+  for (size_t i = 0; i < tdes->m_written_plan_objects.size (); i++)
     {
-      LOG_WRITTEN_SERIAL written = tdes->m_written_serials[i];
+      LOG_WRITTEN_PLAN_OBJECT written = tdes->m_written_plan_objects[i];
 
       if (savept_lsa == NULL || LSA_GT (&written.last_lsa, savept_lsa))
 	{
@@ -3816,9 +3818,9 @@ serial_decache_rolled_back (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const LOG_
 	      written.last_lsa = *savept_lsa;
 	    }
 	}
-      tdes->m_written_serials[kept++] = written;
+      tdes->m_written_plan_objects[kept++] = written;
     }
-  tdes->m_written_serials.resize (kept);
+  tdes->m_written_plan_objects.resize (kept);
 }
 
 #if defined (SERVER_MODE)

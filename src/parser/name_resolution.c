@@ -8514,6 +8514,11 @@ pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_
 
 	  if (au_fetch_class (classop, &class_, fetchmode, type) == NO_ERROR)
 	    {
+	      if (intl_identifier_casecmp (class_name, class_->header.ch_name) != 0)
+		{
+		  pt_add_synonym (parser, class_name, classop, NULL);
+		}
+
 	      /* This is the case when the loaddb utility is executed with the --no-user-specified-name option as the dba user. */
 	      if (db_get_client_type () == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2)
 		{

@@ -250,6 +250,10 @@ extern "C"
   extern bool pt_is_locked_class_name (const char *name);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern void pt_add_synonym (PARSER_CONTEXT * parser, const char *synonym_name, DB_OBJECT * target,
+			      const char *remote_target);
+  extern void pt_forget_synonyms (PARSER_CONTEXT * parser, const PT_NODE * statement);
+  extern void pt_set_statement_of_synonyms (PARSER_CONTEXT * parser, PT_NODE * statement);
 
   extern PT_NODE *pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_OBJECT * class_op,
 					   const char *name1, const char *name2, char **new_trigger_stmt,

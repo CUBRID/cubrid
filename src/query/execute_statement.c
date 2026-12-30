@@ -22357,6 +22357,10 @@ do_alter_synonym_internal (const char *synonym_name, const char *target_name, DB
       ASSERT_ERROR ();
     }
 
+  if (target_name != NULL)
+    {
+      synonym_remove_xasl_by_oid (ws_identifier (instance_obj));
+    }
   if (old_target_obj_id != NULL)
     {
       synonym_remove_xasl_by_oid (old_target_obj_id);
@@ -22741,6 +22745,7 @@ do_drop_synonym_internal (const char *synonym_name, const int is_public_synonym,
   char old_target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
   DB_OBJECT *old_target_obj = NULL;
   DB_IDENTIFIER *old_target_obj_id = NULL;
+  OID synonym_oid;
   DB_VALUE value;
   int error = NO_ERROR;
   int save = 0;
@@ -22801,6 +22806,7 @@ do_drop_synonym_internal (const char *synonym_name, const int is_public_synonym,
     }
   old_target_obj = locator_find_class_with_purpose (old_target_name, false);
   old_target_obj_id = ws_identifier (old_target_obj);
+  COPY_OID (&synonym_oid, ws_identifier (instance_obj));
 
   error = db_drop (instance_obj);
   if (error != NO_ERROR)
@@ -22815,6 +22821,7 @@ do_drop_synonym_internal (const char *synonym_name, const int is_public_synonym,
       ASSERT_ERROR ();
     }
 
+  synonym_remove_xasl_by_oid (&synonym_oid);
   if (old_target_obj_id != NULL)
     {
       synonym_remove_xasl_by_oid (old_target_obj_id);
@@ -23010,6 +23017,7 @@ do_rename_synonym_internal (const char *old_synonym_name, const char *new_synony
       ASSERT_ERROR ();
     }
 
+  synonym_remove_xasl_by_oid (ws_identifier (instance_obj));
   if (old_target_obj_id != NULL)
     {
       synonym_remove_xasl_by_oid (old_target_obj_id);

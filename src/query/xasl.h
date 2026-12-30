@@ -1573,7 +1573,7 @@ struct xasl_node
   OID creator_oid;		/* OID of the user who created this XASL */
   int n_oid_list;		/* size of the referenced OID list */
   int n_read_oid_list;		/* size of read_class_oid_list */
-  OID *class_oid_list;		/* list of class/serial OIDs referenced in the XASL */
+  OID *class_oid_list;		/* list of class/serial/synonym OIDs referenced in the XASL */
   int *class_locks;		/* list of locks for class_oid_list. */
   int *tcard_list;		/* list of #pages of the class OIDs */
   int stmt_flags;		/* XASL_STMT_* */
@@ -1649,7 +1649,7 @@ struct pred_expr_with_context
 typedef struct pred_expr_with_context PRED_EXPR_WITH_CONTEXT;
 
 /* TCARD predefined values. Set -1 for no cardinality needed or -2 to mark OID's that are not classes and actually
- * belong to serials. */
+ * belong to serials or synonyms. */
 #define XASL_CLASS_NO_TCARD -1
 #define XASL_SERIAL_OID_TCARD -2
 

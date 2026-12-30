@@ -527,10 +527,13 @@ static void pt_push_collected_class_oids (PT_COLLECTED_CLASS_OIDS * outer);
 static void pt_pop_collected_class_oids (const PT_COLLECTED_CLASS_OIDS * outer);
 static int pt_add_subinsert_class_oids (const OID * class_oids, int count);
 static PT_NODE *pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static int pt_add_synonym_oids (PARSER_CONTEXT * parser, XASL_NODE * xasl);
 static int pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl);
 static int pt_move_subinsert_class_oids (XASL_NODE * xasl);
 static int pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl);
 static int pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from);
+static int pt_merge_class_oids (XASL_NODE * xasl, int n_oid_list, const OID * oid_list, const int *locks,
+				const int *tcards);
 static int pt_merge_separate_class_oid_lists (XASL_NODE * xasl);
 static int pt_add_for_update_class_oids (XASL_NODE * xasl, PT_NODE * select);
 static bool pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node);
@@ -10644,19 +10647,35 @@ pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl)
 static int
 pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from)
 {
+  XASL_SET_FLAG (xasl, from->flag & XASL_INCLUDES_TDE_CLASS);
+
+  return pt_merge_class_oids (xasl, from->n_oid_list, from->class_oid_list, from->class_locks, from->tcard_list);
+}
+
+/*
+ * pt_merge_class_oids () - add OIDs to the class_oid_list of an XASL, see pt_merge_class_oid_list ()
+ *   return: NO_ERROR or ER_FAILED
+ *   xasl(in/out): the XASL
+ *   n_oid_list(in): the number of OIDs to add
+ *   oid_list(in): the OIDs
+ *   locks(in): the lock of each
+ *   tcards(in): the tcard of each
+ */
+static int
+pt_merge_class_oids (XASL_NODE * xasl, int n_oid_list, const OID * oid_list, const int *locks, const int *tcards)
+{
   OID *class_oid_list;
   int *class_locks, *tcard_list;
   int i, j;
 
-  XASL_SET_FLAG (xasl, from->flag & XASL_INCLUDES_TDE_CLASS);
-  if (from->n_oid_list <= 0)
+  if (n_oid_list <= 0)
     {
       return NO_ERROR;
     }
 
-  class_oid_list = regu_oid_array_alloc (xasl->n_oid_list + from->n_oid_list);
-  class_locks = regu_int_array_alloc (xasl->n_oid_list + from->n_oid_list);
-  tcard_list = regu_int_array_alloc (xasl->n_oid_list + from->n_oid_list);
+  class_oid_list = regu_oid_array_alloc (xasl->n_oid_list + n_oid_list);
+  class_locks = regu_int_array_alloc (xasl->n_oid_list + n_oid_list);
+  tcard_list = regu_int_array_alloc (xasl->n_oid_list + n_oid_list);
   if (class_oid_list == NULL || class_locks == NULL || tcard_list == NULL)
     {
       return ER_FAILED;
@@ -10671,25 +10690,25 @@ pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from)
   xasl->class_locks = class_locks;
   xasl->tcard_list = tcard_list;
 
-  for (i = 0; i < from->n_oid_list; i++)
+  for (i = 0; i < n_oid_list; i++)
     {
-      for (j = 0; j < xasl->n_oid_list && !OID_EQ (&class_oid_list[j], &from->class_oid_list[i]); j++)
+      for (j = 0; j < xasl->n_oid_list && !OID_EQ (&class_oid_list[j], &oid_list[i]); j++)
 	{
 	  ;
 	}
       if (j < xasl->n_oid_list)
 	{
-	  class_locks[j] = (int) lock_conv ((LOCK) class_locks[j], (LOCK) from->class_locks[i]);
-	  if (tcard_list[j] == XASL_CLASS_NO_TCARD && from->tcard_list[i] >= 0)
+	  class_locks[j] = (int) lock_conv ((LOCK) class_locks[j], (LOCK) locks[i]);
+	  if (tcard_list[j] == XASL_CLASS_NO_TCARD && tcards[i] >= 0)
 	    {
-	      tcard_list[j] = from->tcard_list[i];
+	      tcard_list[j] = tcards[i];
 	    }
 	  continue;
 	}
 
-      COPY_OID (&class_oid_list[j], &from->class_oid_list[i]);
-      class_locks[j] = from->class_locks[i];
-      tcard_list[j] = from->tcard_list[i];
+      COPY_OID (&class_oid_list[j], &oid_list[i]);
+      class_locks[j] = locks[i];
+      tcard_list[j] = tcards[i];
       xasl->n_oid_list++;
     }
 
@@ -10771,8 +10790,36 @@ pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 }
 
 /*
- * pt_add_read_class_oids () - add classes the statement reads that the class_oid_list of its XASL misses,
- *			       when a stored procedure was called in the XASL generated (regu_has_sp_call)
+ * pt_add_synonym_oids () - add the synonyms the statement names to the class_oid_list of its XASL
+ *   return: NO_ERROR or ER_FAILED
+ *   parser(in): parser context
+ *   xasl(in/out): the XASL of the statement
+ *
+ * Note: Synonym DDL makes the server drop the plans that hold the OID of the synonym. The target does not do for all of
+ *	 them: the list misses a class the join elimination removed, and a remote table has no OID.
+ */
+static int
+pt_add_synonym_oids (PARSER_CONTEXT * parser, XASL_NODE * xasl)
+{
+  const int lock = (int) NULL_LOCK, tcard = XASL_SERIAL_OID_TCARD;
+
+  for (const PT_NODE * synonym = parser->synonyms; synonym != NULL; synonym = synonym->next)
+    {
+      const OID *oid = ws_identifier (synonym->info.name.virt_object);
+
+      if (oid != NULL && pt_merge_class_oids (xasl, 1, oid, &lock, &tcard) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * pt_add_read_class_oids () - add the synonyms the statement names to the class_oid_list of its XASL, and the classes it
+ *			       reads that the list misses, when a stored procedure was called in the XASL generated
+ *			       (regu_has_sp_call)
  *   return: NO_ERROR or ER_FAILED
  *   parser(in): parser context
  *   statement(in): the statement
@@ -10781,6 +10828,11 @@ pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 static int
 pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl)
 {
+  if (pt_add_synonym_oids (parser, xasl) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
   if (!parser->flag.regu_has_sp_call)
     {
       return NO_ERROR;
@@ -26232,7 +26284,8 @@ pt_to_xasl_for_dblink (PARSER_CONTEXT * parser, PT_NODE * spec)
 				(char *) pdblink->user->info.value.data_value.str->bytes,
 				(char *) pdblink->pwd->info.value.data_value.str->bytes,
 				pdblink->host_vars.count, pdblink->host_vars.index, (char *) sql);
-  return xasl;
+
+  return (pt_add_synonym_oids (parser, xasl) == NO_ERROR) ? xasl : NULL;
 }
 
 /*
@@ -36528,7 +36581,7 @@ pt_to_merge_xasl_remote_source (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
-  if (!pt_finish_remote_dml_xasl (xasl))
+  if (!pt_finish_remote_dml_xasl (xasl) || pt_add_synonym_oids (parser, xasl) != NO_ERROR)
     {
       return NULL;
     }

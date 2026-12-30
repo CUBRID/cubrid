@@ -2137,6 +2137,7 @@ db_compile_statement_local_internal (DB_SESSION * session)
 
   /* forget about any previous parsing errors, if any */
   pt_reset_error (parser);
+  pt_forget_synonyms (parser, NULL);
 
   if (session->dimension > 1
       && (parser->host_var_derived_from != NULL || (stmt_ndx > 0 && session->text_values != NULL)))
@@ -2404,6 +2405,7 @@ db_compile_statement_local_internal (DB_SESSION * session)
   statement->stmt_start_line = stmt_start_line;
   statement->sql_user_text = sql_user_text;
   statement->sql_user_text_len = sql_user_text_len;
+  pt_set_statement_of_synonyms (parser, statement);
   session->statements[stmt_ndx] = statement;
   session->stage[stmt_ndx] = StatementCompiledStage;
 
@@ -4341,8 +4343,12 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	  /* the result-cache retry forces this one compile only (see below) */
 	  unsigned int save_recompile = statement->flag.recompile;
 
-	  /* The cache entry was deleted before 'execute' */
-	  if (statement->xasl_id)
+	  /* a rollback to a savepoint decaches every class, which is no reason to give up: compare the CHNs */
+	  cls_status = pt_has_modified_kept_class (parser, statement);
+
+	  /* The cache entry was deleted before 'execute'. When the check failed, the next execution has to find that out
+	   * again: a statement without a plan runs as one with nothing to do */
+	  if (statement->xasl_id && (err == ER_QPROC_RESULT_CACHE_INVALID || cls_status != DB_CLASS_ERROR))
 	    {
 	      pt_free_statement_xasl_id (statement);
 	    }
@@ -4358,8 +4364,6 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 		}
 	    }
 
-	  /* a rollback to a savepoint decaches every class, which is no reason to give up: compare the CHNs */
-	  cls_status = pt_has_modified_kept_class (parser, statement);
 	  if (err == ER_QPROC_RESULT_CACHE_INVALID || cls_status == DB_CLASS_NOT_MODIFIED)
 	    {
 	      /* forget all errors */
