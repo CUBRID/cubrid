@@ -12022,6 +12022,53 @@ is_class_or_its_partition (const OID * oid, MOP root_op, MOP * partitions)
 }
 
 /*
+ * sm_find_fk_of_other_class () - Find a foreign key of another class in the list of a primary key
+ *   return: NO_ERROR on success, non-zero for ERROR
+ *   classop(in): class which has the primary key
+ *   fk_info(in): list of the foreign keys which reference the primary key
+ *   other_fk(out): the first foreign key which is not of the class or of one of its partitions, or NULL
+ */
+int
+sm_find_fk_of_other_class (MOP classop, SM_FOREIGN_KEY_INFO * fk_info, SM_FOREIGN_KEY_INFO ** other_fk)
+{
+  int error = NO_ERROR;
+  int partition_type = DB_NOT_PARTITIONED_CLASS;
+  MOP *partitions = NULL;
+  SM_FOREIGN_KEY_INFO *fk;
+
+  *other_fk = NULL;
+
+  if (fk_info == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  error = sm_partitioned_class_type (classop, &partition_type, NULL, &partitions);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  /* for a partition, the array has the partitions next to it, which are other classes */
+  for (fk = fk_info; fk != NULL; fk = fk->next)
+    {
+      if (!is_class_or_its_partition (&fk->self_oid, classop,
+				      partition_type == DB_PARTITIONED_CLASS ? partitions : NULL))
+	{
+	  *other_fk = fk;
+	  break;
+	}
+    }
+
+  if (partitions != NULL)
+    {
+      free_and_init (partitions);
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * mark_self_foreign_key_ref_dropped () - Mark a dropped self-referencing foreign key in the list of the primary key, so
  *					  that the list is stored without it
  *   return: NO_ERROR on success, non-zero for ERROR
@@ -14166,11 +14213,9 @@ static int
 drop_self_foreign_key_of_partitioned_class (MOP root_op)
 {
   int error = NO_ERROR;
-  int partition_type = DB_NOT_PARTITIONED_CLASS;
-  MOP *partitions = NULL;
   SM_CLASS *class_;
   SM_CLASS_CONSTRAINT *pk, *con;
-  SM_FOREIGN_KEY_INFO *fk;
+  SM_FOREIGN_KEY_INFO *other_fk;
   SM_TEMPLATE *template_;
 
   error = au_fetch_class (root_op, &class_, AU_FETCH_WRITE, AU_ALTER);
@@ -14185,26 +14230,14 @@ drop_self_foreign_key_of_partitioned_class (MOP root_op)
       return NO_ERROR;
     }
 
-  error = sm_partitioned_class_type (root_op, &partition_type, NULL, &partitions);
+  error = sm_find_fk_of_other_class (root_op, pk->fk_info, &other_fk);
   if (error != NO_ERROR)
     {
       return error;
     }
-
-  for (fk = pk->fk_info; fk != NULL; fk = fk->next)
+  if (other_fk != NULL)
     {
-      if (!is_class_or_its_partition (&fk->self_oid, root_op, partitions))
-	{
-	  ERROR2 (error, ER_FK_CANT_DROP_PK_REFERRED, pk->name, fk->name);
-	  break;
-	}
-    }
-  if (partitions != NULL)
-    {
-      free_and_init (partitions);
-    }
-  if (error != NO_ERROR)
-    {
+      ERROR2 (error, ER_FK_CANT_DROP_PK_REFERRED, pk->name, other_fk->name);
       return error;
     }
 
