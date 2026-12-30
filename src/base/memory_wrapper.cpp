@@ -192,7 +192,7 @@ cub_forbidden_alloc_abort (const char *op, const char *file, int line, size_t si
  * included before memory_wrapper.hpp and the standard library code linked into libcubrid allocate
  * with the global operator new. All forms of the global operator new and delete, including the
  * aligned ones, are replaced here, so that every block in libcubrid is allocated through
- * memory_cwrapper.h or the C library and released by cub_free ().
+ * memory_cwrapper.h or the C library and released by wrapped_operator_delete ().
  *
  * The replacement functions must not be inline and must be defined only once, so they are defined
  * in this file instead of memory_wrapper.hpp. memory_wrapper.map keeps them local to libcubrid, and

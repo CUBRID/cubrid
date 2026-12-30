@@ -6525,6 +6525,12 @@ end:
   assert (error_code == NO_ERROR);
 
   log_sysop_attach_to_outer (thread_p);
+  {
+    /* Log after attaching so rollback runs this before RVFL_DESTROY / RVFL_TRACKER_HEAP_REUSE while the heap header
+     * page is still allocated, and before vacuum_log_add_dropped_file so vacuum is notified first on undo. */
+    LOG_DATA_ADDR undo_addr = LOG_DATA_ADDR_INITIALIZER;
+    log_append_undo_data (thread_p, RVHF_UNDO_CREATE_AUX_FILES, &undo_addr, sizeof (*hfid), hfid);
+  }
   vacuum_log_add_dropped_file (thread_p, &hfid->vfid, class_oid, VACUUM_LOG_ADD_DROPPED_FILE_UNDO);
 
   logpb_force_flush_pages (thread_p);
@@ -7125,6 +7131,101 @@ heap_rv_mark_deleted_on_postpone (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
       assert_release (false);
     }
   return error_code;
+}
+
+/*
+ * heap_rv_undo_create_aux_files () - Destroy auxiliary files lazily created for a heap whose creation is undone
+ *
+ * return        : error code
+ * thread_p (in) : thread entry
+ * rcv (in)      : recovery data containing HFID
+ */
+int
+heap_rv_undo_create_aux_files (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
+{
+  const HFID *hfid = (const HFID *) rcv->data;
+  VPID vpid;
+  PAGE_PTR hdr_pgptr = NULL;
+  RECDES hdr_recdes;
+  HEAP_HDR_STATS *heap_hdr;
+  VFID ovf_vfid = VFID_INITIALIZER;
+  VFID oos_vfid = VFID_INITIALIZER;
+  VFID lob_vfid = VFID_INITIALIZER;
+  int error_code = NO_ERROR;
+
+  assert (rcv->length == sizeof (HFID));
+  assert (log_check_system_op_is_started (thread_p));
+  assert (!HFID_IS_NULL (hfid));
+
+  vpid.volid = hfid->vfid.volid;
+  vpid.pageid = hfid->hpgid;
+
+  hdr_pgptr = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_WRITE, PGBUF_UNCONDITIONAL_LATCH);
+  if (hdr_pgptr == NULL)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+#if !defined (NDEBUG)
+  (void) pgbuf_check_page_ptype (thread_p, hdr_pgptr, PAGE_HEAP);
+#endif /* !NDEBUG */
+
+  if (spage_get_record (thread_p, hdr_pgptr, HEAP_HEADER_AND_CHAIN_SLOTID, &hdr_recdes, PEEK) != S_SUCCESS)
+    {
+      pgbuf_unfix_and_init (thread_p, hdr_pgptr);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      return ER_GENERIC_ERROR;
+    }
+
+  heap_hdr = (HEAP_HDR_STATS *) hdr_recdes.data;
+  VFID_COPY (&ovf_vfid, &heap_hdr->ovf_vfid);
+  VFID_COPY (&oos_vfid, &heap_hdr->oos_vfid);
+  heap_get_internal_lob_vfid (heap_hdr, &lob_vfid);
+
+  if (VFID_ISNULL (&ovf_vfid) && VFID_ISNULL (&oos_vfid) && VFID_ISNULL (&lob_vfid))
+    {
+      LOG_DATA_ADDR empty_addr = LOG_DATA_ADDR_INITIALIZER;
+
+      pgbuf_unfix_and_init (thread_p, hdr_pgptr);
+      /* Logical-undo sysop must log at least one record so logical compensation does not commit an empty sysop. */
+      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, &empty_addr);
+      return NO_ERROR;
+    }
+
+  {
+    char prev_hdr[HEAP_HDR_STATS_LOGGED_SIZE];
+    LOG_DATA_ADDR addr = LOG_DATA_ADDR_INITIALIZER;
+
+    memcpy (prev_hdr, heap_hdr, HEAP_HDR_STATS_LOGGED_SIZE);
+    VFID_SET_NULL (&heap_hdr->ovf_vfid);
+    VFID_SET_NULL (&heap_hdr->oos_vfid);
+    heap_null_internal_lob_vfid (heap_hdr);
+
+    addr.vfid = &hfid->vfid;
+    addr.pgptr = hdr_pgptr;
+    addr.offset = HEAP_HEADER_AND_CHAIN_SLOTID;
+    log_append_undoredo_data (thread_p, RVHF_STATS, &addr, HEAP_HDR_STATS_LOGGED_SIZE, HEAP_HDR_STATS_LOGGED_SIZE,
+			      prev_hdr, heap_hdr);
+    pgbuf_set_dirty (thread_p, hdr_pgptr, FREE);
+    hdr_pgptr = NULL;
+  }
+
+  const VFID aux_vfids[] = { ovf_vfid, oos_vfid, lob_vfid };
+  for (size_t i = 0; i < DIM (aux_vfids); i++)
+    {
+      if (!VFID_ISNULL (&aux_vfids[i]))
+	{
+	  error_code = file_destroy (thread_p, &aux_vfids[i], false);
+	  if (error_code != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      return error_code;
+	    }
+	}
+    }
+
+  return NO_ERROR;
 }
 
 /*

@@ -130,18 +130,7 @@ namespace parallel_query_execute
 	, m_px_stats_heap_id (heap_id)
       {
       }
-      ~trace_context()
-      {
-	if (m_px_stats != nullptr)
-	  {
-#if defined (SERVER_MODE)
-	    (void) memseg_free (m_px_stats_heap_id, m_px_stats);
-#else
-	    free (m_px_stats);
-#endif
-	    m_px_stats = nullptr;
-	  }
-      }
+      ~trace_context();
 
       std::mutex m_mutex;
       cubmem::heap_id m_px_stats_heap_id;

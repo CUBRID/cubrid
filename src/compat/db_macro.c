@@ -52,11 +52,6 @@
 #include "object_representation.h"
 #include "db_json.hpp"
 #include "internal_lob_marker.h"
-
-#if defined (SUPPRESS_STRLEN_WARNING)
-#define strlen(s1)  ((int) strlen(s1))
-#endif /* defined (SUPPRESS_STRLEN_WARNING) */
-
 #include "dbtype.h"
 #if defined (SERVER_MODE)
 #include "memory_alloc.h"
@@ -64,6 +59,10 @@
 #endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (SUPPRESS_STRLEN_WARNING)
+#define strlen(s1)  ((int) strlen(s1))
+#endif /* defined (SUPPRESS_STRLEN_WARNING) */
 
 #define DB_NUMBER_ZERO	    0
 

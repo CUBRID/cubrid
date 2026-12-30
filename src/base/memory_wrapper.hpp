@@ -38,10 +38,11 @@ inline T *placement_new (T *ptr, Args &&... args)
 
 /* ***IMPORTANT!!***
  * memory_wrapper.hpp has a restriction that it must locate at the end of including section
- * because the user-defined new for overloaded format can make build error in glibc
- * when glibc header use "placement new" or another overloaded format of new.
- * So memory_wrapper.hpp cannot be included in header file, but memory_cwrapper.h can be included.
- * You can include memory_cwrapper.h in a header file when the header file use allocation function.
+ * because its macros (new, malloc, calloc, realloc, strdup, strndup and free) also change these names in every
+ * header that is included after them.
+ * So memory_wrapper.hpp cannot be included in header file, but memory_cwrapper.h can be included:
+ * it defines no macros (only audited cub_sys_* helpers and non-server cub_aligned_alloc).
+ * The macros do not work in a header file, so define a function that allocates or frees in a source file.
  *                        HEADER FILE(.h/.hpp)    |   SOURCE FILE(.c/.cpp)    |   INCLUDE LOCATION
  * memory_cwrapper.h          CAN INCLUDE         |     CAN INCLUDE           |       ANYWHERE
  * memory_wrapper.hpp         CANNOT INCLUDE      |     CAN INCLUDE           |   END OF INCLUDE

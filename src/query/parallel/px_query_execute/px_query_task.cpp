@@ -38,6 +38,20 @@
 
 namespace parallel_query_execute
 {
+  /* not inline: the allocation macros of memory_wrapper.hpp do not work in a header */
+  trace_context::~trace_context ()
+  {
+    if (m_px_stats != nullptr)
+      {
+#if defined (SERVER_MODE)
+	(void) memseg_free (m_px_stats_heap_id, m_px_stats);
+#else
+	free (m_px_stats);
+#endif
+	m_px_stats = nullptr;
+      }
+  }
+
   task::task (THREAD_ENTRY *parent_thread_p, workmem_query_account_t *workmem_account, queue *job_execution_queue_p,
 	      wake_event *wake_event_p, err_messages_with_lock *error_messages_p, interrupt *interrupt_p,
 	      worker_manager *worker_manager_p)

@@ -15,8 +15,8 @@ For engine-wide coding style, memory/exception handling, and error-code conventi
 | `area_alloc.c/h` | Slab-like allocator for fixed-size objects (parse tree nodes, set elements); lock-free bitmap per block |
 | `mem_block.hpp/cpp` | C++ RAII memory blocks (`cubmem` namespace): `extensible_block`, `stack_block`, pluggable `block_allocator` |
 | `memory_private_allocator.hpp/cpp` | STL-compatible `cubmem::private_allocator<T>` backed by per-thread private heap |
-| `memory_wrapper.hpp` | **MUST be last `#include`** (CI-enforced). SERVER_MODE: overloads global new/delete for memory monitoring |
-| `memory_cwrapper.h` | C-compatible memory wrapper, **safe in headers**. SERVER_MODE: redefines malloc/free as tracked inline functions |
+| `memory_wrapper.hpp` | **MUST be last `#include`** (CI-enforced). SERVER_MODE: defines the macros that forbid raw `malloc`/`calloc`/`realloc`/`strdup`/`strndup`/`free`/`new` |
+| `memory_cwrapper.h` | C-compatible memory wrapper, **safe in headers**. Defines no macro; exposes audited `cub_sys_*` inline helpers (and non-server `cub_aligned_alloc`) |
 | `memory_hash.c/h` | General-purpose chaining hash table (`MHT_TABLE`) with LRU support; also `MHT_HLS_TABLE` for hash list scan |
 | `memory_reference_store.hpp` | Template `cubmem::reference_store<T>` for owned vs. borrowed pointer tracking |
 | `memory_monitor_*.cpp/hpp` | Memory monitoring subsystem: per-file:line allocation stats, 16-byte `MMON_METAINFO` metadata per block |
@@ -151,8 +151,8 @@ For engine-wide coding style, memory/exception handling, and error-code conventi
 ### Memory Allocation Hierarchy
 
 - `memory_wrapper.hpp` → `memory_cwrapper.h` → allocators (`db_private_alloc`, `area_alloc`)
-- `memory_wrapper.hpp`: SERVER_MODE only, overrides global `new`/`delete`, **MUST be last include**
-- `memory_cwrapper.h`: SERVER_MODE only, overrides `malloc`/`free`, safe in headers
+- `memory_wrapper.hpp`: SERVER_MODE only, forbids raw `malloc`/`calloc`/`realloc`/`strdup`/`strndup`/`free`/`new`, **MUST be last include**
+- `memory_cwrapper.h`: defines no macro, exposes audited `cub_sys_*` inline helpers (and non-server `cub_aligned_alloc`), safe in headers
 - `db_private_alloc`: per-thread heap (SERVER), `db_ws_alloc` workspace (CS), conditional (SA). Both heaps are of `memory_segment.c`; the client library compiles only that part of it
 - `area_alloc`: slab allocator for parse nodes, set elements
 

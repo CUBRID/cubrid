@@ -59,6 +59,8 @@
 #include "log_impl.h"
 #endif /* !defined (WINDOWS) */
 #include "memory_segment.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined(WINDOWS)
 LONG WINAPI CreateMiniDump (struct _EXCEPTION_POINTERS *pException, char *db_name);
