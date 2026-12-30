@@ -215,7 +215,7 @@ $set 5 MSGCAT_SET_ERROR
 143 소유자가 없는 클래스가 발생하였습니다.
 144 사용자 오브젝트를 액세스할 수 없습니다.
 145 자기 자신에 대해 GRANT/REVOKE 명령할 수 없습니다. 
-146 %1$s 소유자에 대해 GRANT/REVOKE 명령할 수 없습니다.
+146 %1$s 소유자에 대해 GRANT 명령할 수 없습니다.
 147 GRANT 옵션이 없습니다.
 148 권한 부여 오브젝트에 대해 쓰기 락을 얻을 수 없습니다.
 149 권한 부여 오브젝트의 인스턴스를 생성할 수 없습니다.
@@ -1465,7 +1465,6 @@ $ LOADDB
 1369 사용자 "%1$s"는 로그인할 수 없습니다.
 
 1370 테이블은 한 개의 AUTO_INCREMENT만 가질 수 있습니다.
-
 1371 클래스 "%1$s"의 모든 속성을 invisible로 정의할 수 없습니다. 클래스 구성 요소에는 한 개 이상의 visible 속성이 필요합니다.
 
 1372 콜백 처리 중에 에러가 발생했습니다. code(%1$d), msg(%2$s)
@@ -1613,9 +1612,32 @@ $ LOADDB
 
 1456 질의가 쓰는 메모리의 한도(runtime_memory_limit)는 %1$zu 바이트입니다. 페이지 버퍼(data_buffer_size), 로그 버퍼(log_buffer_size), 플랜 캐시(max_plan_cache_entries)를 빼면 전체 %3$zu 바이트 중 %2$zu 바이트가 남습니다. 한도가 작으면 한도를 넘은 질의가 오류로 끝나고, 한도가 남은 메모리보다 크면 메모리가 부족해질 수 있으므로 위 파라미터를 줄이거나 runtime_memory_limit을 설정하십시오.
 
-1457 페이지 래치 대기 시간 안에 페이지(%1$d|%2$d)를 올릴 빈 페이지 버퍼가 생기지 않았습니다.
+1457 패키지 '%1$s' 가 이미 존재합니다.
+1458 패키지 바디 '%1$s' 가 이미 존재합니다.
+1459 패키지 '%1$s' 가 존재하지 않습니다.
+1460 패키지 바디 '%1$s' 가 존재하지 않습니다.
+1461 Package compile error: %1$s
+1462 소유자나 DBA 그룹의 멤버만이 대상 패키지를 %1$s할 수 있습니다.
+1463 시스템 생성 패키지는 삭제(drop)할 수 없습니다.
+1464 패키지 프로시저의 고유 이름은 255바이트보다 짧아야 합니다.
+1465 이름 목록에 중복된 패키지 이름 '%1$s'이(가) 있습니다.
 
-1458 마지막 에러
+1466 저장 %1$s '%2$s'나 패키지 %3$s '%4$s'가 존재하지 않습니다.
+
+1467 패키지 루틴 '%2$s'에는 %1$s을(를) 적용할 수 없습니다.
+1468 모호함: '%1$s'은(는) <user>.<name> 형식과 <package>.<name> 형식에 모두 해당합니다.
+1469 시스템 생성 패키지나 그 패키지 바디는 생성할 수 없습니다.
+1470 시스템 생성 패키지는 변경(alter)할 수 없습니다.
+
+1471 %1$s '%2$s'에 대한 EXECUTE 권한이 없습니다.
+
+1472 vacuum이 밀려 로그 block 버퍼가 가득 찼습니다. 이후 block은 메모리에 보관하며 유실되지 않습니다.
+
+1473 메모리 부족으로 로그 block %1$lld부터 vacuum이 멈췄습니다. 재시작 전까지 보관 로그가 쌓입니다. TDE 키 파일 (_keys)이 있는 상태로 재시작하면 처리됩니다.
+
+1474 페이지 래치 대기 시간 안에 페이지(%1$d|%2$d)를 올릴 빈 페이지 버퍼가 생기지 않았습니다.
+
+1475 마지막 에러
 
 $set 6 MSGCAT_SET_INTERNAL
 1 에러 서브 시스템에 에러 발생(라인 %1$d):
@@ -1786,6 +1808,9 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 141 Sensitivity label 이름의 길이는 1에서 %1$d 바이트까지 허용됩니다.
 142 잘못된 형식의 clob_to_char 함수입니다.\n  CLOB_TO_CHAR ( expression [using charset] )\n
 143 PARALLEL n은 오프라인 인덱스 빌드에만 쓸 수 있습니다. 온라인 인덱스에는 WITH ONLINE PARALLEL n을 사용하십시오.
+144 잘못된 형식의 create package 구문입니다.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
+145 END 와 짝이 맞는 BEGIN, IF, LOOP, CASE 가 없습니다.
+146 잘못된 형식의 create package body 구문입니다.\n  CREATE [OR REPLACE] PACKAGE BODY [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>]
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 메모리가 부족합니다
@@ -2148,6 +2173,8 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 354 BLOB 리터럴은 128MiB를 넘을 수 없습니다. 128MiB를 넘는 값은 BLOB_FROM_FILE 또는 BFILE_TO_BLOB으로 넣을 수 있습니다(최대 4GiB).
 355 유효하지 않은 DEFAULT 절: 괄호 없는 식은 DDL 시점의 값으로 저장되므로 '%1$s'을(를) 쓸 수 없습니다. 매번 평가하려면 식을 괄호로 감싸십시오. 예: DEFAULT (...).
 
+356 패키지 "%1$s"이(가) 존재하지 않습니다.
+357 잘못된 %1$s 이름 "%2$s".\n  시스템 클래스/뷰 이름은 %1$s 이름이 될 수 없습니다.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME
@@ -2233,6 +2260,7 @@ $set 9 MSGCAT_SET_PARSER_RUNTIME
 81 '%1$s'은 auto_increment 객체로서 serial 객체처럼 변경할 수 없습니다.
 82 유효하지 않은 JSON: '%1$s'.
 83 Vclass %1$s is not updatable. Please check if any of its related classes are marked as REUSE_OID.
+84 컬럼 %1$s 은(는) 문장에 병합되지 않는 뷰(예: LIMIT 또는 ROWNUM 이 있는 뷰)의 식이므로 갱신할 수 없습니다.
 
 $set 11 MSGCAT_SET_AUTHORIZATION
 1 *** 잘못된 캐시 ***
@@ -2452,3 +2480,5 @@ $set 17 MSGCAT_SET_GLOSSARY
 4 서버
 5 동의어
 6 프로시저
+7 패키지
+8 함수

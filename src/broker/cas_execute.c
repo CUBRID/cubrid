@@ -2560,6 +2560,18 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
   hm_qresult_end (srv_handle, FALSE);
 
+  /* The result slots of the previous execution are rebuilt below: the array shrinks to one slot at the first
+   * statement and every slot that is not prepared is cleared.  Release their column information first, or it
+   * is lost on each execution of the handle.  The slot of a prepared first statement keeps the column
+   * information that ux_prepare () set and the client already holds. */
+  if (srv_handle->q_result != NULL)
+    {
+      for (i = (is_prepared == TRUE) ? 1 : 0; i < srv_handle->num_q_result; i++)
+	{
+	  hm_qresult_free_column_list_info (&(srv_handle->q_result[i]));
+	}
+    }
+
   if (is_prepared == TRUE)
     {
       session = (DB_SESSION *) srv_handle->session;
@@ -13847,8 +13859,9 @@ ux_stream_read_open (int stream_kind, char *config, int config_len, int first_ma
 int
 ux_internal_lob_read (int count, void **locator_args, bool auto_commit, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
-  const char **locators = (const char **) MALLOC (count * sizeof (char *));
-  int *locator_lens = (int *) MALLOC (count * sizeof (int));
+  /* zeroed, so that GCC 14 does not report them as uninitialized (-Wmaybe-uninitialized) */
+  const char **locators = (const char **) calloc (count, sizeof (char *));
+  int *locator_lens = (int *) calloc (count, sizeof (int));
   int *sizes = (int *) MALLOC (count * sizeof (int));
   char *contents = NULL;
   const char *content;
