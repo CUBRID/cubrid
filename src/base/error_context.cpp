@@ -384,6 +384,12 @@ namespace cuberr
     m_spare_depth = 0;
   }
 
+  bool
+  context::has_thread_local_context (void)
+  {
+    return tl_Context_p != NULL;
+  }
+
   cuberr::context &
   context::get_thread_local_context (void)
   {

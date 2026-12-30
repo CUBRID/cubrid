@@ -103,6 +103,7 @@ namespace cuberr
 
       const bool &get_logging (void);
 
+      static bool has_thread_local_context (void);
       static context &get_thread_local_context (void);
       static er_message &get_thread_local_error (void);
 

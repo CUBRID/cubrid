@@ -1110,6 +1110,17 @@ er_is_initialized (void)
 }
 
 /*
+ * er_has_error_context () - return if the calling thread has a registered error context.
+ *
+ * return : true if thread-local error context is registered, false otherwise.
+ */
+bool
+er_has_error_context (void)
+{
+  return context::has_thread_local_context ();
+}
+
+/*
  * er_set_print_property -
  *   return: void
  *   print_console(in):
