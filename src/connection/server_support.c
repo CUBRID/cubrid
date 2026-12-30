@@ -220,7 +220,6 @@ static int css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENT
 static int css_test_for_client_errors (CSS_CONN_ENTRY * conn, unsigned int eid);
 
 static bool css_check_ha_log_applier_done (void);
-static bool css_check_ha_log_applier_working (void);
 
 static void css_run_one_request (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_ref);
 static void css_eager_receive_loop (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_ref);
@@ -1494,13 +1493,8 @@ css_transit_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE req_state)
   static struct ha_server_state_transition_table ha_Server_state_transition[] = {
     /* idle -> active */
     {HA_SERVER_STATE_IDLE, HA_SERVER_STATE_ACTIVE, HA_SERVER_STATE_ACTIVE},
-#if 0
-    /* idle -> to-be-standby */
-    {HA_SERVER_STATE_IDLE, HA_SERVER_STATE_STANDBY, HA_SERVER_STATE_TO_BE_STANDBY},
-#else
     /* idle -> standby */
     {HA_SERVER_STATE_IDLE, HA_SERVER_STATE_STANDBY, HA_SERVER_STATE_STANDBY},
-#endif
     /* idle -> maintenance */
     {HA_SERVER_STATE_IDLE, HA_SERVER_STATE_MAINTENANCE, HA_SERVER_STATE_MAINTENANCE},
     /* active -> active */
@@ -1567,18 +1561,13 @@ css_transit_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE req_state)
 /*
  * css_check_ha_server_state_for_client
  *   return: NO_ERROR or errno
- *   whence(in): 0: others, 1: register_client, 2: unregister_client
+ *   whence(in): check context (register, unregister, or other)
  */
 int
-css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
+css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, CSS_HA_STATE_CHECK_WHENCE whence)
 {
-#define FROM_OTHERS             0
-#define FROM_REGISTER_CLIENT    1
-#define FROM_UNREGISTER_CLIENT  2
   int err = NO_ERROR;
   HA_SERVER_STATE state;
-
-  /* csect_enter (thread_p, CSECT_HA_SERVER_STATE, INF_WAIT); */
 
   switch (ha_Server_state)
     {
@@ -1591,30 +1580,36 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
        * If the server's state is 'to-be-standby',
        * new connection request will be rejected for HA fail-back action.
        */
-      if (whence == FROM_REGISTER_CLIENT)
+      if (whence == CSS_HA_STATE_CHECK_REGISTER_CLIENT)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_FROM_SERVER, 1,
 		  "Connection rejected. " "The server is changing to standby mode.");
 	  err = ERR_CSS_ERROR_FROM_SERVER;
 	}
       /*
-       * If all connected clients are released (by reset-on-commit),
-       * change the state to 'standby' as a completion of HA fail-back action.
+       * If all connected clients are released (checked after tran_index release),
+       * change the state to 'standby' under CSECT_HA_SERVER_STATE so concurrent
+       * disconnects cannot miss the last client.
        */
-      else if (whence == FROM_UNREGISTER_CLIENT)
+      else if (whence == CSS_HA_STATE_CHECK_UNREGISTER_CLIENT)
 	{
-	  if (logtb_count_clients (thread_p) == 1)
+	  if (logtb_count_clients (thread_p) == 0)
 	    {
-	      er_log_debug (ARG_FILE_LINE,
-			    "logtb_count_clients () = 1 including me "
-			    "transit state from 'to-be-standby' to 'standby'\n");
-	      state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
-	      assert (state == HA_SERVER_STATE_STANDBY);
-	      if (state == HA_SERVER_STATE_STANDBY)
+	      csect_enter (thread_p, CSECT_HA_SERVER_STATE, INF_WAIT);
+	      if (ha_Server_state == HA_SERVER_STATE_TO_BE_STANDBY && logtb_count_clients (thread_p) == 0)
 		{
-		  er_log_debug (ARG_FILE_LINE, "css_check_ha_server_state_for_client: " "logtb_disable_update() \n");
-		  logtb_disable_update (thread_p);
+		  er_log_debug (ARG_FILE_LINE,
+				"logtb_count_clients () = 0 " "transit state from 'to-be-standby' to 'standby'\n");
+		  state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
+		  assert (state == HA_SERVER_STATE_STANDBY);
+		  if (state == HA_SERVER_STATE_STANDBY)
+		    {
+		      er_log_debug (ARG_FILE_LINE,
+				    "css_check_ha_server_state_for_client: " "logtb_disable_update() \n");
+		      logtb_disable_update (thread_p);
+		    }
 		}
+	      csect_exit (thread_p, CSECT_HA_SERVER_STATE);
 	    }
 	}
       break;
@@ -1623,7 +1618,6 @@ css_check_ha_server_state_for_client (THREAD_ENTRY * thread_p, int whence)
       break;
     }
 
-  /* csect_exit (CSECT_HA_SERVER_STATE); */
   return err;
 }
 
@@ -1645,31 +1639,6 @@ css_check_ha_log_applier_done (void)
     }
   if (i == ha_Server_num_of_hosts
       && (ha_Server_state == HA_SERVER_STATE_TO_BE_ACTIVE || ha_Server_state == HA_SERVER_STATE_ACTIVE))
-    {
-      return true;
-    }
-  return false;
-}
-
-/*
- * css_check_ha_log_applier_working - check all log appliers are working
- *   return: true or false
- */
-static bool
-css_check_ha_log_applier_working (void)
-{
-  int i;
-
-  for (i = 0; i < ha_Server_num_of_hosts; i++)
-    {
-      if (ha_Log_applier_state[i].state != HA_LOG_APPLIER_STATE_WORKING
-	  || ha_Log_applier_state[i].state != HA_LOG_APPLIER_STATE_DONE)
-	{
-	  break;
-	}
-    }
-  if (i == ha_Server_num_of_hosts
-      && (ha_Server_state == HA_SERVER_STATE_TO_BE_STANDBY || ha_Server_state == HA_SERVER_STATE_STANDBY))
     {
       return true;
     }
@@ -1765,25 +1734,12 @@ css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE state, bool
 	{
 	  break;
 	}
-      if (orig_state == HA_SERVER_STATE_IDLE)
-	{
-	  /* If all log appliers have done their recovering actions, go directly to standby mode */
-	  if (css_check_ha_log_applier_working ())
-	    {
-	      er_log_debug (ARG_FILE_LINE, "css_change_ha_server_state: " "css_check_ha_log_applier_working ()\n");
-	      state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
-	      assert (state == HA_SERVER_STATE_STANDBY);
-	    }
-	}
-      else
+      if (state == HA_SERVER_STATE_TO_BE_STANDBY && logtb_count_clients (thread_p) == 0)
 	{
 	  /* If there's no active clients (except me), go directly to standby mode */
-	  if (logtb_count_clients (thread_p) == 0)
-	    {
-	      er_log_debug (ARG_FILE_LINE, "css_change_ha_server_state: " "logtb_count_clients () = 0\n");
-	      state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
-	      assert (state == HA_SERVER_STATE_STANDBY);
-	    }
+	  er_log_debug (ARG_FILE_LINE, "css_change_ha_server_state: " "logtb_count_clients () = 0\n");
+	  state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
+	  assert (state == HA_SERVER_STATE_STANDBY);
 	}
       if (orig_state == HA_SERVER_STATE_MAINTENANCE)
 	{
@@ -1932,18 +1888,6 @@ css_notify_ha_log_applier_state (THREAD_ENTRY * thread_p, HA_LOG_APPLIER_STATE s
 	{
 	  er_log_debug (ARG_FILE_LINE, "css_notify_ha_log_applier_state: " "logtb_enable_update() \n");
 	  logtb_enable_update (thread_p);
-	}
-    }
-
-  if (css_check_ha_log_applier_working ())
-    {
-      er_log_debug (ARG_FILE_LINE, "css_notify_ha_log_applier_state: " "css_check_ha_log_applier_working()\n");
-      server_state = css_transit_ha_server_state (thread_p, HA_SERVER_STATE_STANDBY);
-      assert (server_state == HA_SERVER_STATE_STANDBY);
-      if (server_state == HA_SERVER_STATE_STANDBY)
-	{
-	  er_log_debug (ARG_FILE_LINE, "css_notify_ha_log_applier_state: " "logtb_disable_update() \n");
-	  logtb_disable_update (thread_p);
 	}
     }
 
