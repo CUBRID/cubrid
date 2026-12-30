@@ -1525,7 +1525,6 @@ static int
 er_set_internal (int severity, const char *file_name, const int line_no, int err_id, int num_args,
 		 const char *reason, FILE * fp, va_list * ap_ptr)
 {
-  va_list ap;
   std::size_t new_size;
   ER_FMT *er_fmt = NULL;
   int ret_val = NO_ERROR;
@@ -1558,8 +1557,6 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
   // *INDENT-OFF*
   context &tl_context = context::get_thread_local_context ();
   // *INDENT-ON*
-
-  memcpy (&ap, ap_ptr, sizeof (ap));
 
   // *INDENT-OFF*
   // should force error stacking? yes if:
@@ -3362,7 +3359,7 @@ er_estimate_size (ER_FMT * fmt, va_list * ap)
       return strlen (er_Cached_msg[ER_ER_SUBSTITUTE_MSG]);
     }
 
-  memcpy (&args, ap, sizeof (args));
+  va_copy (args, *ap);
 
   len = fmt->fmt_length;
 
@@ -3427,6 +3424,7 @@ er_estimate_size (ER_FMT * fmt, va_list * ap)
       width = (size_t) fmt->spec[i].width;
       len += MAX (width, n);
     }
+  va_end (args);
 
   return len;
 }
@@ -3749,8 +3747,6 @@ er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap)
       return ER_FAILED;
     }
 
-  memcpy (&args, ap, sizeof (args));
-
   /*
    * Make room for the args that we are about to print.  These have to
    * be snatched from the va_list in the proper order and stored in an
@@ -3781,6 +3777,7 @@ er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap)
    * did earlier in er_study_fmt() tells us what the base type of each
    * va_list item is, and we use that info here.
    */
+  va_copy (args, *ap);
   for (i = 0; i < fmt->nspecs; i++)
     {
       switch (fmt->spec[i].code)
@@ -3824,9 +3821,11 @@ er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap)
 	   * we're here, it's likely that memory has been corrupted.
 	   */
 	  er_emergency (__FILE__, __LINE__, er_Cached_msg[ER_LOG_UNKNOWN_CODE], fmt->spec[i].code);
+	  va_end (args);
 	  return ER_FAILED;
 	}
     }
+  va_end (args);
 
   /*
    * Now do the printing.  Use sprintf to do the actual formatting,
