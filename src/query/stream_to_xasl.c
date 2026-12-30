@@ -36,6 +36,7 @@
 #include "dbtype.h"
 #include "domain_rules.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "fetch.h"
 #include "set_object.h"
 #include "query_aggregate.hpp"
@@ -243,8 +244,17 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
       return ER_QPROC_INVALID_XASLNODE;
     }
 
+  /* a tree that is half built cannot be cleared: the constants in it would be lost. They are not refused either. */
+  cubmem::no_refusal scope (SIZE_MAX);
+
   stx_set_xasl_errcode (thread_p, NO_ERROR);
-  stx_init_xasl_unpack_info (thread_p, xasl_stream, xasl_stream_size);
+  if (stx_init_xasl_unpack_info (thread_p, xasl_stream, xasl_stream_size) != NO_ERROR)
+    {
+#if defined (SERVER_MODE)
+      set_xasl_unpack_info_ptr (thread_p, unpack_info_p_orig);
+#endif /* SERVER_MODE */
+      return stx_get_xasl_errcode (thread_p);
+    }
   unpack_info_p = get_xasl_unpack_info_ptr (thread_p);
   unpack_info_p->use_xasl_clone = use_xasl_clone;
   unpack_info_p->track_allocated_bufers = 1;
@@ -293,6 +303,7 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   xasl->n_read_oid_list = 0;
   xasl->read_class_oid_list = NULL;
   xasl->px_executor = NULL;
+  xasl->is_px_job = false;
   xasl->memoize_storage = NULL;
   xasl->nl_batch = NULL;
   xasl->nl_state = 0;
@@ -307,7 +318,7 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   xasl->query_in_progress = false;
 end:
   /* the visited-pointer blocks live in the unpack info: release them before the block itself */
-  stx_free_visited_ptrs (thread_p);
+  stx_free_visited_ptrs (thread_p, xasl != NULL);
   if (xasl == NULL)
     {
       free_xasl_unpack_info (thread_p, unpack_info_p);
@@ -355,7 +366,13 @@ stx_map_stream_to_filter_pred (THREAD_ENTRY * thread_p, pred_expr_with_context *
     }
 
   stx_set_xasl_errcode (thread_p, NO_ERROR);
-  stx_init_xasl_unpack_info (thread_p, pred_stream, pred_stream_size);
+  if (stx_init_xasl_unpack_info (thread_p, pred_stream, pred_stream_size) != NO_ERROR)
+    {
+#if defined (SERVER_MODE)
+      set_xasl_unpack_info_ptr (thread_p, unpack_info_p_orig);
+#endif /* SERVER_MODE */
+      return stx_get_xasl_errcode (thread_p);
+    }
   unpack_info_p = get_xasl_unpack_info_ptr (thread_p);
   unpack_info_p->use_xasl_clone = true;
   unpack_info_p->track_allocated_bufers = 1;
@@ -383,7 +400,7 @@ stx_map_stream_to_filter_pred (THREAD_ENTRY * thread_p, pred_expr_with_context *
 
 end:
   /* the visited-pointer blocks live in the unpack info: release them before the block itself */
-  stx_free_visited_ptrs (thread_p);
+  stx_free_visited_ptrs (thread_p, pwc != NULL);
   if (pwc == NULL)
     {
       free_xasl_unpack_info (thread_p, unpack_info_p);
@@ -408,8 +425,8 @@ end:
  *   xasl_unpack_info_ptr(in)   : pointer to where to return the pack info
  */
 int
-stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *xasl_stream, int xasl_stream_size,
-			     XASL_UNPACK_INFO ** xasl_unpack_info_ptr)
+stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, bool use_xasl_clone, char *xasl_stream,
+			     int xasl_stream_size, XASL_UNPACK_INFO ** xasl_unpack_info_ptr)
 {
   FUNC_PRED *p_xasl = NULL;
   char *p = NULL;
@@ -424,9 +441,15 @@ stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *x
     }
 
   stx_set_xasl_errcode (thread_p, NO_ERROR);
-  stx_init_xasl_unpack_info (thread_p, xasl_stream, xasl_stream_size);
+  if (stx_init_xasl_unpack_info (thread_p, xasl_stream, xasl_stream_size) != NO_ERROR)
+    {
+#if defined (SERVER_MODE)
+      set_xasl_unpack_info_ptr (thread_p, unpack_info_p_orig);
+#endif /* SERVER_MODE */
+      return stx_get_xasl_errcode (thread_p);
+    }
   unpack_info_p = get_xasl_unpack_info_ptr (thread_p);
-  unpack_info_p->use_xasl_clone = false;
+  unpack_info_p->use_xasl_clone = use_xasl_clone;
   unpack_info_p->track_allocated_bufers = 1;
   unpack_info_p->index_stream = true;
 
@@ -452,7 +475,7 @@ stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *x
 
 end:
   /* the visited-pointer blocks live in the unpack info: release them before the block itself */
-  stx_free_visited_ptrs (thread_p);
+  stx_free_visited_ptrs (thread_p, p_xasl != NULL);
   if (p_xasl == NULL)
     {
       free_xasl_unpack_info (thread_p, unpack_info_p);
@@ -1141,8 +1164,9 @@ stx_restore_filter_pred_node (THREAD_ENTRY * thread_p, char *ptr)
       return NULL;
     }
 
-  if (stx_build_filter_pred_node (thread_p, ptr, pred) == NULL)
+  if (stx_build_filter_pred_node (thread_p, ptr, pred) == NULL || stx_get_xasl_errcode (thread_p) != NO_ERROR)
     {
+      db_private_free_and_init (thread_p, pred);
       return NULL;
     }
 
@@ -1425,6 +1449,18 @@ stx_restore_list_id (THREAD_ENTRY * thread_p, char *ptr)
  * stx_restore_pl_sig () -
  *
  */
+static void
+stx_free_pl_sig (void *sig)
+{
+  delete (PL_SIGNATURE_TYPE *) sig;
+}
+
+static void
+stx_free_pl_sig_array (void *sig_array)
+{
+  delete (PL_SIGNATURE_ARRAY_TYPE *) sig_array;
+}
+
 static PL_SIGNATURE_TYPE *
 stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
 {
@@ -1452,7 +1488,15 @@ stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
   sig = new (std::nothrow) PL_SIGNATURE_TYPE;
 #endif
 
-  if (stx_mark_struct_visited (thread_p, ptr, sig) == ER_FAILED || stx_build_pl_sig (thread_p, ptr, sig) == NULL)
+  if (sig == NULL)
+    {
+      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+      return NULL;
+    }
+  sig->is_disposable = !get_xasl_unpack_info_ptr (thread_p)->use_xasl_clone;
+
+  if (stx_own_part (thread_p, sig, stx_free_pl_sig) != NO_ERROR
+      || stx_mark_struct_visited (thread_p, ptr, sig) == ER_FAILED || stx_build_pl_sig (thread_p, ptr, sig) == NULL)
     {
       return NULL;
     }
@@ -1491,8 +1535,16 @@ stx_restore_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr)
   sig_array = new (std::nothrow) PL_SIGNATURE_ARRAY_TYPE;
 #endif
 
-  if (stx_mark_struct_visited (thread_p, ptr, sig_array) == ER_FAILED ||
-      stx_build_pl_sig_array (thread_p, ptr, sig_array) == NULL)
+  if (sig_array == NULL)
+    {
+      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+      return NULL;
+    }
+  sig_array->is_disposable = !get_xasl_unpack_info_ptr (thread_p)->use_xasl_clone;
+
+  if (stx_own_part (thread_p, sig_array, stx_free_pl_sig_array) != NO_ERROR
+      || stx_mark_struct_visited (thread_p, ptr, sig_array) == ER_FAILED
+      || stx_build_pl_sig_array (thread_p, ptr, sig_array) == NULL)
     {
       return NULL;
     }
@@ -1703,6 +1755,21 @@ stx_restore_key_val_array (THREAD_ENTRY * thread_p, char *ptr, int nelements)
   for (i = 0; i < nelements; i++)
     {
       ptr = or_unpack_key_val_range (ptr, &key_val_array[i]);
+      if (ptr == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, er_errid ());
+	  (void) stx_own_db_value (thread_p, &key_val_array[i].key1);
+	  return NULL;
+	}
+      if (stx_own_db_value (thread_p, &key_val_array[i].key1) != NO_ERROR)
+	{
+	  pr_clear_value (&key_val_array[i].key2);
+	  return NULL;
+	}
+      if (stx_own_db_value (thread_p, &key_val_array[i].key2) != NO_ERROR)
+	{
+	  return NULL;
+	}
     }
 
   return key_val_array;
@@ -2025,7 +2092,8 @@ stx_literal_key (const REGU_VARIABLE * regu, const TP_DOMAIN ** domain, DOMAIN_C
       return false;
     }
   const DB_VALUE *literal = &regu->value.dbval;
-  const TP_DOMAIN *value_domain = DB_IS_NULL (literal) ? &tp_Null_domain : tp_domain_resolve_value (literal, NULL);
+  TP_DOMAIN *value_domain = DB_IS_NULL (literal) ? &tp_Null_domain : tp_domain_resolve_value (literal, NULL);
+  stx_check_domain (thread_get_thread_entry_info (), value_domain);	/* a JSON schema can find no memory */
   const bool collate = REGU_VARIABLE_IS_FLAGED (regu, REGU_VARIABLE_APPLY_COLLATION) && regu->domain != NULL
     && TP_TYPE_HAS_COLLATION (TP_DOMAIN_TYPE (regu->domain));
   domain_compare_key_of (value_domain, key);
@@ -2405,6 +2473,7 @@ stx_build_xasl_header (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE_HEADER * xa
 static char *
 stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
 {
+  int flag_value;
   xasl->limit_compare = NULL;
   int offset;
   int tmp, i;
@@ -2606,7 +2675,8 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
 	}
     }
 
-  ptr = or_unpack_int (ptr, &xasl->is_single_tuple);
+  ptr = or_unpack_int (ptr, &flag_value);
+  xasl->is_single_tuple = (flag_value != 0);
 
   /* owning predicate-operand regu of an uncorrelated scalar subquery (offset 0 = none);
    * offset-dedup aliasing restores the exact predicate regu. */
@@ -3142,7 +3212,10 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->iscan_oid_order = (bool) tmp;
 
   xasl->query_alias = stx_restore_string (thread_p, ptr);
-  assert (xasl->query_alias != NULL);
+  if (xasl->query_alias == NULL)
+    {
+      return NULL;
+    }
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
@@ -3178,6 +3251,7 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->analytic_stats = NULL;
   xasl->max_iterations = -1;
   xasl->px_executor = NULL;
+  xasl->is_px_job = false;
   xasl->memoize_storage = NULL;
   xasl->nl_batch = NULL;
   xasl->nl_state = 0;
@@ -3390,6 +3464,11 @@ stx_build_sq_cache (THREAD_ENTRY * thread_p, char *ptr, SQ_CACHE ** sq_cache_p)
       memset (new_sq_cache, 0, sizeof (SQ_CACHE));
 
       new_sq_cache->sq_key_struct = (SQ_KEY *) stx_alloc_struct (thread_p, sizeof (SQ_KEY));
+      if (new_sq_cache->sq_key_struct == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
       new_sq_cache->sq_key_struct->dbv_array =
 	stx_restore_db_value_array_extra (thread_p, &xasl_unpack_info->packed_xasl[offset], n_elements, n_elements);
       if (new_sq_cache->sq_key_struct->dbv_array == NULL)
@@ -3561,6 +3640,7 @@ stx_build_fetch_proc (THREAD_ENTRY * thread_p, char *ptr, FETCH_PROC_NODE * obj_
 static char *
 stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NODE * stx_build_list_proc)
 {
+  int flag_value;
   int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -3712,9 +3792,14 @@ stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NOD
       assert (stx_build_list_proc->g_grbynum_val->need_clear == false);
     }
 
-  ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_hash_eligible);
+  ptr = or_unpack_int (ptr, &flag_value);
+  stx_build_list_proc->g_hash_eligible = (flag_value != 0);
   stx_build_list_proc->agg_hash_context =
     (AGGREGATE_HASH_CONTEXT *) stx_alloc_struct (thread_p, sizeof (*stx_build_list_proc->agg_hash_context));
+  if (stx_build_list_proc->agg_hash_context == NULL)
+    {
+      goto error;
+    }
   std::memset (stx_build_list_proc->agg_hash_context, 0, sizeof (*stx_build_list_proc->agg_hash_context));
 
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_first_tuple);
@@ -3789,7 +3874,8 @@ stx_build_buildlist_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDLIST_PROC_NOD
 
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_func_count);
   ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_grbynum_flag);
-  ptr = or_unpack_int (ptr, (int *) &stx_build_list_proc->g_with_rollup);
+  ptr = or_unpack_int (ptr, &flag_value);
+  stx_build_list_proc->g_with_rollup = (flag_value != 0);
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
@@ -3954,14 +4040,13 @@ stx_attach_agg_prog_image (THREAD_ENTRY * thread_p, int offset, AGGREGATE_TYPE *
 	{
 	  return ER_FAILED;
 	}
-      image = stx_alloc_struct (thread_p, size);
+      image = stx_copy_prog_image (thread_p, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
 
       if (image == NULL)
 	{
 	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
 	  return ER_FAILED;
 	}
-      memcpy (image, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
       agg_list->operand_prog_image = image;
     }
   else
@@ -3976,6 +4061,7 @@ stx_attach_agg_prog_image (THREAD_ENTRY * thread_p, int offset, AGGREGATE_TYPE *
 static char *
 stx_build_buildvalue_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDVALUE_PROC_NODE * stx_build_value_proc)
 {
+  int flag_value;
   int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -4046,7 +4132,8 @@ stx_build_buildvalue_proc (THREAD_ENTRY * thread_p, char *ptr, BUILDVALUE_PROC_N
 	}
     }
 
-  ptr = or_unpack_int (ptr, &stx_build_value_proc->is_always_false);
+  ptr = or_unpack_int (ptr, &flag_value);
+  stx_build_value_proc->is_always_false = (flag_value != 0);
 
   /* the copy of the last aggregated row lives with one execution (qexec_keep_last_row ()) */
   stx_build_value_proc->last_row = NULL;
@@ -4767,21 +4854,6 @@ stx_restore_odku_info (THREAD_ENTRY * thread_p, char *ptr)
 	}
     }
 
-  /* constraint predicate */
-  ptr = or_unpack_int (ptr, &offset);
-  if (offset == 0)
-    {
-      odku_info->cons_pred = NULL;
-    }
-  else
-    {
-      odku_info->cons_pred = stx_restore_pred_expr (thread_p, &xasl_unpack_info->packed_xasl[offset]);
-      if (odku_info->cons_pred == NULL)
-	{
-	  return NULL;
-	}
-    }
-
   /* cache attr info */
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)
@@ -4803,6 +4875,7 @@ stx_restore_odku_info (THREAD_ENTRY * thread_p, char *ptr)
 static char *
 stx_build_update_proc (THREAD_ENTRY * thread_p, char *ptr, UPDATE_PROC_NODE * update_info)
 {
+  int flag_value;
   int offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -4859,8 +4932,10 @@ stx_build_update_proc (THREAD_ENTRY * thread_p, char *ptr, UPDATE_PROC_NODE * up
     }
 
   ptr = or_unpack_int (ptr, &update_info->wait_msecs);
-  ptr = or_unpack_int (ptr, &update_info->no_logging);
-  ptr = or_unpack_int (ptr, &update_info->no_supplemental_log);
+  ptr = or_unpack_int (ptr, &flag_value);
+  update_info->no_logging = (flag_value != 0);
+  ptr = or_unpack_int (ptr, &flag_value);
+  update_info->no_supplemental_log = (flag_value != 0);
   ptr = or_unpack_int (ptr, &update_info->num_orderby_keys);
 
   /* restore MVCC condition reevaluation data */
@@ -4979,6 +5054,7 @@ error:
 static char *
 stx_build_insert_proc (THREAD_ENTRY * thread_p, char *ptr, INSERT_PROC_NODE * insert_info)
 {
+  int flag_value;
   int offset;
   int i;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
@@ -5034,10 +5110,13 @@ stx_build_insert_proc (THREAD_ENTRY * thread_p, char *ptr, INSERT_PROC_NODE * in
 	}
     }
 
-  ptr = or_unpack_int (ptr, &insert_info->has_uniques);
+  ptr = or_unpack_int (ptr, &flag_value);
+  insert_info->has_uniques = (flag_value != 0);
   ptr = or_unpack_int (ptr, &insert_info->wait_msecs);
-  ptr = or_unpack_int (ptr, &insert_info->no_logging);
-  ptr = or_unpack_int (ptr, &insert_info->do_replace);
+  ptr = or_unpack_int (ptr, &flag_value);
+  insert_info->no_logging = (flag_value != 0);
+  ptr = or_unpack_int (ptr, &flag_value);
+  insert_info->do_replace = (flag_value != 0);
   ptr = or_unpack_int (ptr, &insert_info->pruning_type);
 
   ptr = or_unpack_int (ptr, &offset);
@@ -5589,13 +5668,12 @@ stx_build_outptr_list (THREAD_ENTRY * thread_p, char *ptr, OUTPTR_LIST * outptr_
 	    {
 	      return NULL;
 	    }
-	  image = stx_alloc_struct (thread_p, size);
+	  image = stx_copy_prog_image (thread_p, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
 	  if (image == NULL)
 	    {
 	      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
 	      return NULL;
 	    }
-	  memcpy (image, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
 	  outptr_list->eval_prog_image = image;
 	}
       else
@@ -6396,12 +6474,11 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
 	    {
 	      goto error;
 	    }
-	  image = stx_alloc_struct (thread_p, size);
+	  image = stx_copy_prog_image (thread_p, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
 	  if (image == NULL)
 	    {
 	      goto error;
 	    }
-	  memcpy (image, &xasl_unpack_info->packed_xasl[offset + OR_INT_SIZE], size);
 	  access_spec->where_pred->scan_prog_image = image;
 	}
       else
@@ -6669,6 +6746,7 @@ stx_build_key_compares (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_inf
 static char *
 stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
 {
+  int flag_value;
   int tmp, offset;
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
 
@@ -6685,25 +6763,45 @@ stx_build_indx_info (THREAD_ENTRY * thread_p, char *ptr, INDX_INFO * indx_info)
       return NULL;
     }
 
-  ptr = or_unpack_int (ptr, &indx_info->orderby_desc);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->orderby_desc = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->groupby_desc);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->groupby_desc = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->use_desc_index);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->use_desc_index = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->orderby_skip);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->orderby_skip = (flag_value != 0);
 
-  ptr = or_unpack_int (ptr, &indx_info->groupby_skip);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->groupby_skip = (flag_value != 0);
 
   ptr = or_unpack_int (ptr, &indx_info->analytic_sort_cols);
 
   ptr = or_unpack_int (ptr, &indx_info->analytic_desc_cols);
 
-  ptr = or_unpack_int (ptr, &indx_info->use_iss);
+  ptr = or_unpack_int (ptr, &flag_value);
+  indx_info->use_iss = (flag_value != 0);
 
   ptr = or_unpack_int (ptr, &indx_info->ils_prefix_len);
 
   ptr = or_unpack_int (ptr, &indx_info->func_idx_col_id);
+
+  ptr = or_unpack_int (ptr, &indx_info->num_key_attrs);
+
+  ptr = or_unpack_int (ptr, &offset);
+  indx_info->key_attr_ids =
+    stx_restore_int_array (thread_p, &xasl_unpack_info->packed_xasl[offset], indx_info->num_key_attrs);
+  if (indx_info->key_attr_ids == NULL)
+    {
+      return NULL;
+    }
+
+  ptr = or_unpack_int (ptr, &indx_info->key_prefix_length);
+
+  BTID_SET_NULL (&indx_info->root_info.btid);
 
   /* the B-tree's key domain */
   ptr = stx_unpack_domain (thread_p, ptr, &indx_info->key_type);
@@ -7641,7 +7739,9 @@ stx_unpack_regu_variable_value (THREAD_ENTRY * thread_p, char *ptr, REGU_VARIABL
 
     case TYPE_DBVAL:
       ptr = stx_build_db_value (thread_p, ptr, &regu_var->value.dbval);
-      if (xasl_unpack_info_p->use_xasl_clone && !db_value_is_null (&regu_var->value.dbval))
+      /* with oracle_style_empty_string an empty string is NULL, but it can have a buffer to free */
+      if (xasl_unpack_info_p->use_xasl_clone
+	  && (!db_value_is_null (&regu_var->value.dbval) || regu_var->value.dbval.need_clear))
 	{
 	  REGU_VARIABLE_SET_FLAG (regu_var, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
 	}
@@ -7820,6 +7920,7 @@ static char *
 stx_unpack_domain (THREAD_ENTRY * thread_p, char *ptr, TP_DOMAIN ** domain)
 {
   ptr = or_unpack_domain (ptr, domain, NULL);
+  stx_check_domain (thread_p != NULL ? thread_p : thread_get_thread_entry_info (), *domain);
   if (ptr == NULL || stx_domain_is_decided (*domain))
     {
       return ptr;
@@ -7919,6 +8020,62 @@ stx_arith_cast_target (const ARITH_TYPE * arith, int i, DB_TYPE src_type)
     }
 }
 
+/* the bytes a string operand's value takes at most, as the plan tells: a node's own bound, else the declared length;
+ * -1 where it tells none */
+static int
+stx_string_operand_size (const REGU_VARIABLE * operand)
+{
+  if (operand == NULL)
+    {
+      return -1;
+    }
+  if ((operand->type == TYPE_INARITH || operand->type == TYPE_OUTARITH) && operand->value.arithptr->kept.max_size > 0)
+    {
+      return operand->value.arithptr->kept.max_size - 1;
+    }
+  const TP_DOMAIN *domain = operand->domain;
+  if (domain == NULL || !TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (domain)) || domain->precision <= 0
+      || domain->precision > QSTR_KEPT_BUFFER_LIMIT)
+    {
+      return -1;
+    }
+  return domain->precision * INTL_CODESET_MULT (TP_DOMAIN_CODESET (domain));
+}
+
+/*
+ * stx_arith_kept_size () - the size of the buffer a node keeps for its results (ARITH_TYPE.kept), its operands restored
+ *   return: bytes, or 0: the node takes and frees memory at each row, as its results have no bound the plan tells or
+ *	     one over QSTR_KEPT_BUFFER_LIMIT.  A result over its bound (a longer bind, another codeset) is not wrong:
+ *	     the operator takes memory for that row (qstr_alloc_result)
+ */
+static int
+stx_arith_kept_size (const ARITH_TYPE * arith)
+{
+  int size;
+
+  if (arith->domain == NULL || TP_DOMAIN_TYPE (arith->domain) != DB_TYPE_VARCHAR)
+    {
+      return 0;
+    }
+  switch (arith->opcode)
+    {
+    case T_CONCAT:
+    case T_STRCAT:
+      {
+	const int left = stx_string_operand_size (arith->leftptr);
+	const int right = stx_string_operand_size (arith->rightptr);
+	size = left < 0 || right < 0 ? -1 : left + right;
+	break;
+      }
+    case T_SUBSTRING:
+      size = stx_string_operand_size (arith->leftptr);
+      break;
+    default:
+      return 0;
+    }
+  return size >= 0 && size < QSTR_KEPT_BUFFER_LIMIT ? size + 1 : 0;
+}
+
 static char *
 stx_build_arith_type (THREAD_ENTRY * thread_p, char *ptr, ARITH_TYPE * arith_type)
 {
@@ -8013,8 +8170,11 @@ stx_build_arith_type (THREAD_ENTRY * thread_p, char *ptr, ARITH_TYPE * arith_typ
       arith_type->pred = NULL;
     }
 
-  /* This member is only used on server internally. */
+  /* These members are only used on server internally. */
   arith_type->rand_seed = NULL;
+  arith_type->kept.buf = NULL;
+  /* an index's expression is evaluated outside a query, which has no one end that frees the buffer */
+  arith_type->kept.max_size = xasl_unpack_info->index_stream ? 0 : stx_arith_kept_size (arith_type);
 
   /* CBRD-27583: NVL, IFNULL, COALESCE, NVL2, NULLIF, LEAST and GREATEST cast the operand a row picks into
    * the node's domain, which XASL generation fixed; a node of no fixed domain is the generation's defect, refused here
@@ -8184,6 +8344,7 @@ stx_build_aggregate_type (THREAD_ENTRY * thread_p, char *ptr, AGGREGATE_TYPE * a
   assert (ptr != NULL && aggregate != NULL);
 
   /* server-side runtime state, never part of the stream */
+  aggregate->is_answered = false;
   aggregate->distinct_mem = false;
   aggregate->distinct_listed = false;
   aggregate->distinct_cnt = 0;

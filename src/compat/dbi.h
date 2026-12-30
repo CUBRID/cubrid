@@ -682,6 +682,7 @@ extern "C"
   extern void db_set_read_fetch_instance_version (LC_FETCH_VERSION_TYPE read_Fetch_Instance_Version);
 
   extern int db_set_statement_auto_commit (DB_SESSION * session, bool auto_commit);
+  extern int db_check_internal_lob_content_bind (DB_SESSION * session, int stmt, int index);
 
   extern int db_query_set_copy_tplvalue (DB_QUERY_RESULT * result, int copy);
 
@@ -785,7 +786,7 @@ extern "C"
   extern void db_clear_host_connected (void);
   extern char *db_get_database_version (void);
 
-  extern DB_OBJECT_TYPE db_get_object_type (DB_OBJECT * obj_);
+  extern DB_OBJECT_TYPE db_get_grantable_object_type (DB_OBJECT * obj_);
 #ifdef __cplusplus
 }
 #endif

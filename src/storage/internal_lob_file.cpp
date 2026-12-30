@@ -64,7 +64,7 @@ internal_lob_set_value_gone (void)
  * internal_lob_physical_bytes () - stored byte count of a value with this logical length.
  *   CLOB: logical length is already a byte count.  BLOB: it is a bit count.
  */
-static int
+int
 internal_lob_physical_bytes (DB_TYPE lob_type, DB_BIGINT logical_length, DB_BIGINT &payload_bytes)
 {
   if (logical_length < 0)
@@ -165,26 +165,23 @@ internal_lob_format_locator (const INTERNAL_LOB_LOCATOR &locator, char *buf, siz
   return internal_lob_format_locator_string (locator, buf, buf_size, false);
 }
 
-/* the locked class must still be a class whose LOB file holds the chain; a value whose class or page is gone (dropped,
- * truncated, or its page reclaimed after a delete) is reported as vanished */
+/* The LOB file of a locked class a client locator names; a class that is gone (dropped, or without a LOB file since it
+ * was truncated) is reported as a vanished value. */
 static int
-internal_lob_check_locator_class (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator)
+internal_lob_find_locator_class_file (THREAD_ENTRY *thread_p, const OID &class_oid, VFID &lob_vfid)
 {
   HFID hfid;
-  VFID lob_vfid;
-  VPID head_vpid;
-  DISK_ISVALID owned;
   bool found = false;
   int err;
 
   /* class_oid comes from a client locator and is not covered by the token; confirm it is a real class before
    * reading its heap, so a corrupted or forged OID is refused instead of faulting heap_get_class_info (). */
-  if (!heap_does_exist (thread_p, oid_Root_class_oid, &locator.class_oid))
+  if (!heap_does_exist (thread_p, oid_Root_class_oid, &class_oid))
     {
       return internal_lob_set_value_gone ();
     }
 
-  err = heap_get_class_info (thread_p, &locator.class_oid, &hfid, NULL, &found);
+  err = heap_get_class_info (thread_p, &class_oid, &hfid, NULL, &found);
   if (err != NO_ERROR)
     {
       return err;
@@ -203,10 +200,17 @@ internal_lob_check_locator_class (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOC
     {
       return internal_lob_set_value_gone ();
     }
+  return NO_ERROR;
+}
 
-  /* the class was dropped and its OID reused, or truncated, since the locator was issued */
-  VPID_GET_FROM_OID (&head_vpid, &locator.oid);
-  owned = file_is_vpid_in_file (thread_p, &lob_vfid, &head_vpid);
+/* The chain's head page must still be in that file: not so when the class was dropped and its OID reused, or
+ * truncated, or the page was reclaimed after a delete, since the locator was issued. */
+static int
+internal_lob_check_head_in_file (THREAD_ENTRY *thread_p, const VFID &lob_vfid, const VPID &head_vpid)
+{
+  DISK_ISVALID owned = file_is_vpid_in_file (thread_p, &lob_vfid, &head_vpid);
+  int err;
+
   if (owned == DISK_ERROR)
     {
       ASSERT_ERROR_AND_SET (err);
@@ -217,6 +221,22 @@ internal_lob_check_locator_class (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOC
       return internal_lob_set_value_gone ();
     }
   return NO_ERROR;
+}
+
+/* the locked class must still be a class whose LOB file holds the chain */
+static int
+internal_lob_check_locator_class (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator)
+{
+  VFID lob_vfid;
+  VPID head_vpid;
+  int err = internal_lob_find_locator_class_file (thread_p, locator.class_oid, lob_vfid);
+
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  VPID_GET_FROM_OID (&head_vpid, &locator.oid);
+  return internal_lob_check_head_in_file (thread_p, lob_vfid, head_vpid);
 }
 
 /*
@@ -891,6 +911,192 @@ internal_lob_read (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator, 
     }
 
   return NO_ERROR;
+}
+
+/* one value of internal_lob_read_small_values (): its bytes go to dest; size stays -1 when it is not given */
+static int
+internal_lob_read_small_value (THREAD_ENTRY *thread_p, const INTERNAL_LOB_LOCATOR &locator, oos_buffer dest, int &size)
+{
+  INTERNAL_LOB_READER reader;
+  int nread = 0;
+  int err = internal_lob_read_open (thread_p, locator, reader);
+
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  if (reader.total_bytes > INTERNAL_LOB_NO_STREAM_MAX || reader.total_bytes > (DB_BIGINT) dest.size ())
+    {
+      return NO_ERROR;
+    }
+  if (reader.total_bytes > 0)
+    {
+      err = internal_lob_read_pull (thread_p, reader, dest.subspan (0, (std::size_t) reader.total_bytes), nread);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
+      if (nread != (int) reader.total_bytes)
+	{
+	  return internal_lob_set_generic_error ();
+	}
+    }
+  size = nread;
+  return NO_ERROR;
+}
+
+/* an error that ends the whole request; any other is the value's own, and its stream read reports it */
+static bool
+internal_lob_read_error_ends_request (int err)
+{
+  return err == ER_INTERRUPTED || err == ER_LK_UNILATERALLY_ABORTED || err == ER_OUT_OF_VIRTUAL_MEMORY;
+}
+
+/*
+ * internal_lob_read_small_values_bytes () - What the values of internal_lob_read_small_values () take at most:
+ *   the locators' lengths, each up to INTERNAL_LOB_NO_STREAM_MAX, and INTERNAL_LOB_READ_MAX_BYTES in all.
+ *   A BLOB's length is in bits, so it is more than its bytes.
+ */
+int
+internal_lob_read_small_values_bytes (int count, const char *const *texts, const int *text_sizes)
+{
+  DB_BIGINT total = 0;
+
+  for (int i = 0; i < count && total < INTERNAL_LOB_READ_MAX_BYTES; i++)
+    {
+      INTERNAL_LOB_LOCATOR locator;
+
+      if (internal_lob_parse_locator_string (texts[i], text_sizes[i], &locator) && locator.length > 0)
+	{
+	  total += MIN (locator.length, (DB_BIGINT) INTERNAL_LOB_NO_STREAM_MAX);
+	}
+    }
+  return (int) MIN (total, (DB_BIGINT) INTERNAL_LOB_READ_MAX_BYTES);
+}
+
+/*
+ * internal_lob_read_small_values () - Read the values client locators name, whole and without a stream.
+ *   return: NO_ERROR, or the error that stopped the request
+ *   count(in), texts(in), text_sizes(in): the locator texts
+ *   contents(out), contents_size(in): the bytes of the values given, one after the other
+ *   sizes(out): the bytes of each value, or -1 for one not given: gone, too big, past contents_size, of a class
+ *               locked by another transaction, or that failed.  The client reads that one with a stream, which waits
+ *               for the lock or reports why the value cannot be read.
+ *
+ * The class of a value given stays IS-locked until the transaction ends, as after a stream open.  The lock is not
+ * waited for: the application reads one value, and the others of the request may be of other tables.
+ */
+int
+internal_lob_read_small_values (THREAD_ENTRY *thread_p, int count, const char *const *texts, const int *text_sizes,
+				char *contents, int contents_size, int *sizes)
+{
+  INTERNAL_LOB_LOCATOR locked;	/* names the class locked last; no class when locked.oid is null */
+  bool locked_given = false;	/* a value of that class was given: its lock stays */
+  VFID lob_vfid = VFID_INITIALIZER;
+  VPID checked_vpid = VPID_INITIALIZER;
+  int used = 0;
+  int err = NO_ERROR;
+
+  OID_SET_NULL (&locked.oid);
+  OID_SET_NULL (&locked.class_oid);
+
+  /* without a snapshot vacuum can reclaim a chain while it is read */
+  if (logtb_get_mvcc_snapshot (thread_p) == NULL)
+    {
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+
+  for (int i = 0; i < count; i++)
+    {
+      INTERNAL_LOB_LOCATOR locator;
+      VPID head_vpid;
+      int granted;
+
+      sizes[i] = -1;
+      if (!internal_lob_parse_locator_string (texts[i], text_sizes[i], &locator) || locator.adopted)
+	{
+	  continue;
+	}
+      if (!OID_ISNULL (&locator.oid))
+	{
+	  if (OID_ISNULL (&locator.class_oid))
+	    {
+	      continue;
+	    }
+	  if (OID_ISNULL (&locked.oid) || !OID_EQ (&locked.class_oid, &locator.class_oid))
+	    {
+	      if (!locked_given)
+		{
+		  internal_lob_unlock_locator_class (thread_p, locked);
+		}
+	      OID_SET_NULL (&locked.oid);
+	      locked_given = false;
+	      VPID_SET_NULL (&checked_vpid);
+	      granted = lock_object (thread_p, &locator.class_oid, oid_Root_class_oid, IS_LOCK, LK_COND_LOCK);
+	      if (granted == LK_NOTGRANTED_DUE_TIMEOUT || granted == LK_NOTGRANTED)
+		{
+		  continue;
+		}
+	      if (granted != LK_GRANTED)
+		{
+		  ASSERT_ERROR_AND_SET (err);
+		  break;
+		}
+	      locked = locator;
+	      err = internal_lob_find_locator_class_file (thread_p, locator.class_oid, lob_vfid);
+	      if (err != NO_ERROR)
+		{
+		  /* none of the class's values is given */
+		  VFID_SET_NULL (&lob_vfid);
+		}
+	    }
+	  if (err == NO_ERROR && VFID_ISNULL (&lob_vfid))
+	    {
+	      /* the class was found gone for an earlier value */
+	      continue;
+	    }
+	  VPID_GET_FROM_OID (&head_vpid, &locator.oid);
+	  if (err == NO_ERROR && !VPID_EQ (&checked_vpid, &head_vpid))
+	    {
+	      err = internal_lob_check_head_in_file (thread_p, lob_vfid, head_vpid);
+	      if (err == NO_ERROR)
+		{
+		  checked_vpid = head_vpid;
+		}
+	    }
+	}
+
+      if (err == NO_ERROR)
+	{
+	  err = internal_lob_read_small_value (thread_p, locator,
+					       oos_buffer (contents + used, (std::size_t) (contents_size - used)), sizes[i]);
+	}
+      if (err != NO_ERROR)
+	{
+	  if (internal_lob_read_error_ends_request (err))
+	    {
+	      break;
+	    }
+	  er_clear ();
+	  err = NO_ERROR;
+	  sizes[i] = -1;
+	}
+      if (sizes[i] >= 0 && !OID_ISNULL (&locator.oid))
+	{
+	  locked_given = true;
+	}
+      if (sizes[i] > 0)
+	{
+	  used += sizes[i];
+	}
+    }
+
+  if (!locked_given)
+    {
+      internal_lob_unlock_locator_class (thread_p, locked);
+    }
+  return err;
 }
 
 /*
