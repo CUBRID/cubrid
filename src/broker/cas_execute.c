@@ -4661,8 +4661,13 @@ ux_oid_put (int argc, void **argv, T_NET_BUF * net_buf)
 
   if (upload_count > 0)
     {
-      /* no statement owns these uploads: the server takes them with the row now, and they can go */
-      err_code = locator_flush_instance (obj);
+      /* No statement owns these uploads: the server takes them with the row now, and they can go. The class goes first:
+       * when a SHARED attribute made it dirty, a row that does not fit after it in one copy area is left for later. */
+      err_code = locator_flush_class (ws_class_mop (obj));
+      if (err_code == NO_ERROR)
+	{
+	  err_code = locator_flush_instance (obj);
+	}
       if (err_code < 0)
 	{
 	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
