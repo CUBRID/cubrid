@@ -204,13 +204,33 @@ elo_free_structure (DB_ELO * elo)
 }
 
 /*
+ * elo_file_is_missing () - whether the file of an elo cannot be found
+ * return: true if the file cannot be found
+ * elo(in):
+ */
+static bool
+elo_file_is_missing (const DB_ELO * elo)
+{
+  bool is_missing;
+
+  er_stack_push ();
+  is_missing = es_get_file_size (elo->locator) < 0;
+  er_stack_pop ();
+
+  return is_missing;
+}
+
+/*
  * elo_copy () - Create new elo instance and copy the file located by elo.
  * return:
  * elo(in):
  * dest(out):
+ * reuse_deleted(in): true if elo is the value that the same column of the same row had. When this transaction deleted
+ *                    that value, dest takes its file back. Otherwise the file belongs to another row, whose table
+ *                    removes its LOB directory at DROP or TRUNCATE, so a deleted elo is copied and the deletion stays.
  */
 int
-elo_copy (DB_ELO * elo, DB_ELO * dest)
+elo_copy (DB_ELO * elo, DB_ELO * dest, bool reuse_deleted)
 {
   int ret;
   ES_URI out_uri;
@@ -256,6 +276,13 @@ elo_copy (DB_ELO * elo, DB_ELO * dest)
       ES_URI real_locator;
 
       state = lob_locator_find (elo->locator, real_locator);
+      if (!reuse_deleted
+	  && (state == LOB_PERMANENT_DELETED || (state == LOB_TRANSIENT_DELETED && !elo_file_is_missing (elo))))
+	{
+	  /* Copy it as a locator that this transaction did not touch. A missing file cannot be copied; its path is kept
+	   * instead of failing the statement. */
+	  state = LOB_NOT_FOUND;
+	}
       switch (state)
 	{
 	case LOB_TRANSIENT_CREATED:
@@ -311,12 +338,15 @@ elo_copy (DB_ELO * elo, DB_ELO * dest)
 	    locator = db_private_strdup (NULL, out_uri);
 	    if (locator == NULL)
 	      {
+		assert (er_errid () != NO_ERROR);
+		ret = er_errid ();
 		es_delete_file (out_uri);
 		goto error_return;
 	      }
 	    ret = lob_locator_add (locator, LOB_PERMANENT_CREATED);
 	    if (ret != NO_ERROR)
 	      {
+		es_delete_file (out_uri);
 		goto error_return;
 	      }
 	  }
@@ -359,6 +389,9 @@ error_return:
  * src_elo(in): DB_ELO structure representing the original source file.
  * prefix(in): Path prefix to be added to the destination location.
  * dest_elo(out): DB_ELO structure representing the relocated file.
+ * reuse_deleted(in): whether dest_elo may take the file of a source that this transaction deleted: keep its path if
+ *                    the file was made out of this transaction, or move the file if not. Otherwise the source is
+ *                    copied under the prefix and its deletion stays.
  *
  * Note: This function operates similarly to elo_copy (), but with the following differences:
  * 1. It adds a prefix to the destination path.
@@ -366,7 +399,7 @@ error_return:
  * 3. Currently, CUBRID supports only the ES_POSIX type, so only the ES_POSIX case is handled.
  */
 int
-elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo)
+elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo, bool reuse_deleted)
 {
   int ret = NO_ERROR;
   ES_URI out_uri;
@@ -399,25 +432,32 @@ elo_copy_with_prefix (DB_ELO * src_elo, const char *prefix, DB_ELO * dest_elo)
       ES_URI real_locator;
 
       state = lob_locator_find (src_elo->locator, real_locator);
+      if (!reuse_deleted && (state == LOB_TRANSIENT_DELETED || state == LOB_PERMANENT_DELETED))
+	{
+	  /* Do not move the file: a rollback to a savepoint restores the row that refers to it. */
+	  state = LOB_NOT_FOUND;
+	}
       switch (state)
 	{
 	case LOB_TRANSIENT_CREATED:
 	case LOB_PERMANENT_DELETED:
 	  {
+	    /* allocate before the move so that no allocation failure follows it: the moved source is gone, and the
+	     * failure path would delete the only copy */
+	    locator = (char *) db_private_alloc (NULL, sizeof (ES_URI));
+	    if (locator == NULL)
+	      {
+		assert (er_errid () != NO_ERROR);
+		ret = er_errid ();
+		goto error_return;
+	      }
+
 	    ret = es_move_file_with_prefix (real_locator, src_elo->meta_data, prefix, out_uri);
 	    if (ret != NO_ERROR)
 	      {
 		goto error_return;
 	      }
-
-	    locator = db_private_strdup (NULL, out_uri);
-	    if (locator == NULL)
-	      {
-		assert (er_errid () != NO_ERROR);
-		ret = er_errid ();
-		es_delete_file (out_uri);
-		goto error_return;
-	      }
+	    strlcpy (locator, out_uri, sizeof (ES_URI));
 
 	    ret = lob_locator_change_state (src_elo->locator, locator, LOB_PERMANENT_CREATED);
 	    if (ret != NO_ERROR)
