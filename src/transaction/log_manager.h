@@ -111,8 +111,6 @@ extern void log_append_undoredo_recdes2 (THREAD_ENTRY * thread_p, LOG_RCVINDEX r
 					 PAGE_PTR pgptr, PGLENGTH offset, const RECDES * undo_recdes,
 					 const RECDES * redo_recdes);
 
-extern void log_append_undo_recdes (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr,
-				    const RECDES * recdes);
 extern void log_append_undo_recdes2 (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, const VFID * vfid, PAGE_PTR pgptr,
 				     PGLENGTH offset, const RECDES * recdes);
 

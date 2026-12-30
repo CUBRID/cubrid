@@ -272,7 +272,11 @@ repl_clear_records (LOG_TDES * tdes)
  *
  * return: true if no replication record is written for them
  *
+ *   thread_p(in): thread entry
  *   tdes(in): transaction descriptor
+ *
+ * NOTE: Changes made under a flush mark (repl_start_flush_mark ()) are committed on their own, apart from the statement
+ *	 that made them, and are replicated even with the hint.
  */
 bool
 repl_is_skipped_by_hint (const THREAD_ENTRY * thread_p, const LOG_TDES * tdes)
@@ -582,7 +586,9 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
       return NO_ERROR;
     }
 
-  if (repl_is_skipped_by_hint (thread_p, tdes))
+  /* The hint is about the rows of the statement. A serial that this transaction holds the X lock of is written without
+   * a flush mark, and a peer that misses the write would issue the same values again after a failover. */
+  if (!serial_issue && repl_is_skipped_by_hint (thread_p, tdes))
     {
       return NO_ERROR;
     }
