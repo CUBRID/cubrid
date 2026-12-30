@@ -4125,7 +4125,6 @@ REGISTER_DAEMON (dwb_flush_block);
 int
 dwb_flush_block_daemon_init ()
 {
-  cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (1));
   dwb_flush_block_daemon_task *daemon_task = cubmem::new_nothrow<dwb_flush_block_daemon_task> (ARG_FILE_LINE);
   if (daemon_task == NULL)
     {
@@ -4134,6 +4133,7 @@ dwb_flush_block_daemon_init ()
 
   return cubmem::catch_alloc_error ([&]
   {
+    cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (1));
     dwb_flush_block_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "dwb-flush-block");
   }, sizeof (cubthread::daemon));
 }
@@ -4146,7 +4146,6 @@ REGISTER_DAEMON (dwb_file_sync_helper);
 int
 dwb_file_sync_helper_daemon_init ()
 {
-  cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (10));
   if (FI_TEST (NULL, FI_TEST_FILE_IO_DWB_DAEMON_ALLOC_FAIL, 0) != NO_ERROR)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -4160,6 +4159,7 @@ dwb_file_sync_helper_daemon_init ()
 
   return cubmem::catch_alloc_error ([&]
   {
+    cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (10));
     dwb_file_sync_helper_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "dwb-file-sync");
   }, sizeof (cubthread::daemon));
 }

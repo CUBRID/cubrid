@@ -19027,7 +19027,6 @@ pgbuf_page_maintenance_daemon_init ()
 {
   assert (pgbuf_Page_maintenance_daemon == NULL);
 
-  cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (100));
   cubthread::entry_callable_task *daemon_task =
     cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE, pgbuf_page_maintenance_execute);
   if (daemon_task == NULL)
@@ -19037,6 +19036,7 @@ pgbuf_page_maintenance_daemon_init ()
 
   return cubmem::catch_alloc_error ([&]
     {
+      cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (100));
       pgbuf_Page_maintenance_daemon =
 	cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-maintain");
     }, sizeof (cubthread::daemon));
@@ -19054,7 +19054,6 @@ pgbuf_page_flush_daemon_init ()
 {
   assert (pgbuf_Page_flush_daemon == NULL);
 
-  cubthread::looper looper = cubthread::looper (pgbuf_get_page_flush_interval);
   if (FI_TEST (NULL, FI_TEST_PAGE_BUFFER_DAEMON_ALLOC_FAIL, 0) != NO_ERROR)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -19067,6 +19066,7 @@ pgbuf_page_flush_daemon_init ()
 
   return cubmem::catch_alloc_error ([&]
     {
+      cubthread::looper looper = cubthread::looper (pgbuf_get_page_flush_interval);
       pgbuf_Page_flush_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-page-flush");
     }, sizeof (cubthread::daemon));
 }
@@ -19089,7 +19089,6 @@ pgbuf_page_post_flush_daemon_init ()
       std::chrono::milliseconds (100)
     }};
 
-  cubthread::looper looper = cubthread::looper (looper_interval);
   cubthread::entry_callable_task *daemon_task =
     cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE, pgbuf_page_post_flush_execute);
   if (daemon_task == NULL)
@@ -19099,6 +19098,7 @@ pgbuf_page_post_flush_daemon_init ()
 
   return cubmem::catch_alloc_error ([&]
     {
+      cubthread::looper looper = cubthread::looper (looper_interval);
       pgbuf_Page_post_flush_daemon =
 	cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-page-post-flush");
     }, sizeof (cubthread::daemon));
@@ -19130,9 +19130,9 @@ pgbuf_flush_control_daemon_init ()
       return NO_ERROR;
     }
 
-  cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (50));
   return cubmem::catch_alloc_error ([&]
     {
+      cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (50));
       pgbuf_Flush_control_daemon =
 	cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-flush-control");
     }, sizeof (cubthread::daemon));
