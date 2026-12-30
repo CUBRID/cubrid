@@ -4157,6 +4157,7 @@ struct pt_agg_rewrite_info
   PT_NODE *new_from;		/* new spec */
   PT_NODE *derived_select;	/* initial select (that is being derived) */
   int depth;
+  bool keep_alias;		/* the outer select list keeps the column aliases */
 };
 
 struct pt_agg_find_info
