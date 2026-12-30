@@ -3696,7 +3696,7 @@ db_get_histogram (MOP classop, const char *attr_name, DB_OBJECT **histogram_obj)
   return NO_ERROR;
 }
 
-/* columns whose histograms one request reads: it bounds the size of a reply (a string histogram can be hundreds of KB) */
+/* columns whose histograms one request asks for */
 #define STATS_HISTOGRAMS_PER_REQUEST 100
 
 /*

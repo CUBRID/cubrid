@@ -4358,7 +4358,8 @@ end:
 }
 
 /*
- * obj_get_histograms - read the _db_histogram rows of a list of columns with one request to the server
+ * obj_get_histograms - read the _db_histogram rows of a list of columns with one request to the server, or more when
+ *                      the rows are large (xstats_get_histograms ())
  *   return : error code
  *   op(in): _db_histogram
  *   values(in): n_keys * 2 values: the class and the column name of each row to read
@@ -4379,7 +4380,7 @@ obj_get_histograms (MOP op, const DB_VALUE * values[], int n_keys, int *found, D
   int attr_ids[STATS_HISTOGRAM_N_VALUES];
   BTID btid;
   DB_VALUE *keys = NULL;
-  int i;
+  int i, n_read = 0;
 
   for (i = 0; i < n_keys * STATS_HISTOGRAM_N_VALUES; i++)
     {
@@ -4412,7 +4413,11 @@ obj_get_histograms (MOP op, const DB_VALUE * values[], int n_keys, int *found, D
     {
       attr_ids[STATS_HISTOGRAM_NULL_FREQUENCY] = null_frequency->id;
       attr_ids[STATS_HISTOGRAM_VALUES] = histogram_values->id;
-      error = stats_get_histograms_from_server (ws_oid (op), &btid, keys, n_keys, attr_ids, found, histograms);
+      for (i = 0; i < n_keys && error == NO_ERROR; i += n_read)
+	{
+	  error = stats_get_histograms_from_server (ws_oid (op), &btid, &keys[i], n_keys - i, attr_ids, &found[i],
+						    &histograms[i * STATS_HISTOGRAM_N_VALUES], &n_read);
+	}
     }
 
   free_catalog_keys (keys, n_keys);

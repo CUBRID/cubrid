@@ -1271,6 +1271,10 @@ stats_compare_data (DB_DATA * data1_p, DB_DATA * data2_p, DB_TYPE type)
 }
 #endif
 
+/* a reply of xstats_get_histograms () takes no more rows from this size on: the histogram of one long string column can
+ * be hundreds of KB, and a server holds a reply for each connection that compiles */
+#define STATS_HISTOGRAMS_REPLY_SIZE (2 * 1024 * 1024)
+
 /*
  * xstats_get_histograms () - read the _db_histogram rows of a list of keys
  *   return: NO_ERROR or an error code
@@ -1285,8 +1289,10 @@ stats_compare_data (DB_DATA * data1_p, DB_DATA * data2_p, DB_TYPE type)
  *
  * Note: no lock is taken, so a compilation does not wait for an UPDATE STATISTICS that has not committed. The keys are
  *	 looked up first, each under its own catalog read snapshot as btree_find_unique_internal () does for this class;
- *	 the rows are then read under one, so the histograms of a table are of one point in time. A row that is gone by
+ *	 the rows are then read under one, so the histograms of a reply are of one point in time. A row that is gone by
  *	 then counts as none.
+ *	 The reply ends after the key that brings it to STATS_HISTOGRAMS_REPLY_SIZE: the client asks again for the keys
+ *	 that are left (obj_get_histograms ()).
  */
 int
 xstats_get_histograms (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid, DB_VALUE * keys, int n_keys,
@@ -1369,7 +1375,7 @@ xstats_get_histograms (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid, DB
       is_attrinfo_started = true;
     }
 
-  for (i = 0; i < n_keys; i++)
+  for (i = 0; i < n_keys && used < STATS_HISTOGRAMS_REPLY_SIZE; i++)
     {
       RECDES recdes = RECDES_INITIALIZER;
       SCAN_CODE scan = S_DOESNT_EXIST;

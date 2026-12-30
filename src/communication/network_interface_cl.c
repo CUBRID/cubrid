@@ -6423,16 +6423,18 @@ histogram_build_multi_by_reservoir_request (OID * class_oid, int attr_cnt, const
  *   found(out): for each key, 1 if it has a row, 0 if not
  *   values(out): STATS_HISTOGRAM_N_VALUES values for each key, NULL for a key without a row. The caller clears them,
  *		  after an error too.
+ *   n_read(out): the keys the reply covers, from the first on: 1 or more when there is no error
  */
 int
 stats_get_histograms_from_server (OID * class_oid, BTID * btid, DB_VALUE * keys, int n_keys, const int *attr_ids,
-				  int *found, DB_VALUE * values)
+				  int *found, DB_VALUE * values, int *n_read)
 {
   char *area = NULL, *ptr;
   int area_size = 0;
   int error = NO_ERROR;
   int i, k;
 
+  *n_read = 0;
   for (i = 0; i < n_keys; i++)
     {
       found[i] = 0;
@@ -6505,7 +6507,7 @@ stats_get_histograms_from_server (OID * class_oid, BTID * btid, DB_VALUE * keys,
   if (error == NO_ERROR)
     {
       ptr = area;
-      for (i = 0; i < n_keys; i++)
+      for (i = 0; i < n_keys && ptr < area + area_size; i++)
 	{
 	  int has_row = 0;
 
@@ -6520,6 +6522,7 @@ stats_get_histograms_from_server (OID * class_oid, BTID * btid, DB_VALUE * keys,
 	      ptr = or_unpack_value (ptr, &values[i * STATS_HISTOGRAM_N_VALUES + k]);
 	    }
 	}
+      *n_read = i;
     }
 
   if (area != NULL)
