@@ -112,6 +112,8 @@ typedef enum
   FI_TEST_LOG_MANAGER_CDC_ARCHIVE_MOUNT_FAIL = 500005,	/* (FI_INSERTED only) the CDC LSA range check and the CDC search
 							 * by time cannot mount a log archive, even if it is mounted
 							 * already */
+  FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID = 500006,	/* (FI_INSERTED only) copylogdb starts every archive with the
+							 * current page id of its background archive file NULL */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */
