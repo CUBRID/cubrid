@@ -72,12 +72,18 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
     {
       int error = qmgr_fix_xasl_for_execute (thread_p, &m_xasl_id, &m_xasl_entry, &m_xclone);
 
-      if (error == NO_ERROR && !xcache_uses_clones ())
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
+      /* release_xasl () gives the fix back, in the request that ends the stream */
+      xcache_forget_fix (m_xasl_entry);
+      if (!xcache_uses_clones ())
 	{
 	  /* an uncached clone lives in this thread's private heap; END unpacks its own */
 	  xcache_retire_clone (thread_p, m_xasl_entry, &m_xclone);
 	}
-      return error;
+      return NO_ERROR;
     }
 
     void abort_dml (THREAD_ENTRY *thread_p) override

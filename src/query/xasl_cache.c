@@ -1843,6 +1843,23 @@ xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
 }
 
 /*
+ * xcache_forget_fix () - Take a fix out of the leak check done at the end of the request: the caller keeps it for a
+ *			  later request, which gives it back with xcache_unfix () as usual.
+ *
+ * return	     : Void.
+ * xcache_entry (in) : XASL cache entry fixed by this request.
+ *
+ * NOTE: The entry stays fixed. Only the debug server has the check; elsewhere this does nothing.
+ */
+void
+xcache_forget_fix (XASL_CACHE_ENTRY * xcache_entry)
+{
+  assert (xcache_entry != NULL);
+
+  XCACHE_TRACK_UNFIX (&xcache_entry->xasl_id);
+}
+
+/*
  * xcache_entry_mark_deleted () - Mark XASL cache entry for delete.
  *
  * return	     : True if no one else is using the entry and can be removed from hash.
