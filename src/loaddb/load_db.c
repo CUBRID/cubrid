@@ -932,6 +932,7 @@ loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode)
 	  fprintf (stderr, "%s\n", er_msg ());
 	  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
 						  LOADDB_MSG_FK_NOT_CHECKED));
+
 	  /* *INDENT-OFF* */
 	  for (const std::string &class_name : unchecked_classes)
 	    {
