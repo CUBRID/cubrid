@@ -1736,7 +1736,7 @@ cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_num, void *
       return ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
     }
 
-  return data_size;
+  return NO_ERROR;
 
 ODBC_ERROR:
   return ER_FAILED;

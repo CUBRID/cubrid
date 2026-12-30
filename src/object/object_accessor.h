@@ -156,6 +156,7 @@ extern MOP obj_desc_find_unique (MOP op, SM_DESCRIPTOR * desc, DB_VALUE * value,
 
 /* called by Workspace */
 extern void obj_free_memory (SM_CLASS * class_, MOBJ obj);
+extern void obj_detach_memory (SM_CLASS * class_, MOBJ obj);
 
 /* attribute locator for set handler */
 extern int obj_locate_attribute (MOP op, int attid, int for_write, char **memp, SM_ATTRIBUTE ** attp);

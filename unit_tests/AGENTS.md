@@ -8,7 +8,7 @@ Follow [docs/build.md](../docs/build.md) for presets, build modes, and scratch i
 
 | Directory | Framework | `ctest` tests |
 |-----------|-----------|---------------|
-| `bestspace_map/`, `btree_sort_merge/`, `connection/`, `double_write_buffer/`, `eval_prop/`, `histogram/`, `json_builder/`, `radix_sort/`, `scope_exit/`, `stream_session/`, `system_parameter/`, `worker_pool_elastic/` | Catch2 | `test_<module>` |
+| `alloc_error/`, `bestspace_map/`, `btree_sort_merge/`, `connection/`, `double_write_buffer/`, `eval_prop/`, `histogram/`, `json_builder/`, `memory_wrapper/`, `radix_sort/`, `scope_exit/`, `stream_session/`, `system_parameter/`, `worker_pool_elastic/` | Catch2 | `test_<module>` |
 | `log_commit_batch/`, `log_prior_inflight/`, `memory_alloc/`, `monitor/`, `object_factory/`, `packing/`, `resource_tracker/`, `string_buffer/` | own `main` | `test_<module>` |
 | `thread/` | own `main` | `test_thread`, `test_thread_wakeup` |
 | `lockfree/` | own `main` | `test_lockfree_cqueue`, `test_lockfree_freelist`, `test_lockfree_hashmap` (`hashmap short`); run `test_lockfree hashmap functional` (the long form), `hashmap performance`, `adv_func` and `adv_perf` by hand |
@@ -43,7 +43,7 @@ Any `UNIT_TESTS` or `UNIT_TEST_*` set to `ON` makes root `CMakeLists.txt` call `
 
 ## Adding a Catch2 Module
 
-1. Create `unit_tests/<module>/` with `CMakeLists.txt`, a `test_main.cpp` that holds only `#define CATCH_CONFIG_MAIN` and the include, and `test_<feature>.cpp` files. Use Catch2 v2.11.3: `#include "catch2/catch.hpp"`, not v3's `catch2/catch_all.hpp`. Copy `scope_exit/` as the template.
+1. Create `unit_tests/<module>/` with `CMakeLists.txt`, a `test_main.cpp` that holds only `#define CATCH_CONFIG_NO_POSIX_SIGNALS`, `#define CATCH_CONFIG_MAIN` and the include (Catch2 v2.11.3 does not compile with glibc 2.34 or later without the first one), and `test_<feature>.cpp` files. Use Catch2 v2.11.3: `#include "catch2/catch.hpp"`, not v3's `catch2/catch_all.hpp`. Copy `scope_exit/` as the template.
 2. In that `CMakeLists.txt`: `add_executable(test_<module> ...)`, `add_dependencies(test_<module> ${CATCH2_TARGET})` (Catch2 is header-only; do not link it), engine libraries only if the code under test needs them, and `add_test(NAME test_<module> COMMAND test_<module>)`.
 3. In `unit_tests/CMakeLists.txt`: add `option (UNIT_TEST_<MODULE> "...")` and a guarded block `if (UNIT_TESTS OR UNIT_TEST_<MODULE>)` → `add_subdirectory(<module>)`.
 4. Add the module to the table above.

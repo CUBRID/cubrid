@@ -170,6 +170,8 @@ namespace cubpl
 	return NO_ERROR;
       }
 
+    /* the arguments that follow in the stream must be read from their place */
+    cubmem::no_refusal scope (num_args * sizeof (char *));
     arg_mode = (int *) db_private_alloc (NULL, (num_args) * sizeof (int));
     arg_type = (int *) db_private_alloc (NULL, (num_args) * sizeof (int));
     arg_default_value_size = (int *) db_private_alloc (NULL, (num_args) * sizeof (int));
@@ -212,11 +214,7 @@ namespace cubpl
     is_parallel_enabled = false;
     memset (&ext, 0, sizeof (pl_ext));
 
-#if defined (SERVER_MODE)
-    is_disposable = (thread_get_thread_entry_info ()->private_heap_id != 0);
-#else
     is_disposable = true;
-#endif
   }
 
   pl_signature::~pl_signature ()
@@ -236,6 +234,7 @@ namespace cubpl
       }
     else
       {
+	CHECK_NULL_AND_FREE (owner, ext.sp.compile_id);
 	CHECK_NULL_AND_FREE (owner, ext.sp.target_class_name);
 	CHECK_NULL_AND_FREE (owner, ext.sp.target_method_name);
       }
@@ -274,6 +273,11 @@ namespace cubpl
       }
     else
       {
+	serializator.pack_bool (ext.sp.compile_id != nullptr);
+	if (ext.sp.compile_id)
+	  {
+	    serializator.pack_c_string (ext.sp.compile_id, strlen (ext.sp.compile_id));
+	  }
 	serializator.pack_bool (ext.sp.target_class_name != nullptr);
 	if (ext.sp.target_class_name)
 	  {
@@ -285,6 +289,7 @@ namespace cubpl
 	    serializator.pack_c_string (ext.sp.target_method_name, strlen (ext.sp.target_method_name));
 	  }
 	serializator.pack_oid (ext.sp.code_oid);
+	serializator.pack_bool (ext.sp.is_pkg_code);
       }
   }
 
@@ -339,6 +344,7 @@ namespace cubpl
 	if (arg.arg_size > 0)
 	  {
 	    int cnt;
+	    cubmem::no_refusal scope (sizeof (int) * arg.arg_size);
 	    ext.method.arg_pos = (int *) db_private_alloc (NULL, sizeof (int) * arg.arg_size);
 	    deserializator.unpack_int_array (ext.method.arg_pos, cnt);
 	    assert (cnt == arg.arg_size);
@@ -351,6 +357,18 @@ namespace cubpl
     else
       {
 	bool has_n = false;
+	deserializator.unpack_bool (has_n);
+	if (has_n)
+	  {
+	    cubmem::extensible_block class_name_blk { cubmem::PRIVATE_BLOCK_ALLOCATOR };
+	    deserializator.unpack_string_to_memblock (class_name_blk);
+	    ext.sp.compile_id = class_name_blk.release_ptr ();
+	  }
+	else
+	  {
+	    ext.sp.compile_id = nullptr;
+	  }
+
 	deserializator.unpack_bool (has_n);
 	if (has_n)
 	  {
@@ -376,6 +394,7 @@ namespace cubpl
 	  }
 
 	deserializator.unpack_oid (ext.sp.code_oid);
+	deserializator.unpack_bool (ext.sp.is_pkg_code);
       }
   }
 
@@ -411,6 +430,11 @@ namespace cubpl
       }
     else
       {
+	size += serializator.get_packed_bool_size (size); // has compile_id
+	if (ext.sp.compile_id)
+	  {
+	    size += serializator.get_packed_c_string_size (ext.sp.compile_id, strlen (ext.sp.compile_id), size);
+	  }
 	size += serializator.get_packed_bool_size (size); // has target_class_name
 	if (ext.sp.target_class_name)
 	  {
@@ -423,6 +447,7 @@ namespace cubpl
 	  }
 
 	size += serializator.get_packed_oid_size (size); // code_oid
+	size += serializator.get_packed_bool_size (size); // is_pkg_code
       }
 
     return size;
@@ -438,11 +463,7 @@ namespace cubpl
     : num_sigs {0}
     , sigs {nullptr}
   {
-#if defined (SERVER_MODE)
-    is_disposable = (thread_get_thread_entry_info ()->private_heap_id != 0);
-#else
     is_disposable = true;
-#endif
   }
 
   pl_signature_array::~pl_signature_array ()

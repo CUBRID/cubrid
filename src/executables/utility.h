@@ -470,7 +470,8 @@ typedef enum
   COMPACTDB_MSG_HEAP_COMPACT_FAILED = 45,
   COMPACTDB_MSG_HEAP_COMPACT_SUCCEEDED = 46,
   COMPACTDB_MSG_EXCEED_MAX_LEN = 47,
-  COMPACTDB_MSG_EXCEED_MAX_USER_LEN = 48
+  COMPACTDB_MSG_EXCEED_MAX_USER_LEN = 48,
+  COMPACTDB_MSG_DROPPED_CLASS_REFERENCED = 49
 } MSGCAT_COMPACTDB_MSG;
 
 /* Message id in the set MSGCAT_UTIL_SET_UNLOADDB */
@@ -486,7 +487,8 @@ typedef enum
   UNLOADDB_MSG_EXCEED_MAX_LEN = 50,
   UNLOADDB_MSG_EXCEED_MAX_USER_LEN = 51,
   UNLOADDB_MSG_CLASS_NOT_FOUND = 52,
-  UNLOADDB_MSG_BINARY_ROW_TOO_LARGE = 53
+  UNLOADDB_MSG_BINARY_ROW_TOO_LARGE = 53,
+  UNLOADDB_MSG_TRIGGER_PRIORITY_INFINITE = 54
 } MSGCAT_UNLOADDB_MSG;
 
 /* Message id in the set MSGCAT_UTIL_SET_LOADDB */
@@ -1498,6 +1500,13 @@ typedef struct _ha_config
 #define LOAD_REPARTITIONING_S                   11828
 #define LOAD_REPARTITIONING_L                   "repartitioning"
 
+/*
+ * A line of a schema, index or trigger file of unloaddb that has BLOB or CLOB in it: they are the types stored in the
+ * database. A file of a version before CBRD-26929 does not have the line, and loaddb reads its BLOB and CLOB, which were
+ * stored in external files, as BFILE and CFILE.
+ */
+#define UNLOADDB_INTERNAL_LOB_MARK              "-- !INTERNAL_LOB!"
+
 /* unloaddb option list */
 #define UNLOAD_INPUT_CLASS_FILE_S               'i'
 #define UNLOAD_INPUT_CLASS_FILE_L               "input-class-file"
@@ -1972,6 +1981,8 @@ typedef struct _ha_config
 #define UTILITY_INIT_FUNC_NAME	        "utility_initialize"
 #define UTILITY_ADMIN_USAGE_FUNC_NAME   "util_admin_usage"
 #define UTILITY_ADMIN_VERSION_FUNC_NAME "util_admin_version"
+#define UTILITY_USAGE_FUNC_NAME         "util_print_usage"
+typedef void (*UTILITY_USAGE_FUNC) (int, const char *);
 typedef int (*UTILITY_INIT_FUNC) (void);
 
 /* extern functions */
@@ -1981,6 +1992,7 @@ extern "C"
 #endif
   extern int utility_initialize (void);
   extern const char *utility_get_generic_message (int message_index);
+  extern void util_print_usage (int utility_index, const char *argv0);
   extern int check_database_name (const char *name);
   extern int check_new_database_name (const char *name);
   extern int check_volume_name (const char *name);
@@ -2033,7 +2045,6 @@ extern "C"
     const char *command_name;
     char *argv0;
     char **argv;
-    bool valid_arg;
   } UTIL_FUNCTION_ARG;
   typedef int (*UTILITY_FUNCTION) (UTIL_FUNCTION_ARG *);
 

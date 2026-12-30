@@ -104,6 +104,8 @@ static void bind_write_object (BIND_LINE * line, const BIND_HEADER * header, cha
 			       INTL_CODESET charset);
 static void bind_write_lob (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value,
 			    INTL_CODESET charset);
+static void bind_write_internal_lob (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value,
+				     INTL_CODESET charset);
 static void bind_write_internal_lob_upload (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value,
 					    INTL_CODESET charset);
 
@@ -143,8 +145,8 @@ static const struct
   {"RESULTSET", NULL},			/* CCI_U_TYPE_RESULTSET */
   {"BIGINT", bind_write_bigint},	/* CCI_U_TYPE_BIGINT */
   {"DATETIME", bind_write_datetime},	/* CCI_U_TYPE_DATETIME */
-  {"BLOB", NULL},			/* CCI_U_TYPE_BLOB */
-  {"CLOB", NULL},			/* CCI_U_TYPE_CLOB */
+  {"BLOB", bind_write_internal_lob},	/* CCI_U_TYPE_BLOB */
+  {"CLOB", bind_write_internal_lob},	/* CCI_U_TYPE_CLOB */
   {"ENUM", bind_write_string},		/* CCI_U_TYPE_ENUM */
   {"USHORT", bind_write_short},		/* CCI_U_TYPE_USHORT */
   {"UINT", bind_write_int},		/* CCI_U_TYPE_UINT */
@@ -232,11 +234,9 @@ bind_line_append (BIND_LINE * line, const char *p, int n)
 static void
 bind_value_write (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value, INTL_CODESET charset)
 {
-  int data_size;
   BIND_WRITE_FN write_func = NULL;
 
-  net_arg_get_size (&data_size, net_value);
-  if (data_size > 0 && type > CCI_U_TYPE_FIRST && type <= CCI_U_TYPE_LAST)
+  if (type > CCI_U_TYPE_FIRST && type <= CCI_U_TYPE_LAST && !net_arg_is_null (type, net_value))
     {
       write_func = bind_type_tbl[(int) type].write_func;
     }
@@ -438,7 +438,7 @@ bind_write_set (BIND_LINE * line, const BIND_HEADER * header, char type, void *n
 	  break;
 	}
       net_arg_get_size (&ele_size, cur_p);
-      if (ele_size < 0 || ele_size > remain_size - NET_SIZE_INT)
+      if (ele_size > remain_size - NET_SIZE_INT)
 	{
 	  break;
 	}
@@ -451,7 +451,7 @@ bind_write_set (BIND_LINE * line, const BIND_HEADER * header, char type, void *n
 	  print_comma = true;
 	}
       bind_value_write (line, NULL, ele_type, cur_p, charset);
-      ele_size += NET_SIZE_INT;
+      ele_size = NET_SIZE_INT + MAX (ele_size, 0);
       cur_p += ele_size;
       remain_size -= ele_size;
     }
@@ -489,6 +489,18 @@ bind_write_lob (BIND_LINE * line, const BIND_HEADER * header, char type, void *n
       bind_line_printf (line, "%s", "invalid LOB");
     }
   db_value_clear (&db_val);
+}
+
+/* a BLOB/CLOB bound by its content: the SQL log keeps no LOB value (broker_log_converter replays it as NULL) */
+static void
+bind_write_internal_lob (BIND_LINE * line, const BIND_HEADER * header, char type, void *net_value, INTL_CODESET charset)
+{
+  char *str_val;
+  int val_size;
+
+  /* a NUL follows the content and is counted in val_size */
+  net_arg_get_str (&str_val, &val_size, net_value);
+  BIND_PRINT (line, header, "<LOB of %d bytes>", val_size - 1);
 }
 
 static void

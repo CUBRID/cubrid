@@ -31,5 +31,7 @@
 #include "query_list.h" /* QUERY_ID, QFILE_LIST_ID */
 #include "query_manager.h"
 
-int sp_get_code_attr (THREAD_ENTRY *thread_p, const std::string &attr_name, const OID *sp_oidp, DB_VALUE *result);
+int sp_get_code_attr (THREAD_ENTRY *thread_p, const std::string &attr_name, const OID *sp_oidp, bool is_pkg_code,
+		      DB_VALUE *result);
+
 #endif				/* _SP_CODE_HPP_ */
