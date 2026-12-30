@@ -3418,7 +3418,8 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
     }
   qo_hjoin_unmemoize_filter_target (xasl, probe_scan);
 
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
+  /* a constant that found no memory: the parser has the error */
+  assert (er_errid () == NO_ERROR || er_errid () == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 
 cleanup:
   if (build_val_pos != NULL)
@@ -4081,6 +4082,31 @@ qo_is_index_iss_scan (QO_PLAN * plan)
     }
 
   return false;
+}
+
+/*
+ * qo_iss_hint_direction () - the scan direction an INDEX_SS_ASC or INDEX_SS_DESC hint gives an index skip scan
+ *   return: PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC or PT_HINT_NONE
+ *   plan(in): QO_PLAN
+ */
+PT_HINT_ENUM
+qo_iss_hint_direction (QO_PLAN * plan)
+{
+  PT_HINT_ENUM direction;
+
+  if (plan == NULL || plan->plan_type != QO_PLANTYPE_SCAN || !qo_is_index_iss_scan (plan))
+    {
+      return PT_HINT_NONE;
+    }
+
+  direction = QO_NODE_HINT (plan->plan_un.scan.node) & (PT_HINT_INDEX_SS_ASC | PT_HINT_INDEX_SS_DESC);
+  if (direction != PT_HINT_INDEX_SS_ASC && direction != PT_HINT_INDEX_SS_DESC)
+    {
+      /* both or neither */
+      return PT_HINT_NONE;
+    }
+
+  return direction;
 }
 
 /*
@@ -5028,6 +5054,32 @@ qo_get_key_limit_from_ordbynum (PARSER_CONTEXT * parser, QO_PLAN * plan, xasl_no
   regu_ptr_list_free (lower);
 
   return limit_infop;
+}
+
+/*
+ * qo_is_instnum_upper_bound () - check if the instnum predicate gives no lower limit
+ *   return: true if there is no instnum predicate or it is only upper limits; false if it has a lower limit or a term
+ *	     that cannot be read as a limit
+ *   parser(in): the parser context
+ *   xasl(in): the full XASL node
+ */
+bool
+qo_is_instnum_upper_bound (PARSER_CONTEXT * parser, xasl_node * xasl)
+{
+  REGU_PTR_LIST lower = NULL, upper = NULL;
+  bool is_upper_bound;
+
+  if (xasl == NULL || xasl->instnum_pred == NULL)
+    {
+      return true;
+    }
+
+  is_upper_bound = (qo_get_limit_from_instnum_pred (parser, xasl->instnum_pred, &lower, &upper) && lower == NULL);
+
+  regu_ptr_list_free (lower);
+  regu_ptr_list_free (upper);
+
+  return is_upper_bound;
 }
 
 /*
@@ -6082,10 +6134,6 @@ exit:
  * subplan (in)   : the subplan that is verified at current step
  * sort_plan (in) : the subplan that refers to the table that has the order by
  *		    columns
- * is_outer (in)  : The position of sort plan relative to sub-plan in the join
- *		    chain. If true, sort plan must be position to the left in
- *		    the chain (is "outer-more"), otherwise it must be to the
- *		    right ("inner-more").
  *
  * NOTE:  The function checks the join conditions between sub-plan and
  *	  sort-plan. It is supposed that sort-plan is outer and sub-plan is
@@ -6096,7 +6144,7 @@ qo_check_subplan_join_cond_for_multi_range_opt (QO_PLAN * parent, QO_PLAN * subp
 {
   QO_ENV *env = NULL;
   QO_NODE *node_of_sort_table = NULL, *node_of_subplan = NULL;
-  BITSET_ITERATOR iter_t, iter_n, iter_segs;
+  BITSET_ITERATOR iter_n, iter_segs;
   QO_TERM *jt = NULL;
   QO_NODE *jn = NULL;
   int t, n, seg_idx, k, k_seg_idx;
@@ -6118,15 +6166,21 @@ qo_check_subplan_join_cond_for_multi_range_opt (QO_PLAN * parent, QO_PLAN * subp
   assert (node_of_sort_table != NULL && node_of_subplan != NULL);
 
   /*
-   * Scan all the parent's join terms: jt.
+   * Scan all the terms of the query: jt. The parent's join_terms do not hold the key terms of an index join.
    *   If jt is a valid join-term (is a join between sub-plan and sort plan),
    *   the segment that belong to the sort plan must be positioned in index
    *   before the first sort column and it must not be in a range term.
    */
-  for (t = bitset_iterate (&(parent->plan_un.join.join_terms), &iter_t); t != -1; t = bitset_next_member (&iter_t))
+  for (t = 0; t < env->nterms; t++)
     {
       jt = QO_ENV_TERM (env, t);
       assert (jt != NULL);
+
+      /* a dummy join term drops no row: it has no comparison, or one that the other terms imply */
+      if (QO_TERM_CLASS (jt) == QO_TC_DUMMY_JOIN)
+	{
+	  continue;
+	}
 
       is_jterm_relevant = false;
       for (n = bitset_iterate (&(jt->nodes), &iter_n); n != -1; n = bitset_next_member (&iter_n))

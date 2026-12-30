@@ -180,7 +180,7 @@ namespace cubxasl
       bool part_key_descending;	/* true, if the aggregate is part key descending */
       bool dummy; /* for alignment, free space for future use */
     } flag;
-    int is_ended;		/* true, if the aggregate is ended */
+    bool is_ended;		/* true, if the aggregate is ended */
 #if defined (SERVER_MODE) || defined (SA_MODE)
     bool is_answered;		/* this execution takes the value of an agg_optimized aggregate without its rows: set to
 				 * the plan's choice when the block starts, cleared when the execution gives it up and
