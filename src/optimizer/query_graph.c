@@ -13240,6 +13240,14 @@ qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
 
       if (QO_TERM_CLASS (term) == QO_TC_DUMMY_JOIN)
 	{
+	  if (QO_TERM_JOIN_TYPE (term) != JOIN_INNER && BITSET_MEMBER (QO_TERM_NODES (term), QO_NODE_IDX (pk_node))
+	      && BITSET_MEMBER (QO_TERM_NODES (term), QO_NODE_IDX (fk_node)))
+	    {
+	      /* the two nodes are outer joined by an ON clause that does not read both of them: not a full join.
+	       * A join term of an outer join is refused below; this one would be skipped before that check */
+	      return false;
+	    }
+
 	  /* skip always true dummy join terms */
 	  continue;
 	}
