@@ -1637,7 +1637,9 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1473 Vacuum stopped taking new log blocks at block %1$lld: out of memory. Archive logs pile up until the server restarts. Restart it with the TDE key file (_keys) in place; vacuum then processes those blocks.
 
-1474 Last Error
+1474 Internal error: INDEX %1$s ON CLASS %2$s (CLASS_OID: %3$d|%4$d|%5$d). B+tree key %6$s entry for object OID: %7$d|%8$d|%9$d is recorded with another class (CLASS_OID: %10$d|%11$d|%12$d) on B+tree: %13$d|%14$d|%15$d. checkdb does not repair it. Rebuild the index on the class that defines it.
+
+1475 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

@@ -1900,7 +1900,9 @@
 #define ER_VACUUM_BLOCK_BUFFER_OVERFLOW             -1472
 #define ER_VACUUM_BLOCK_HANDOFF_STOPPED             -1473
 
-#define ER_LAST_ERROR                               -1474
+#define ER_LC_INCONSISTENT_BTREE_ENTRY_TYPE9        -1474
+
+#define ER_LAST_ERROR                               -1475
 
 /*
  * CAUTION!

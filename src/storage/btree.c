@@ -9712,13 +9712,15 @@ btree_keyoid_checkscan_start (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CHECKS
  *   cls_oid(in):
  *   key(in): Key pointer
  *   oid(in): Object identifier for the key
+ *   is_other_class(out): true if the object is found but recorded with a class other than cls_oid (may be NULL)
+ *   other_cls_oid(out): that class. NULL if and only if is_other_class is NULL
  *
  * Note: Check if the given key-oid pair exists in the index, as an object visible to the transaction's snapshot.
  *	 The object is looked up the way insert and delete find it, instead of reading every object of the key.
  */
 DISK_ISVALID
 btree_keyoid_checkscan_check (THREAD_ENTRY * thread_p, BTREE_CHECKSCAN * btscan, OID * cls_oid, DB_VALUE * key,
-			      OID * oid)
+			      OID * oid, bool * is_other_class, OID * other_cls_oid)
 {
   BTID_INT *btid_int = &btscan->btid_int;
   PAGE_PTR leaf_page = NULL;
@@ -9733,6 +9735,14 @@ btree_keyoid_checkscan_check (THREAD_ENTRY * thread_p, BTREE_CHECKSCAN * btscan,
   DISK_ISVALID status = DISK_ERROR;
 
   assert (!pr_is_set_type (DB_VALUE_DOMAIN_TYPE (key)));
+
+  assert ((is_other_class == NULL) == (other_cls_oid == NULL));
+
+  if (is_other_class != NULL)
+    {
+      *is_other_class = false;
+      OID_SET_NULL (other_cls_oid);
+    }
 
   if (btree_locate_key (thread_p, btid_int, key, NULL, DB_EQ, NULL, &slot_id, &leaf_page, &found) != NO_ERROR)
     {
@@ -9807,6 +9817,11 @@ btree_keyoid_checkscan_check (THREAD_ENTRY * thread_p, BTREE_CHECKSCAN * btscan,
 	}
       if (!OID_EQ (&found_class_oid, cls_oid))
 	{
+	  if (is_other_class != NULL)
+	    {
+	      *is_other_class = true;
+	      COPY_OID (other_cls_oid, &found_class_oid);
+	    }
 	  status = DISK_INVALID;
 	  goto end;
 	}
