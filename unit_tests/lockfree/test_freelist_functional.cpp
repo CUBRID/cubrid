@@ -24,6 +24,9 @@
 #include "lockfree_freelist.hpp"
 #include "lockfree_hashmap.hpp"
 #include "lockfree_transaction_system.hpp"
+#if defined (SERVER_MODE)
+#include "memory_segment.h"
+#endif
 #include "string_buffer.hpp"
 
 #include <cassert>
@@ -39,6 +42,15 @@ using namespace lockfree;
 
 namespace test_lockfree
 {
+  static inline std::uintptr_t
+  test_lf_heap_id (void)
+  {
+#if defined (SERVER_MODE)
+    return shmem_get_heap_id (SHMEM_ID_LOCK_TABLE);
+#else
+    return 0;
+#endif
+  }
   //
   // Layout guard for the node wrapper. See plan/lockfree DESIGN_CBRD-24794 D1: the wrapper carried a vtable
   // pointer and an owner pointer on top of the retire link and retire id, 32 bytes on every node of every
@@ -150,7 +162,7 @@ namespace test_lockfree
       {
 	const size_t expected = request.block_size * request.block_count;
 
-	lockfree::tran::system l_lfsys { 1 };
+	lockfree::tran::system l_lfsys { 1, test_lf_heap_id () };
 	my_freelist l_freelist { l_lfsys, request.block_size, request.block_count };
 
 	const size_t allocated = l_freelist.get_alloc_count ();
@@ -214,7 +226,7 @@ namespace test_lockfree
 
     test_common::sync_cout ("test_reclaim_after_idle\n");
 
-    lockfree::tran::system l_lfsys { 1 };
+    lockfree::tran::system l_lfsys { 1, test_lf_heap_id () };
     my_freelist l_freelist { l_lfsys, 16, 2 };
     tran::index l_index = l_lfsys.assign_index ();
 
@@ -345,7 +357,7 @@ namespace test_lockfree
 
       const size_t LOCKFREE_MAX_TRANS = 1 + thread_count;
 
-      lockfree::tran::system l_lfsys { LOCKFREE_MAX_TRANS };
+      lockfree::tran::system l_lfsys { LOCKFREE_MAX_TRANS, test_lf_heap_id () };
       my_freelist l_freelist { l_lfsys, BLOCK_SIZE, START_BLOCK_COUNT };
 
       test_common::sync_cout (desc_str.get_buffer ());

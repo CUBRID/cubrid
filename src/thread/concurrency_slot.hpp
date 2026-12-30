@@ -29,10 +29,13 @@
 #include "thread_entry.hpp"
 #include "thread_daemon.hpp"
 #include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 #include <atomic>
+#include <cstddef>
 #include <map>
 #include <chrono>
+#include <new>
 #include <vector>
 #include <list>
 #include <queue>
@@ -108,6 +111,25 @@ namespace cubthread
 
     public:
       ~concurrency_slot ();
+
+      static void operator delete (void *ptr) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+      static void operator delete (void *ptr, std::size_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+#if __cpp_aligned_new
+      static void operator delete (void *ptr, std::align_val_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+      static void operator delete (void *ptr, std::size_t, std::align_val_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+#endif
 
       void reset ();
 

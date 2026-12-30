@@ -39026,16 +39026,55 @@ try
 	    }
 #if !defined (NDEBUG)
 	  {
-	    cubmem::string line (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE), "{");
+	    char small_buf[16];
+	    size_t small_len = 1;
+	    small_buf[0] = '{';
+	    small_buf[1] = '\0';
+	    bool use_heap = false;
+	    cubmem::string line (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
 	    for (size_t i = 0; i < oos_references.size (); ++i)
 	      {
 		char oid_buf[32];
-		if (i > 0)
-		  line.append (", ");
-		line.append (oid_to_string (oid_buf, sizeof oid_buf, &oos_references[i].ref.head_oid));
+		const char *sep = (i > 0) ? ", " : "";
+		const size_t sep_len = (i > 0) ? 2 : 0;
+		const char *oid_str = oid_to_string (oid_buf, sizeof oid_buf, &oos_references[i].ref.head_oid);
+		const size_t oid_len = strlen (oid_str);
+		if (!use_heap && small_len + sep_len + oid_len + 1 < sizeof (small_buf))
+		  {
+		    if (sep_len > 0)
+		      {
+			memcpy (small_buf + small_len, sep, sep_len);
+			small_len += sep_len;
+		      }
+		    memcpy (small_buf + small_len, oid_str, oid_len);
+		    small_len += oid_len;
+		    small_buf[small_len] = '\0';
+		  }
+		else
+		  {
+		    if (!use_heap)
+		      {
+			line.assign (small_buf, small_len);
+			use_heap = true;
+		      }
+		    if (sep_len > 0)
+		      {
+			line.append (sep, sep_len);
+		      }
+		    line.append (oid_str, oid_len);
+		  }
 	      }
-	    line += '}';
-	    oos_debug ("Total %zu found. OOS OIDs: %s", oos_references.size (), line.c_str ());
+	    if (!use_heap)
+	      {
+		small_buf[small_len++] = '}';
+		small_buf[small_len] = '\0';
+		oos_debug ("Total %zu found. OOS OIDs: %s", oos_references.size (), small_buf);
+	      }
+	    else
+	      {
+		line += '}';
+		oos_debug ("Total %zu found. OOS OIDs: %s", oos_references.size (), line.c_str ());
+	      }
 	  }
 #endif
 	  return NO_ERROR;
