@@ -345,6 +345,9 @@
   /* the statistics of an index that DDL made - appended at the end so no existing request number moves */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_UPDATE_NEW_INDEX_STATISTICS) \
   \
+  /* moving the LOB files of a promoted partition into its column directories, appended likewise */ \
+  NET_SERVER_REQUEST_ITEM(NET_SERVER_LC_RELOCATE_LOBS) \
+  \
   /* the histograms of a table - appended at the end so no existing request number moves */ \
   NET_SERVER_REQUEST_ITEM(NET_SERVER_QST_GET_HISTOGRAMS)
 
