@@ -417,6 +417,7 @@ static void mq_invert_insert_values (PARSER_CONTEXT * parser, PT_NODE * attr, PT
 static void mq_invert_insert_subquery (PARSER_CONTEXT * parser, PT_NODE ** attr, PT_NODE * subquery);
 static void mq_invert_insert_defaults (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int mq_invert_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
+static int mq_check_derived_assignments (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * assignments);
 static PT_NODE *mq_push_arg2 (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * dot_arg2);
 static PT_NODE *mq_lambda_node_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *continue_walk);
 static PT_NODE *mq_lambda_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
@@ -9366,6 +9367,13 @@ mq_translate_update (PARSER_CONTEXT * parser, PT_NODE * update_statement)
 
   if (update_statement)
     {
+      if (!pt_has_error (parser)
+	  && mq_check_derived_assignments (parser, update_statement,
+					   update_statement->info.update.assignment) != NO_ERROR)
+	{
+	  return NULL;
+	}
+
       /* mark specs on translated tree and add oids where necessary */
       pt_mark_spec_list_for_update (parser, update_statement);
 
