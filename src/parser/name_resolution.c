@@ -271,7 +271,10 @@ static void pt_resolve_group_having_alias_pt_sort_spec (PARSER_CONTEXT * parser,
 
 static void pt_resolve_group_having_alias_pt_name (PARSER_CONTEXT * parser, PT_NODE ** node_p, PT_NODE * select_list);
 
-static void pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * select_list);
+static int pt_get_operator_precedence (PT_OP_TYPE op);
+static void pt_parenthesize_alias_expr (PT_NODE * parent, PT_NODE * expr, PT_NODE * arg, bool is_left);
+static void pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * parent,
+						   PT_NODE * select_list);
 
 static void pt_resolve_group_having_alias_internal (PARSER_CONTEXT * parser, PT_NODE ** node_p, PT_NODE * select_list);
 
@@ -11345,14 +11348,180 @@ pt_resolve_group_having_alias_pt_name (PARSER_CONTEXT * parser, PT_NODE ** node_
 }
 
 /*
+ * pt_get_operator_precedence () - how tightly an operator binds its operands in the printed text
+ *   return: a larger number binds tighter; PT_PRECEDENCE_NONE if op is printed as a function call, CASE and so on, which
+ *	     delimits its operands by itself
+ *   op(in):
+ *
+ * Note: the order follows the grammar, from expression_strcat to factor_ (csql_grammar.y). The operators of predicates
+ *       and of logical expressions are not told apart: one of them inside another is always put in parentheses.
+ */
+#define PT_PRECEDENCE_NONE 0
+#define PT_PRECEDENCE_PREDICATE 1
+
+static int
+pt_get_operator_precedence (PT_OP_TYPE op)
+{
+  switch (op)
+    {
+    case PT_AND:
+    case PT_OR:
+    case PT_XOR:
+    case PT_NOT:
+    case PT_IS:
+    case PT_IS_NOT:
+    case PT_EXISTS:
+    case PT_BETWEEN:
+    case PT_NOT_BETWEEN:
+    case PT_BETWEEN_AND:
+    case PT_LIKE:
+    case PT_NOT_LIKE:
+    case PT_LIKE_ESCAPE:
+    case PT_RLIKE:
+    case PT_NOT_RLIKE:
+    case PT_RLIKE_BINARY:
+    case PT_NOT_RLIKE_BINARY:
+    case PT_IS_IN:
+    case PT_IS_NOT_IN:
+    case PT_IS_NULL:
+    case PT_IS_NOT_NULL:
+    case PT_EQ:
+    case PT_EQ_SOME:
+    case PT_EQ_ALL:
+    case PT_NULLSAFE_EQ:
+    case PT_NE:
+    case PT_NE_SOME:
+    case PT_NE_ALL:
+    case PT_GE:
+    case PT_GE_SOME:
+    case PT_GE_ALL:
+    case PT_GT:
+    case PT_GT_SOME:
+    case PT_GT_ALL:
+    case PT_LT:
+    case PT_LT_SOME:
+    case PT_LT_ALL:
+    case PT_LE:
+    case PT_LE_SOME:
+    case PT_LE_ALL:
+    case PT_SETEQ:
+    case PT_SETNEQ:
+    case PT_SUBSET:
+    case PT_SUBSETEQ:
+    case PT_SUPERSET:
+    case PT_SUPERSETEQ:
+    case PT_DEFINE_VARIABLE:
+      return PT_PRECEDENCE_PREDICATE;
+
+    case PT_STRCAT:
+      return 2;
+
+    case PT_BIT_OR:
+      return 3;
+
+    case PT_BIT_AND:
+      return 4;
+
+    case PT_BITSHIFT_LEFT:
+    case PT_BITSHIFT_RIGHT:
+      return 5;
+
+    case PT_PLUS:
+    case PT_MINUS:
+      return 6;
+
+    case PT_TIMES:
+    case PT_DIVIDE:
+    case PT_DIV:
+    case PT_MOD:
+      return 7;
+
+    case PT_BIT_XOR:
+      return 8;
+
+    case PT_UNARY_MINUS:
+    case PT_BIT_NOT:
+    case PT_PRIOR:
+    case PT_QPRIOR:
+    case PT_CONNECT_BY_ROOT:
+      return 9;
+
+    default:
+      return PT_PRECEDENCE_NONE;
+    }
+}
+
+/*
+ * pt_parenthesize_alias_expr () - put parentheses around the expression that replaced an alias, if the text of the outer
+ *				   expression would be read in another order without them
+ *   return:
+ *   parent(in): the expression that has expr as its operand, or NULL
+ *   expr(in): the outer expression
+ *   arg(in/out): the operand of expr that replaced an alias
+ *   is_left(in): true if arg is the left operand of a binary operator
+ *
+ * Note: with k as an alias of b - a, b - k is b - (b - a). A view and the plan cache use the printed text.
+ *       The parentheses are left out where they change nothing: ORDER BY and GROUP BY expressions are matched to the
+ *       select list by their text, so k + 1 has to print the same as b - a + 1.
+ */
+static void
+pt_parenthesize_alias_expr (PT_NODE * parent, PT_NODE * expr, PT_NODE * arg, bool is_left)
+{
+  int outer, inner;
+
+  if (arg == NULL || arg->node_type != PT_EXPR)
+    {
+      return;
+    }
+
+  /* the operand and the search value of DECODE and of a simple CASE are kept in the comparison of arg3, but they are
+   * printed as decode(operand, value, ... and case operand when value ..., without the comparison operator */
+  if (parent != NULL && expr == parent->info.expr.arg3
+      && (parent->info.expr.op == PT_DECODE
+	  || (parent->info.expr.op == PT_CASE && parent->info.expr.qualifier == PT_SIMPLE_CASE)))
+    {
+      return;
+    }
+
+  /* the same operator on the right of ||, &, | and ^ gives the same value in either order */
+  if (!is_left && expr->info.expr.op == arg->info.expr.op
+      && (expr->info.expr.op == PT_STRCAT || expr->info.expr.op == PT_BIT_AND || expr->info.expr.op == PT_BIT_OR
+	  || expr->info.expr.op == PT_BIT_XOR))
+    {
+      return;
+    }
+
+  outer = pt_get_operator_precedence (expr->info.expr.op);
+  inner = pt_get_operator_precedence (arg->info.expr.op);
+  if (outer == PT_PRECEDENCE_NONE || inner == PT_PRECEDENCE_NONE)
+    {
+      return;
+    }
+
+  /* unary - takes a unary operator after it without parentheses: -~a is read as -(~a). ~, PRIOR and CONNECT_BY_ROOT
+   * take a primary, so ~(-a) keeps them. The printer puts -(-a) for - -a itself. */
+  if (expr->info.expr.op == PT_UNARY_MINUS && inner == outer)
+    {
+      return;
+    }
+
+  /* the binary operators are left-associative; predicates are not associative */
+  if (inner < outer || (inner == outer && (!is_left || inner == PT_PRECEDENCE_PREDICATE)))
+    {
+      arg->info.expr.paren_type = 1;
+    }
+}
+
+/*
  * pt_resolve_group_having_alias_pt_expr () -
  *   return:
  *   parser(in):
  *   node(in/out):
+ *   parent(in): the expression that has node as its operand, or NULL
  *   select_list(in):
  */
 static void
-pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * select_list)
+pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * parent, PT_NODE * select_list)
 {
   if (node == NULL || node->node_type != PT_EXPR)
     {
@@ -11363,10 +11532,11 @@ pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, 
   if (node->info.expr.arg1 != NULL && node->info.expr.arg1->node_type == PT_NAME)
     {
       pt_resolve_group_having_alias_pt_name (parser, &node->info.expr.arg1, select_list);
+      pt_parenthesize_alias_expr (parent, node, node->info.expr.arg1, node->info.expr.arg2 != NULL);
     }
   else if (node->info.expr.arg1 != NULL && node->info.expr.arg1->node_type == PT_EXPR)
     {
-      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg1, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg1, node, select_list);
     }
   else
     {
@@ -11377,10 +11547,11 @@ pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, 
   if (node->info.expr.arg2 != NULL && node->info.expr.arg2->node_type == PT_NAME)
     {
       pt_resolve_group_having_alias_pt_name (parser, &node->info.expr.arg2, select_list);
+      pt_parenthesize_alias_expr (parent, node, node->info.expr.arg2, false);
     }
   else if (node->info.expr.arg2 != NULL && node->info.expr.arg2->node_type == PT_EXPR)
     {
-      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg2, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg2, node, select_list);
     }
   else
     {
@@ -11391,10 +11562,11 @@ pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, 
   if (node->info.expr.arg3 != NULL && node->info.expr.arg3->node_type == PT_NAME)
     {
       pt_resolve_group_having_alias_pt_name (parser, &node->info.expr.arg3, select_list);
+      pt_parenthesize_alias_expr (parent, node, node->info.expr.arg3, false);
     }
   else if (node->info.expr.arg3 != NULL && node->info.expr.arg3->node_type == PT_EXPR)
     {
-      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg3, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg3, node, select_list);
     }
   else
     {
@@ -11421,7 +11593,7 @@ pt_resolve_group_having_alias_internal (PARSER_CONTEXT * parser, PT_NODE ** node
       pt_resolve_group_having_alias_pt_name (parser, node_p, select_list);
       break;
     case PT_EXPR:
-      pt_resolve_group_having_alias_pt_expr (parser, *node_p, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, *node_p, NULL, select_list);
       break;
     case PT_SORT_SPEC:
       pt_resolve_group_having_alias_pt_sort_spec (parser, *node_p, select_list);
