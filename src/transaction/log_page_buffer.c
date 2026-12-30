@@ -388,7 +388,7 @@ static int logpb_compute_page_checksum (THREAD_ENTRY * thread_p, LOG_PAGE * log_
 static int logpb_page_has_valid_checksum (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr, bool * has_valid_checksum);
 
 static bool logpb_is_log_active_from_backup_useful (THREAD_ENTRY * thread_p, const char *active_log_path,
-						    const char *db_full_name);
+						    const char *archive_path, const char *db_full_name);
 static int logpb_peek_header_of_active_log_from_backup (THREAD_ENTRY * thread_p, const char *active_log_path,
 							LOG_HEADER * hdr);
 
@@ -1683,8 +1683,10 @@ end:
 
 // it probes whether the next archive file exists
 // if the case, the backuped log active file is regarded as unuseful and restore will reset log.
+// archive_path is the directory of the archives, or NULL if they are next to the log active file.
 static bool
-logpb_is_log_active_from_backup_useful (THREAD_ENTRY * thread_p, const char *active_log_path, const char *db_full_name)
+logpb_is_log_active_from_backup_useful (THREAD_ENTRY * thread_p, const char *active_log_path, const char *archive_path,
+					const char *db_full_name)
 {
   LOG_HEADER hdr;
 
@@ -1697,8 +1699,12 @@ logpb_is_log_active_from_backup_useful (THREAD_ENTRY * thread_p, const char *act
   // make next archive name
   char next_archive_file_path[PATH_MAX], log_path[PATH_MAX];
 
-  fileio_get_directory_path (log_path, active_log_path);
-  fileio_make_log_archive_name (next_archive_file_path, log_path, fileio_get_base_file_name (db_full_name),
+  if (archive_path == NULL)
+    {
+      fileio_get_directory_path (log_path, active_log_path);
+      archive_path = log_path;
+    }
+  fileio_make_log_archive_name (next_archive_file_path, archive_path, fileio_get_base_file_name (db_full_name),
 				hdr.nxarv_num);
 
   if (fileio_is_volume_exist (next_archive_file_path))
@@ -9715,6 +9721,21 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 		  strcpy (verbose_to_volname, to_volname);
 		}
 
+	      /* The mark is of log_Name_active. The backup may name another path (no -u, and the log has moved): an active log
+	       * there has no mark, and may be the only one with the work after the backup. */
+	      bool is_log_marked = (to_volid == LOG_DBLOG_ACTIVE_VOLID && is_recreate_incomplete
+				    && logpb_is_same_file (to_volname, log_Name_active));
+	      if (is_log_marked)
+		{
+		  char real_path[PATH_MAX];
+
+		  /* A rename to a symbolic link would replace the link, and leave the log with the mark. */
+		  if (realpath (to_volname, real_path) != NULL)
+		    {
+		      strncpy_bufsize (to_volname, real_path);
+		    }
+		}
+
 	      if (to_volid == LOG_DBLOG_ACTIVE_VOLID || to_volid == LOG_DBLOG_INFO_VOLID
 		  || to_volid == LOG_DBLOG_ARCHIVE_VOLID)
 		{
@@ -9831,20 +9852,17 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 		  // when an archive exists, always respect it.
 		  // when the active exists and the next archive of it does not, use it to restore.
 		  bool is_backup_log_useful = false;
-		  // the mark is of log_Name_active. the backup may name another path (no -u, and the log has moved): an active
-		  // log there has no mark, and may be the only one with the work after the backup.
-		  bool is_log_marked = (to_volid == LOG_DBLOG_ACTIVE_VOLID && is_recreate_incomplete
-					&& logpb_is_same_file (to_volname, log_Name_active));
 		  bool is_log_missing = (stat (to_volname, &stat_buf) != 0 || is_log_marked);
-		  // to_volname can be a symbolic link to the log with the mark: a rename to it would replace the link.
-		  const char *new_log_name = is_log_marked ? log_Name_active : to_volname;
 
 		  if (is_log_missing && stat (tmp_logfiles_from_backup, &stat_buf) == 0)
 		    {
 		      is_backup_log_useful = true;
 
+		      // the recovery reads the archives of log_Archive_path. the log with the mark can be a link to elsewhere.
 		      if (to_volid == LOG_DBLOG_ACTIVE_VOLID
-			  && !logpb_is_log_active_from_backup_useful (thread_p, tmp_logfiles_from_backup, db_fullname))
+			  && !logpb_is_log_active_from_backup_useful (thread_p, tmp_logfiles_from_backup,
+								      is_log_marked ? log_Archive_path : NULL,
+								      db_fullname))
 			{
 			  // log active from backup is useless since it is older than the available log archives
 			  is_backup_log_useful = false;
@@ -9885,10 +9903,10 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 			  lgat_vdes = NULL_VOLDES;
 			}
 
-		      if (os_rename_file (tmp_logfiles_from_backup, new_log_name) != 0)
+		      if (os_rename_file (tmp_logfiles_from_backup, to_volname) != 0)
 			{
 			  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_RENAME_FAIL, 2,
-					       tmp_logfiles_from_backup, new_log_name);
+					       tmp_logfiles_from_backup, to_volname);
 			  error_code = ER_IO_RENAME_FAIL;
 			  success = ER_FAILED;
 			  LOG_CS_EXIT (thread_p);
