@@ -1166,6 +1166,11 @@ exit:
 
     std::string class_name;
     unpacker.unpack_all (class_name);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     auto relay_result = [&] (const cubmem::block & b)
     {
@@ -1183,6 +1188,11 @@ exit:
 
     std::string unique_name;
     unpacker.unpack_all (unique_name);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     auto relay_result = [&] (const cubmem::block & b)
     {
@@ -1216,6 +1226,15 @@ exit:
     if (command == EXEC_RIGHTS_PUSH)
       {
 	unpacker.unpack_string (owner_name);
+      }
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
+
+    if (command == EXEC_RIGHTS_PUSH)
+      {
 	m_caller_auths.push_back (m_stack->m_client_auth);
 	m_stack->m_client_auth = owner_name;
       }
