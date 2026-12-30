@@ -5155,11 +5155,21 @@ do_process_prepare_statement (DB_SESSION * session, PT_NODE * statement)
 
   {
     /* CBRD-27351: a SELECT's XASL is cached under its hash text, which may carry the share key
-     * (do_append_share_key ()); EXECUTE looks the plan up by the text registered here */
-    const char *key_text = prepared_session->parser->context.sql_hash_text;
+     * (do_append_share_key ()); EXECUTE looks the plan up by the text registered here. CBRD-29555: a statement that
+     * cannot be prepared has no plan in the cache, and its text may lack a value (a long string is not printed), so
+     * it can be the text of another statement: it is registered without one, and each EXECUTE compiles it */
+    const char *key_text = NULL;
 
-    err = csession_create_prepared_statement (name, key_text != NULL ? key_text : prepared_stmt->alias_print, stmt_info,
-					      info_len);
+    if (!prepared_stmt->flag.cannot_prepare)
+      {
+	key_text = prepared_session->parser->context.sql_hash_text;
+	if (key_text == NULL)
+	  {
+	    key_text = prepared_stmt->alias_print;
+	  }
+      }
+
+    err = csession_create_prepared_statement (name, key_text, stmt_info, info_len);
   }
 
 cleanup:

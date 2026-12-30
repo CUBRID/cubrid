@@ -6095,9 +6095,19 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 TRAN_STATE
 log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
 {
+  const bool was_prepared = LOG_ISTRAN_2PC_PREPARE (tdes);
+
   qmgr_clear_trans_wakeup (thread_p, tdes->tran_index, false, true);
 
   tdes->state = TRAN_UNACTIVE_ABORTED;
+
+  if (was_prepared)
+    {
+      /* lets a test run a checkpoint while a prepared branch is aborted but has not undone anything yet. the test
+       * cbrd_28422 fits a checkpoint and a kill into these 30 seconds */
+      int hold_seconds = 30;
+      (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD, &hold_seconds, FI_INIT_STATE);
+    }
 
   /* destroy transaction's temporary files */
   file_tempcache_drop_tran_temp_files (thread_p);
@@ -19852,6 +19862,19 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
       cdc_session_unlock ();
       sleep (1);
       cdc_session_lock ();
+
+#if defined (SERVER_MODE)
+      /* A CDC task has no transaction, so closing its connection cannot interrupt it. The connection is not freed
+       * until this task ends (except during server shutdown, when it may already be closed), so stop waiting as soon
+       * as the connection is no longer open. The reply is best effort: a closing connection still sends, so a client
+       * that is alive (e.g. on takeover or slam) may receive the error. */
+      if (thread_p->conn_entry != NULL && thread_p->conn_entry->status != CONN_OPEN)
+	{
+	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+	  return ER_INTERRUPTED;
+	}
+#endif /* SERVER_MODE */
+
       if (!log_extract_owner_is_owner (&cdc_Session_owner, thread_p))
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_AU_DBA_ONLY, 1, "cdc");
