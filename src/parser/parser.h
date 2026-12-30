@@ -198,6 +198,7 @@ extern "C"
   extern int *pt_host_var_format_classes (PARSER_CONTEXT * parser);
   extern int pt_set_host_var_format_classes (PARSER_CONTEXT * parser, int count, const DB_VALUE * values);
   extern bool pt_has_session_variable (PARSER_CONTEXT * parser, PT_NODE * statement);
+  extern const char *pt_session_variable_name (PARSER_CONTEXT * parser, PT_NODE * expr);
   extern bool pt_is_result_reuse_safe (PARSER_CONTEXT * parser, PT_NODE * tree);
   extern int pt_type_session_variables (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern bool pt_host_var_is_context_typed (const TP_DOMAIN * expected);
