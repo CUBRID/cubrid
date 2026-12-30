@@ -151,6 +151,7 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
 {
   TRAN_STATE state;
   int tran_index;
+  LOG_TDES *tdes;
 
   /*
    * Execute some few remaining actions before the log manager is notified of
@@ -166,6 +167,16 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
 
   /* while the transaction is still there for a stream to roll back and a source to close in */
   session_end_tran_streams (thread_p, tran_index);
+
+  tdes = LOG_FIND_TDES (tran_index);
+  if (tdes != NULL && LSA_ISNULL (&tdes->tail_lsa) && tdes->cur_repl_record > 0
+      && (tdes->is_statement_going_on || !LSA_ISNULL (&tdes->unflushed_commit_lsa)))
+    {
+      /* a transaction that has logged nothing ends without its replication records (log_commit_local ()). A statement
+       * that commits inside can end so: its last class was dropped by another session, or it failed after some commits
+       * (do_replicate_failed_update_stats ()) */
+      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
+    }
 
   /* before anything is committed, here or on a DBLink remote */
   if (log_reserve_commit_records (thread_p) != NO_ERROR)
@@ -235,13 +246,6 @@ xtran_server_commit_within_statement (THREAD_ENTRY * thread_p, bool * is_interru
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
       *is_interrupted = true;
       return tdes->state;
-    }
-
-  if (LSA_ISNULL (&tdes->tail_lsa) && tdes->cur_repl_record > 0)
-    {
-      /* a transaction that has logged nothing ends without its replication records (log_commit_local ()): a statement
-       * that failed after some commits leaves its own and nothing else (do_replicate_failed_update_stats ()) */
-      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
     }
 
   tdes->is_statement_going_on = true;

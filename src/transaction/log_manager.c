@@ -5418,6 +5418,7 @@ log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECT
   if (iscommitted == LOG_COMMIT && tdes->is_statement_going_on)
     {
       /* the commit that ends the statement waits for the log of every commit inside it, too */
+      LSA_COPY (&tdes->unflushed_commit_lsa, lsa);
       tdes->state = TRAN_UNACTIVE_COMMITTED;
 
       log_Stat.commit_count++;
@@ -6066,6 +6067,12 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
       else
 	{
 	  lock_deferred_wake_clear (thread_p, tdes->tran_index);
+	}
+
+      if (!tdes->is_statement_going_on && !LSA_ISNULL (&tdes->unflushed_commit_lsa))
+	{
+	  /* it ends a statement that has committed before and has logged nothing since */
+	  logpb_flush_pages (thread_p, &tdes->unflushed_commit_lsa);
 	}
 
       tdes->state = TRAN_UNACTIVE_COMMITTED;

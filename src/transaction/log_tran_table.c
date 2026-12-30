@@ -1870,6 +1870,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   if (!tdes->is_statement_going_on)
     {
       tdes->ddl_start_time = 0;
+      LSA_SET_NULL (&tdes->unflushed_commit_lsa);
     }
   logtb_tran_clear_update_stats (&tdes->log_upd_stats);
 
@@ -1980,6 +1981,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->ddl_sql_user_text = NULL;
   tdes->ddl_start_time = 0;
   tdes->is_statement_going_on = false;
+  LSA_SET_NULL (&tdes->unflushed_commit_lsa);
 
   for (i = 0; i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
