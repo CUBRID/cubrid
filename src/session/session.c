@@ -5094,7 +5094,7 @@ session_internal_lob_dml_consume (THREAD_ENTRY * thread_p, int slot, const OID *
 
 int
 session_internal_lob_upload_begin (THREAD_ENTRY * thread_p, DB_TYPE type, DB_BIGINT data_length,
-				   DB_BIGINT logical_length, INT64 * token)
+				   DB_BIGINT logical_length, INT64 owner, INT64 * token)
 {
   SESSION_STATE *state_p = session_get_session_state (thread_p);
 
@@ -5108,7 +5108,7 @@ session_internal_lob_upload_begin (THREAD_ENTRY * thread_p, DB_TYPE type, DB_BIG
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (internal_lob_upload_store));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  return store->begin (type, data_length, logical_length, *token);
+  return store->begin (type, data_length, logical_length, *token, owner);
 }
 
 int
@@ -5171,6 +5171,18 @@ session_internal_lob_issued (THREAD_ENTRY * thread_p)
       return NULL;
     }
   return issued;
+}
+
+/* the query that staged uploads for its own rows (owner: its query id) ends */
+void
+session_internal_lob_upload_abort_owner (THREAD_ENTRY * thread_p, INT64 owner)
+{
+  SESSION_STATE *state_p = session_get_session_state (thread_p);
+
+  if (state_p != NULL && state_p->internal_lob_upload_store_p != NULL)
+    {
+      state_p->internal_lob_upload_store_p->abort_owner (owner);
+    }
 }
 
 /* the statement that bound the upload is closed; nothing staged in this session is not an error */

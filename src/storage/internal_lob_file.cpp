@@ -1534,7 +1534,15 @@ internal_lob_temp_spool::destroy (THREAD_ENTRY *thread_p)
 {
   if (!VFID_ISNULL (&m_vfid))
     {
-      (void) file_temp_retire_preserved (thread_p, &m_vfid);
+      if (m_size < DB_SECTORSIZE)
+	{
+	  (void) file_temp_retire_preserved (thread_p, &m_vfid);
+	}
+      else
+	{
+	  /* not left to the temp file cache, which would keep its sectors reserved (temp_file_max_size_in_pages) */
+	  (void) file_destroy (thread_p, &m_vfid, true);
+	}
       VFID_SET_NULL (&m_vfid);
     }
   m_size = 0;

@@ -3709,7 +3709,6 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
   PAGE_PTR page_p;
   QFILE_PAGE_HEADER pgheader = { 0, NULL_PAGEID, NULL_PAGEID, 0, NULL_PAGEID, NULL_VOLID, NULL_VOLID, NULL_VOLID };
   static int temp_mem_buffer_pages = prm_get_integer_value (PRM_ID_TEMP_MEM_BUFFER_PAGES);
-  static int index_scan_key_buffer_pages = prm_get_integer_value (PRM_ID_INDEX_SCAN_KEY_BUFFER_PAGES);
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
@@ -3756,7 +3755,7 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
   else if (QMGR_IS_VALID_MEMBUF_TYPE (membuf_type))
     {
       num_buffer_pages =
-	((membuf_type == TEMP_FILE_MEMBUF_NORMAL) ? temp_mem_buffer_pages : index_scan_key_buffer_pages);
+	((membuf_type == TEMP_FILE_MEMBUF_NORMAL) ? temp_mem_buffer_pages : qmgr_get_key_buffer_pages ());
 
       if (qctx != NULL)
 	{
@@ -4535,19 +4534,15 @@ qmgr_put_temp_file_into_list (QMGR_TEMP_FILE * temp_file_p)
 }
 
 /*
- * qmgr_get_temp_file_membuf_pages () -
- *   return: number of membuf pages belonging to the temporary file
- *   temp_file_list_p(in): temporary file
+ * qmgr_get_key_buffer_pages () - number of pages in the memory buffer of a TEMP_FILE_MEMBUF_KEY_BUFFER file
+ *   return: number of pages
  */
 int
-qmgr_get_temp_file_membuf_pages (QMGR_TEMP_FILE * temp_file_p)
+qmgr_get_key_buffer_pages (void)
 {
-  assert (temp_file_p != NULL);
-  if (temp_file_p == NULL)
-    {
-      return -1;
-    }
-  return temp_file_p->membuf_npages;
+  static const int key_buffer_pages = prm_get_integer_value (PRM_ID_INDEX_SCAN_KEY_BUFFER_PAGES);
+
+  return key_buffer_pages;
 }
 
 #if defined (SERVER_MODE)
