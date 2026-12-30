@@ -54,7 +54,6 @@
 #define strlen(s1)  ((int) strlen(s1))
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
 
-#define MAX_SRV_HANDLE		3000
 #define CLIENT_MSG_BUF_SIZE	1024
 #define CONNECT_MSG_BUF_SIZE	1024
 
@@ -69,7 +68,7 @@ struct t_work_msg
 
 static int log_top_query (int argc, char *argv[], int arg_start);
 static int log_top (FILE * fp, char *filename, long start_offset, long end_offset);
-static int log_execute (T_QUERY_INFO * qi, char *linebuf, char **query_p);
+static int log_execute (char *linebuf, char **query_p);
 static int get_args (int *argc, char **argv[]);
 #if defined(WINDOWS)
 static int get_file_count (int argc, char *argv[], int arg_start);
@@ -575,14 +574,13 @@ static int
 log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 {
   char *linebuf = NULL;
-  T_QUERY_INFO query_info_buf[MAX_SRV_HANDLE];
+  T_QUERY_INFO query_info;	/* the query being read; every execute line writes it over */
   char client_msg_buf[CLIENT_MSG_BUF_SIZE];
   char connect_msg_buf[CONNECT_MSG_BUF_SIZE];
   T_STRING *cas_log_buf = NULL;
   T_STRING *sql_buf = NULL;
   T_STRING *linebuf_tstr = NULL;
   char prepare_buf[128];
-  int i;
   char *msg_p;
   int lineno = 0;
   int log_type = 0;
@@ -591,10 +589,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
   char start_date[DATE_STR_LEN + 1];
   start_date[0] = '\0';
 
-  for (i = 0; i < MAX_SRV_HANDLE; i++)
-    {
-      query_info_init (&query_info_buf[i]);
-    }
+  query_info_init (&query_info);
 
   cas_log_buf = t_string_make (1);
 
@@ -667,7 +662,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
       if ((strncmp (msg_p, "execute", 7) == 0 || strncmp (msg_p, "execute_all", 11) == 0
 	   || strncmp (msg_p, "execute_call", 12) == 0) && strncmp (msg_p, "execute_batch", 13) != 0)
 	{
-	  int qi_idx;
+	  int srv_h_id;
 	  char *query_p;
 	  int end_block_flag = 0;
 
@@ -684,8 +679,8 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 	   * bind 1 : VARCHAR test str
 	   * execute 0 tuple 1 time 0.004
 	   */
-	  qi_idx = log_execute (query_info_buf, linebuf, &query_p);
-	  if (qi_idx < 0 || query_p == NULL)
+	  srv_h_id = log_execute (linebuf, &query_p);
+	  if (srv_h_id < 0 || query_p == NULL)
 	    goto log_top_err;
 
 	  t_string_clear (sql_buf);
@@ -742,21 +737,22 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 	      continue;
 	    }
 
-	  query_info_buf[qi_idx].sql = (char *) REALLOC (query_info_buf[qi_idx].sql, t_string_len (sql_buf) + 1);
+	  query_info.sql = (char *) REALLOC (query_info.sql, t_string_len (sql_buf) + 1);
 
-	  strcpy (query_info_buf[qi_idx].sql, ut_trim (t_string_str (sql_buf)));
-	  query_info_buf[qi_idx].organized_sql = organize_query_string (query_info_buf[qi_idx].sql);
+	  strcpy (query_info.sql, ut_trim (t_string_str (sql_buf)));
+	  FREE_MEM (query_info.organized_sql);
+	  query_info.organized_sql = organize_query_string (query_info.sql);
 
 	  msg_p = get_msg_start_ptr (linebuf);
 	  GET_CUR_DATE_STR (cur_date, linebuf);
 
-	  strcpy (query_info_buf[qi_idx].start_date, start_date);
+	  strcpy (query_info.start_date, start_date);
 
 	  if (log_top_mode == MODE_MAX_HANDLE)
 	    {
-	      if (qi_idx >= mode_max_handle_lower_bound)
+	      if (srv_h_id > mode_max_handle_lower_bound)
 		{
-		  if (query_info_add (&query_info_buf[qi_idx], qi_idx + 1, 0, filename, lineno, cur_date) < 0)
+		  if (query_info_add (&query_info, srv_h_id, 0, filename, lineno, cur_date) < 0)
 		    {
 		      goto log_top_err;
 		    }
@@ -772,18 +768,17 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 		  goto log_top_err;
 		}
 
-	      query_info_buf[qi_idx].cas_log =
-		(char *) REALLOC (query_info_buf[qi_idx].cas_log, t_string_len (cas_log_buf) + 1);
+	      query_info.cas_log = (char *) REALLOC (query_info.cas_log, t_string_len (cas_log_buf) + 1);
 
-	      memcpy (query_info_buf[qi_idx].cas_log, t_string_str (cas_log_buf), t_string_len (cas_log_buf));
+	      memcpy (query_info.cas_log, t_string_str (cas_log_buf), t_string_len (cas_log_buf));
 
-	      query_info_buf[qi_idx].cas_log_len = t_string_len (cas_log_buf);
+	      query_info.cas_log_len = t_string_len (cas_log_buf);
 
 
 	      /* read execute info & if fail add to query_info_arr_ne */
 	      if (read_execute_end_msg (msg_p, &execute_res, &runtime) < 0)
 		{
-		  if (query_info_add_ne (&query_info_buf[qi_idx], cur_date) < 0)
+		  if (query_info_add_ne (&query_info, cur_date) < 0)
 		    {
 		      goto log_top_err;
 		    }
@@ -793,7 +788,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 		}
 
 	      /* add to query_info_arr */
-	      if (query_info_add (&query_info_buf[qi_idx], runtime, execute_res, filename, lineno, cur_date) < 0)
+	      if (query_info_add (&query_info, runtime, execute_res, filename, lineno, cur_date) < 0)
 		{
 		  goto log_top_err;
 		}
@@ -802,10 +797,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
       start_date[0] = '\0';
     }
 
-  for (i = 0; i < MAX_SRV_HANDLE; i++)
-    {
-      query_info_clear (&query_info_buf[i]);
-    }
+  query_info_clear (&query_info);
 
   t_string_free (cas_log_buf);
   t_string_free (sql_buf);
@@ -820,7 +812,7 @@ log_top_err:
 }
 
 static int
-log_execute (T_QUERY_INFO * qi, char *linebuf, char **query_p)
+log_execute (char *linebuf, char **query_p)
 {
   char *p;
   int exec_h_id;
@@ -836,12 +828,11 @@ log_execute (T_QUERY_INFO * qi, char *linebuf, char **query_p)
   if (*query_p)
     *query_p = *query_p + 1;
 
-  if (exec_h_id <= 0 || exec_h_id > MAX_SRV_HANDLE)
+  if (exec_h_id <= 0)
     {
       fprintf (stderr, "log error. exec id = %d\n", exec_h_id);
       return -1;
     }
-  exec_h_id--;
 
   return exec_h_id;
 }
