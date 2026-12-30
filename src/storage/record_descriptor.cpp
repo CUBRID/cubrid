@@ -117,16 +117,6 @@ record_descriptor::set_recdes (const recdes &rec)
 }
 
 int
-record_descriptor::try_set_recdes (const recdes &rec)
-{
-  return cubmem::catch_alloc_error ([&]
-  {
-    record_buffer_bad_alloc_fi ((std::size_t) rec.length);
-    set_recdes (rec);
-  });
-}
-
-int
 record_descriptor::peek (cubthread::entry *thread_p, PAGE_PTR page, PGSLOTID slotid)
 {
   return get (thread_p, page, slotid, record_get_mode::PEEK_RECORD);
@@ -347,13 +337,6 @@ record_descriptor::modify_data (std::size_t offset, std::size_t old_size, std::s
     {
       std::memcpy (m_recdes.data + offset, new_data, new_size);
     }
-}
-
-int
-record_descriptor::try_modify_data (std::size_t offset, std::size_t old_size, std::size_t new_size,
-				    const char *new_data)
-{
-  return cubmem::catch_alloc_error ([&] { modify_data (offset, old_size, new_size, new_data); });
 }
 
 void

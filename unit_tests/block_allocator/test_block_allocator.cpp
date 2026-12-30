@@ -259,7 +259,7 @@ TEST_CASE ("record_descriptor::try_resize_buffer")
   if (is_private)
     {
       /* the content is lost, but the descriptor is as good as new */
-      REQUIRE (rec.try_set_recdes (make_recdes ("content")) == NO_ERROR);
+      rec.set_recdes (make_recdes ("content"));
     }
   else
     {
@@ -270,35 +270,35 @@ TEST_CASE ("record_descriptor::try_resize_buffer")
   REQUIRE (content (rec) == "content");
 }
 
-TEST_CASE ("record_descriptor::try_set_recdes")
+TEST_CASE ("record_descriptor::set_recdes")
 {
   const std::string data (100, 'a');
   record_descriptor rec;
 
   private_limit = 50;
-  REQUIRE (rec.try_set_recdes (make_recdes (data)) == ER_OUT_OF_VIRTUAL_MEMORY);
+  REQUIRE_THROWS_AS (rec.set_recdes (make_recdes (data)), cubmem::bad_block_alloc);
   private_limit = (size_t) 1 << 30;
 
   /* the descriptor is still empty, so it can be set */
-  REQUIRE (rec.try_set_recdes (make_recdes (data)) == NO_ERROR);
+  rec.set_recdes (make_recdes (data));
   REQUIRE (content (rec) == data);
   REQUIRE (rec.get_recdes ().type == REC_NEWHOME);
 }
 
-TEST_CASE ("record_descriptor::try_modify_data")
+TEST_CASE ("record_descriptor::modify_data")
 {
   const std::string longer (100, 'b');
   record_descriptor rec;
 
-  REQUIRE (rec.try_set_recdes (make_recdes ("0123456789")) == NO_ERROR);
+  rec.set_recdes (make_recdes ("0123456789"));
   private_limit = 50;
-  REQUIRE (rec.try_modify_data (2, 3, longer.size (), longer.data ()) == ER_OUT_OF_VIRTUAL_MEMORY);
+  REQUIRE_THROWS_AS (rec.modify_data (2, 3, longer.size (), longer.data ()), cubmem::bad_block_alloc);
   private_limit = (size_t) 1 << 30;
 
-  REQUIRE (rec.try_set_recdes (make_recdes ("0123456789")) == NO_ERROR);
-  REQUIRE (rec.try_modify_data (2, 3, longer.size (), longer.data ()) == NO_ERROR);
+  rec.set_recdes (make_recdes ("0123456789"));
+  rec.modify_data (2, 3, longer.size (), longer.data ());
   REQUIRE (content (rec) == "01" + longer + "56789");
-  REQUIRE (rec.try_modify_data (2, longer.size (), 1, "x") == NO_ERROR);
+  rec.modify_data (2, longer.size (), 1, "x");
   REQUIRE (content (rec) == "01x56789");
 }
 

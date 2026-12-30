@@ -58,9 +58,9 @@ enum class record_get_mode
 };
 
 //
-//  Functions that need a larger buffer throw cubmem::bad_block_alloc when they cannot allocate it. Their try_ forms, for
-//  callers that an exception must not leave, set and return ER_OUT_OF_VIRTUAL_MEMORY instead. Either way the content of the
-//  record may be lost.
+//  Functions that need a larger buffer throw cubmem::bad_block_alloc when they cannot allocate it. try_resize_buffer (),
+//  for callers that an exception must not leave, sets and returns ER_OUT_OF_VIRTUAL_MEMORY instead. Either way the content
+//  of the record may be lost.
 //
 class record_descriptor : public cubpacking::packable_object
 {
@@ -80,7 +80,6 @@ class record_descriptor : public cubpacking::packable_object
     record_descriptor (record_descriptor &&other);
 
     void set_recdes (const recdes &rec);
-    int try_set_recdes (const recdes &rec);
 
     // peek record from page; changes into record data will not be permitted
     int peek (cubthread::entry *thread_p, PAGE_PTR page, PGSLOTID slotid);
@@ -112,7 +111,6 @@ class record_descriptor : public cubpacking::packable_object
 
     // replace old_size bytes at offset with new_size bytes from new_data
     void modify_data (std::size_t offset, std::size_t old_size, std::size_t new_size, const char *new_data);
-    int try_modify_data (std::size_t offset, std::size_t old_size, std::size_t new_size, const char *new_data);
 
     // delete data_size bytes from offset
     void delete_data (std::size_t offset, std::size_t data_size);
