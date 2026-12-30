@@ -38387,13 +38387,17 @@ pt_fix_buildlist_aggregate_cume_dist_percent_rank (PARSER_CONTEXT * parser, PT_N
  *   arg(out): bool, set when one is found
  *   continue_walk(out):
  *
- * Note: a subquery is searched too, as it can read the block. A column of an outer block is constant while the block runs.
+ * Note: a number in the condition of CASE, DECODE or IF counts too, as in rownum <= case when rownum < 5 then 10 else 3 end:
+ *	 the bound changes with the row, and qo_validate_regu_var_for_limit () does not look into the condition.
+ *	 A subquery is searched too, as it can read the block. A column of an outer block is constant while the block runs.
  */
 static PT_NODE *
 pt_find_block_column_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  if (node->node_type == PT_NAME && node->info.name.spec_id != 0
-      && pt_find_table_info (node->info.name.spec_id, parser->symbols->table_info) != NULL)
+  if ((node->node_type == PT_NAME && node->info.name.spec_id != 0
+       && pt_find_table_info (node->info.name.spec_id, parser->symbols->table_info) != NULL)
+      || ((PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_CASE) || PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_DECODE)
+	   || PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_IF)) && pt_term_has_inst_num (parser, node)))
     {
       *(bool *) arg = true;
       *continue_walk = PT_STOP_WALK;
