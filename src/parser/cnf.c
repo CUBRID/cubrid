@@ -28,6 +28,7 @@
 
 #include "error_manager.h"
 #include "parser.h"
+#include "parser_message.h"
 
 enum cnf_mode
 {
@@ -79,7 +80,7 @@ static int pt_cnf_count_operands (const PT_NODE * node, PT_OP_TYPE op);
 static bool pt_cnf_exceeds_extract_limits (const PT_NODE * node);
 static bool pt_cnf_has_and (const PT_NODE * node);
 static PT_NODE *pt_cnf_or_to_right_linear (PT_NODE * node);
-static PT_NODE *pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors, bool keep_number_terms);
+static PT_NODE *pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors, bool refuse_mix);
 static PT_NODE *pt_find_name_id_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static PT_NODE *pt_find_name_id_post (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static void pt_tag_term_with_id (PARSER_CONTEXT * parser, PT_NODE * term, UINTPTR id, UINTPTR join_spec,
@@ -1291,7 +1292,7 @@ pt_cnf_or_to_right_linear (PT_NODE * node)
 PT_NODE *
 pt_cnf (PARSER_CONTEXT * parser, PT_NODE * node)
 {
-  return pt_cnf_internal (parser, node, false, true);
+  return pt_cnf_internal (parser, node, false, false);
 }
 
 /*
@@ -1308,21 +1309,35 @@ pt_cnf (PARSER_CONTEXT * parser, PT_NODE * node)
 PT_NODE *
 pt_cnf_where (PARSER_CONTEXT * parser, PT_NODE * node)
 {
+  return pt_cnf_internal (parser, node, true, false);
+}
+
+/*
+ * pt_cnf_where_no_mix () - pt_cnf_where () that refuses a disjunction with a (+) predicate if one of its clauses holds
+ *			    a row number and a column
+ *   return:
+ *   parser(in):
+ *   node(in/out):
+ */
+PT_NODE *
+pt_cnf_where_no_mix (PARSER_CONTEXT * parser, PT_NODE * node)
+{
   return pt_cnf_internal (parser, node, true, true);
 }
 
 /*
- * pt_cnf_connect_by_where () - pt_cnf_where () for the WHERE of a hierarchical query
- *   return:
+ * pt_cnf_find_mix_post () - find an operand with a row number beside one with a column
+ *   return: node
  *   parser(in):
- *   node(in/out):
- *
- * Note: a disjunction with a row number is converted as any other, as it always was here.
+ *   node(in):
+ *   arg(out): bool
+ *   continue_walk(in):
  */
-PT_NODE *
-pt_cnf_connect_by_where (PARSER_CONTEXT * parser, PT_NODE * node)
+static PT_NODE *
+pt_cnf_find_mix_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
-  return pt_cnf_internal (parser, node, true, false);
+  *(bool *) arg |= !pt_instnum_compatibility (node);
+  return node;
 }
 
 /*
@@ -1331,10 +1346,10 @@ pt_cnf_connect_by_where (PARSER_CONTEXT * parser, PT_NODE * node)
  *   parser(in):
  *   node(in/out):
  *   keep_or_factors(in): keep a disjunction of conjunctions whole (pt_cnf_where ())
- *   keep_number_terms(in): keep it whole in any case when it has ROWNUM or INST_NUM ()
+ *   refuse_mix(in): see pt_cnf_where_no_mix ()
  */
 static PT_NODE *
-pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors, bool keep_number_terms)
+pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors, bool refuse_mix)
 {
   PT_NODE *list, *cnf, *next, *last;
   CNF_MODE mode;
@@ -1376,12 +1391,13 @@ pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors, 
 	}
       else
 	{
-	  bool keep_whole = false;
+	  bool keep_whole = false, outer_mark = false, mix = false;
+	  PT_NODE *term;
 
 	  /* transform the tree to AND-OR form which does not have NOT expression */
 	  node = pt_and_or_form (parser, node);
 
-	  if (keep_number_terms && PT_IS_EXPR_NODE (node) && pt_has_inst_num (parser, node))
+	  if (PT_IS_EXPR_NODE (node) && pt_has_inst_num (parser, node))
 	    {
 	      if (node->info.expr.op == PT_AND)
 		{
@@ -1400,6 +1416,12 @@ pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors, 
 	      /* The part of a disjunction that has no number, distributed or taken out as a common factor, would drop
 	       * rows before they are numbered, and only when the disjunction is small enough: keep it as one term. */
 	      keep_whole = pt_cnf_has_and (node);
+	      if (node->info.expr.op == PT_OR && pt_cnf_over_one_column (parser, node, &outer_mark) && outer_mark)
+		{
+		  /* pt_bind_names () moves a (+) predicate to ON only as a term of its own, and ON has no number */
+		  keep_whole = false;
+		  (void) parser_walk_tree (parser, node, NULL, NULL, pt_cnf_find_mix_post, &mix);
+		}
 	      if (keep_whole)
 		{
 		  node = pt_cnf_or_to_right_linear (node);
@@ -1425,6 +1447,15 @@ pt_cnf_internal (PARSER_CONTEXT * parser, PT_NODE * node, bool keep_or_factors, 
 	  /* transform the tree to CNF list */
 	  cnf = (keep_whole
 		 ? node : parser_walk_tree (parser, node, pt_transform_cnf_pre, &mode, pt_transform_cnf_post, &mode));
+	  for (term = cnf; outer_mark && refuse_mix && term != NULL; term = term->next)
+	    {
+	      mix |= pt_term_has_number_and_column (parser, term, false);
+	    }
+	  if (mix)
+	    {
+	      PT_ERRORmf2 (parser, cnf, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INSTNUM_COMPATIBILITY_ERR,
+			   "INST_NUM() or ROWNUM", "INST_NUM() or ROWNUM");
+	    }
 	  /* and then link it to the CNF list */
 	  if (last)
 	    {

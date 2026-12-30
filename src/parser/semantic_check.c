@@ -21274,6 +21274,26 @@ pt_find_number_and_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 }
 
 /*
+ * pt_term_has_number_and_column () - does one term hold a number function and a value of the row it numbers?
+ *   return: true if it does; the terms it links with next are not searched
+ *   parser(in):
+ *   term(in):
+ *   is_orderby_for(in): look for ORDERBY_NUM (), not for ROWNUM and INST_NUM ()
+ */
+bool
+pt_term_has_number_and_column (PARSER_CONTEXT * parser, PT_NODE * term, bool is_orderby_for)
+{
+  PT_NUMBER_TERM_INFO info = { is_orderby_for, false, false };
+  PT_NODE *next = term->next;
+
+  term->next = NULL;
+  (void) parser_walk_tree (parser, term, pt_find_number_and_column, &info, NULL, NULL);
+  term->next = next;
+
+  return info.has_number && info.has_column;
+}
+
+/*
  * pt_check_number_terms () - refuse each term of a condition that holds a number function and a value of the row
  *   return: void
  *   parser(in):
@@ -21288,13 +21308,10 @@ pt_find_number_and_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 static void
 pt_check_number_terms (PARSER_CONTEXT * parser, PT_NODE * cond, bool is_orderby_for)
 {
-  PT_NUMBER_TERM_INFO info;
-  PT_NODE *term, *next;
+  PT_NODE *term;
 
-  for (term = cond; term != NULL; term = next)
+  for (term = cond; term != NULL; term = term->next)
     {
-      next = term->next;
-
       if (PT_IS_EXPR_NODE_WITH_OPERATOR (term, PT_AND))
 	{
 	  pt_check_number_terms (parser, term->info.expr.arg1, is_orderby_for);
@@ -21302,15 +21319,7 @@ pt_check_number_terms (PARSER_CONTEXT * parser, PT_NODE * cond, bool is_orderby_
 	  continue;
 	}
 
-      info.is_orderby_for = is_orderby_for;
-      info.has_number = false;
-      info.has_column = false;
-
-      term->next = NULL;
-      (void) parser_walk_tree (parser, term, pt_find_number_and_column, &info, NULL, NULL);
-      term->next = next;
-
-      if (info.has_number && info.has_column)
+      if (pt_term_has_number_and_column (parser, term, is_orderby_for))
 	{
 	  if (is_orderby_for)
 	    {

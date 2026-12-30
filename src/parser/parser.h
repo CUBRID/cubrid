@@ -301,7 +301,8 @@ extern "C"
 
   extern PT_NODE *pt_cnf (PARSER_CONTEXT * parser, PT_NODE * node);
   extern PT_NODE *pt_cnf_where (PARSER_CONTEXT * parser, PT_NODE * node);
-  extern PT_NODE *pt_cnf_connect_by_where (PARSER_CONTEXT * parser, PT_NODE * node);
+  extern PT_NODE *pt_cnf_where_no_mix (PARSER_CONTEXT * parser, PT_NODE * node);
+  extern bool pt_term_has_number_and_column (PARSER_CONTEXT * parser, PT_NODE * term, bool is_orderby_for);
 
   extern PT_NODE *pt_sort_in_desc_order (PT_NODE * vlist);
 
