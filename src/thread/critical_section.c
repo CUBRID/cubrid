@@ -74,7 +74,6 @@ using namespace cubsync;
 SYNC_CRITICAL_SECTION csectgl_Critical_sections[CRITICAL_SECTION_COUNT];
 
 static const char *csect_Names[] = {
-  "WFG",
   "LOG",
   "LOCATOR_CLASSNAME_TABLE",
   "QPROC_QUERY_TABLE",
@@ -93,6 +92,11 @@ static const char *csect_Names[] = {
   "LOG_ARCHIVE",
   "ACCESS_STATUS"
 };
+
+/* *INDENT-OFF* */
+static_assert (sizeof (csect_Names) / sizeof (csect_Names[0]) == CRITICAL_SECTION_COUNT,
+	       "csect_Names size must match CRITICAL_SECTION_COUNT");
+/* *INDENT-ON* */
 
 static const char *
 csect_name (SYNC_CRITICAL_SECTION * c)
