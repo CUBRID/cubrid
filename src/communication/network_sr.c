@@ -968,7 +968,7 @@ net_server_request_is_refused_when_prepared (THREAD_ENTRY * thread_p, int reques
  *   thread_p(in): this thread handle
  *   rid(in): CSS request id
  *   request(in): request constant
- *   work_start(in): the transaction before the request
+ *   work_start(in): the transaction before the request. not set for a request that runs alongside another one
  */
 static void
 net_server_end_request_after_exception (THREAD_ENTRY * thread_p, unsigned int rid, int request,
@@ -1041,7 +1041,7 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
   int status = CSS_NO_ERRORS;
   int error_code;
   int lost_tran_index;
-  LOG_WORK_START work_start;
+  LOG_WORK_START work_start = { };
   bool has_thrown = false;
   CSS_CONN_ENTRY *conn;
 
@@ -1177,7 +1177,11 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	  logtb_invalidate_snapshot_data (thread_p);
 	}
 
-      log_get_work_start (thread_p, &work_start);
+      if (!net_server_request_runs_alongside (request))
+	{
+	  /* otherwise another request changes the transaction now, and nothing needs its start */
+	  log_get_work_start (thread_p, &work_start);
+	}
       /* *INDENT-OFF* */
       (void) cubthread::catch_task_exception (*thread_p, [&] ()
 	{
