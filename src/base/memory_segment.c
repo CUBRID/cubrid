@@ -54,6 +54,9 @@
 extern unsigned int db_on_server;
 extern UINTPTR private_heap_id;
 #endif
+#if !defined (CS_MODE)
+#include "work_memory.h"
+#endif
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -93,10 +96,9 @@ extern UINTPTR private_heap_id;
 #define MEMSEG_DECOMMIT_MIN_GRAN   4U	/* 256 KiB minimum OS decommit batch */
 #define WORKMEM_RETAIN_CAP          ((size_t) 1U * 1024U * 1024U)	/* 1 MiB of free memory stays in a heap */
 #define WORKMEM_QCTX_FIRST_STEP     (MEMSEG_MIN_SEG_BYTES / 2)	/* the second segment of a query context is as small as the first */
-#define MEMSEG_SPARE_SEGS          2U	/* and as much in empty segments for the next query context */
+#define WORKMEM_RELEASE_SKIP_BYTES  ((size_t) 128U * 1024U)	/* skip OS release of <= 128 KiB */
 #define WORKMEM_GIVE_BACK_BYTES     ((size_t) 1024U * 1024U)	/* near the limit; see WORKMEM_GIVE_BACK_FROM () */
 #define WORKMEM_COLLECT_FROM_BYTES  ((size_t) 4U * 1024U * 1024U)	/* a heap over this gives its empty extents too */
-#define WORKMEM_IDLE_RETAIN_CAP     ((size_t) 64U * 1024U)	/* 64 KiB on worker-pool idle return */
 #define WORKMEM_LONG_RETAIN_MAX     ((size_t) 32U * 1024U * 1024U)	/* what a long-lived heap keeps free at most */
 #define WORKMEM_REQ_LEAK_WARN_BYTES ((size_t) 1U * 1024U * 1024U)	/* optdebug warn threshold */
 
@@ -231,10 +233,7 @@ struct alignas (64) workmem_heap
   size_t next_extent_bytes;
   size_t untunable_bytes;
   size_t freeable_bytes;
-  /* empty segments of MEMSEG_MIN_SEG_BYTES for the next query_ctx, MEMSEG_SPARE_SEGS with the one a warm spare_qctx has
-   * (owned by THREAD_ENTRY, no TLS) */
-  memseg_segment_t *spare_seg;
-  uint64_t spare_seg_epoch;
+  size_t release_base_bytes;	/* freeable bytes over WORKMEM_RETAIN_CAP kept after the last call-end sweep */
   /* Last attached query_ctx shard cache (owned by THREAD_ENTRY; guarded by unique qctx generation against ABA) */
   workmem_query_ctx_t *last_qctx;
   uint64_t last_qctx_gen;
@@ -247,7 +246,6 @@ struct alignas (64) workmem_heap
   uint64_t gen_prefix;		/* unique high 24 bits assigned at heap creation for lock-free qctx generations */
   uint64_t local_qctx_seq;	/* per-heap low 40-bit sequence for qctx->gen */
   uint32_t spare_meta_cnt;
-  uint32_t spare_seg_cnt;
   /* workmem_heap_create_long_lived () */
   size_t retain_bytes;		/* free memory it keeps; 0 for a heap that is cleared at the end of each request */
   memseg_extent_meta_t *empty_extent;	/* the last extent that became empty and was kept; it may be in use again */
@@ -366,7 +364,6 @@ struct alignas (64) workmem_query_ctx
   uint32_t abnormal_exit;	/* atomic 0/1 (error/abort/kill) */
   uint32_t inline_shard_used;	/* atomic 0/1: first shard embeds inline_shard without extra alloc */
   uint8_t inline_shard_inited;	/* 1 once inline_shard freelist sentinels are initialized (skip memset on reuse) */
-  uint8_t inline_shard_warm;	/* 1 when a sole 512 KiB segment + extent stays attached (counted in freeable) */
   uint64_t gen;			/* globally unique generation (0 reserved) to prevent last_qctx cache ABA */
   workmem_qctx_shard_t *shards_head;	/* atomic lock-free push-only list */
   workmem_query_account_t *account;
@@ -918,6 +915,7 @@ static memseg_padded_i64_t g_workmem_tunable = { 0 };
 static memseg_padded_u64_t g_memseg_reclaim_epoch = { 0 };
 static memseg_padded_u64_t g_workmem_pressure = { 0 };
 static memseg_padded_u64_t g_workmem_marked_accounts = { 0 };
+static memseg_padded_u64_t g_workmem_idle_free_pct = { 0 };
 
 /* Written by the scan: how many accounts it watches for fast growth, and how far the server was below its limit then. */
 static uint64_t g_workmem_watched = 0;
@@ -971,6 +969,12 @@ static inline bool
 workmem_under_pressure_fast (void)
 {
   return __atomic_load_n (&g_workmem_pressure.v, __ATOMIC_RELAXED) != 0;
+}
+
+static inline uint32_t
+workmem_idle_free_pct_fast (void)
+{
+  return (uint32_t) __atomic_load_n (&g_workmem_idle_free_pct.v, __ATOMIC_RELAXED);
 }
 
 /* the limit, 0 when there is none */
@@ -2959,6 +2963,30 @@ workmem_periodic_check (void)
       workmem_recheck_cancel_aborts_if_below_limit (true);
     }
   workmem_scan_watch (active + MAX (f, 0), limit);
+
+  uint32_t pct = 0U;
+  int64_t target = (int64_t) workmem_get_target_bytes ();
+  if (target <= 0)
+    {
+      target = limit;
+    }
+  int64_t freeable = MAX (f, 0);
+  int64_t total = active + freeable;
+  if (target > 0 && freeable > total / 8 && freeable > (int64_t) WORKMEM_RETAIN_CAP)
+    {
+      int64_t thresh = target - target / 4;
+      if (total > thresh)
+	{
+	  int64_t excess = total - thresh;
+	  int64_t raw_pct = (excess >= freeable) ? 100 : (excess * 100) / freeable;
+	  pct = (uint32_t) MIN (MAX (raw_pct, 0), 100);
+	}
+      else if (total < freeable + freeable / 8)
+	{
+	  pct = 1U;
+	}
+    }
+  __atomic_store_n (&g_workmem_idle_free_pct.v, (uint64_t) pct, __ATOMIC_RELAXED);
 }
 
 void
@@ -3021,6 +3049,12 @@ static inline bool
 workmem_under_pressure_fast (void)
 {
   return false;
+}
+
+static inline uint32_t
+workmem_idle_free_pct_fast (void)
+{
+  return 0U;
 }
 
 static inline size_t
@@ -3481,8 +3515,6 @@ memseg_chunk_release (memseg_freelist_t * fl, memseg_chunk_hdr_t * hdr)
  * Segment & Extent Lifecycle Helpers
  * ========================================================================== */
 
-static void workmem_qctx_drop_warm_inline_shard (workmem_query_ctx_t * qctx, workmem_heap_t * cur_heap);
-
 static void
 workmem_heap_drop_spare_caches (workmem_heap_t * heap)
 {
@@ -3492,7 +3524,6 @@ workmem_heap_drop_spare_caches (workmem_heap_t * heap)
     }
   if (heap->spare_qctx != NULL)
     {
-      workmem_qctx_drop_warm_inline_shard (heap->spare_qctx, heap);
       memseg_boot_free (heap->spare_qctx);
       heap->spare_qctx = NULL;
     }
@@ -3537,57 +3568,70 @@ memseg_meta_free (workmem_heap_t * cache_heap, memseg_extent_meta_t * meta)
   memseg_boot_free (meta);
 }
 
-static void
-workmem_heap_drop_spare_seg (workmem_heap_t * heap)
+static memseg_segment_t *
+memseg_seg_pop_from_heap (workmem_heap_t * cache_heap, size_t min_bytes, memseg_segment_t ** list_head,
+			  size_t * freeable_bytes_p)
 {
-  if (heap == NULL || heap->spare_seg == NULL)
+  if (cache_heap->segments_head == NULL || workmem_under_pressure_fast ()
+      || cache_heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ())
     {
-      return;
+      return NULL;
     }
-  while (heap->spare_seg != NULL)
+  size_t ideal_sz = MAX (min_bytes, MEMSEG_MIN_SEG_BYTES);
+  memseg_segment_t *best = NULL;
+  for (memseg_segment_t * seg = cache_heap->segments_head; seg != NULL; seg = seg->next)
     {
-      memseg_segment_t *seg = heap->spare_seg;
-      heap->spare_seg = seg->next;
-      if (seg->free_resident_granules > 0)
+      if (seg->used_granules != 0 || seg->size < min_bytes)
 	{
-	  size_t rbytes = (size_t) seg->free_resident_granules << MEMSEG_GRANULE_SHIFT;
-	  workmem_add_freeable (-((int64_t) rbytes), (size_t) heap->stripe);
+	  continue;
 	}
-      memseg_side_table_clear_range (seg->base, seg->size);
-      memseg_os_munmap (seg->raw_base, seg->raw_size);
-      memseg_boot_free (seg);
+      if (best == NULL || seg->size < best->size
+	  || (seg->size == best->size && seg->free_resident_granules > best->free_resident_granules))
+	{
+	  best = seg;
+	  if (seg->size == ideal_sz && seg->free_resident_granules == seg->total_granules)
+	    {
+	      break;
+	    }
+	}
     }
-  heap->spare_seg_epoch = 0;
-  heap->spare_seg_cnt = 0;
+  if (best == NULL)
+    {
+      return NULL;
+    }
+  if (best->prev != NULL)
+    {
+      best->prev->next = best->next;
+    }
+  else
+    {
+      cache_heap->segments_head = best->next;
+    }
+  if (best->next != NULL)
+    {
+      best->next->prev = best->prev;
+    }
+  if (best->free_resident_granules > 0)
+    {
+      size_t rbytes = (size_t) best->free_resident_granules << MEMSEG_GRANULE_SHIFT;
+      assert (cache_heap->freeable_bytes >= rbytes);
+      cache_heap->freeable_bytes -= rbytes;
+      *freeable_bytes_p += rbytes;
+    }
+  best->prev = NULL;
+  best->next = *list_head;
+  if (*list_head != NULL)
+    {
+      (*list_head)->prev = best;
+    }
+  *list_head = best;
+  return best;
 }
 
 static memseg_segment_t *
-memseg_seg_create (size_t seg_bytes, memseg_segment_t ** list_head, size_t * freeable_bytes_p, workmem_heap_t * cache_heap)
+memseg_seg_create (size_t seg_bytes, memseg_segment_t ** list_head)
 {
   seg_bytes = memseg_align_up (seg_bytes, MEMSEG_GRANULE_SIZE);
-
-  if (cache_heap != NULL && cache_heap->spare_seg != NULL && seg_bytes <= MEMSEG_MIN_SEG_BYTES)
-    {
-      if (!workmem_under_pressure_fast () && cache_heap->spare_seg_epoch == memseg_get_reclaim_epoch ())
-	{
-	  memseg_segment_t *seg = cache_heap->spare_seg;
-	  cache_heap->spare_seg = seg->next;
-	  cache_heap->spare_seg_cnt--;
-	  seg->prev = NULL;
-	  seg->next = *list_head;
-	  if (*list_head != NULL)
-	    {
-	      (*list_head)->prev = seg;
-	    }
-	  *list_head = seg;
-	  if (seg->free_resident_granules > 0)
-	    {
-	      *freeable_bytes_p += (size_t) seg->free_resident_granules << MEMSEG_GRANULE_SHIFT;
-	    }
-	  return seg;
-	}
-      workmem_heap_drop_spare_seg (cache_heap);
-    }
 
   uint32_t ngran = (uint32_t) (seg_bytes >> MEMSEG_GRANULE_SHIFT);
   void *raw_base = NULL;
@@ -3711,6 +3755,7 @@ memseg_trim_segments (memseg_segment_t ** seg_head, size_t * freeable_bytes_p, s
     {
       memseg_segment_t *next = seg->next;
       if (seg->used_granules == 0
+	  && (force_all || cap == 0 || seg != *seg_head || seg->next != NULL)
 	  && (force_all || ((size_t) seg->free_resident_granules << MEMSEG_GRANULE_SHIFT)
 	      <= *freeable_bytes_p - cap + ((size_t) MEMSEG_DECOMMIT_MIN_GRAN << MEMSEG_GRANULE_SHIFT)))
 	{
@@ -3719,6 +3764,54 @@ memseg_trim_segments (memseg_segment_t ** seg_head, size_t * freeable_bytes_p, s
       else
 	{
 	  memseg_seg_decommit_runs (seg, freeable_bytes_p, cap, force_all, stripe);
+	}
+      seg = next;
+    }
+}
+
+static void
+workmem_heap_splice_empty_segments (workmem_heap_t * cur_heap, memseg_segment_t ** src_head, size_t * src_freeable_p,
+				    bool force_os)
+{
+  bool release = force_os || cur_heap == NULL || workmem_under_pressure_fast ()
+    || cur_heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ();
+  size_t stripe = workmem_heap_stripe (cur_heap);
+  memseg_segment_t *seg = *src_head;
+  while (seg != NULL)
+    {
+      memseg_segment_t *next = seg->next;
+      if (seg->used_granules == 0)
+	{
+	  if (release || seg->free_resident_granules == 0)
+	    {
+	      memseg_seg_destroy (seg, src_head, src_freeable_p, stripe);
+	    }
+	  else
+	    {
+	      size_t rbytes = (size_t) seg->free_resident_granules << MEMSEG_GRANULE_SHIFT;
+	      assert (*src_freeable_p >= rbytes);
+	      *src_freeable_p -= rbytes;
+	      if (seg->prev != NULL)
+		{
+		  seg->prev->next = seg->next;
+		}
+	      else
+		{
+		  *src_head = seg->next;
+		}
+	      if (seg->next != NULL)
+		{
+		  seg->next->prev = seg->prev;
+		}
+	      seg->prev = NULL;
+	      seg->next = cur_heap->segments_head;
+	      if (cur_heap->segments_head != NULL)
+		{
+		  cur_heap->segments_head->prev = seg;
+		}
+	      cur_heap->segments_head = seg;
+	      cur_heap->freeable_bytes += rbytes;
+	    }
 	}
       seg = next;
     }
@@ -3782,14 +3875,21 @@ memseg_carve_extent (size_t ext_bytes, memseg_segment_t ** seg_head, size_t * ne
 
   if (chosen_seg == NULL)
     {
-      size_t step = MAX (*next_seg_bytes_p, ext_bytes);
-      size_t seg_sz = MAX (step, MEMSEG_MIN_SEG_BYTES);
-      chosen_seg = memseg_seg_create (seg_sz, seg_head, freeable_bytes_p, cache_heap);
+      if (cache_heap != NULL && seg_head != &cache_heap->segments_head)
+	{
+	  chosen_seg = memseg_seg_pop_from_heap (cache_heap, ext_bytes, seg_head, freeable_bytes_p);
+	}
       if (chosen_seg == NULL)
 	{
-	  return NULL;
+	  size_t step = MAX (*next_seg_bytes_p, ext_bytes);
+	  size_t seg_sz = MAX (step, MEMSEG_MIN_SEG_BYTES);
+	  chosen_seg = memseg_seg_create (seg_sz, seg_head);
+	  if (chosen_seg == NULL)
+	    {
+	      return NULL;
+	    }
+	  *next_seg_bytes_p = memseg_next_seg_step (step);
 	}
-      *next_seg_bytes_p = memseg_next_seg_step (step);
       chosen_off = 0;
     }
 
@@ -3951,7 +4051,8 @@ memseg_return_extent (memseg_extent_meta_t * meta, memseg_extent_meta_t ** ext_h
   *freeable_bytes_p += held_bytes;
   workmem_add_freeable ((int64_t) held_bytes, stripe);
 
-  if (*freeable_bytes_p > retain_cap)
+  if (*freeable_bytes_p > retain_cap
+      || (*freeable_bytes_p > WORKMEM_GIVE_BACK_BYTES && workmem_is_near_limit (0)))
     {
       memseg_trim_after_free (seg_head, freeable_bytes_p, retain_cap, stripe);
     }
@@ -4201,8 +4302,7 @@ workmem_heap_check_reclaim (workmem_heap_t * heap)
   if (__builtin_expect (heap->seen_reclaim_epoch != cur_epoch, 0))
     {
       heap->seen_reclaim_epoch = cur_epoch;
-      workmem_heap_drop_spare_seg (heap);
-      workmem_qctx_drop_warm_inline_shard (heap->spare_qctx, heap);
+      heap->release_base_bytes = 0;
       workmem_qctx_shard_t *shard = heap->last_shard;
       if (shard != NULL && shard->freeable_bytes > 0 && shard->owner_tid == heap->heap_tid)
 	{
@@ -4319,8 +4419,81 @@ workmem_heap_activate_warm_extent (workmem_heap_t * heap)
     }
 }
 
+static size_t
+workmem_heap_live_workbuf_bytes (const workmem_heap_t * heap)
+{
+  size_t total = 0;
+  for (const memseg_extent_meta_t * meta = heap->workbufs_head; meta != NULL; meta = meta->next)
+    {
+      total += meta->size - ((size_t) meta->gap_granules << MEMSEG_GRANULE_SHIFT);
+    }
+  return total;
+}
+
+static void
+workmem_heap_release_excess (workmem_heap_t * heap, bool is_timer)
+{
+  size_t freeable = heap->freeable_bytes;
+  if (freeable == 0)
+    {
+      if (!is_timer)
+	{
+	  heap->release_base_bytes = 0;
+	}
+      return;
+    }
+  bool near = workmem_is_near_limit (0);
+  if (!near && freeable <= WORKMEM_RELEASE_SKIP_BYTES && (is_timer || freeable <= WORKMEM_RETAIN_CAP))
+    {
+      return;
+    }
+
+  size_t stripe = workmem_heap_stripe (heap);
+  if (near)
+    {
+      if (is_timer)
+	{
+	  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, 0, true, stripe);
+	}
+      else if (freeable > WORKMEM_GIVE_BACK_BYTES)
+	{
+	  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, WORKMEM_GIVE_BACK_BYTES, false, stripe);
+	}
+      heap->release_base_bytes = (heap->freeable_bytes > WORKMEM_RETAIN_CAP)
+	? (heap->freeable_bytes - WORKMEM_RETAIN_CAP) : 0;
+      return;
+    }
+
+  uint32_t pct = workmem_idle_free_pct_fast ();
+  size_t to_release = (pct >= 100U) ? freeable : ((freeable / 100U) * (size_t) pct);
+  if (!is_timer && freeable > WORKMEM_RETAIN_CAP)
+    {
+      size_t over_cap = freeable - WORKMEM_RETAIN_CAP;
+      if (to_release < over_cap)
+	{
+	  to_release = over_cap;
+	}
+    }
+  if (to_release <= WORKMEM_RELEASE_SKIP_BYTES)
+    {
+      if (!is_timer)
+	{
+	  heap->release_base_bytes = (freeable > WORKMEM_RETAIN_CAP) ? (freeable - WORKMEM_RETAIN_CAP) : 0;
+	}
+      return;
+    }
+
+  size_t cap = (to_release >= freeable) ? 0 : (freeable - to_release);
+  memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, cap, cap == 0, stripe);
+  if (!is_timer)
+    {
+      heap->release_base_bytes = (heap->freeable_bytes > WORKMEM_RETAIN_CAP)
+	? (heap->freeable_bytes - WORKMEM_RETAIN_CAP) : 0;
+    }
+}
+
 static MEMSEG_NOINLINE_COLD void
-workmem_heap_clear_internal (workmem_heap_t * heap, size_t retain_cap, bool force_os_release, bool keep_warm_extent)
+workmem_heap_clear_internal (workmem_heap_t * heap, bool force_os_release, bool keep_warm_extent)
 {
   if (heap->live_chunks > 0)
     {
@@ -4373,7 +4546,7 @@ workmem_heap_clear_internal (workmem_heap_t * heap, size_t retain_cap, bool forc
 		}
 	      returned_any = true;
 	      memseg_return_extent (m, &heap->extents_head, &heap->segments_head, &heap->freeable_bytes,
-				   &heap->untunable_bytes, heap->account, retain_cap, force_os_release,
+				   &heap->untunable_bytes, heap->account, SIZE_MAX, force_os_release,
 				   force_os_release ? NULL : heap);
 	    }
 	  if (kept != NULL && !returned_any && heap->live_chunks == 0 && heap->fl.nonempty_mask == 0
@@ -4428,10 +4601,18 @@ workmem_heap_clear_internal (workmem_heap_t * heap, size_t retain_cap, bool forc
   if (force_os_release)
     {
       memseg_trim_segments (&heap->segments_head, &heap->freeable_bytes, 0, true, (size_t) heap->stripe);
+      heap->release_base_bytes = 0;
     }
-  else if (heap->freeable_bytes > retain_cap)
+  else
     {
-      memseg_trim_after_free (&heap->segments_head, &heap->freeable_bytes, retain_cap, (size_t) heap->stripe);
+      size_t used = heap->untunable_bytes + workmem_heap_live_workbuf_bytes (heap);
+      bool near = (heap->freeable_bytes > WORKMEM_GIVE_BACK_BYTES) && workmem_is_near_limit (0);
+      if (near
+	  || (heap->freeable_bytes > used / 4U
+	      && heap->freeable_bytes > heap->release_base_bytes + WORKMEM_RETAIN_CAP))
+	{
+	  workmem_heap_release_excess (heap, false);
+	}
     }
   heap->last_qctx = NULL;
   heap->last_qctx_gen = 0;
@@ -4453,7 +4634,11 @@ workmem_heap_clear (UINTPTR heap_id)
   bool pressure = workmem_under_pressure_fast () || (heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ());
   if (__builtin_expect (!pressure, 1))
     {
-      if (__builtin_expect (heap->warm_extent != 0 && heap->freeable_bytes <= WORKMEM_RETAIN_CAP, 1))
+      bool near_limit = __builtin_expect (workmem_limit_fast () != 0
+					  && heap->freeable_bytes > WORKMEM_GIVE_BACK_BYTES
+					  && workmem_is_near_limit (0), 0);
+      size_t keep_limit = heap->release_base_bytes + WORKMEM_RETAIN_CAP;
+      if (__builtin_expect (!near_limit && heap->warm_extent != 0 && heap->freeable_bytes <= keep_limit, 1))
 	{
 	  assert (heap->live_chunks == 0 && heap->large_head == NULL && heap->extents_head != NULL
 		  && heap->extents_head->next == NULL && heap->extents_head->size == MEMSEG_MIN_EXTENT_BYTES);
@@ -4468,13 +4653,13 @@ workmem_heap_clear (UINTPTR heap_id)
 #endif
 	  return;
 	}
-      if (__builtin_expect (heap->live_chunks == 0 && heap->large_head == NULL
+      if (__builtin_expect (!near_limit && heap->live_chunks == 0 && heap->large_head == NULL
 			    && heap->first_ext_span == MEMSEG_MIN_EXTENT_BYTES - 2 * sizeof (memseg_chunk_hdr_t)
 			    && heap->extents_head != NULL && heap->extents_head->next == NULL
 			    && heap->fl.nonempty_mask == 0
 			    && heap->fl.dv == (memseg_chunk_hdr_t *) ((char *) heap->first_ext_lo
 								     - sizeof (memseg_chunk_hdr_t))
-			    && heap->freeable_bytes <= WORKMEM_RETAIN_CAP, 1))
+			    && heap->freeable_bytes <= keep_limit, 1))
 	{
 	  /* Sole 64 KiB extent is already coalesced into dv; transition to warm without calling cold clear path. */
 #if !defined (NDEBUG)
@@ -4497,12 +4682,11 @@ workmem_heap_clear (UINTPTR heap_id)
 	    }
 	  return;
 	}
-      workmem_heap_clear_internal (heap, WORKMEM_RETAIN_CAP, false, true);
+      workmem_heap_clear_internal (heap, false, true);
       return;
     }
-  workmem_heap_drop_spare_seg (heap);
   workmem_heap_drop_spare_caches (heap);
-  workmem_heap_clear_internal (heap, 0, true, false);
+  workmem_heap_clear_internal (heap, true, false);
   workmem_check_pressure_fast ();
 }
 
@@ -4515,13 +4699,17 @@ workmem_heap_trim_idle (UINTPTR heap_id)
     }
   workmem_heap_t *heap = (workmem_heap_t *) heap_id;
   assert (!workmem_heap_is_long_lived (heap));
-  workmem_heap_drop_spare_seg (heap);
-  workmem_heap_drop_spare_caches (heap);
   heap->last_qctx = NULL;
   heap->last_qctx_gen = 0;
   heap->last_shard = NULL;
-  bool pressure = workmem_under_pressure_fast ();
-  workmem_heap_clear_internal (heap, pressure ? 0 : WORKMEM_IDLE_RETAIN_CAP, pressure, false);
+  bool pressure = workmem_under_pressure_fast () || (heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ());
+  if (pressure)
+    {
+      workmem_heap_drop_spare_caches (heap);
+      workmem_heap_clear_internal (heap, true, false);
+      return;
+    }
+  workmem_heap_release_excess (heap, true);
 }
 
 /*
@@ -4537,12 +4725,11 @@ workmem_heap_release_all (UINTPTR heap_id)
       return;
     }
   workmem_heap_t *heap = (workmem_heap_t *) heap_id;
-  workmem_heap_drop_spare_seg (heap);
   workmem_heap_drop_spare_caches (heap);
   heap->last_qctx = NULL;
   heap->last_qctx_gen = 0;
   heap->last_shard = NULL;
-  workmem_heap_clear_internal (heap, 0, true, false);
+  workmem_heap_clear_internal (heap, true, false);
   assert (heap->segments_head == NULL);
   assert (heap->untunable_bytes == 0);
   assert (heap->freeable_bytes == 0);
@@ -4573,13 +4760,12 @@ workmem_heap_destroy (UINTPTR heap_id)
       return;
     }
   workmem_heap_t *heap = (workmem_heap_t *) heap_id;
-  workmem_heap_drop_spare_seg (heap);
   while (heap->workbufs_head != NULL)
     {
       memseg_return_extent (heap->workbufs_head, &heap->workbufs_head, &heap->segments_head, &heap->freeable_bytes,
 			   NULL, NULL, 0, true, NULL);
     }
-  workmem_heap_clear_internal (heap, 0, true, false);
+  workmem_heap_clear_internal (heap, true, false);
   workmem_heap_bind_account (heap_id, NULL);
   workmem_heap_drop_spare_caches (heap);
   assert (heap->segments_head == NULL);
@@ -4685,52 +4871,6 @@ workmem_heap_alloc_internal (workmem_heap_t * heap, size_t size)
 /* ==========================================================================
  * Query-Lifetime Context (query_ctx): Per-Thread Shards, O(1) Adopt, MPSC
  * ========================================================================== */
-
-/* whether the thread keeps one more empty segment for the next query context */
-static inline bool
-workmem_heap_can_park_seg (const workmem_heap_t * heap)
-{
-  return heap != NULL && !workmem_under_pressure_fast ()
-    && heap->spare_seg_cnt + ((heap->spare_qctx != NULL) ? heap->spare_qctx->inline_shard_warm : 0U) < MEMSEG_SPARE_SEGS;
-}
-
-static bool
-workmem_heap_try_park_seg (workmem_heap_t * heap, memseg_segment_t * seg, memseg_segment_t ** list_head,
-			 size_t * freeable_bytes_p)
-{
-  if (seg == NULL || seg->used_granules != 0 || seg->size != MEMSEG_MIN_SEG_BYTES || !workmem_heap_can_park_seg (heap))
-    {
-      return false;
-    }
-  if (heap->spare_seg != NULL && heap->spare_seg_epoch != memseg_get_reclaim_epoch ())
-    {
-      workmem_heap_drop_spare_seg (heap);
-    }
-  if (seg->free_resident_granules > 0)
-    {
-      size_t rbytes = (size_t) seg->free_resident_granules << MEMSEG_GRANULE_SHIFT;
-      assert (*freeable_bytes_p >= rbytes);
-      *freeable_bytes_p -= rbytes;
-    }
-  if (seg->prev != NULL)
-    {
-      seg->prev->next = seg->next;
-    }
-  else
-    {
-      *list_head = seg->next;
-    }
-  if (seg->next != NULL)
-    {
-      seg->next->prev = seg->prev;
-    }
-  seg->prev = NULL;
-  seg->next = heap->spare_seg;
-  heap->spare_seg = seg;
-  heap->spare_seg_cnt++;
-  heap->spare_seg_epoch = memseg_get_reclaim_epoch ();
-  return true;
-}
 
 static inline workmem_query_account_t *
 workmem_account_alloc_and_init (workmem_heap_t * cur_heap, int tran_index, uint32_t session_id)
@@ -4923,24 +5063,8 @@ workmem_qctx_get_or_create_shard (workmem_query_ctx_t * qctx, workmem_heap_t * c
   if (is_inline && qctx->inline_shard_inited != 0)
     {
       /* Reused inline_shard from spare_qctx: already drained and empty, skip 560B memset and 28-bin init. */
-      if (qctx->inline_shard_warm != 0)
-	{
-	  qctx->inline_shard_warm = 0;
-	  assert (shard->extents_head != NULL && shard->extents_head->next == NULL && shard->segments_head != NULL
-		  && shard->mapped_bytes == 0 && shard->freeable_bytes >= shard->extents_head->size);
-	  size_t ext_sz = shard->extents_head->size;
-	  size_t stripe = workmem_heap_stripe (cur_heap);
-	  workmem_add_freeable (-((int64_t) ext_sz), stripe);
-	  workmem_add_qctx ((int64_t) ext_sz, stripe);
-	  workmem_add_untunable_ex (qctx->account, (int64_t) ext_sz, stripe, false);
-	  shard->freeable_bytes -= ext_sz;
-	  shard->mapped_bytes = ext_sz;
-	}
-      else
-	{
-	  assert (shard->extents_head == NULL && shard->segments_head == NULL && shard->mapped_bytes == 0
-		  && shard->freeable_bytes == 0 && shard->fl.nonempty_mask == 0 && shard->fl.dv == NULL);
-	}
+      assert (shard->extents_head == NULL && shard->segments_head == NULL && shard->mapped_bytes == 0
+	      && shard->freeable_bytes == 0 && shard->fl.nonempty_mask == 0 && shard->fl.dv == NULL);
       assert (shard->is_inline && shard->large_head == NULL && shard->remote_free == NULL
 	      && shard->remote_large_free == NULL && shard->local_live_chunks == 0 && shard->local_live_bytes == 0);
       shard->owner_tid = self;
@@ -4975,36 +5099,6 @@ workmem_qctx_get_or_create_shard (workmem_query_ctx_t * qctx, workmem_heap_t * c
       cur_heap->last_shard = shard;
     }
   return shard;
-}
-
-static void
-workmem_qctx_drop_warm_inline_shard (workmem_query_ctx_t * qctx, workmem_heap_t * cur_heap)
-{
-  if (qctx == NULL || qctx->inline_shard_warm == 0)
-    {
-      return;
-    }
-  qctx->inline_shard_warm = 0;
-  workmem_qctx_shard_t *shard = &qctx->inline_shard;
-  size_t stripe = workmem_heap_stripe (cur_heap);
-  shard->empty_extent = NULL;
-  if (shard->extents_head != NULL)
-    {
-      size_t ext_sz = shard->extents_head->size;
-      workmem_add_freeable (-((int64_t) ext_sz), stripe);
-      workmem_add_qctx ((int64_t) ext_sz, stripe);
-      workmem_add_untunable_ex (NULL, (int64_t) ext_sz, stripe, false);
-      shard->freeable_bytes -= ext_sz;
-      shard->mapped_bytes = ext_sz;
-      while (shard->extents_head != NULL)
-	{
-	  memseg_return_extent (shard->extents_head, &shard->extents_head, &shard->segments_head,
-			       &shard->freeable_bytes, &shard->mapped_bytes, NULL, 0, true, NULL);
-	}
-    }
-  memseg_trim_segments (&shard->segments_head, &shard->freeable_bytes, 0, true, stripe);
-  memseg_fl_reset (&shard->fl);
-  assert (shard->segments_head == NULL && shard->mapped_bytes == 0 && shard->freeable_bytes == 0);
 }
 
 static void
@@ -5082,6 +5176,8 @@ workmem_qctx_destroy_internal (workmem_query_ctx_t * qctx, workmem_heap_t * cur_
   uint64_t leaked_chunks = 0;
   uint64_t leaked_bytes = 0;
   workmem_qctx_shard_t *shard = __atomic_load_n (&qctx->shards_head, __ATOMIC_ACQUIRE);
+  bool force_os = (cur_heap == NULL) || workmem_under_pressure_fast ()
+    || (cur_heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ());
   while (shard != NULL)
     {
       workmem_qctx_shard_t *next = shard->next_shard;
@@ -5096,57 +5192,16 @@ workmem_qctx_destroy_internal (workmem_query_ctx_t * qctx, workmem_heap_t * cur_
       while (shard->large_head != NULL)
 	{
 	  memseg_return_extent (shard->large_head, &shard->large_head, &shard->segments_head, &shard->freeable_bytes,
-			       &shard->mapped_bytes, qctx->account, SIZE_MAX, false, cur_heap);
+			       &shard->mapped_bytes, qctx->account, SIZE_MAX, force_os, cur_heap);
 	}
       shard->empty_extent = NULL;
-      bool can_park = workmem_heap_can_park_seg (cur_heap);
-      if (can_park && shard->is_inline && cur_heap->spare_qctx == NULL && shard->large_head == NULL
-	  && shard->segments_head != NULL && shard->segments_head->next == NULL
-	  && shard->segments_head->size == MEMSEG_MIN_SEG_BYTES && shard->extents_head != NULL
-	  && shard->extents_head->next == NULL && shard->mapped_bytes == shard->extents_head->size)
-	{
-	  /* Keep the sole 512 KiB segment + extent attached to spare_qctx (counted in freeable)
-	   * to avoid per-query memseg_return_extent / side-table clear / memseg_carve_extent churn. */
-	  memseg_extent_meta_t *ext = shard->extents_head;
-	  size_t ext_sz = ext->size;
-	  size_t stripe = (size_t) cur_heap->stripe;
-	  workmem_add_qctx (-((int64_t) ext_sz), stripe);
-	  workmem_add_untunable_ex (qctx->account, -((int64_t) ext_sz), stripe, false);
-	  workmem_add_freeable ((int64_t) ext_sz, stripe);
-	  shard->mapped_bytes = 0;
-	  shard->freeable_bytes += ext_sz;
-	  if (shard->local_live_chunks != 0 || shard->local_live_bytes != 0 || shard->fl.nonempty_mask != 0
-	      || shard->fl.dv != (memseg_chunk_hdr_t *) ext->base)
-	    {
-	      shard->local_live_chunks = 0;
-	      shard->local_live_bytes = 0;
-	      memseg_fl_reset (&shard->fl);
-	      memseg_extent_init_chunks (&shard->fl, ext->base, ext->size);
-	    }
-	  shard->owner_tid = 0;
-	  shard->qctx = NULL;
-	  shard->next_shard = NULL;
-	  shard->next_seg_bytes = MEMSEG_MIN_SEG_BYTES;
-	  shard->next_extent_bytes = memseg_next_extent_step (ext_sz);
-	  qctx->inline_shard_warm = 1;
-	  shard = next;
-	  continue;
-	}
       while (shard->extents_head != NULL)
 	{
 	  memseg_return_extent (shard->extents_head, &shard->extents_head, &shard->segments_head,
-			       &shard->freeable_bytes, &shard->mapped_bytes, qctx->account,
-			       can_park ? MEMSEG_SPARE_SEGS * MEMSEG_MIN_SEG_BYTES : 0, !can_park, cur_heap);
+			       &shard->freeable_bytes, &shard->mapped_bytes, qctx->account, SIZE_MAX, force_os,
+			       cur_heap);
 	}
-      if (can_park && shard->segments_head != NULL)
-	{
-	  for (memseg_segment_t * seg = shard->segments_head, *next_seg; seg != NULL; seg = next_seg)
-	    {
-	      next_seg = seg->next;
-	      (void) workmem_heap_try_park_seg (cur_heap, seg, &shard->segments_head, &shard->freeable_bytes);
-	    }
-	}
-      memseg_trim_segments (&shard->segments_head, &shard->freeable_bytes, 0, true, workmem_heap_stripe (cur_heap));
+      workmem_heap_splice_empty_segments (cur_heap, &shard->segments_head, &shard->freeable_bytes, force_os);
       assert (shard->segments_head == NULL);
       assert (shard->mapped_bytes == 0);
       assert (shard->freeable_bytes == 0);
@@ -5173,6 +5228,12 @@ workmem_qctx_destroy_internal (workmem_query_ctx_t * qctx, workmem_heap_t * cur_
 	    }
 	}
       shard = next;
+    }
+
+  if (cur_heap != NULL && cur_heap->freeable_bytes > WORKMEM_GIVE_BACK_BYTES && workmem_is_near_limit (0))
+    {
+      memseg_trim_segments (&cur_heap->segments_head, &cur_heap->freeable_bytes, WORKMEM_GIVE_BACK_BYTES, false,
+			    workmem_heap_stripe (cur_heap));
     }
 
   if (leaked_chunks > 0)
@@ -5208,7 +5269,6 @@ workmem_qctx_destroy_internal (workmem_query_ctx_t * qctx, workmem_heap_t * cur_
       cur_heap->spare_qctx = qctx;
       return;
     }
-  workmem_qctx_drop_warm_inline_shard (qctx, cur_heap);
   memseg_boot_free (qctx);
 }
 
@@ -5248,7 +5308,6 @@ workmem_qctx_create_with_session_account (int tran_index, uint32_t session_id)
 	}
       qctx->shards_head = NULL;
       qctx->inline_shard_inited = 0;
-      qctx->inline_shard_warm = 0;
 #if !defined (NDEBUG)
       qctx->sys_live_bytes = 0;
       qctx->sys_live_chunks = 0;
@@ -5326,10 +5385,10 @@ workmem_qctx_adopt_detached_shards (workmem_query_ctx_t * qctx)
       if (__atomic_load_n (&cur->owner_tid, __ATOMIC_RELAXED) == 0
 	  && __atomic_compare_exchange_n (&cur->owner_tid, &expected, self, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
 	{
-	  shmem_shard_drain_remote_if_needed (cur, true);
-	  if (cur->freeable_bytes > 0)
+	  shmem_shard_drain_remote_if_needed (cur, false);
+	  if (cur->segments_head != NULL)
 	    {
-	      memseg_trim_segments (&cur->segments_head, &cur->freeable_bytes, 0, true, workmem_heap_stripe (cur_heap));
+	      workmem_heap_splice_empty_segments (cur_heap, &cur->segments_head, &cur->freeable_bytes, false);
 	    }
 	  if (cur_heap != NULL && cur_heap->last_qctx != qctx)
 	    {
@@ -5370,11 +5429,21 @@ workmem_qctx_detach (workmem_query_ctx_t * qctx)
 	      if (__atomic_load_n (&cur->owner_tid, __ATOMIC_RELAXED) == self)
 		{
 		  shmem_shard_drain_remote_if_needed (cur, false);
+		  if (cur->segments_head != NULL)
+		    {
+		      workmem_heap_splice_empty_segments (cur_heap, &cur->segments_head, &cur->freeable_bytes, false);
+		    }
 		  if (cur->freeable_bytes > WORKMEM_RETAIN_CAP)
 		    {
 		      /* it may wait for the end of the query now */
 		      memseg_trim_after_free (&cur->segments_head, &cur->freeable_bytes, WORKMEM_RETAIN_CAP,
 					     workmem_heap_stripe (cur_heap));
+		    }
+		  if (cur_heap != NULL && cur_heap->freeable_bytes > WORKMEM_GIVE_BACK_BYTES
+		      && workmem_is_near_limit (0))
+		    {
+		      memseg_trim_segments (&cur_heap->segments_head, &cur_heap->freeable_bytes,
+					    WORKMEM_GIVE_BACK_BYTES, false, workmem_heap_stripe (cur_heap));
 		    }
 		  __atomic_store_n (&cur->owner_tid, 0ULL, __ATOMIC_RELEASE);
 		}
@@ -9357,7 +9426,7 @@ workmem_workbuf_free (void *ptr, size_t size, size_t gap_bytes)
       assert (heap != NULL && meta->owner_tid == memseg_self_tid ());
       bool pressure = workmem_under_pressure_fast () || (heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ());
       memseg_return_extent (meta, &heap->workbufs_head, &heap->segments_head, &heap->freeable_bytes,
-			   NULL, NULL, WORKMEM_RETAIN_CAP, pressure, heap);
+			   NULL, NULL, SIZE_MAX, pressure, heap);
       return;
     }
 
@@ -9377,11 +9446,6 @@ workmem_workbuf_free (void *ptr, size_t size, size_t gap_bytes)
 }
 
 #else /* CS_MODE */
-static void
-workmem_qctx_drop_warm_inline_shard (workmem_query_ctx_t *, workmem_heap_t *)
-{
-}
-
 static inline void *
 workmem_qctx_alloc (workmem_query_ctx_t *, size_t)
 {

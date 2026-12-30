@@ -83,7 +83,7 @@ namespace cubthread
 #if defined (SERVER_MODE)
     context.free_log_scratch ();
     workmem_heap_bind_account (context.private_heap_id, NULL);
-    workmem_heap_trim_idle (context.private_heap_id);
+    workmem_heap_release_all (context.private_heap_id);
     shmem_tcache_flush (context.shared_tcache);
     log_prior_chunk_close (context.log_chunk);
     log_prior_release_reserve (&context, false);
@@ -144,10 +144,19 @@ namespace cubthread
   {
 #if defined (SERVER_MODE)
     context.free_log_scratch ();
-    workmem_heap_trim_idle (context.private_heap_id);
     shmem_tcache_flush (context.shared_tcache);
     log_prior_chunk_close (context.log_chunk);
     log_prior_release_reserve (&context, false);
+#endif // SERVER_MODE
+  }
+
+  void
+  entry_manager::trim_idle_workmem (entry &context)
+  {
+#if defined (SERVER_MODE)
+    workmem_heap_trim_idle (context.private_heap_id);
+#else
+    (void) context;
 #endif // SERVER_MODE
   }
 

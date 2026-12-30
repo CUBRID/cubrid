@@ -2012,6 +2012,7 @@ namespace cubthread
   worker_pool_impl<Stats>::core_impl::worker_impl::wait_while_idle (std::unique_lock<std::mutex> &ulock, P is_woken_up)
   {
     const std::chrono::seconds trim_after (5);	// not between the requests of a busy session
+    const std::chrono::seconds workmem_interval (30);
     wait_seconds idle_timeout = m_persistent ? wait_seconds () : m_parent_core->get_parent_pool ()->get_idle_timeout ();
 
     if (idle_timeout.m_infinite || idle_timeout.m_duration > trim_after)
@@ -2025,7 +2026,29 @@ namespace cubthread
 	m_parent_core->get_entry_manager ().trim_idle_context (*m_context_p);
 	ulock.lock ();
 
-	idle_timeout.m_duration -= trim_after;	// of no meaning when infinite
+	if (!idle_timeout.m_infinite)
+	  {
+	    idle_timeout.m_duration -= trim_after;
+	  }
+      }
+
+    std::chrono::seconds next_workmem = workmem_interval - trim_after;
+    while (idle_timeout.m_infinite || idle_timeout.m_duration > next_workmem)
+      {
+	if (condvar_wait (m_task_cv, ulock, wait_seconds (next_workmem), is_woken_up))
+	  {
+	    return;
+	  }
+
+	ulock.unlock ();
+	m_parent_core->get_entry_manager ().trim_idle_workmem (*m_context_p);
+	ulock.lock ();
+
+	if (!idle_timeout.m_infinite)
+	  {
+	    idle_timeout.m_duration -= next_workmem;
+	  }
+	next_workmem = workmem_interval;
       }
     condvar_wait (m_task_cv, ulock, idle_timeout, is_woken_up);
   }

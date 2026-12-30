@@ -101,6 +101,7 @@ namespace cubthread
       virtual void retire_context (context_type &context);
       virtual void recycle_context (context_type &context);
       void trim_idle_context (context_type &context);	// between recycle and next use; by the context's own thread
+      void trim_idle_workmem (context_type &context);	// periodic idle check of the thread workmem pool
       virtual void stop_execution (context_type &context);
 
     protected:
