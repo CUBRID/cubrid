@@ -2313,14 +2313,14 @@ qo_unset_multi_range_optimization (QO_PLAN * plan, void *arg)
 
 /*
  * qo_set_sort_limit_use_desc () - set the index scan of a SORT-LIMIT plan descending when only its reversed key order
- *				   covers the ORDER BY
+ *   covers the ORDER BY
+ *   return: void
+ *   plan(in): the chosen plan
  *
- * return: void
- * plan(in): the chosen plan
- *
- * note: a SORT-LIMIT plan that skips its sort takes its first rows in key order wherever it stands in the plan
- *	 (add_sort_spec ()). qo_set_use_desc () decides the direction only when the top plan reads its rows in the order
- *	 of that scan.
+ * Reason:
+ *   - A SORT-LIMIT plan that skips its sort takes its first rows in key order wherever it stands in the plan
+ *     (add_sort_spec ()).
+ *   - qo_set_use_desc () decides the direction only when the top plan reads its rows in the order of that scan.
  */
 static void
 qo_set_sort_limit_use_desc (QO_PLAN * plan)

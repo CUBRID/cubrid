@@ -65,6 +65,7 @@ static void qo_set_nl_inner_memoize_key (QO_ENV * env, QO_PLAN * outer, QO_PLAN 
 static XASL_NODE *add_fetch_proc (QO_ENV * env, XASL_NODE * xasl, XASL_NODE * proc);
 static XASL_NODE *add_uncorrelated (QO_ENV * env, XASL_NODE * xasl, XASL_NODE * sub);
 static XASL_NODE *add_subqueries (QO_ENV * env, XASL_NODE * xasl, BITSET *);
+static bool is_iss_with_mixed_order_ranges (INDX_INFO * indexptr, PT_NODE * order_by);
 static XASL_NODE *add_sort_spec (QO_ENV *, XASL_NODE *, QO_PLAN *, DB_VALUE *, bool);
 static XASL_NODE *add_if_predicate (QO_ENV *, XASL_NODE *, PT_NODE *);
 static XASL_NODE *add_after_join_predicate (QO_ENV *, XASL_NODE *, PT_NODE *);
@@ -1323,11 +1324,45 @@ add_subqueries (QO_ENV * env, XASL_NODE * xasl, BITSET * subqueries)
 }
 
 /*
- * add_sort_spec () -
+ * is_iss_with_mixed_order_ranges () - check for an index skip scan with several key ranges under an ORDER BY whose items
+ *   have different directions
+ *   return: true if the sort must be kept
+ *   indexptr(in): index information of the scan
+ *   order_by(in): ORDER BY list
+ *
+ * Reason:
+ *   - The key ranges are on a later index column, but the scan reads them in the direction of the first ORDER BY item.
+ */
+static bool
+is_iss_with_mixed_order_ranges (INDX_INFO * indexptr, PT_NODE * order_by)
+{
+  PT_NODE *item;
+
+  assert (indexptr != NULL && order_by != NULL);
+
+  if (!indexptr->use_iss || (indexptr->range_type != R_KEYLIST && indexptr->range_type != R_RANGELIST))
+    {
+      return false;
+    }
+
+  for (item = order_by->next; item != NULL; item = item->next)
+    {
+      if (item->info.sort_spec.asc_or_desc != order_by->info.sort_spec.asc_or_desc)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * add_sort_spec () - set up the ORDER BY and its limit in the XASL node of a sort plan
  *   return: XASL_NODE *
  *   env(in): The optimizer environment
  *   xasl(in): The XASL node that should build a sorted result
  *   plan(in): The plan that needs sorting
+ *   ordby_val(in): The value that holds orderby_num ()
  *   instnum_flag(in): instnum indicator
  */
 static XASL_NODE *
@@ -1362,8 +1397,8 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
       QO_LIMIT_INFO *limit_infop;
       PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
       PT_NODE *query = QO_ENV_PT_TREE (env);
+      PT_NODE *order_by = query->info.query.order_by;
       PT_NODE *upper_bound = NULL, *save_next = NULL;
-      PT_NODE *order_by = query->info.query.order_by, *opposite;
       bool free_upper_bound = false;
 
       xasl->orderby_list = pt_to_orderby (parser, query->info.query.order_by, query);
@@ -1401,20 +1436,12 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
       limit_infop = qo_get_key_limit_from_ordbynum (parser, plan, xasl, false);
       if (limit_infop)
 	{
-	  /* find an ORDER BY item whose direction differs from that of the first one */
-	  for (opposite = order_by;
-	       opposite != NULL && opposite->info.sort_spec.asc_or_desc == order_by->info.sort_spec.asc_or_desc;
-	       opposite = opposite->next);
-
 	  /* a data filter drops rows after the keys are counted, so it keeps the limit in the sort
 	   * (where a < 2999 order by id limit 3 would read 3 keys and drop some of them) */
 	  if ((qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
 	      && (subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_USE
 		  || subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE) && xasl->spec_list->where_pred == NULL
-	      /* an index skip scan has its key ranges on a later column but reads them in the first item's direction */
-	      && !(opposite != NULL && xasl->spec_list->indexptr->use_iss
-		   && (xasl->spec_list->indexptr->range_type == R_KEYLIST
-		       || xasl->spec_list->indexptr->range_type == R_RANGELIST)) && xasl->if_pred == NULL)
+	      && xasl->if_pred == NULL && !is_iss_with_mixed_order_ranges (xasl->spec_list->indexptr, order_by))
 	    {
 	      assert (xasl->instnum_pred == NULL);
 	      assert (xasl->ordbynum_pred != NULL);
