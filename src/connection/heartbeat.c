@@ -82,6 +82,8 @@
 #endif /* WINDOWS */
 #include "release_string.h"
 #include "heartbeat.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined(CS_MODE)
 static THREAD_RET_T THREAD_CALLING_CONVENTION hb_thread_master_reader (void *arg);
