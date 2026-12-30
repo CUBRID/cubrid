@@ -140,7 +140,6 @@ namespace cubthread
   entry_manager::trim_idle_context (entry &context)
   {
 #if defined (SERVER_MODE)
-    context.free_log_scratch ();
     shmem_tcache_flush (context.shared_tcache);
     log_prior_chunk_close (context.log_chunk);
     log_prior_release_reserve (&context, false);
@@ -151,6 +150,7 @@ namespace cubthread
   entry_manager::trim_idle_workmem (entry &context)
   {
 #if defined (SERVER_MODE)
+    context.free_log_scratch ();
     workmem_heap_trim_idle (context.private_heap_id);
 #else
     (void) context;
