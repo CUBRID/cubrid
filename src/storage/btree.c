@@ -17481,8 +17481,9 @@ btree_split_record_space (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pag
  *
  * Note: A leaf split without a fence key leaves both halves uncompressed (btree_split_node ()). A compressed leaf
  *	 kept under this cap, after the insert, fits both halves of that split for any later insert. An index without
- *	 an overflow key never splits that way, so its leaves are not capped. The ones already over the cap when the
- *	 first overflow key arrives are split before their next insert.
+ *	 an overflow key never splits that way, so its leaves are not capped, unless they were compressed on more
+ *	 columns than pr_midxkey_compressible_prefix () allows. The ones already over the cap when the first overflow
+ *	 key arrives are split before their next insert.
  *
  *	 The cap reserves the old fences, the largest new entry three times (btree_find_split_point () reserves
  *	 it on both sides and counts it in the total) and one largest leaf record, which a split by size can leave on

@@ -9732,37 +9732,83 @@ pr_midxkey_remove_prefix (DB_VALUE * key, int prefix)
 }
 
 /*
+ * pr_is_midxkey_column_compressible () - Check that the values of a column that compare equal are stored in the same bytes.
+ *
+ *    return: true if they are.
+ *    column(in): Domain of a column of a midxkey.
+ */
+static bool
+pr_is_midxkey_column_compressible (const TP_DOMAIN * column)
+{
+  switch (TP_DOMAIN_TYPE (column))
+    {
+    case DB_TYPE_INTEGER:
+    case DB_TYPE_SHORT:
+    case DB_TYPE_BIGINT:
+    case DB_TYPE_TIME:
+    case DB_TYPE_DATE:
+    case DB_TYPE_TIMESTAMP:
+    case DB_TYPE_TIMESTAMPLTZ:
+    case DB_TYPE_DATETIME:
+    case DB_TYPE_DATETIMELTZ:
+    case DB_TYPE_OBJECT:
+    case DB_TYPE_OID:
+    case DB_TYPE_ENUMERATION:
+    case DB_TYPE_BIT:
+      return true;
+
+    case DB_TYPE_NUMERIC:
+      /* without a declared precision each value keeps its own scale, as in 1.5 and 1.50 */
+      return column->precision != DB_DEFAULT_NUMERIC_PRECISION;
+
+    case DB_TYPE_VARCHAR:
+      if (prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE))
+	{
+	  return false;
+	}
+      [[fallthrough]];
+    case DB_TYPE_CHAR:
+      switch (TP_DOMAIN_COLLATION (column))
+	{
+	case LANG_COLL_ISO_BINARY:
+	case LANG_COLL_UTF8_BINARY:
+	case LANG_COLL_ISO_EN_CS:
+	case LANG_COLL_UTF8_EN_CS:
+	case LANG_COLL_UTF8_TR_CS:
+	case LANG_COLL_UTF8_KO_CS:
+	  return true;
+	default:
+	  /* letter case, a space of another width, or trailing zero bytes can differ */
+	  return false;
+	}
+
+    default:
+      /* 0 and -0, bit strings of different lengths, or time zones can differ */
+      return false;
+    }
+}
+
+/*
  * pr_midxkey_compressible_prefix () - Limit a prefix to the leading columns that can be compressed.
  *
  *    return: Number of leading columns, at most the given prefix.
  *    domain(in): Domain of a midxkey.
  *    prefix(in): Number of columns.
  *
- * Note: A compressed key gets its prefix back from the lower fence. Strings that compare equal can differ in bytes, and
- *	 in size, unless their collation is binary or case sensitive, so the key would not be the one that was inserted.
- *	 Collations of the locale libraries can give the same weight to different characters at any strength.
+ * Note: A compressed key gets its prefix back from the lower fence. It would not be the key that was inserted if the
+ *	 fence held an equal value in other bytes.
  */
 int
 pr_midxkey_compressible_prefix (const TP_DOMAIN * domain, int prefix)
 {
   const TP_DOMAIN *column;
-  const LANG_COLLATION *collation;
   int i;
 
   assert (TP_DOMAIN_TYPE (domain) == DB_TYPE_MIDXKEY);
 
   for (i = 0, column = domain->setdomain; i < prefix && column != NULL; i++, column = column->next)
     {
-      if (!TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (column)))
-	{
-	  continue;
-	}
-      collation = lang_get_collation (TP_DOMAIN_COLLATION (column));
-      if (!collation->built_in || !collation->options.allow_index_opt)
-	{
-	  break;
-	}
-      if (TP_DOMAIN_TYPE (column) == DB_TYPE_VARCHAR && prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE))
+      if (!pr_is_midxkey_column_compressible (column))
 	{
 	  break;
 	}
