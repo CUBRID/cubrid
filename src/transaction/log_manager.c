@@ -9948,8 +9948,8 @@ log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logp
     }
 
   /* The LSAs of the data pages are of the old log, and recovery would skip the redo of a page whose LSA is ahead of the
-   * new log. So this function succeeds only if it resets them, while a failure to write the volume information does not
-   * stop it: restart can recreate that file. */
+   * new log. So this function fails if it cannot write a page. It only warns of the pages that it cannot read, and a
+   * failure to write the volume information does not stop it: restart can recreate that file. */
   ret =
     log_create_internal (thread_p, db_fullname, logpath, prefix_logname, log_npages, &db_creation, true,
 			 &is_volinfo_written);

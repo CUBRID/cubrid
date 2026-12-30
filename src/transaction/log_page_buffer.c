@@ -9929,7 +9929,7 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 			    }
 			  if (is_recreate_incomplete)
 			    {
-			      /* log_Gl.append.vdes was of the log that the one of the backup has just replaced */
+			      /* log_Gl.append.vdes was of log_Name_active, which is dismounted above */
 			      log_Gl.append.vdes = lgat_vdes;
 			      is_recreate_incomplete = false;
 			    }
