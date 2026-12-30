@@ -720,6 +720,12 @@ namespace cubconn::connection
 	m_timer_handler[i].function = nullptr;
 	m_timer_handler[i].last_time = this->get_time_ns (CLOCK_MONOTONIC);
       }
+    /* a timer handler stops the worker by returning false, which the queue drain never does */
+    m_timer_handler[static_cast<std::size_t> (timer_type::QUEUE)].function = [this] ()
+    {
+      this->handle_message_queue ();
+      return true;
+    };
     if (!this->eventfd_addtimer (timer_type::STATISTICS, timer_latency::MEDIUM_LATENCY,
 				 std::bind (&worker::statistics_metrics_to_coordinator, this)))
       {
@@ -970,11 +976,7 @@ namespace cubconn::connection
 	  {
 	    (void) ::shutdown (ctx->m_conn->fd, SHUT_RDWR);
 	  }
-	(void) this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
-	{
-	  this->handle_message_queue ();
-	  return true;
-	});
+	(void) this->eventfd_arm_queue_timer ();
       }
   }
 
@@ -1139,12 +1141,7 @@ namespace cubconn::connection
     /* this request must be handled as lazily */
     this->enqueue (queue_type::LAZY, std::move (request));
 
-    /* a timer handler stops the worker by returning false, which the queue drain never does */
-    return this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
-    {
-      this->handle_message_queue ();
-      return true;
-    });
+    return this->eventfd_arm_queue_timer ();
   }
 
   bool worker::handle_connection_close (context *ctx, bool is_retry, std::shared_ptr<message_blocker> handle)
@@ -1497,7 +1494,7 @@ retry:
     return true;
   }
 
-  bool worker::eventfd_settimer (int fd, uint64_t sec, uint64_t nsec)
+  bool worker::eventfd_settimer (int fd, uint64_t sec, uint64_t nsec) noexcept
   {
     struct itimerspec its;
 
@@ -1516,7 +1513,7 @@ retry:
     return true;
   }
 
-  bool worker::eventfd_settimer (int fd, timer_latency latency)
+  bool worker::eventfd_settimer (int fd, timer_latency latency) noexcept
   {
     uint64_t sec, nsec;
 
@@ -1546,8 +1543,40 @@ retry:
 
     m_timer_handler[static_cast<std::size_t> (type)].valid = true;
     m_timer_handler[static_cast<std::size_t> (type)].latency = latency;
-    m_timer_handler[static_cast<std::size_t> (type)].function = handle;
+    m_timer_handler[static_cast<std::size_t> (type)].function = std::move (handle);
     m_timer_handler[static_cast<std::size_t> (type)].last_time = this->m_timens;
+
+    min = timer_latency::NA;
+    for (i = 0; i < static_cast<std::size_t> (timer_type::TYPE_COUNT); i++)
+      {
+	if (m_timer_handler[i].valid)
+	  {
+	    if (min == timer_latency::NA || static_cast<uint64_t> (min) > static_cast<uint64_t> (m_timer_handler[i].latency))
+	      {
+		min = m_timer_handler[i].latency;
+	      }
+	  }
+      }
+
+    assert (min != timer_latency::NA);
+
+    return this->eventfd_settimer (m_timerfd, min);
+  }
+
+  bool worker::eventfd_arm_queue_timer () noexcept
+  {
+    timer_handle &slot = m_timer_handler[static_cast<std::size_t> (timer_type::QUEUE)];
+    timer_latency min;
+    std::size_t i;
+
+    if (slot.valid)
+      {
+	return true;
+      }
+
+    slot.valid = true;
+    slot.latency = timer_latency::LOW_LATENCY;
+    slot.last_time = this->m_timens;
 
     min = timer_latency::NA;
     for (i = 0; i < static_cast<std::size_t> (timer_type::TYPE_COUNT); i++)
@@ -1628,11 +1657,7 @@ retry:
 	catch (const std::bad_alloc &)
 	  {
 	    this->log_bad_alloc ("eventfd");
-	    (void) this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
-	    {
-	      this->handle_message_queue ();
-	      return true;
-	    });
+	    (void) this->eventfd_arm_queue_timer ();
 	  }
 
 	m_timer_handler[static_cast<std::size_t> (timer_type::QUEUE)].last_time = m_timens;
@@ -2136,11 +2161,7 @@ respond:
 	    try
 	      {
 		this->enqueue (queue_type::LAZY, std::move (request));
-		(void) this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
-		{
-		  this->handle_message_queue ();
-		  return true;
-		});
+		(void) this->eventfd_arm_queue_timer ();
 	      }
 	    catch (const std::bad_alloc &)
 	      {
@@ -3349,11 +3370,7 @@ respond:
 	    catch (const std::bad_alloc &)
 	      {
 		this->log_bad_alloc ("eventfd");
-		(void) this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
-		{
-		  this->handle_message_queue ();
-		  return true;
-		});
+		(void) this->eventfd_arm_queue_timer ();
 	      }
 	  }
 
@@ -3369,11 +3386,7 @@ respond:
 	    catch (const std::bad_alloc &)
 	      {
 		this->log_bad_alloc ("purge");
-		(void) this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
-		{
-		  this->handle_message_queue ();
-		  return true;
-		});
+		(void) this->eventfd_arm_queue_timer ();
 	      }
 	  }
       }
