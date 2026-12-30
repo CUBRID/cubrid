@@ -13504,6 +13504,7 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 		      {
 			PT_NODE *arg = node->info.expr.arg1;
 			PT_NODE *arg_node = arg;
+			bool enum_to_string;
 
 			/* an analytic function of a select list is behind a reference pointer, which
 			 * CAST_POINTER_TO_NODE () does not follow */
@@ -13517,12 +13518,16 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 			 * PT_NAME; attributes may be fetched from shared DB_VALUEs, and we may end up overwriting
 			 * collation of the same attribute used in another context; 2. argument is a normal CAST
 			 * (without COLLATE modifier) : normal CAST should be executed normally if that CAST is
-			 * changing the charset of its argument; 3. argument is an ENUM, as the result of an
-			 * aggregate or analytic function of an ENUM column: its value is not a string until the
-			 * CAST makes one */
+			 * changing the charset of its argument; 3. the CAST turns an ENUM into a string, as COLLATE
+			 * on the result of an aggregate or analytic function of an ENUM column does: the value is
+			 * not a string until the CAST makes one. A CAST that keeps the ENUM type, which a
+			 * comparison with COLLATE puts on its ENUM operand, only labels the value: the operand can
+			 * be the value that TO_ENUMERATION_VALUE gives for a constant that is no element, and no
+			 * ENUM domain takes that value */
+			enum_to_string = (arg_node != NULL && arg_node->type_enum == PT_TYPE_ENUMERATION
+					  && TP_DOMAIN_TYPE (domain) != DB_TYPE_ENUMERATION);
 			if (arg != NULL
-			    && (arg->node_type == PT_NAME
-				|| (arg_node != NULL && arg_node->type_enum == PT_TYPE_ENUMERATION)
+			    && (arg->node_type == PT_NAME || enum_to_string
 				|| (arg->node_type == PT_EXPR && arg->info.expr.op == PT_CAST
 				    && !PT_EXPR_INFO_IS_FLAGED (arg, PT_EXPR_INFO_CAST_COLL_MODIFIER))))
 			  {
@@ -13533,7 +13538,8 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 			    regu = r2;
 			  }
 			regu->domain = domain;
-			if (!(arg_node != NULL && arg_node->type_enum == PT_TYPE_ENUMERATION))
+			if (!(enum_to_string
+			      || (arg != NULL && arg->node_type == PT_NAME && arg->type_enum == PT_TYPE_ENUMERATION)))
 			  {
 			    REGU_VARIABLE_SET_FLAG (regu, REGU_VARIABLE_APPLY_COLLATION);
 			  }
