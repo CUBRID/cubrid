@@ -9732,7 +9732,47 @@ pr_midxkey_remove_prefix (DB_VALUE * key, int prefix)
 }
 
 /*
- * pr_midxkey_common_prefix -
+ * pr_midxkey_compressible_prefix () - Limit a prefix to the leading columns that can be compressed.
+ *
+ *    return: Number of leading columns, at most the given prefix.
+ *    domain(in): Domain of a midxkey.
+ *    prefix(in): Number of columns.
+ *
+ * Note: A compressed key gets its prefix back from the lower fence. Strings that compare equal can differ in bytes, and
+ *	 in size, unless their collation is binary or case sensitive, so the key would not be the one that was inserted.
+ *	 Collations of the locale libraries can give the same weight to different characters at any strength.
+ */
+int
+pr_midxkey_compressible_prefix (const TP_DOMAIN * domain, int prefix)
+{
+  const TP_DOMAIN *column;
+  const LANG_COLLATION *collation;
+  int i;
+
+  assert (TP_DOMAIN_TYPE (domain) == DB_TYPE_MIDXKEY);
+
+  for (i = 0, column = domain->setdomain; i < prefix && column != NULL; i++, column = column->next)
+    {
+      if (!TP_IS_CHAR_TYPE (TP_DOMAIN_TYPE (column)))
+	{
+	  continue;
+	}
+      collation = lang_get_collation (TP_DOMAIN_COLLATION (column));
+      if (!collation->built_in || !collation->options.allow_index_opt)
+	{
+	  break;
+	}
+      if (TP_DOMAIN_TYPE (column) == DB_TYPE_VARCHAR && prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE))
+	{
+	  break;
+	}
+    }
+
+  return i;
+}
+
+/*
+ * pr_midxkey_common_prefix () - Number of leading columns that a leaf between two fence keys can leave out of its keys.
  *
  *    return:
  *    key1(in):
@@ -9760,7 +9800,7 @@ pr_midxkey_common_prefix (DB_VALUE * key1, DB_VALUE * key2)
       diff_column = 0;
     }
 
-  return diff_column;
+  return pr_midxkey_compressible_prefix (midx_lf_key->domain, diff_column);
 }
 
 /*

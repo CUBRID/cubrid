@@ -17496,15 +17496,16 @@ btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, 
   const int max_entry_size = LEAF_ENTRY_MAX_SIZE (BTREE_MAX_KEYLEN_INPAGE) + SPAGE_SLOT_SIZE;
   const int max_record_size = LEAF_ENTRY_MAX_SIZE (BTREE_MAX_KEYLEN_INPAGE) + BTREE_MAX_OIDLEN_INPAGE + SPAGE_SLOT_SIZE;
 
-  if (VFID_ISNULL (&btid->ovfid) && prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY))
-    {
-      /* Every separator can be a fence key. */
-      return false;
-    }
-
   prefix = btree_node_get_common_prefix (thread_p, btid, page_ptr);
   if (prefix <= 0)
     {
+      return false;
+    }
+
+  if (VFID_ISNULL (&btid->ovfid) && prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY)
+      && pr_midxkey_compressible_prefix (btid->key_type, prefix) == prefix)
+    {
+      /* Every separator can be a fence key. */
       return false;
     }
 
@@ -17958,6 +17959,34 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
 	}
       left_size -= record_size + ((found && *mid_slot == slot_id) ? new_ent_size : 0);
       (*mid_slot)--;
+    }
+
+  if (restore_prefix_bytes > 0)
+    {
+      /* The loop leaves the new key out of left_size when that key is the one that reaches the limit, though it still
+       * goes to the left half as the last key. Count the left half again. */
+      bool is_new_key_last_of_left = !found && is_key_added_to_left && slot_id == *mid_slot + 1;
+
+      for (i = start_with, left_size = 0; i <= *mid_slot; i++)
+	{
+	  record_size = btree_split_record_space (thread_p, btid, page_ptr, i, restore_prefix_bytes);
+	  if (record_size < 0)
+	    {
+	      goto error;
+	    }
+	  left_size += record_size;
+	}
+      if (is_new_key_last_of_left && left_size + new_ent_size > left_max_size && *mid_slot > start_with)
+	{
+	  /* Start the right half at the record before the new key. */
+	  left_size -= record_size;
+	  (*mid_slot)--;
+	  is_key_added_to_left = false;
+	}
+      else if (is_new_key_last_of_left || slot_id <= *mid_slot)
+	{
+	  left_size += new_ent_size;
+	}
     }
 
   if (restore_prefix_bytes > 0 && (left_size > left_max_size || tot_rec - left_size > right_max_size))
@@ -18586,13 +18615,21 @@ btree_compress_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr
   key_cnt = btree_node_number_of_keys (thread_p, page_ptr);
 
   diff_column = btree_node_calculate_common_prefix (thread_p, btid, page_ptr);
-  if (diff_column == 0)
-    {
-      return 0;
-    }
-  else if (diff_column < 0)
+  if (diff_column < 0)
     {
       return diff_column;
+    }
+
+  header = btree_get_node_header (thread_p, page_ptr);
+  if (header == NULL)
+    {
+      assert_release (false);
+      return ER_FAILED;
+    }
+  if (diff_column <= header->common_prefix)
+    {
+      /* The records are without these columns already. */
+      return NO_ERROR;
     }
 
   btree_init_temp_key_value (&clear_key, &key);
@@ -18643,13 +18680,6 @@ btree_compress_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr
 
       spage_update (thread_p, page_ptr, i, &rec);
       btree_clear_key_value (&clear_key, &key);
-    }
-
-  header = btree_get_node_header (thread_p, page_ptr);
-  if (header == NULL)
-    {
-      assert_release (false);
-      return ER_FAILED;
     }
 
   header->common_prefix = diff_column;
@@ -18938,7 +18968,8 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
     }
 
   rheader->split_info = qheader->split_info;
-  rheader->common_prefix = 0;
+  /* Records moved as they are stay without the prefix of Q. */
+  rheader->common_prefix = (q_prefix > 0) ? 0 : qheader->common_prefix;
 
   FI_TEST (thread_p, FI_TEST_BTREE_MANAGER_RANDOM_EXIT, 0);
 
@@ -26335,7 +26366,8 @@ btree_verify_leaf_node (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR p
   if (common_prefix > 0)
     {
       assert (btree_is_fence_key (page_ptr, 1));
-      assert (common_prefix == btree_node_calculate_common_prefix (thread_p, btid_int, page_ptr));
+      /* A leaf compressed before pr_midxkey_compressible_prefix () keeps a longer prefix. */
+      assert (common_prefix >= btree_node_calculate_common_prefix (thread_p, btid_int, page_ptr));
       if (spage_get_record (thread_p, page_ptr, 1, &rec, PEEK) != S_SUCCESS)
 	{
 	  btree_dump_page (thread_p, stdout, NULL, btid_int, NULL, page_ptr, NULL, 2, 2);
