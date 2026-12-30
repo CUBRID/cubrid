@@ -22,7 +22,6 @@
 
 #include "sp_code.hpp"
 
-#include <mutex>
 #include <unordered_map>
 #include <string>
 
@@ -34,14 +33,12 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
-ATTR_ID spcode_Attrs_id[NUM_SP_CODE_ATTR];
-int spcode_Num_attrs = -1;
-/* spcode_Attrs_id and spcode_Num_attrs are filled by the first thread that needs them (sp_get_attrid ()); the threads
- * that call stored procedures are many */
-static std::mutex spcode_Attrs_mutex;
+/* _db_stored_procedure_code attribute layout; loaded from the catalog once at boot (sp_load_sp_code_attribute_info ()),
+ * and read-only afterwards, so sp_get_attrid () reads it without any lock */
+static ATTR_ID spcode_Attrs_id[NUM_SP_CODE_ATTR];
+static int spcode_Num_attrs = -1;
 
-static int sp_load_sp_code_attribute_info (THREAD_ENTRY *thread_p);
-static int sp_get_attrid (THREAD_ENTRY *thread_p, int attr_index, ATTR_ID &attrid);
+static int sp_get_attrid (int attr_index, ATTR_ID &attrid);
 static int sp_get_attr_idx (const std::string &attr_name);
 static int sp_get_pkg_code_attrid (THREAD_ENTRY *thread_p, const std::string &attr_name, ATTR_ID &attrid);
 
@@ -119,7 +116,7 @@ sp_get_code_attr (THREAD_ENTRY *thread_p, const std::string &attr_name, const OI
 	  goto exit_on_error;
 	}
 
-      if (sp_get_attrid (thread_p, idx, attrid) != NO_ERROR)
+      if (sp_get_attrid (idx, attrid) != NO_ERROR)
 	{
 	  goto exit_on_error;
 	}
@@ -169,26 +166,18 @@ exit_on_error:
 }
 
 static int
-sp_get_attrid (THREAD_ENTRY *thread_p, int attr_index, ATTR_ID &attrid)
+sp_get_attrid (int attr_index, ATTR_ID &attrid)
 {
-  attrid = -1; // NOT FOUND
-
-  std::lock_guard<std::mutex> lock (spcode_Attrs_mutex);
+  assert (attr_index >= 0 && attr_index < NUM_SP_CODE_ATTR);
 
   if (spcode_Num_attrs < 0)
     {
-      int error = sp_load_sp_code_attribute_info (thread_p);
-      if (error != NO_ERROR)
-	{
-	  ASSERT_ERROR ();
-	  return error;
-	}
+      /* not loaded: the boot skips the load when restoring from a backup and in upgradedb */
+      attrid = -1;
+      return ER_FAILED;
     }
 
-  if (attr_index >= 0 && attr_index <= spcode_Num_attrs)
-    {
-      attrid = spcode_Attrs_id[attr_index];
-    }
+  attrid = spcode_Attrs_id[attr_index];
   return NO_ERROR;
 }
 
@@ -233,19 +222,18 @@ sp_get_pkg_code_attrid (THREAD_ENTRY *thread_p, const std::string &attr_name, AT
   return error;
 }
 
-static int
+/*
+ * sp_load_sp_code_attribute_info () - load the _db_stored_procedure_code attribute layout
+ *   return: error code
+ *
+ * Note: called at boot, before any session can call a stored procedure.
+ */
+int
 sp_load_sp_code_attribute_info (THREAD_ENTRY *thread_p)
 {
   HEAP_SCANCACHE scan;
   RECDES class_record;
-  HEAP_CACHE_ATTRINFO attr_info;
   int error = NO_ERROR;
-
-  if (spcode_Num_attrs != -1)
-    {
-      // already retrived
-      return error;
-    }
 
   OID *sp_code_oid_class = oid_Sp_code_class_oid;
   spcode_Num_attrs = -1;
@@ -258,13 +246,6 @@ sp_load_sp_code_attribute_info (THREAD_ENTRY *thread_p)
     {
       heap_scancache_end (thread_p, &scan);
       return ER_FAILED;
-    }
-
-  error = heap_attrinfo_start (thread_p, sp_code_oid_class, -1, NULL, &attr_info);
-  if (error != NO_ERROR)
-    {
-      (void) heap_scancache_end (thread_p, &scan);
-      return error;
     }
 
   static const char *sp_code_attr_names[NUM_SP_CODE_ATTR] =
@@ -284,21 +265,19 @@ sp_load_sp_code_attribute_info (THREAD_ENTRY *thread_p)
 	}
       if (spcode_Attrs_id[attr_idx] == NULL_ATTRID)
 	{
-	  assert (false);
-	  error = ER_FAILED;
+	  error = ER_SM_ATTRIBUTE_NOT_FOUND;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sp_code_attr_names[attr_idx]);
 	  goto exit_on_error;
 	}
     }
-  spcode_Num_attrs = attr_info.num_values;
+  spcode_Num_attrs = NUM_SP_CODE_ATTR;
 
-  heap_attrinfo_end (thread_p, &attr_info);
   error = heap_scancache_end (thread_p, &scan);
 
   return error;
 
 exit_on_error:
 
-  heap_attrinfo_end (thread_p, &attr_info);
   (void) heap_scancache_end (thread_p, &scan);
 
   return error;

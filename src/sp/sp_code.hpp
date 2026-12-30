@@ -33,5 +33,6 @@
 
 int sp_get_code_attr (THREAD_ENTRY *thread_p, const std::string &attr_name, const OID *sp_oidp, bool is_pkg_code,
 		      DB_VALUE *result);
+int sp_load_sp_code_attribute_info (THREAD_ENTRY *thread_p);
 
 #endif				/* _SP_CODE_HPP_ */
