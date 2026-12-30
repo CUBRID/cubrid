@@ -2807,6 +2807,32 @@ session_remove_query_entry_all (THREAD_ENTRY * thread_p)
   state_p->queries = NULL;
 }
 
+#if defined (SERVER_MODE)
+/*
+ * session_get_client_tran_state () - the session state of the client whose own transaction the thread runs
+ * return : the session state, or NULL for a thread that runs no transaction of the client of its connection
+ * thread_p (in/out) : active thread, looked up when NULL
+ *
+ * Note: Checked here, as session_get_session_state () sets an error for a thread with no session. A loaddb worker has
+ *	 the connection of its session but a transaction of its own, and a daemon has no session.
+ */
+static SESSION_STATE *
+session_get_client_tran_state (THREAD_ENTRY ** thread_p)
+{
+  if (*thread_p == NULL)
+    {
+      *thread_p = thread_get_thread_entry_info ();
+    }
+  if (*thread_p == NULL || (*thread_p)->conn_entry == NULL || (*thread_p)->conn_entry->session_p == NULL
+      || (*thread_p)->conn_entry->get_tran_index () != (*thread_p)->tran_index)
+    {
+      return NULL;
+    }
+
+  return (*thread_p)->conn_entry->session_p;
+}
+#endif /* SERVER_MODE */
+
 /*
  * session_end_holdable_queries_of_aborted_tran () - end the holdable queries of the session whose client transaction
  *						     was just aborted
@@ -2817,8 +2843,7 @@ session_remove_query_entry_all (THREAD_ENTRY * thread_p)
  *	 transaction only; those that outlived an earlier commit belong to the session and are ended here.
  *	 A cursor of a running SP is not the client's: the ones the commit kept are read on after an abort that did not
  *	 close them (EXECUTE IMMEDIATE 'ROLLBACK', a lock escalation), and end their queries themselves.
- *	 Only the client's own transaction counts. A loaddb worker has the connection of its session but a transaction
- *	 of its own, and a daemon has no session.
+ *	 Only the client's own transaction counts (session_get_client_tran_state ()).
  */
 void
 session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
@@ -2827,18 +2852,12 @@ session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
   SESSION_STATE *state_p = NULL;
   SESSION_QUERY_ENTRY *sentry_p = NULL, **link_p = NULL;
 
-  if (thread_p == NULL)
-    {
-      thread_p = thread_get_thread_entry_info ();
-    }
-  /* checked here, as session_get_session_state () sets an error for a thread with no session */
-  if (thread_p == NULL || thread_p->conn_entry == NULL || thread_p->conn_entry->session_p == NULL
-      || thread_p->conn_entry->get_tran_index () != thread_p->tran_index)
+  state_p = session_get_client_tran_state (&thread_p);
+  if (state_p == NULL)
     {
       return;
     }
 
-  state_p = thread_p->conn_entry->session_p;
   link_p = &state_p->queries;
   while ((sentry_p = *link_p) != NULL)
     {
@@ -2870,19 +2889,8 @@ session_end_pl_cursor_scans_before_abort (THREAD_ENTRY * thread_p)
 #if defined (SERVER_MODE)
   SESSION_STATE *state_p = NULL;
 
-  if (thread_p == NULL)
-    {
-      thread_p = thread_get_thread_entry_info ();
-    }
-  /* checked here, as session_get_session_state () sets an error for a thread with no session */
-  if (thread_p == NULL || thread_p->conn_entry == NULL || thread_p->conn_entry->session_p == NULL
-      || thread_p->conn_entry->get_tran_index () != thread_p->tran_index)
-    {
-      return;
-    }
-
-  state_p = thread_p->conn_entry->session_p;
-  if (state_p->pl_session_p != NULL)
+  state_p = session_get_client_tran_state (&thread_p);
+  if (state_p != NULL && state_p->pl_session_p != NULL)
     {
       state_p->pl_session_p->end_cursor_scans_before_abort (thread_p, thread_p->tran_index);
     }
@@ -2904,19 +2912,8 @@ session_leave_client_end_to_pl_cursor (THREAD_ENTRY * thread_p, QUERY_ID query_i
 #if defined (SERVER_MODE)
   SESSION_STATE *state_p = NULL;
 
-  if (thread_p == NULL)
-    {
-      thread_p = thread_get_thread_entry_info ();
-    }
-  /* checked here, as session_get_session_state () sets an error for a thread with no session */
-  if (thread_p == NULL || thread_p->conn_entry == NULL || thread_p->conn_entry->session_p == NULL
-      || thread_p->conn_entry->get_tran_index () != thread_p->tran_index)
-    {
-      return false;
-    }
-
-  state_p = thread_p->conn_entry->session_p;
-  if (state_p->pl_session_p != NULL)
+  state_p = session_get_client_tran_state (&thread_p);
+  if (state_p != NULL && state_p->pl_session_p != NULL)
     {
       return state_p->pl_session_p->leave_client_end_to_cursor (query_id);
     }
