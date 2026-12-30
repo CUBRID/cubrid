@@ -45,6 +45,7 @@
 #include "db_value_printer.hpp"
 #include "string_buffer.hpp"
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -159,15 +160,27 @@ wset_append_entry (LOG_TDES *tdes, UINT64 hash, LOG_WSET_KIND kind)
   entry.hash = hash;
   entry.kind = kind;
   LSA_COPY (&entry.lsa, &tdes->tail_lsa);
+  bool need_alloc = (tdes->wset_entries.size () == tdes->wset_entries.capacity ());
+  if (need_alloc)
+    {
+      er_stack_push ();
+    }
   try
     {
       tdes->wset_entries.push_back (entry);
     }
   catch (const std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (tdes->wset_entries.size () + 1) * sizeof (LOG_WSET_ENTRY));
-      return ER_OUT_OF_VIRTUAL_MEMORY;
+      if (need_alloc)
+	{
+	  er_stack_pop ();
+	}
+      wset_switch_to_commit_order (tdes, WSET_FALLBACK_TRANSACTION_LIMIT);
+      return NO_ERROR;
+    }
+  if (need_alloc)
+    {
+      er_stack_pop ();
     }
 
   return NO_ERROR;
@@ -189,7 +202,7 @@ wset_switch_to_commit_order (LOG_TDES *tdes, WSET_FALLBACK_REASON reason)
 
   tdes->wset_fallback = true;
   tdes->wset_fallback_reason = reason;
-  std::vector<LOG_WSET_ENTRY> ().swap (tdes->wset_entries);
+  decltype (tdes->wset_entries) (tdes->wset_entries.get_heap_id ()).swap (tdes->wset_entries);
   wset_stat_count_fallback ();
 }
 
@@ -367,7 +380,7 @@ wset_make_parent_midxkey (DB_VALUE *fk_value, TP_DOMAIN *parent_pk_domain, DB_VA
       return wset_ensure_key_error (NO_ERROR, "child FK and parent PK column counts do not match");
     }
 
-  parent_values = (DB_VALUE *) malloc ((size_t) column_count * sizeof (*parent_values));
+  parent_values = (DB_VALUE *) shmem_alloc (SHMEM_ID_WRITESET, (size_t) column_count * sizeof (*parent_values));
   if (parent_values == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -415,7 +428,7 @@ end:
     {
       pr_clear_value (&parent_values[i]);
     }
-  free_and_init (parent_values);
+  shmem_free_and_init (parent_values);
 
   return error;
 }

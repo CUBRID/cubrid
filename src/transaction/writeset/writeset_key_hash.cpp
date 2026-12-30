@@ -38,6 +38,7 @@
 #include "numeric_opfunc.h"
 #include "system_parameter.h"
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -192,7 +193,7 @@ wset_pack_string_key (const LANG_COLLATION *lc, DB_TYPE type, const unsigned cha
    * lang_strmatch_ko); under another collation this only merges keys */
   else if (size > 0 && memchr (s, '\0', (size_t) size) != NULL)
     {
-      copy = (unsigned char *) malloc ((size_t) size);
+      copy = (unsigned char *) shmem_alloc (SHMEM_ID_WRITESET, (size_t) size);
       if (copy == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
@@ -240,7 +241,7 @@ wset_pack_string_key (const LANG_COLLATION *lc, DB_TYPE type, const unsigned cha
 
   if (copy != NULL)
     {
-      free_and_init (copy);
+      shmem_free_and_init (copy);
     }
 
   pbytes[0] = 0xC5;
@@ -559,7 +560,7 @@ wset_midxkey_hash (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool
     {
       if (pass == 1)
 	{
-	  buf = (char *) malloc ((size_t) buf_cap);
+	  buf = (char *) shmem_alloc (SHMEM_ID_WRITESET, (size_t) buf_cap);
 	  if (buf == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buf_cap);
@@ -672,7 +673,7 @@ wset_midxkey_hash (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool
 
   if (buf != NULL)
     {
-      free_and_init (buf);
+      shmem_free_and_init (buf);
     }
 
   return error;
@@ -748,7 +749,7 @@ wset_hash_key (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool *is
   hashed = wset_canonical_numeric (hashed, &numeric_free, numeric_text);
 
   buf_len = OR_VALUE_ALIGNED_SIZE (hashed);
-  buf = (char *) malloc ((size_t) buf_len);
+  buf = (char *) shmem_alloc (SHMEM_ID_WRITESET, (size_t) buf_len);
   if (buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buf_len);
@@ -762,7 +763,7 @@ wset_hash_key (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool *is
 
   *hash_out = wset_fnv1a (index_vfid, buf, packed_len);
 
-  free_and_init (buf);
+  shmem_free_and_init (buf);
 
   return NO_ERROR;
 }

@@ -30,6 +30,21 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+void
+wset_history_map::init ()
+{
+  if (!m_map.has_value ())
+    {
+      m_map.emplace (map_type::allocator_type (shmem_heap_id (SHMEM_ID_WRITESET)));
+    }
+}
+
+void
+wset_history_map::destroy ()
+{
+  m_map.reset ();
+}
+
 /*
  * probe - read the history of one key and choose the commit it must wait for
  *
@@ -47,9 +62,14 @@ bool
 wset_history_map::probe (LOG_WSET_HASH hash, LOG_WSET_KIND kind, LOG_WSET_SLOTS &slots, LOG_LSA &candidate,
 			 bool &candidate_is_ref) const
 {
+  if (!m_map.has_value ())
+    {
+      return false;
+    }
+
   map_type::const_accessor acc;
 
-  if (!m_map.find (acc, hash))
+  if (!m_map->find (acc, hash))
     {
       return false;
     }
@@ -68,9 +88,10 @@ void
 wset_history_map::publish (LOG_WSET_HASH hash, LOG_WSET_KIND kind, const LOG_LSA &commit_lsa,
 			   void (*covered) (const LOG_LSA &prev_write, void *arg), void *arg)
 {
+  assert (m_map.has_value ());
   map_type::accessor acc;
 
-  if (m_map.insert (acc, hash))
+  if (m_map->insert (acc, hash))
     {
       LSA_SET_NULL (&acc->second.write_lsa);
       LSA_SET_NULL (&acc->second.ref_lsa);
@@ -104,18 +125,23 @@ wset_history_map::publish (LOG_WSET_HASH hash, LOG_WSET_KIND kind, const LOG_LSA
 std::size_t
 wset_history_map::size () const
 {
-  return m_map.size ();
+  return m_map.has_value () ? m_map->size () : 0;
 }
 
 void
 wset_history_map::clear ()
 {
-  m_map.clear ();
+  if (m_map.has_value ())
+    {
+      m_map->clear ();
+    }
 }
 
 /* Exchange storage under the caller's exclusive history lock; release old entries after unlocking. */
 void
 wset_history_map::swap (wset_history_map &other)
 {
-  m_map.swap (other.m_map);
+  init ();
+  other.init ();
+  m_map->swap (*other.m_map);
 }

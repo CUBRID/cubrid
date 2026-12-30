@@ -40,6 +40,8 @@
 #include "system_parameter.h"
 #include "error_manager.h"
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -153,10 +155,14 @@ namespace cubconn::connection
       }
     else
       {
-	head = new freelist (32 * 1024);
+	head = cubmem::alloc_new<freelist> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), 32 * 1024);
+	if (head == nullptr)
+	  {
+	    return nullptr;
+	  }
 	if (!head->prepare ())
 	  {
-	    delete head;
+	    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), head);
 
 	    return nullptr;
 	  }
@@ -176,7 +182,7 @@ namespace cubconn::connection
     head->m_context.reset ();
     if (m_freelist.m_claim > m_freelist.m_max)
       {
-	delete head;
+	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), head);
       }
     else
       {
@@ -186,7 +192,7 @@ namespace cubconn::connection
     m_freelist.m_claim--;
   }
 
-  std::vector<std::unique_ptr<worker>> &pool::get_workers ()
+  cubmem::vector<std::unique_ptr<worker>> &pool::get_workers ()
   {
     assert (m_mutex_holder == std::this_thread::get_id ());
 
@@ -247,10 +253,14 @@ namespace cubconn::connection
     m_freelist.m_max = static_cast<std::size_t> (static_cast<float> (max_connections) * /* margin */ 1.1);
     for (i = 0; i < m_freelist.m_max; i++)
       {
-	node = new freelist (32 * 1024);
+	node = cubmem::alloc_new<freelist> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), 32 * 1024);
+	if (node == nullptr)
+	  {
+	    return false;
+	  }
 	if (!node->prepare ())
 	  {
-	    delete node;
+	    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), node);
 
 	    return false;
 	  }
@@ -272,7 +282,7 @@ namespace cubconn::connection
       {
 	head = m_freelist.m_head;
 	m_freelist.m_head = m_freelist.m_head->m_next;
-	delete head;
+	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), head);
       }
 
     m_freelist.m_max = 0;
@@ -285,7 +295,8 @@ namespace cubconn::connection
 
     if (ctx.adjusted_effective && !ctx.adjusted_effective->empty ())
       {
-	std::vector<std::size_t> cores (
+	cubmem::vector<std::size_t> cores (
+		shmem_heap_id (SHMEM_ID_CONN_TABLE),
 		ctx.adjusted_effective->begin (),
 		std::next (ctx.adjusted_effective->begin (),
 			   std::min (ctx.adjusted_effective->size (), static_cast<std::size_t> (max_connection_workers)))
@@ -306,7 +317,8 @@ namespace cubconn::connection
 
   void pool::initialize_workers (std::uint32_t max_connection_workers)
   {
-    std::vector<std::size_t> cores;
+    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_CONN_TABLE);
+    cubmem::vector<std::size_t> cores (hid);
     std::uint32_t i;
     const auto &ctx = os::resources::cpu::effective ();
 
@@ -320,9 +332,9 @@ namespace cubconn::connection
       }
     else
       {
-	std::vector<std::size_t> vec (ctx.adjusted_max);
+	cubmem::vector<std::size_t> vec (hid, ctx.adjusted_max);
 	std::iota (vec.begin (), vec.end (), 0);
-	cores = vec;
+	cores = std::move (vec);
       }
 
     /* the pool cannot serve any client without at least one connection worker */

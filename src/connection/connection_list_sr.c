@@ -37,6 +37,7 @@
 
 #include "connection_list_sr.h"
 #include "connection_error.h"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -99,7 +100,7 @@ css_initialize_list (CSS_LIST * list, int free_count)
   list->free_count = 0;
   for (i = 0; i < free_count; i++)
     {
-      e = (CSS_LIST_ENTRY *) malloc (sizeof (CSS_LIST_ENTRY));
+      e = (CSS_LIST_ENTRY *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, sizeof (CSS_LIST_ENTRY));
       if (e == NULL)
 	{
 	  CSS_CHECK_RETURN_ERROR (ER_CSS_ALLOC, ER_CSS_ALLOC);
@@ -128,7 +129,8 @@ css_finalize_list (CSS_LIST * list)
     {
       e = list->free_list;
       list->free_list = e->next;
-      free_and_init (e);
+      shmem_heap_free (e);
+      e = NULL;
       list->free_count--;
     }
 
@@ -172,7 +174,7 @@ css_add_list (CSS_LIST * list, void *item)
     }
   else
     {
-      e = (CSS_LIST_ENTRY *) malloc (sizeof (*e));
+      e = (CSS_LIST_ENTRY *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, sizeof (*e));
       if (e == NULL)
 	{
 	  CSS_CHECK_RETURN_ERROR (ER_CSS_ALLOC, ER_CSS_ALLOC);
@@ -217,7 +219,7 @@ css_add_list_to_head (CSS_LIST * list, void *item)
     }
   else
     {
-      e = (CSS_LIST_ENTRY *) malloc (sizeof (*e));
+      e = (CSS_LIST_ENTRY *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, sizeof (*e));
       if (e == NULL)
 	{
 	  CSS_CHECK_RETURN_ERROR (ER_CSS_ALLOC, ER_CSS_ALLOC);

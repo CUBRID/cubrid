@@ -56,6 +56,8 @@
 
 #include "porting.h"
 #include "memory_alloc.h"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 #include "boot_sr.h"
 #include "connection_defs.h"
 #include "connection_globals.h"
@@ -467,7 +469,7 @@ static void
 css_shutdown_all_conn_except_log_writer (void)
 {
   // *INDENT-OFF*
-  std::unordered_set<CSS_CONN_ENTRY *> requested;
+  cubmem::unordered_set<CSS_CONN_ENTRY *> requested (shmem_heap_id (SHMEM_ID_CONN_TABLE));
   // *INDENT-ON*
   CSS_CONN_ENTRY *conn;
   bool is_log_writer, has_context, is_closed, remaining;
@@ -656,14 +658,14 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   std::size_t max_request_concurrency, max_request_worker;
   std::size_t max_connection_workers;
   std::size_t max_connections;
-  std::string name;
+  cubmem::string name (shmem_heap_id (SHMEM_ID_CONN_TABLE));
   int status = NO_ERROR;
 
   if (server_name == NULL || port_id <= 0)
     {
       return ER_FAILED;
     }
-  name = std::string (server_name, name_length);
+  name.assign (server_name, name_length);
 
   max_request_concurrency = prm_get_integer_value (PRM_ID_MAX_REQUEST_CONCURRENCY);
   max_request_worker = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
@@ -680,16 +682,23 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
 
   // create request worker pool
   //*INDENT-OFF*
-  css_Server_request_worker_pool = thread_create_worker_pool<cubthread::stats_t::on, cubthread::pool_t::elastic> (
-      CSS_MAX_CLIENT_COUNT,
-      cubthread::system_core_count (),
-      max_request_concurrency,
-      max_request_worker,
-      "transaction",
-      thread_get_entry_manager (),
-      css_get_server_request_thread_pooling_configuration (),
-      css_get_server_request_thread_timeout_configuration ()
-      );
+  try
+    {
+      css_Server_request_worker_pool = thread_create_worker_pool<cubthread::stats_t::on, cubthread::pool_t::elastic> (
+	  CSS_MAX_CLIENT_COUNT,
+	  cubthread::system_core_count (),
+	  max_request_concurrency,
+	  max_request_worker,
+	  "transaction",
+	  thread_get_entry_manager (),
+	  css_get_server_request_thread_pooling_configuration (),
+	  css_get_server_request_thread_timeout_configuration ()
+	  );
+    }
+  catch (const std::bad_alloc &)
+    {
+      css_Server_request_worker_pool = NULL;
+    }
   //*INDENT-ON*
   // m_log = cubthread::is_logging_configured (cubthread::LOG_WORKER_POOL_TRAN_WORKERS)
 
@@ -1293,7 +1302,7 @@ css_pack_server_name (const char *server_name, int *name_length)
 	  (*name_length)++;
 	}
 
-      packed_name = (char *) malloc (*name_length);
+      packed_name = (char *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, *name_length);
       if (packed_name == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (*name_length));
@@ -1357,7 +1366,7 @@ css_add_client_version_string (THREAD_ENTRY * thread_p, const char *version_stri
     {
       if (conn->version_string == NULL)
 	{
-	  ver_str = strdup (version_string);
+	  ver_str = shmem_heap_strdup (SHMEM_ID_CONN_TABLE, version_string);
 	  if (ver_str != NULL)
 	    {
 	      conn->version_string = ver_str;
@@ -2244,14 +2253,38 @@ css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_optio
   conn_ref.add_pending_request ();
   conn_ref.add_working_task ();
 
-  thread_get_manager ()->push_task_on_core (css_Server_request_worker_pool, new css_server_task (conn_ref),
+  css_server_task *task = cubmem::alloc_new<css_server_task> (
+			    shmem_get_heap_id (SHMEM_ID_CONN_TABLE), conn_ref);
+  if (task == nullptr)
+    {
+      conn_ref.start_request ();
+      conn_ref.end_working_task ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (css_server_task));
+      return;
+    }
+
+  thread_get_manager ()->push_task_on_core (css_Server_request_worker_pool, task,
 					    static_cast<size_t> (conn_ref.idx), options);
 }
 
-void
+bool
 css_push_external_task (CSS_CONN_ENTRY *conn, cubthread::entry_task *task)
 {
-  thread_get_manager ()->push_task (css_Server_request_worker_pool, new css_server_external_task (conn, task));
+  assert (task != nullptr);
+  if (task == nullptr)
+    {
+      return false;
+    }
+  css_server_external_task *ext_task = cubmem::alloc_new<css_server_external_task> (
+					 shmem_get_heap_id (SHMEM_ID_CONN_TABLE), conn, task);
+  if (ext_task == nullptr)
+    {
+      task->retire ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (css_server_external_task));
+      return false;
+    }
+  thread_get_manager ()->push_task (css_Server_request_worker_pool, ext_task);
+  return true;
 }
 
 void

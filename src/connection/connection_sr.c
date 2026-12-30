@@ -65,6 +65,8 @@
 #include "filesys.hpp"
 #include "filesys_temp.hpp"
 #include "memory_alloc.h"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 #include "environment_variable.h"
 #include "system_parameter.h"
 #include "critical_section.h"
@@ -246,6 +248,162 @@ css_get_next_client_id (void)
   return next_client_id;
 }
 
+static CSS_CONN_ENTRY *g_css_emergency_dba_conn = NULL;
+
+static INT64
+css_monotonic_ms (void)
+{
+  struct timespec ts;
+  if (clock_gettime (CLOCK_MONOTONIC, &ts) != 0)
+    {
+      return 0;
+    }
+  return (INT64) ts.tv_sec * 1000LL + (INT64) (ts.tv_nsec / 1000000L);
+}
+
+static bool
+css_caller_is_emergency_dba (void)
+{
+  THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
+  return (thread_p != NULL && thread_p->conn_entry != NULL
+	  && __atomic_load_n (&thread_p->conn_entry->is_emergency_dba_slot, __ATOMIC_ACQUIRE));
+}
+
+bool
+css_try_claim_emergency_dba_slot (CSS_CONN_ENTRY * conn, int deadline_ms)
+{
+  if (conn == NULL)
+    {
+      return false;
+    }
+  if (__atomic_load_n (&conn->is_emergency_dba_slot, __ATOMIC_ACQUIRE))
+    {
+      return true;
+    }
+  CSS_CONN_ENTRY *expected = NULL;
+  if (__atomic_compare_exchange_n (&g_css_emergency_dba_conn, &expected, conn, false, __ATOMIC_ACQ_REL,
+				   __ATOMIC_ACQUIRE))
+    {
+      INT64 deadline = (deadline_ms > 0) ? (css_monotonic_ms () + (INT64) deadline_ms) : 0;
+      __atomic_store_n (&conn->emergency_auth_deadline_ms, deadline, __ATOMIC_RELEASE);
+      __atomic_store_n (&conn->is_emergency_dba_slot, true, __ATOMIC_RELEASE);
+      return true;
+    }
+  return false;
+}
+
+void
+css_confirm_emergency_dba_slot (CSS_CONN_ENTRY * conn)
+{
+  if (conn != NULL && __atomic_load_n (&conn->is_emergency_dba_slot, __ATOMIC_ACQUIRE))
+    {
+      __atomic_store_n (&conn->emergency_auth_deadline_ms, 0, __ATOMIC_RELEASE);
+    }
+}
+
+void
+css_release_emergency_dba_slot (CSS_CONN_ENTRY * conn)
+{
+  if (conn == NULL)
+    {
+      return;
+    }
+  __atomic_store_n (&conn->is_emergency_dba_slot, false, __ATOMIC_RELEASE);
+  __atomic_store_n (&conn->emergency_auth_deadline_ms, 0, __ATOMIC_RELEASE);
+  __atomic_store_n (&conn->emergency_alloc_bytes, 0, __ATOMIC_RELEASE);
+  CSS_CONN_ENTRY *expected = conn;
+  (void) __atomic_compare_exchange_n (&g_css_emergency_dba_conn, &expected, (CSS_CONN_ENTRY *) NULL, false,
+				      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
+}
+
+static bool
+css_try_claim_emergency_dba_for_caller (size_t bytes)
+{
+  THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
+  if (thread_p == NULL || thread_p->conn_entry == NULL)
+    {
+      return false;
+    }
+  size_t dba_res = shmem_get_dba_reserve_bytes ();
+  if (dba_res == 0U || bytes > dba_res)
+    {
+      return false;
+    }
+  CSS_CONN_ENTRY *conn = thread_p->conn_entry;
+  if (__atomic_load_n (&conn->is_emergency_dba_slot, __ATOMIC_ACQUIRE))
+    {
+      return false;
+    }
+  bool checked = __atomic_load_n (&conn->emergency_admission_checked, __ATOMIC_ACQUIRE);
+  bool is_dba = __atomic_load_n (&conn->is_dba_admin, __ATOMIC_ACQUIRE);
+  if (checked && !is_dba)
+    {
+      return false;
+    }
+  int deadline_ms = checked ? 0 : 5000;
+  if (!css_try_claim_emergency_dba_slot (conn, deadline_ms))
+    {
+      return false;
+    }
+  __atomic_store_n (&conn->emergency_alloc_bytes, bytes, __ATOMIC_RELEASE);
+  return true;
+}
+
+void
+css_expire_emergency_dba_slot (THREAD_ENTRY * thread_p)
+{
+  CSS_CONN_ENTRY *ec = __atomic_load_n (&g_css_emergency_dba_conn, __ATOMIC_ACQUIRE);
+  if (ec == NULL)
+    {
+      return;
+    }
+  INT64 deadline = __atomic_load_n (&ec->emergency_auth_deadline_ms, __ATOMIC_ACQUIRE);
+  if (deadline <= 0 || css_monotonic_ms () < deadline)
+    {
+      return;
+    }
+  int r;
+  START_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+  CSS_CONN_ENTRY *found = NULL;
+  for (CSS_CONN_ENTRY * c = css_Active_conn_anchor; c != NULL; c = c->next)
+    {
+      if (c == ec)
+	{
+	  found = c;
+	  break;
+	}
+    }
+  if (found != NULL)
+    {
+      INT64 cur_deadline = __atomic_load_n (&found->emergency_auth_deadline_ms, __ATOMIC_ACQUIRE);
+      if (cur_deadline > 0 && css_monotonic_ms () >= cur_deadline)
+	{
+	  r = rmutex_lock (thread_p, &found->rmutex);
+	  assert (r == NO_ERROR);
+	  if (found->status == CONN_OPEN)
+	    {
+	      found->status = CONN_CLOSING;
+	      r = rmutex_unlock (thread_p, &found->rmutex);
+	      assert (r == NO_ERROR);
+	      css_request_shutdown_conn (found,
+					 static_cast < uint8_t > (cubconn::connection::ignore_level::DONT_IGNORE),
+					 false, 0);
+	    }
+	  else
+	    {
+	      r = rmutex_unlock (thread_p, &found->rmutex);
+	      assert (r == NO_ERROR);
+	    }
+	  css_release_emergency_dba_slot (found);
+	}
+    }
+  else
+    {
+      css_release_emergency_dba_slot (ec);
+    }
+  END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+}
+
 /*
  * css_initialize_conn() - initialize connection entry
  *   return: void
@@ -295,6 +453,11 @@ css_initialize_conn (CSS_CONN_ENTRY * conn, SOCKET fd)
 
   conn->session_id = DB_EMPTY_SESSION;
 #if defined(SERVER_MODE)
+  conn->is_emergency_dba_slot = false;
+  conn->emergency_admission_checked = false;
+  conn->is_dba_admin = false;
+  conn->emergency_auth_deadline_ms = 0;
+  conn->emergency_alloc_bytes = 0;
   conn->worker = nullptr;
   conn->context = nullptr;
   conn->session_p = NULL;
@@ -380,7 +543,8 @@ css_shutdown_conn (CSS_CONN_ENTRY * conn)
       conn->stop_phase = THREAD_STOP_WORKERS_EXCEPT_LOGWR;
       if (conn->version_string)
 	{
-	  free_and_init (conn->version_string);
+	  shmem_heap_free (conn->version_string);
+	  conn->version_string = NULL;
 	}
 
       css_remove_all_unexpected_packets (conn);
@@ -457,7 +621,8 @@ css_init_conn_list (void)
    *  conn entries
    */
   css_Num_max_conn = css_Num_max_client * 2;
-  css_Conn_array = (CSS_CONN_ENTRY *) malloc (sizeof (CSS_CONN_ENTRY) * (css_Num_max_conn));
+  css_Conn_array = (CSS_CONN_ENTRY *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE,
+							  sizeof (CSS_CONN_ENTRY) * (css_Num_max_conn));
   if (css_Conn_array == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -510,6 +675,8 @@ css_init_conn_list (void)
   css_Free_conn_anchor = &css_Conn_array[0];
   css_Num_current_client = 0;
   css_Num_free_conn = css_Num_max_conn;
+  shmem_set_dba_emergency_cb (css_caller_is_emergency_dba);
+  shmem_set_dba_emergency_claim_cb (css_try_claim_emergency_dba_for_caller);
 
   return NO_ERROR;
 
@@ -519,7 +686,8 @@ error:
 
   if (css_Conn_array != NULL)
     {
-      free_and_init (css_Conn_array);
+      shmem_heap_free (css_Conn_array);
+      css_Conn_array = NULL;
     }
 
   return err;
@@ -535,12 +703,15 @@ css_final_conn_list (void)
   CSS_CONN_ENTRY *conn, *next;
   int i;
 
+  shmem_set_dba_emergency_cb (NULL);
+  shmem_set_dba_emergency_claim_cb (NULL);
   if (css_Active_conn_anchor != NULL)
     {
       for (conn = css_Active_conn_anchor; conn != NULL; conn = next)
 	{
 	  next = conn->next;
-	  css_shutdown_conn (conn);
+	  css_release_emergency_dba_slot (conn);
+  css_shutdown_conn (conn);
 	  css_dealloc_conn (conn);
 
 	  css_Num_active_conn--;
@@ -566,7 +737,8 @@ css_final_conn_list (void)
 	  (void) rmutex_finalize (&conn->cmutex);
 	}
 
-      free_and_init (css_Conn_array);
+      shmem_heap_free (css_Conn_array);
+      css_Conn_array = NULL;
 
       (void) rwlock_finalize (CSS_RWLOCK_ACTIVE_CONN_ANCHOR);
       (void) rwlock_finalize (CSS_RWLOCK_FREE_CONN_ANCHOR);
@@ -923,6 +1095,7 @@ css_free_conn (CSS_CONN_ENTRY * conn)
       CSS_LOG_STACK ("css_free_conn - not found conn = %p in " CSS_ACTIVE_CONN_MSG, conn, CSS_ACTIVE_CONN_ARGS);
     }
 
+  css_release_emergency_dba_slot (conn);
   css_shutdown_conn (conn);
   css_dealloc_conn (conn);
   css_decrement_num_conn (conn->client_type);
@@ -1080,7 +1253,7 @@ css_connect_to_master_server (int master_port_id, const char *server_name, int n
   int server_port_id;
   int connection_protocol;
 #if !defined(WINDOWS)
-  std::string pname;
+  char pname[PATH_MAX];
   int datagram_fd, socket_fd;
 #endif
   const char *data;
@@ -1169,32 +1342,32 @@ css_connect_to_master_server (int master_port_id, const char *server_name, int n
 #else /* WINDOWS */
       /* send the "pathname" for the datagram */
       /* be sure to open the datagram first.  */
-      pname = filesys::temp_directory_path ();
-      pname += "/cubrid_tcp_setup_server" + std::to_string (getpid ());
-      (void) unlink (pname.c_str ());	// make sure file is deleted
+      std::snprintf (pname, sizeof (pname), "%s/cubrid_tcp_setup_server%d",
+		     filesys::temp_directory_path ().c_str (), (int) getpid ());
+      (void) unlink (pname);	// make sure file is deleted
 
-      if (!css_tcp_setup_server_datagram (pname.c_str (), &socket_fd))
+      if (!css_tcp_setup_server_datagram (pname, &socket_fd))
 	{
-	  (void) unlink (pname.c_str ());
+	  (void) unlink (pname);
 	  css_set_server_connect_error (server_name);
 	  goto fail_end;
 	}
-      if (css_send_data (conn, rid, pname.c_str (), pname.length () + 1) != NO_ERRORS)
+      if (css_send_data (conn, rid, pname, (int) std::strlen (pname) + 1) != NO_ERRORS)
 	{
-	  (void) unlink (pname.c_str ());
+	  (void) unlink (pname);
 	  close (socket_fd);
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
 	  goto fail_end;
 	}
       if (!css_tcp_listen_server_datagram (socket_fd, &datagram_fd))
 	{
-	  (void) unlink (pname.c_str ());
+	  (void) unlink (pname);
 	  close (socket_fd);
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
 	  goto fail_end;
 	}
       // success
-      (void) unlink (pname.c_str ());
+      (void) unlink (pname);
       css_free_conn (conn);
       close (socket_fd);
       conn = css_make_conn (datagram_fd);
@@ -1301,7 +1474,8 @@ css_get_session_ids_for_active_connections (SESSION_ID ** session_ids, int *coun
 
   START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
   *count = css_Num_active_conn;
-  sessions_p = (SESSION_ID *) malloc (css_Num_active_conn * sizeof (SESSION_ID));
+  sessions_p = (SESSION_ID *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE,
+						  css_Num_active_conn * sizeof (SESSION_ID));
 
   if (sessions_p == NULL)
     {
@@ -1325,7 +1499,8 @@ css_get_session_ids_for_active_connections (SESSION_ID ** session_ids, int *coun
 error_return:
   if (sessions_p != NULL)
     {
-      free_and_init (sessions_p);
+      shmem_heap_free (sessions_p);
+      sessions_p = NULL;
     }
 
   *session_ids = NULL;
@@ -1381,15 +1556,17 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
 }
 
 /*
- * css_shutdown_conn_for_rtmem_limit() - shutdown the connection still bound to the killed session
+ * css_shutdown_conn_for_workmem_limit() - shutdown the connection still bound to the killed session
  *                                       (or to a sessionless tran_index fallback) under the active conn lock
  */
 int
-css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index,
+css_shutdown_conn_for_workmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index,
 				   int wait_time)
 {
   CSS_CONN_ENTRY *conn = NULL;
   int error = ER_FAILED;
+  int target_ti = NULL_TRAN_INDEX;
+  int target_client_id = -1;
   int r;
 
   if (session_id == DB_EMPTY_SESSION && fallback_tran_index <= 0)
@@ -1408,15 +1585,15 @@ css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_i
 	    : (conn->get_tran_index () == fallback_tran_index && conn->session_id == DB_EMPTY_SESSION);
 	  if (matched)
 	    {
+	      r = rmutex_lock (thread_p, &conn->rmutex);
+	      assert (r == NO_ERROR);
 	      if (conn->status == CONN_OPEN)
 		{
-		  /* Interrupt before shutdown while holding the conn anchor lock so a reused tran_index is never hit. */
-		  int ti = conn->get_tran_index ();
-		  if (ti > 0 && ti != LOG_SYSTEM_TRAN_INDEX)
-		    {
-		      logtb_set_tran_index_interrupt (thread_p, ti, true);
-		    }
+		  target_ti = conn->get_tran_index ();
+		  target_client_id = conn->client_id;
 		  conn->status = CONN_CLOSING;
+		  r = rmutex_unlock (thread_p, &conn->rmutex);
+		  assert (r == NO_ERROR);
 
 		  css_request_shutdown_conn (conn,
 					     static_cast < uint8_t >
@@ -1424,11 +1601,22 @@ css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_i
 
 		  error = NO_ERROR;
 		}
+	      else
+		{
+		  r = rmutex_unlock (thread_p, &conn->rmutex);
+		  assert (r == NO_ERROR);
+		}
 	      break;
 	    }
 	}
 
       END_EXCLUSIVE_ACCESS_ACTIVE_CONN_ANCHOR (r);
+    }
+
+  /* Verify tdes->client_id under TR_TABLE_CS after releasing the conn anchor lock to respect lock order. */
+  if (error == NO_ERROR && target_ti > 0 && target_ti != LOG_SYSTEM_TRAN_INDEX && target_client_id >= 0)
+    {
+      (void) logtb_set_tran_index_interrupt_for_client (thread_p, target_ti, target_client_id, true);
     }
 
   return error;
@@ -1554,19 +1742,9 @@ css_receive_request (CSS_CONN_ENTRY * conn, unsigned short *rid, int *request, i
 int
 css_receive_data (CSS_CONN_ENTRY * conn, unsigned short req_id, char **buffer, int *buffer_size, int timeout)
 {
-  int *r, rc;
+  int rc = NO_DATA_AVAILABLE;
 
-  /* at here, do not use stack variable; must alloc it */
-  r = (int *) malloc (sizeof (int));
-  if (r == NULL)
-    {
-      return NO_DATA_AVAILABLE;
-    }
-
-  css_return_queued_data_timeout (conn, req_id, buffer, buffer_size, r, timeout);
-  rc = *r;
-
-  free_and_init (r);
+  css_return_queued_data_timeout (conn, req_id, buffer, buffer_size, &rc, timeout);
   return rc;
 }
 
@@ -1662,7 +1840,7 @@ css_free_queue_entry_list (CSS_CONN_ENTRY * conn)
       p = conn->free_queue_list;
       conn->free_queue_list = p->next;
 
-      free (p);
+      shmem_heap_free (p);
       conn->free_queue_count--;
     }
 
@@ -1733,7 +1911,7 @@ css_free_wait_queue_list (CSS_CONN_ENTRY * conn)
       p = conn->free_wait_queue_list;
       conn->free_wait_queue_list = p->next;
 
-      free (p);
+      shmem_heap_free (p);
       conn->free_wait_queue_count--;
     }
 
@@ -1764,7 +1942,7 @@ css_make_queue_entry (CSS_CONN_ENTRY * conn, unsigned int key, char *buffer,
     }
   else
     {
-      p = (CSS_QUEUE_ENTRY *) malloc (sizeof (CSS_QUEUE_ENTRY));
+      p = (CSS_QUEUE_ENTRY *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, sizeof (CSS_QUEUE_ENTRY));
     }
 
   if (p == NULL)
@@ -1929,7 +2107,7 @@ css_make_wait_queue_entry (CSS_CONN_ENTRY * conn, unsigned int key, char **buffe
     }
   else
     {
-      p = (CSS_WAIT_QUEUE_ENTRY *) malloc (sizeof (CSS_WAIT_QUEUE_ENTRY));
+      p = (CSS_WAIT_QUEUE_ENTRY *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, sizeof (CSS_WAIT_QUEUE_ENTRY));
     }
 
   if (p == NULL)
@@ -2252,7 +2430,7 @@ css_queue_data_packet (CSS_CONN_ENTRY * conn, unsigned short request_id,
     }
   else
     {
-      buffer = (char *) malloc (size);
+      buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, size);
     }
 
   /*
@@ -2303,7 +2481,8 @@ css_queue_data_packet (CSS_CONN_ENTRY * conn, unsigned short request_id,
 	    }
 	}
       /* if error occurred */
-      free_and_init (buffer);
+      shmem_heap_free (buffer);
+      buffer = NULL;
     }
   else
     {
@@ -2344,7 +2523,7 @@ css_queue_error_packet (CSS_CONN_ENTRY * conn, unsigned short request_id, const 
   int size;
 
   size = ntohl (header->buffer_size);
-  buffer = (char *) malloc (size);
+  buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, size);
 
   if (buffer != NULL)
     {
@@ -2359,7 +2538,8 @@ css_queue_error_packet (CSS_CONN_ENTRY * conn, unsigned short request_id, const 
 	      return;
 	    }
 	}
-      free_and_init (buffer);
+      shmem_heap_free (buffer);
+      buffer = NULL;
     }
   else
     {
@@ -2396,7 +2576,7 @@ css_queue_command_packet (CSS_CONN_ENTRY * conn, unsigned short request_id, cons
       return NO_ERRORS;
     }
 
-  p = (NET_HEADER *) malloc (sizeof (NET_HEADER));
+  p = (NET_HEADER *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, sizeof (NET_HEADER));
   if (p == NULL)
     {
       assert (false);
@@ -2409,7 +2589,7 @@ css_queue_command_packet (CSS_CONN_ENTRY * conn, unsigned short request_id, cons
 			    conn->get_tran_index (), conn->invalidate_snapshot, conn->db_error);
   if (rc != NO_ERRORS)
     {
-      free (p);
+      shmem_heap_free (p);
       return rc;
     }
 
@@ -3000,7 +3180,7 @@ css_set_user_access_status (const char *db_user, const char *host, const char *p
 
   if (access == NULL)
     {
-      access = (LAST_ACCESS_STATUS *) malloc (sizeof (LAST_ACCESS_STATUS));
+      access = (LAST_ACCESS_STATUS *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, sizeof (LAST_ACCESS_STATUS));
       if (access == NULL)
 	{
 	  /* if memory allocation fail, just ignore and return */
@@ -3066,7 +3246,8 @@ css_free_user_access_status (void)
       access = css_Access_status_anchor;
       css_Access_status_anchor = access->next;
 
-      free_and_init (access);
+      shmem_heap_free (access);
+      access = NULL;
     }
 
   css_Num_access_user = 0;
