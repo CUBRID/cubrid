@@ -22,6 +22,7 @@
 
 #if !defined(WINDOWS)
 #include <cassert>
+#include <cstdio>
 
 #include "error_manager.h"
 #include "system_parameter.h"
@@ -31,8 +32,15 @@ namespace cubmem
 {
   memory_monitor *mmon_Gl = nullptr;
 }
+static char g_mmon_server_name[MMON_MAX_SERVER_NAME_LENGTH];
 
 using namespace cubmem;
+
+const char *
+mmon_get_server_name ()
+{
+  return g_mmon_server_name;
+}
 
 int mmon_initialize (const char *server_name)
 {
@@ -40,6 +48,7 @@ int mmon_initialize (const char *server_name)
 
   assert (mmon_Gl == nullptr && mmon_disabled == true);
   assert (server_name != nullptr);
+  std::snprintf (g_mmon_server_name, sizeof (g_mmon_server_name), "%s", server_name);
 
   if (prm_get_bool_value (PRM_ID_ENABLE_MEMORY_MONITORING))
     {
@@ -87,5 +96,41 @@ size_t mmon_get_allocated_size (char *ptr)
 void mmon_aggregate_server_info (MMON_SERVER_INFO &server_info)
 {
   mmon_Gl->aggregate_server_info (server_info);
+}
+
+extern "C" void
+mmon_memseg_add_stat (char *ptr, size_t usable_size, const char *file, int line)
+{
+  if (mmon_untracked || mmon_Gl == nullptr)
+    {
+      return;
+    }
+  mmon_untracked = true;
+  try
+    {
+      mmon_Gl->add_stat_memseg (ptr, usable_size, file, line);
+    }
+  catch (const std::bad_alloc &)
+    {
+      // no memory for the stat name: leave this block untracked
+    }
+  mmon_untracked = false;
+}
+
+extern "C" void
+mmon_memseg_sub_stat (char *ptr, size_t usable_size)
+{
+  memory_monitor *mon = mmon_Gl;
+  if (mon != nullptr)
+    {
+      mon->sub_stat_memseg (ptr, usable_size);
+    }
+}
+
+extern "C" size_t
+mmon_memseg_get_user_size (char *ptr, size_t usable_size)
+{
+  memory_monitor *mon = mmon_Gl;
+  return (mon != nullptr) ? mon->get_user_size_memseg (ptr, usable_size) : usable_size;
 }
 #endif // !WINDOWS

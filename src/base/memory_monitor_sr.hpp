@@ -30,7 +30,6 @@
 #include <new>
 #include <sched.h>
 
-#include "concurrent_unordered_map.h"
 #include "memory_monitor_common.hpp"
 #include "porting_inline.hpp"
 
@@ -90,6 +89,7 @@ namespace cubmem
   // Don't adjust it freely
   // 8 byte size + 4 byte stat + 4 byte magicnumber
   static constexpr int MMON_METAINFO_SIZE = 16;
+  static constexpr int MMON_MEMSEG_MAGIC = 0x4D4D5254;	// "TRMM" (distinct from glibc cub_alloc magic)
 
   // Because of performance optimization, we have to reserve the size of the map(or mapping array).
   // We think that the number of entry of map(or mapping array) cannot over 8K.
@@ -113,7 +113,7 @@ namespace cubmem
   {
     public:
       memory_monitor (const char *server_name);
-      ~memory_monitor () {}
+      ~memory_monitor ();
 
       memory_monitor (const memory_monitor &) = delete;
       memory_monitor (memory_monitor &&) = delete;
@@ -126,6 +126,9 @@ namespace cubmem
       inline int get_target_pos ();
       inline void add_stat (char *ptr, const size_t size, const char *file, const int line);
       inline void sub_stat (char *ptr);
+      inline void add_stat_memseg (char *ptr, const size_t size, const char *file, const int line);
+      inline void sub_stat_memseg (char *ptr, const size_t allocated_size);
+      inline size_t get_user_size_memseg (char *ptr, const size_t allocated_size) const;
       void aggregate_server_info (MMON_SERVER_INFO &server_info);
       void finalize_dump ();
 #if (MMON_DEBUG_LEVEL == 1) || (MMON_DEBUG_LEVEL == 3)
@@ -144,12 +147,14 @@ namespace cubmem
       struct alignas (64) shard
       {
 	std::atomic <uint64_t> total_mem_usage;
+	std::atomic <uint64_t> shmem_usage;
 	std::atomic <uint64_t> meta_alloc_count;	// for checking occupancy of memory used by metainfo space
 	std::atomic <uint64_t> stat_mem_usage[MMON_MAP_RESERVE_SIZE];
       };
 
       inline shard &get_shard ();
       uint64_t get_total_mem_usage ();
+      uint64_t get_shmem_usage ();
       uint64_t get_meta_alloc_count ();
       uint64_t get_stat_mem_usage (int stat_id);
 #if !defined (NDEBUG) && (MMON_DEBUG_LEVEL > 1)
@@ -158,14 +163,12 @@ namespace cubmem
 #endif
 
     private:
-      std::string m_server_name;
-      // Entries of m_stat_name_map will not be deleted and the monitor is created once in a process,
+      struct maps;
+      char m_server_name[MMON_MAX_SERVER_NAME_LENGTH];
+      // Entries of stat_name_map will not be deleted and the monitor is created once in a process,
       // so a stat id in mmon_stat_id_cache stays valid
-      tbb::concurrent_unordered_map <std::string, int> m_stat_name_map;        // key: stat name, value: stat id
+      maps *m_maps;
       std::atomic <int> m_next_stat_id;
-#if !defined (NDEBUG) && (MMON_DEBUG_LEVEL > 1)
-      tbb::concurrent_unordered_map <intptr_t, MMON_DEBUG_INFO> m_error_tracking_map;
-#endif
 #if (MMON_DEBUG_LEVEL == 1) || (MMON_DEBUG_LEVEL == 3)
       std::atomic <uint64_t> m_stat_alloc_count[MMON_MAP_RESERVE_SIZE];
       std::atomic <uint64_t> m_stat_free_count[MMON_MAP_RESERVE_SIZE];
@@ -295,12 +298,64 @@ namespace cubmem
 	  }
       }
   }
+
+  inline void memory_monitor::add_stat_memseg (char *ptr, const size_t size, const char *file, const int line)
+  {
+    assert (size >= MMON_METAINFO_SIZE);
+
+    MMON_METAINFO *metainfo = (MMON_METAINFO *) get_metainfo_pos (ptr, size);
+    metainfo->stat_id = get_stat_id (file, line);
+
+    shard &s = get_shard ();
+    metainfo->allocated_size = (uint64_t) size;
+    s.total_mem_usage += metainfo->allocated_size;
+    s.shmem_usage += metainfo->allocated_size;
+    s.stat_mem_usage[metainfo->stat_id] += metainfo->allocated_size;
+    metainfo->magic_number = MMON_MEMSEG_MAGIC;
+    s.meta_alloc_count++;
+  }
+
+  inline void memory_monitor::sub_stat_memseg (char *ptr, const size_t allocated_size)
+  {
+    if (allocated_size >= MMON_METAINFO_SIZE)
+      {
+	MMON_METAINFO *metainfo = (MMON_METAINFO *) get_metainfo_pos (ptr, allocated_size);
+	if (metainfo->magic_number == MMON_MEMSEG_MAGIC)
+	  {
+	    shard &s = get_shard ();
+
+	    assert (metainfo->stat_id >= 0 && metainfo->stat_id < MMON_MAP_RESERVE_SIZE);
+	    assert (metainfo->allocated_size == allocated_size);
+
+	    s.total_mem_usage -= metainfo->allocated_size;
+	    s.shmem_usage -= metainfo->allocated_size;
+	    s.stat_mem_usage[metainfo->stat_id] -= metainfo->allocated_size;
+	    metainfo->magic_number = 0;
+	    s.meta_alloc_count--;
+	  }
+      }
+  }
+
+  inline size_t memory_monitor::get_user_size_memseg (char *ptr, const size_t allocated_size) const
+  {
+    if (allocated_size >= MMON_METAINFO_SIZE)
+      {
+	const MMON_METAINFO *metainfo = (const MMON_METAINFO *) (ptr + allocated_size - MMON_METAINFO_SIZE);
+	if (metainfo->magic_number == MMON_MEMSEG_MAGIC)
+	  {
+	    return allocated_size - MMON_METAINFO_SIZE;
+	  }
+      }
+    return allocated_size;
+  }
 } //namespace cubmem
 
 extern int mmon_initialize (const char *server_name);
 extern void mmon_finalize ();
 extern size_t mmon_get_allocated_size (char *ptr);
 extern void mmon_aggregate_server_info (MMON_SERVER_INFO &server_info);
+extern const char *mmon_get_server_name ();
+extern size_t mmon_build_summary (char *buf, size_t buf_size, int top_n, bool raw_bytes);
 
 inline bool mmon_is_memory_monitor_enabled ()
 {

@@ -40,5 +40,6 @@ struct mmon_server_info
   uint64_t total_metainfo_mem_usage;
   int num_stat;
   std::vector<std::pair<std::string, uint64_t>> stat_info; // <stat name, memory usage>
+  std::string summary_text; // populated when always-on summary mode (num_stat == -1) is returned
 };
 #endif // _MEMORY_MONITOR_COMMON_HPP_
