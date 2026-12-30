@@ -70,6 +70,7 @@ log_top_tran (int argc, char *argv[], int arg_start)
   char curr_prefix[256] = "";
   char org_cwd[PATH_MAX];
   bool is_found_files = false;
+  int num_cut_files = 0;
 
   if (getcwd (org_cwd, sizeof (org_cwd)) == NULL)
     {
@@ -144,6 +145,7 @@ log_top_tran (int argc, char *argv[], int arg_start)
       if (error == LT_OTHER_ERROR)
 	{
 	  print_stop_line (fp, filename);
+	  num_cut_files++;
 	}
       fclose (fp);
       if (error == LT_INVAILD_VERSION)
@@ -178,6 +180,12 @@ log_top_tran (int argc, char *argv[], int arg_start)
 
 
   info_arr_size = 0;
+
+  if (num_cut_files > 0)
+    {
+      fprintf (stderr, "%d log file(s) not read to the end: the report is incomplete\n", num_cut_files);
+      return LT_OTHER_ERROR;
+    }
 
   return 0;
 }

@@ -412,6 +412,7 @@ log_top_query (int argc, char *argv[], int arg_start)
   char curr_prefix[256] = "";
   char org_cwd[PATH_MAX];
   bool is_found_files = false;
+  int num_cut_files = 0;
 #ifdef MT_MODE
   T_THREAD thrid;
   int j;
@@ -529,6 +530,7 @@ log_top_query (int argc, char *argv[], int arg_start)
       if (error == LT_OTHER_ERROR)
 	{
 	  print_stop_line (fp, filename);
+	  num_cut_files++;
 	}
       fclose (fp);
       if (error == LT_INVAILD_VERSION)
@@ -575,6 +577,12 @@ log_top_query (int argc, char *argv[], int arg_start)
       fprintf (stdout, "Report files created: ./log_top.{q,res}\n");
       query_info_print ();
       query_info_clear_array ();
+    }
+
+  if (num_cut_files > 0)
+    {
+      fprintf (stderr, "%d log file(s) not read to the end: the report is incomplete\n", num_cut_files);
+      return LT_OTHER_ERROR;
     }
 
   return 0;
