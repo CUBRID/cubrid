@@ -252,6 +252,7 @@ static PT_TYPE_ENUM pt_common_type_op (PT_TYPE_ENUM t1, PT_OP_TYPE op, PT_TYPE_E
 static int pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_OP_TYPE op,
 			       PT_TYPE_ENUM common_type, PT_NODE * node);
 static int pt_coerce_continued_case (PARSER_CONTEXT * parser, PT_NODE * prev, PT_TYPE_ENUM common_type);
+static void pt_unwrap_case_result_casts (PARSER_CONTEXT * parser, PT_NODE * node);
 static int pt_check_and_coerce_to_time (PARSER_CONTEXT * parser, PT_NODE * src);
 static int pt_check_and_coerce_to_date (PARSER_CONTEXT * parser, PT_NODE * src);
 static int pt_coerce_str_to_time_date_utime_datetime (PARSER_CONTEXT * parser, PT_NODE * src,
@@ -10722,6 +10723,51 @@ pt_coerce_continued_case (PARSER_CONTEXT * parser, PT_NODE * prev, PT_TYPE_ENUM 
 }
 
 /*
+ * pt_unwrap_case_result_casts () - take off the casts that an earlier typing of a CASE put on its results
+ *   return: void
+ *   parser(in):
+ *   node(in/out): a PT_CASE or PT_DECODE expression
+ *
+ * Note: A CASE can be typed twice, and the first time without folding: name resolution types a derived table that way
+ *	 (pt_bind_names ()). That typing casts the results to their common type. When folding then makes one result
+ *	 NULL, the casts of the others stayed, to a type that is no longer the common one: a CHAR column cast to
+ *	 VARCHAR compared as a VARCHAR, and the same CASE had another type outside a derived table. Without those
+ *	 casts the common type is computed from the results as they are now, and the casts it needs are put again.
+ */
+static void
+pt_unwrap_case_result_casts (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE **result_p[2];
+  PT_NODE *cast, *arg;
+  int i;
+
+  result_p[0] = &node->info.expr.arg1;
+  result_p[1] = &node->info.expr.arg2;
+
+  for (i = 0; i < 2; i++)
+    {
+      cast = *result_p[i];
+      if (cast == NULL || cast->node_type != PT_EXPR || cast->info.expr.op != PT_CAST
+	  || !PT_EXPR_INFO_IS_FLAGED (cast, PT_EXPR_INFO_CAST_WRAP) || cast->info.expr.arg1 == NULL)
+	{
+	  continue;
+	}
+
+      /* give back what pt_wrap_with_cast_op () moved to the cast */
+      arg = cast->info.expr.arg1;
+      arg->next = cast->next;
+      arg->alias_print = cast->alias_print;
+      arg->flag.is_hidden_column = cast->flag.is_hidden_column;
+
+      cast->info.expr.arg1 = NULL;
+      cast->next = NULL;
+      parser_free_tree (parser, cast);
+
+      *result_p[i] = arg;
+    }
+}
+
+/*
  * pt_eval_expr_type () -
  *   return:
  *   parser(in):
@@ -10801,6 +10847,11 @@ pt_eval_expr_type (PARSER_CONTEXT * parser, PT_NODE * node)
   if (op == PT_FIELD || op == PT_FORMAT)
     {
       pt_type_signature_binds_by_value (parser, node);
+    }
+
+  if (op == PT_CASE || op == PT_DECODE)
+    {
+      pt_unwrap_case_result_casts (parser, node);
     }
 
   arg1 = node->info.expr.arg1;
