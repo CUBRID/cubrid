@@ -1465,6 +1465,7 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
 	      /* the scan replaces the sort, so it reads the key ranges in ORDER BY order too (see scan_get_index_oidset ()) */
 	      xasl->spec_list->indexptr->orderby_skip = 1;
 	      xasl->spec_list->indexptr->orderby_desc = (order_by->info.sort_spec.asc_or_desc == PT_DESC) ? 1 : 0;
+	      xasl->iscan_oid_order = false;
 
 	      XASL_SET_FLAG (xasl, XASL_SKIP_ORDERBY_LIST);
 	    }
