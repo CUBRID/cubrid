@@ -22,10 +22,9 @@
 #ifndef _COMPRESSOR_HPP_
 #define _COMPRESSOR_HPP_
 
-#if !defined (WINDOWS)
-/* LZ4_compress_fast_extState_fastReset (), which the static library has and the DLL of Windows does not export */
-#define LZ4_STATIC_LINKING_ONLY
-#endif
+/* The build defines LZ4_STATIC_LINKING_ONLY where LZ4 is linked statically (CMakeLists.txt), for
+ * LZ4_compress_fast_extState_fastReset (). It is not defined here: lz4.h declares that function only when the macro
+ * is defined at its first inclusion, and other files include lz4.h too. */
 #include "lz4.h"
 #include "error_manager.h"
 
@@ -87,6 +86,7 @@ namespace cubcompress
   {
     LZ4_stream_t *ctx;
     int compressed_size;
+    const char *error_message;
 
     ctx = lz4_stream ();
     if (!ctx)
@@ -99,16 +99,18 @@ namespace cubcompress
     LZ4_resetStream_fast (ctx);
 
     compressed_size = LZ4_compress_fast_extState (ctx, src, dst, src_size, dst_capacity, accel);
+    error_message = "failed to compress with LZ4_compress_fast_extState";
 #else
     /* LZ4_compress_fast_extState () clears the whole state (16 KB) on every call, which costs more than compressing
      * a small block such as a log record. This one keeps the hash table while the entries of the earlier blocks
      * cannot be taken for those of this block, and clears it otherwise. The compressed bytes are the same. */
     compressed_size = LZ4_compress_fast_extState_fastReset (ctx, src, dst, src_size, dst_capacity, accel);
+    error_message = "failed to compress with LZ4_compress_fast_extState_fastReset";
 #endif
     if (compressed_size <= 0)
       {
 	/* failed to compress */
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, "failed to compress with LZ4_compress_fast_extState");
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, error_message);
       }
     return compressed_size;
   }
