@@ -2774,38 +2774,54 @@ respond:
     ctx->m_recv.m_eager_draining = true;
     ctx->m_recv.m_eager_counted = 0;
 
-    packets = ctx->m_recv.m_receiver.get_result ();
-    for (auto &packet : *packets)
+    bool rmutex_held = true;
+    try
       {
-	status = this->handle_packet (ctx, packet);
+	packets = ctx->m_recv.m_receiver.get_result ();
+	for (auto &packet : *packets)
+	  {
+	    status = this->handle_packet (ctx, packet);
 
-	if (status == result::Skewed)
-	  {
-	    ctx->m_recv.m_receiver.release (packet.data ());
+	    if (status == result::Skewed)
+	      {
+		ctx->m_recv.m_receiver.release (packet.data ());
+	      }
+	    else if (status == result::ClosedConnection || status == result::Error)
+	      {
+		er_log_conn (__FILE__, __LINE__, "connection::worker->eager_drain: handle_packet status = %d\n", status);
+		this->eager_abort (ctx);
+		rmutex_held = false;
+		r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
+		assert (r == NO_ERROR);
+		return result::ClosedConnection;
+	      }
 	  }
-	else if (status == result::ClosedConnection || status == result::Error)
+
+	/* STEP 4. Return the count, or push the counted requests to the pool when a method-mode packet ended counting. */
+	if (!ctx->m_recv.m_eager_draining)
 	  {
-	    er_log_conn (__FILE__, __LINE__, "connection::worker->eager_drain: handle_packet status = %d\n", status);
-	    this->eager_abort (ctx);
+	    this->eager_flush_counted_to_pool (ctx);
+	  }
+	count_out = ctx->m_recv.m_eager_counted;
+	ctx->m_recv.m_eager_counted = 0;
+	ctx->m_recv.m_eager_draining = false;
+
+	rmutex_held = false;
+	r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
+	assert (r == NO_ERROR);
+
+	packets->clear ();
+      }
+    catch (...)
+      {
+	this->eager_abort (ctx);
+	if (rmutex_held)
+	  {
 	    r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
 	    assert (r == NO_ERROR);
-	    return result::ClosedConnection;
 	  }
+	throw;
       }
-
-    /* STEP 4. Return the count, or push the counted requests to the pool when a method-mode packet ended counting. */
-    if (!ctx->m_recv.m_eager_draining)
-      {
-	this->eager_flush_counted_to_pool (ctx);
-      }
-    count_out = ctx->m_recv.m_eager_counted;
-    ctx->m_recv.m_eager_counted = 0;
-    ctx->m_recv.m_eager_draining = false;
-
-    r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
-    assert (r == NO_ERROR);
-
-    packets->clear ();
 
     return result::Ok;
   }
@@ -2825,15 +2841,15 @@ respond:
    * caller holds rmutex */
   void worker::eager_flush_counted_to_pool (context *ctx)
   {
-    for (int i = 0; i < ctx->m_recv.m_eager_counted; i++)
+    while (ctx->m_recv.m_eager_counted > 0)
       {
+	ctx->m_recv.m_eager_counted--;
 	ctx->m_conn->start_request ();
 	{
 	  scoped_conn_entry bind_conn (cubthread::tl_Entry_p, ctx->m_conn);
 	  css_push_server_task (*ctx->m_conn, cubthread::task_submission_options ());
 	}
       }
-    ctx->m_recv.m_eager_counted = 0;
   }
 
   /* Give the socket taken by eager_claim () back. Putting EPOLLIN back with EPOLL_CTL_MOD makes the kernel check

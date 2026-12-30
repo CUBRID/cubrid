@@ -658,10 +658,17 @@ namespace cubthread
 	return;
       }
 
+    struct submission_guard
+    {
+      worker_pool_impl *pool;
+      ~submission_guard ()
+      {
+	pool->end_task_submission ();
+      }
+    } guard { this };
+
     std::size_t core_index = get_next_core () % m_cores.size ();
     m_cores[core_index]->execute_task (work_arg, options);
-
-    end_task_submission ();
   }
 
   template <stats_t Stats>
@@ -677,10 +684,17 @@ namespace cubthread
 	return;
       }
 
+    struct submission_guard
+    {
+      worker_pool_impl *pool;
+      ~submission_guard ()
+      {
+	pool->end_task_submission ();
+      }
+    } guard { this };
+
     std::size_t core_index = get_core_index (core_hash);
     m_cores[core_index]->execute_task (work_arg, options);
-
-    end_task_submission ();
   }
 
   template <stats_t Stats>

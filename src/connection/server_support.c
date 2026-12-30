@@ -2263,8 +2263,19 @@ css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_optio
       return;
     }
 
-  thread_get_manager ()->push_task_on_core (css_Server_request_worker_pool, task,
-					    static_cast<size_t> (conn_ref.idx), options);
+  try
+    {
+      thread_get_manager ()->push_task_on_core (css_Server_request_worker_pool, task,
+						static_cast<size_t> (conn_ref.idx), options);
+    }
+  catch (const std::bad_alloc &)
+    {
+      task->retire ();
+      conn_ref.start_request ();
+      conn_ref.end_working_task ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (css_server_task));
+      throw;
+    }
 }
 
 bool
@@ -2283,7 +2294,16 @@ css_push_external_task (CSS_CONN_ENTRY *conn, cubthread::entry_task *task)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (css_server_external_task));
       return false;
     }
-  thread_get_manager ()->push_task (css_Server_request_worker_pool, ext_task);
+  try
+    {
+      thread_get_manager ()->push_task (css_Server_request_worker_pool, ext_task);
+    }
+  catch (const std::bad_alloc &)
+    {
+      ext_task->retire ();
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (css_server_external_task));
+      return false;
+    }
   return true;
 }
 

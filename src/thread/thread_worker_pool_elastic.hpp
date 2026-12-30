@@ -1265,9 +1265,16 @@ namespace cubthread
     // blocking continuations are kept in their own FIFO. the capacity granted by their admission is therefore
     // consumed by a continuation itself, rather than by unrelated regular work that may block its caller.
     enqueue_task (std::move (task_ref));
-    if (!try_dispatch_queued_task (ulock, worker_reservation_mode::normal) && needs_worker_at_once_unlocked ())
+    try
       {
-	(void) try_expand_for_queued_task (ulock);
+	if (!try_dispatch_queued_task (ulock, worker_reservation_mode::normal) && needs_worker_at_once_unlocked ())
+	  {
+	    (void) try_expand_for_queued_task (ulock);
+	  }
+      }
+    catch (const std::bad_alloc &)
+      {
+	// task_ref is already queued; leave it for another dispatcher instead of letting callers retire it again
       }
   }
 
@@ -1623,7 +1630,12 @@ namespace cubthread
   typename worker_pool_elastic<Stats>::core_elastic::worker_elastic *
   worker_pool_elastic<Stats>::core_elastic::make_worker (bool blocking_continuation_only, bool for_lock_owner)
   {
-    this->m_workers.push_back (this->allocate_worker ());
+    auto w = this->allocate_worker ();
+    if (w == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+    this->m_workers.push_back (std::move (w));
     worker_elastic *worker_p = static_cast<worker_elastic *> (this->m_workers.back ().get ());
     worker_p->set_parent_core (*this);
     worker_p->m_blocking_continuation_only = blocking_continuation_only;
@@ -1836,7 +1848,24 @@ namespace cubthread
     if (!worker_p && reserve_available_worker (admission, reservation_mode))
       {
 	// create a worker when none is available
-	worker_p = make_worker (admission == task_admission::blocking_continuation, false);
+	try
+	  {
+	    worker_p = make_worker (admission == task_admission::blocking_continuation, false);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    --m_reserved_worker_count;
+	    if (admission == task_admission::blocking_continuation)
+	      {
+		--m_blocking_continuation_worker_count;
+	      }
+	    else if (admission == task_admission::regular)
+	      {
+		m_current_regular_worker.fetch_sub (1);
+	      }
+	    m_current_worker.fetch_sub (1);
+	    return nullptr;
+	  }
 	if (reserved_new_worker != nullptr)
 	  {
 	    *reserved_new_worker = true;
@@ -2087,7 +2116,17 @@ namespace cubthread
 			       &reserved_new_worker);
     if (worker_p == nullptr && reserve_lock_owner_worker ())
       {
-	worker_p = make_worker (true, true);
+	try
+	  {
+	    worker_p = make_worker (true, true);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    --m_reserved_worker_count;
+	    --m_blocking_continuation_worker_count;
+	    m_current_lock_owner_worker.fetch_sub (1);
+	    return false;
+	  }
       }
     if (worker_p == nullptr)
       {
