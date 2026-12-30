@@ -27,7 +27,7 @@ OBJ_DIR="${1:?OBJ_DIR required}"
 ALLOWLIST="${2:?ALLOWLIST required}"
 BUILD_TYPE="${3:-Release}"
 
-BUILD_TYPE_LOWER="${BUILD_TYPE,,}"
+BUILD_TYPE_LOWER="$(printf '%s' "$BUILD_TYPE" | tr '[:upper:]' '[:lower:]')"
 case "$BUILD_TYPE_LOWER" in
   release|relwithdebinfo|minsizerel)
     IS_DEBUG=0
@@ -48,8 +48,9 @@ fi
 
 OBJ_DIR="${OBJ_DIR%/}"
 
-mapfile -d '' -t OBJS < <(find "$OBJ_DIR" -name '*.o' -print0 | LC_ALL=C sort -z)
-if [ "${#OBJS[@]}" -eq 0 ]; then
+OBJ_COUNT=$(find "$OBJ_DIR" -name '*.o' -print | wc -l)
+OBJ_COUNT=$((OBJ_COUNT + 0))
+if [ "$OBJ_COUNT" -eq 0 ]; then
   echo "ERROR: no .o object files found under OBJ_DIR: $OBJ_DIR" >&2
   exit 1
 fi
@@ -208,16 +209,27 @@ END {
 '
 
 set +e
-printf '%s\0' "${OBJS[@]}" | xargs -0 nm -u -A | awk -v prefix="$OBJ_DIR/" -v is_debug="$IS_DEBUG" -v allow_file="$ALLOWLIST" "$AWK_SCRIPT" "$ALLOWLIST" -
+find "$OBJ_DIR" -name '*.o' -print0 \
+  | LC_ALL=C sort -z \
+  | xargs -0 nm -u -A \
+  | awk -v prefix="$OBJ_DIR/" -v is_debug="$IS_DEBUG" -v allow_file="$ALLOWLIST" "$AWK_SCRIPT" "$ALLOWLIST" -
 pipe_rc=("${PIPESTATUS[@]}")
 set -e
 
-if [ "${pipe_rc[1]}" -ne 0 ] && [ "${pipe_rc[1]}" -ne 141 ]; then
-  echo "ERROR: nm -u -A failed (exit ${pipe_rc[1]})" >&2
+if [ "${pipe_rc[3]}" -ne 0 ]; then
+  exit "${pipe_rc[3]}"
+fi
+if [ "${pipe_rc[0]}" -ne 0 ] && [ "${pipe_rc[0]}" -ne 141 ]; then
+  echo "ERROR: find failed (exit ${pipe_rc[0]})" >&2
   exit 1
 fi
-if [ "${pipe_rc[2]}" -ne 0 ]; then
-  exit "${pipe_rc[2]}"
+if [ "${pipe_rc[1]}" -ne 0 ] && [ "${pipe_rc[1]}" -ne 141 ]; then
+  echo "ERROR: sort failed (exit ${pipe_rc[1]})" >&2
+  exit 1
+fi
+if [ "${pipe_rc[2]}" -ne 0 ] && [ "${pipe_rc[2]}" -ne 141 ]; then
+  echo "ERROR: nm -u -A failed (exit ${pipe_rc[2]})" >&2
+  exit 1
 fi
 
-echo "server_alloc_symbols: OK (${#OBJS[@]} objects checked)"
+echo "server_alloc_symbols: OK ($OBJ_COUNT objects checked)"

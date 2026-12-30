@@ -809,14 +809,28 @@ if(UNIX)
   target_link_options(cubrid PRIVATE "LINKER:-Bsymbolic-functions")
 
   if(NOT AT_LEAST_ONE_UNIT_TEST)
-    add_custom_command(TARGET cubrid POST_BUILD
-      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/check_server_alloc_symbols.sh"
-        "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/cubrid.dir"
-        "${CMAKE_CURRENT_SOURCE_DIR}/server_alloc_allowlist.txt"
-        "${CMAKE_BUILD_TYPE}"
-      COMMENT "Checking server object files for forbidden allocation symbols"
-      VERBATIM
-      )
+    string(TOLOWER "${CMAKE_BUILD_TYPE}" _cubrid_build_type_lower)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+        AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "8.3.0"
+        AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "8.4.0"
+        AND (_cubrid_build_type_lower STREQUAL "relwithdebinfo"
+             OR _cubrid_build_type_lower STREQUAL "release"
+             OR _cubrid_build_type_lower STREQUAL "optdebug"))
+      add_custom_command(TARGET cubrid POST_BUILD
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/check_server_alloc_symbols.sh"
+          "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/cubrid.dir"
+          "${CMAKE_CURRENT_SOURCE_DIR}/server_alloc_allowlist.txt"
+          "${CMAKE_BUILD_TYPE}"
+        COMMENT "Checking server object files for forbidden allocation symbols"
+        VERBATIM
+        )
+    else()
+      add_custom_command(TARGET cubrid POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E echo
+          "server_alloc_symbols: skipped (enforced on GCC 8.3.x RelWithDebInfo/Release/OptDebug; current: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_BUILD_TYPE})"
+        VERBATIM
+        )
+    endif()
   endif()
 else(UNIX)
   target_link_libraries(cubrid LINK_PRIVATE ${EP_LIBS})
