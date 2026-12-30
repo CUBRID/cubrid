@@ -209,6 +209,7 @@ struct hb_node_entry
   short heartbeat_gap;
 
   struct timeval last_recv_hbtime;	/* last received heartbeat time */
+  bool is_reply_received;	/* it has answered a request of the local node since it was lost */
 };
 
 /* heartbeat ping host entries */

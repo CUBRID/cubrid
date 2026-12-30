@@ -970,13 +970,16 @@ hb_cluster_has_lost_node (void)
 }
 
 /*
- * hb_cluster_are_all_nodes_back() - whether all the other nodes are heard again and none of them is the master
+ * hb_cluster_are_all_nodes_back() - whether all the other nodes hear this node and are heard again, and none of them is
+ *                                   the master
  *   return: true if so. no node has taken over from this master then, and a node that is about to do so cancels its
- *           failover if it hears this master.
+ *           failover because it hears this master.
  *
  *   Note: the caller holds hb_Cluster->lock. used by a master that has been isolated. replica nodes are skipped as in
  *         hb_cluster_is_isolated ().
  *         it is not enough that some of the nodes are heard again: one that is still not heard may have been promoted.
+ *         it is not enough that a node is heard either: if only one direction of the network has come back, the node
+ *         does not hear this master and is promoted. an answer to a request of this node shows that it does.
  *         no calc score job runs during the ping check, so check here whether a node has been lost again.
  */
 static bool
@@ -996,7 +999,8 @@ hb_cluster_are_all_nodes_back (void)
 	  continue;
 	}
 
-      if (node->state == HB_NSTATE_UNKNOWN || node->state == HB_NSTATE_MASTER || hb_cluster_is_node_lost (node, now))
+      if (node->state == HB_NSTATE_UNKNOWN || node->state == HB_NSTATE_MASTER || !node->is_reply_received
+	  || hb_cluster_is_node_lost (node, now))
 	{
 	  return false;
 	}
@@ -1380,7 +1384,7 @@ ping_check_cancel:
 	{
 	  assert (are_nodes_back);
 	  snprintf (hb_info_str, HB_INFO_STR_MAX,
-		    "%s Heartbeat messages have been received again from all other nodes except replicas, and none of them is the master",
+		    "%s All other nodes except replicas have answered heartbeat requests again, and none of them is the master",
 		    HA_FAILBACK_CANCEL_STRING);
 	  MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
 	}
@@ -2072,6 +2076,7 @@ hb_cluster_calc_score (void)
 	  node->heartbeat_gap = 0;
 	  node->last_recv_hbtime.tv_sec = 0;
 	  node->last_recv_hbtime.tv_usec = 0;
+	  node->is_reply_received = false;
 	  node->state = HB_NSTATE_UNKNOWN;
 	}
 
@@ -2351,6 +2356,22 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 		// Current master node has been demoted. Save master node's host name to hb_Master_host_name. It is used for error message at failover event.
 		is_state_changed = true;
 		snprintf (hb_Master_host_name, sizeof (node->host_name), "%s", node->host_name);
+	      }
+
+	    if (hb_state == HB_NSTATE_UNKNOWN)
+	      {
+		/* the node is leaving. it has to answer again when it comes back */
+		node->is_reply_received = false;
+	      }
+	    else if (!hbp_header->r)
+	      {
+		node->is_reply_received = true;
+	      }
+	    else if (hb_Cluster->state == HB_NSTATE_MASTER && !node->is_reply_received)
+	      {
+		/* ask now whether the node hears this master. no heartbeat job runs while the hosts are pinged, so a
+		 * ping check in progress could miss the answer otherwise (see hb_cluster_are_all_nodes_back) */
+		hb_cluster_send_heartbeat_internal (from, from_len, hbp_header->orig_host_name, true);
 	      }
 
 	    /* the requests sent while the node was unknown do not count. otherwise the next hb_cluster_calc_score () could
@@ -2643,6 +2664,7 @@ hb_add_node_to_cluster (char *host_name, unsigned short priority)
       p->heartbeat_gap = 0;
       p->last_recv_hbtime.tv_sec = 0;
       p->last_recv_hbtime.tv_usec = 0;
+      p->is_reply_received = false;
 
       p->next = NULL;
       p->prev = NULL;
@@ -6203,6 +6225,7 @@ hb_reload_config (void)
 	  new_node->heartbeat_gap = current_node->heartbeat_gap;
 	  new_node->last_recv_hbtime.tv_sec = current_node->last_recv_hbtime.tv_sec;
 	  new_node->last_recv_hbtime.tv_usec = current_node->last_recv_hbtime.tv_usec;
+	  new_node->is_reply_received = current_node->is_reply_received;
 
 	  /* mark node wouldn't deregister */
 	  current_node->host_name[0] = '\0';
