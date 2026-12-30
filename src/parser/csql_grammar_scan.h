@@ -36,12 +36,6 @@ extern "C"
 
 #define PICE(expr) \
         do { \
-            if (parser_instnum_check == 1 && \
-                expr && !pt_instnum_compatibility(expr)) { \
-                PT_ERRORmf2(this_parser, expr, MSGCAT_SET_PARSER_SEMANTIC, \
-                          MSGCAT_SEMANTIC_INSTNUM_COMPATIBILITY_ERR, \
-                          "INST_NUM() or ROWNUM", "INST_NUM() or ROWNUM"); \
-            } \
             if (parser_groupbynum_check == 1 && \
                 expr && !pt_groupbynum_compatibility(expr)) { \
                 PT_ERRORmf2(this_parser, expr, MSGCAT_SET_PARSER_SEMANTIC, \

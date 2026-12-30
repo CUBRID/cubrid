@@ -324,6 +324,7 @@ static void pt_check_vacuum (PARSER_CONTEXT * parser, PT_NODE * node);
 
 static PT_NODE *pt_find_number_and_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static void pt_check_number_terms (PARSER_CONTEXT * parser, PT_NODE * cond, bool is_orderby_for);
+static PT_NODE *pt_permit_number_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_check_where (PARSER_CONTEXT * parser, PT_NODE * node);
 
@@ -21325,6 +21326,33 @@ pt_check_number_terms (PARSER_CONTEXT * parser, PT_NODE * cond, bool is_orderby_
 }
 
 /*
+ * pt_permit_number_pre () - let the numbers of a search condition stand beside columns and subqueries
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(out):
+ *
+ * Note: pt_instnum_compatibility () marks a number that is an operand beside one, in every clause, and
+ *	 pt_semantic_check_local () refuses the marked ones. The mark stays in the select list and in ORDER BY ... FOR.
+ */
+static PT_NODE *
+pt_permit_number_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (PT_IS_QUERY (node))
+    {
+      /* its own conditions are checked when the walk of the statement reaches it */
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if (PT_IS_INSTNUM (node))
+    {
+      PT_EXPR_INFO_CLEAR_FLAG (node, PT_EXPR_INFO_INSTNUM_NC);
+    }
+
+  return node;
+}
+
+/*
  * pt_check_number_with_column () - check the number functions in the conditions of each block of a statement
  *   return: node
  *   parser(in):
@@ -21343,6 +21371,7 @@ pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
   switch (node->node_type)
     {
     case PT_SELECT:
+      (void) parser_walk_tree (parser, node->info.query.q.select.where, pt_permit_number_pre, NULL, NULL, NULL);
       if (node->info.query.q.select.connect_by == NULL && pt_has_analytic (parser, node))
 	{
 	  pt_check_number_terms (parser, node->info.query.q.select.where, false);
@@ -21350,8 +21379,18 @@ pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
       pt_check_number_terms (parser, node->info.query.orderby_for, true);
       break;
 
+    case PT_DELETE:
+      (void) parser_walk_tree (parser, node->info.delete_.search_cond, pt_permit_number_pre, NULL, NULL, NULL);
+      break;
+
     case PT_UPDATE:
+      (void) parser_walk_tree (parser, node->info.update.search_cond, pt_permit_number_pre, NULL, NULL, NULL);
       pt_check_number_terms (parser, node->info.update.orderby_for, true);
+      break;
+
+    case PT_MERGE:
+      (void) parser_walk_tree (parser, node->info.merge.update.search_cond, pt_permit_number_pre, NULL, NULL, NULL);
+      (void) parser_walk_tree (parser, node->info.merge.insert.search_cond, pt_permit_number_pre, NULL, NULL, NULL);
       break;
 
     default:
