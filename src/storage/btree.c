@@ -23617,6 +23617,10 @@ btree_rv_noderec_dump (FILE * fp, int length, void *data)
   rec.type = *(INT16 *) ((char *) data + OFFS2);
   rec.area_size = DB_PAGESIZE;
   rec.data = (char *) shmem_alloc (SHMEM_ID_FILE_MGR, DB_PAGESIZE);
+  if (rec.data == NULL)
+    {
+      return;
+    }
   memcpy (rec.data, (char *) data + OFFS3, rec.length);
 
   if (Node_Type == 0)

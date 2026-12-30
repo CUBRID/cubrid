@@ -154,6 +154,11 @@ hostent_alloc (const char *ipaddr, const char *hostname)
     }
 
   hp->h_name = shmem_strdup (SHMEM_ID_CONN_TABLE, hostname);
+  if (hp->h_name == NULL)
+    {
+      FREE_MEM (hp);
+      goto return_phase;
+    }
   hp->h_aliases = NULL;
 
   if ((hp->h_addr_list = (char **) MALLOC (sizeof (char *) * MAX_NUM_IPADDR_PER_HOST)) == NULL)

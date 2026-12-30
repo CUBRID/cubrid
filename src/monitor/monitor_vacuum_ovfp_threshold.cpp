@@ -519,7 +519,6 @@ ovfp_threshold_mgr::print (THREAD_ENTRY *thread_p, FILE *outfp, const INDEX_OVFP
   while (pt)
     {
       get_class_name_index_name (thread_p, & (pt->btid), & (pt->class_oid), &class_name, &index_name);
-      assert (class_name != NULL && index_name != NULL);
       if (class_name)
 	{
 	  fprintf (outfp, "  %-*s", MAX (attr_lengths[0], (int)strlen (class_name)), class_name);

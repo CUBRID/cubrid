@@ -1249,7 +1249,7 @@ namespace cubmem
     using size_type = typename base::size_type;
 
     deque () = delete;
-    explicit deque (cubmem::heap_id heap_id) noexcept
+    explicit deque (cubmem::heap_id heap_id)
       : base (alloc_of<T> (heap_id)) {}
     deque (cubmem::heap_id heap_id, size_type count)
       : base (count, alloc_of<T> (heap_id)) {}

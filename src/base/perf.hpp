@@ -27,6 +27,7 @@
 #include "perf_def.hpp"
 #include "memory_segment.h"
 
+#include <new>
 #include <string>
 #include <type_traits>
 
@@ -492,6 +493,12 @@ namespace cubperf
 #endif
     , m_timept (clock::now ())
   {
+#if defined (SERVER_MODE)
+    if (m_value_count > 0 && m_values == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+#endif
     std::fill (m_values, m_values + m_value_count, 0LL);
   }
 

@@ -140,6 +140,13 @@ std::pair<filesys::temp_path_string, FILE *> filesys::open_temp_file (const char
 filesys::temp_path_string filesys::temp_directory_path (void)
 {
   const char *cubrid_tmp = envvar_get (CUBRID_TMP_ENV);
-  return make_temp_path_string (cubrid_tmp != nullptr ? cubrid_tmp
-				: std::filesystem::temp_directory_path ().c_str ());
+  if (cubrid_tmp != nullptr)
+    {
+      return make_temp_path_string (cubrid_tmp);
+    }
+#ifdef WINDOWS
+  return make_temp_path_string (std::filesystem::temp_directory_path ().u8string ().c_str ());
+#else
+  return make_temp_path_string (std::filesystem::temp_directory_path ().c_str ());
+#endif
 }

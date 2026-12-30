@@ -3154,8 +3154,17 @@ slog_find_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   (void) or_unpack_string_nocopy (request, &locator);
 
   real_locator = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, ES_MAX_URI_LEN + 1));
-  state = xtx_find_lob_locator (thread_p, locator, (char *) real_locator);
-  real_loc_size = strlen ((char *) real_locator) + 1;
+  if (real_locator == NULL)
+    {
+      state = LOB_UNKNOWN;
+      real_loc_size = 0;
+      (void) return_error_to_client (thread_p, rid);
+    }
+  else
+    {
+      state = xtx_find_lob_locator (thread_p, locator, (char *) real_locator);
+      real_loc_size = strlen ((char *) real_locator) + 1;
+    }
 
   ptr = or_pack_int (reply, real_loc_size);
   (void) or_pack_int (ptr, (int) state);
@@ -10783,7 +10792,14 @@ ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   char *ptr;
 
   new_path = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, PATH_MAX);
-  ret = xes_posix_create_file (new_path);
+  if (new_path == NULL)
+    {
+      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  else
+    {
+      ret = xes_posix_create_file (new_path);
+    }
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -10975,7 +10991,14 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_unpack_string_nocopy (ptr, &metaname);
 
   new_path = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, PATH_MAX);
-  ret = xes_posix_copy_file (src_path, metaname, new_path);
+  if (new_path == NULL)
+    {
+      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  else
+    {
+      ret = xes_posix_copy_file (src_path, metaname, new_path);
+    }
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -11026,7 +11049,14 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_unpack_string_nocopy (ptr, &metaname);
 
   new_path = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, PATH_MAX);
-  ret = xes_posix_rename_file (src_path, metaname, new_path);
+  if (new_path == NULL)
+    {
+      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  else
+    {
+      ret = xes_posix_rename_file (src_path, metaname, new_path);
+    }
   if (ret != NO_ERROR)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -12831,8 +12861,17 @@ netsr_spacedb (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
       /* success. pack space info */
       data_reply_length = or_packed_spacedb_size (all, vols, filesp);
       data_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, data_reply_length);
-      ptr = or_pack_spacedb (data_reply, all, vols, filesp);
-      assert (ptr - data_reply == data_reply_length);
+      if (data_reply == NULL)
+	{
+	  data_reply_length = 0;
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  (void) return_error_to_client (thread_p, rid);
+	}
+      else
+	{
+	  ptr = or_pack_spacedb (data_reply, all, vols, filesp);
+	  assert (ptr - data_reply == data_reply_length);
+	}
     }
   else
     {
@@ -12969,17 +13008,26 @@ sloaddb_install_class (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
   int buf_sz = (int) cls_name.length ();
-  ptr = or_pack_int (reply, buf_sz);
-  ptr = or_pack_int (ptr, error_code);
-  ptr = or_pack_int (ptr, (is_ignored ? 1 : 0));
-
   char *mem_cls_name = NULL;
 
   if (buf_sz > 0)
     {
       mem_cls_name = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, cls_name.length () + 1);
-      std::memcpy (mem_cls_name, (char *) cls_name.c_str (), cls_name.length () + 1);
+      if (mem_cls_name == NULL)
+	{
+	  buf_sz = 0;
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  (void) return_error_to_client (thread_p, rid);
+	}
+      else
+	{
+	  std::memcpy (mem_cls_name, (char *) cls_name.c_str (), cls_name.length () + 1);
+	}
     }
+
+  ptr = or_pack_int (reply, buf_sz);
+  ptr = or_pack_int (ptr, error_code);
+  ptr = or_pack_int (ptr, (is_ignored ? 1 : 0));
 
   auto deleter = [buffer = mem_cls_name]() noexcept
   {
@@ -13114,13 +13162,21 @@ sloaddb_fetch_status (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *mem_buffer = NULL;
 
-  or_pack_int (reply, buffer_size);
-
   if (buffer_size > 0)
     {
       mem_buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, buffer_size);
-      std::memcpy (mem_buffer, buffer, buffer_size);
+      if (mem_buffer == NULL)
+	{
+	  buffer_size = 0;
+	  (void) return_error_to_client (thread_p, rid);
+	}
+      else
+	{
+	  std::memcpy (mem_buffer, buffer, buffer_size);
+	}
     }
+
+  or_pack_int (reply, buffer_size);
   auto deleter = [buffer = mem_buffer]() noexcept
   {
     if (buffer != NULL)
@@ -14901,39 +14957,58 @@ error:
 
   if (error_code == ER_FLASHBACK_INVALID_CLASS)
     {
-      ptr = or_pack_int (reply, strlen (classname));
-      or_pack_int (ptr, error_code);
-
       char *mem_classname = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, strlen (classname) + 1);
-      std::memcpy (mem_classname, classname, strlen (classname) + 1);
-      deleter = [buffer = mem_classname]() noexcept
-      {
-	if (buffer != NULL)
+      if (mem_classname == NULL)
+	{
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  ptr = or_pack_int (reply, 0);
+	  or_pack_int (ptr, error_code);
+	  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+	}
+      else
+	{
+	  ptr = or_pack_int (reply, strlen (classname));
+	  or_pack_int (ptr, error_code);
+
+	  std::memcpy (mem_classname, classname, strlen (classname) + 1);
+	  deleter = [buffer = mem_classname]() noexcept
 	  {
-	    shmem_heap_free (buffer);
-	  }
-      };
-      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), mem_classname,
-					 strlen (classname), std::move (deleter));
+	    if (buffer != NULL)
+	      {
+		shmem_heap_free (buffer);
+	      }
+	  };
+	  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+					     mem_classname, strlen (classname), std::move (deleter));
+	}
     }
   else if (error_code == ER_FLASHBACK_INVALID_TIME)
     {
       area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, OR_INT64_SIZE);
+      if (area == NULL)
+	{
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  ptr = or_pack_int (reply, 0);
+	  or_pack_int (ptr, error_code);
+	  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+	}
+      else
+	{
+	  ptr = or_pack_int (reply, OR_INT64_SIZE);
+	  or_pack_int (ptr, error_code);
 
-      ptr = or_pack_int (reply, OR_INT64_SIZE);
-      or_pack_int (ptr, error_code);
+	  or_pack_int64 (area, log_Gl.hdr.db_creation);
 
-      or_pack_int64 (area, log_Gl.hdr.db_creation);
-
-      deleter = [buffer = area]() noexcept
-      {
-	if (buffer != NULL)
+	  deleter = [buffer = area]() noexcept
 	  {
-	    shmem_heap_free (buffer);
-	  }
-      };
-      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), area,
-					 OR_INT64_SIZE, std::move (deleter));
+	    if (buffer != NULL)
+	      {
+		shmem_heap_free (buffer);
+	      }
+	  };
+	  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), area,
+					     OR_INT64_SIZE, std::move (deleter));
+	}
     }
   else
     {
@@ -15150,20 +15225,29 @@ error:
   if (error_code == ER_FLASHBACK_SCHEMA_CHANGED)
     {
       area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, OR_OID_SIZE);
+      if (area == NULL)
+	{
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  ptr = or_pack_int (reply, 0);
+	  or_pack_int (ptr, error_code);
+	  (void) css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+	}
+      else
+	{
+	  ptr = or_pack_int (reply, OR_OID_SIZE);
+	  or_pack_int (ptr, error_code);
+	  or_pack_oid (area, &context.invalid_class);
 
-      ptr = or_pack_int (reply, OR_OID_SIZE);
-      or_pack_int (ptr, error_code);
-      or_pack_oid (area, &context.invalid_class);
-
-      deleter = [buffer = area]() noexcept
-      {
-	if (buffer != NULL)
+	  deleter = [buffer = area]() noexcept
 	  {
-	    shmem_heap_free (buffer);
-	  }
-      };
-      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), area,
-					 OR_OID_SIZE, std::move (deleter));
+	    if (buffer != NULL)
+	      {
+		shmem_heap_free (buffer);
+	      }
+	  };
+	  css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply), area,
+					     OR_OID_SIZE, std::move (deleter));
+	}
     }
   else
     {
@@ -15205,18 +15289,29 @@ splcsql_compile (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int re
       (void) return_error_to_client (thread_p, rid);
     }
 
+  char *mem_ext_blk = NULL;
+  int ext_blk_size = ext_blk.get_size ();
+  if (ext_blk_size > 0)
+    {
+      mem_ext_blk = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, ext_blk_size);
+      if (mem_ext_blk == NULL)
+	{
+	  error = ER_OUT_OF_VIRTUAL_MEMORY;
+	  ext_blk_size = 0;
+	  (void) return_error_to_client (thread_p, rid);
+	}
+      else
+	{
+	  std::memcpy (mem_ext_blk, ext_blk.get_ptr (), ext_blk_size);
+	}
+    }
+
   OR_ALIGNED_BUF (3 * OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr = or_pack_int (reply, (int) END_CALLBACK);
-  ptr = or_pack_int (ptr, ext_blk.get_size ());
+  ptr = or_pack_int (ptr, ext_blk_size);
   ptr = or_pack_int (ptr, error);
 
-  char *mem_ext_blk = NULL;
-  if (ext_blk.get_size () > 0)
-    {
-      mem_ext_blk = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, ext_blk.get_size ());
-      std::memcpy (mem_ext_blk, ext_blk.get_ptr (), ext_blk.get_size ());
-    }
   auto deleter = [buffer = mem_ext_blk]() noexcept
   {
     if (buffer != NULL)
@@ -15225,7 +15320,7 @@ splcsql_compile (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int re
       }
   };
   css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
-				     mem_ext_blk, ext_blk.get_size (), std::move (deleter));
+				     mem_ext_blk, ext_blk_size, std::move (deleter));
 }
 
 /*

@@ -35,6 +35,7 @@
 #include <sys/uio.h>
 #include <type_traits>
 #include <deque>
+#include <new>
 #include <vector>
 #include <cstddef>
 
@@ -93,6 +94,10 @@ namespace cubbase
 
 #if defined (SERVER_MODE)
     mem = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, sizeof (T)));
+    if (mem == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
 #else
     mem = new std::byte[sizeof (T)];
 #endif

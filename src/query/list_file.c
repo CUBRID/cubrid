@@ -7365,7 +7365,7 @@ qfile_initialize_list_cache (THREAD_ENTRY * thread_p)
       qfile_List_cache.list_hts =
 	(MHT_TABLE **) shmem_calloc (SHMEM_ID_LIST_CACHE, qfile_List_cache.n_hts, sizeof (MHT_TABLE *));
       qfile_List_cache.free_ht_list = (int *) shmem_calloc (SHMEM_ID_LIST_CACHE, qfile_List_cache.n_hts, sizeof (int));
-      if (qfile_List_cache.list_hts == NULL)
+      if (qfile_List_cache.list_hts == NULL || qfile_List_cache.free_ht_list == NULL)
 	{
 	  goto error;
 	}

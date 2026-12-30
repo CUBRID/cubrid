@@ -197,10 +197,13 @@ struct memseg_segment
   uint8_t granule_state[1];	/* flexible array of size total_granules */
 };
 
+#define MEMSEG_EXT_FLAG_ERR_OVERFLOW 0x01U
+
 struct memseg_extent_meta
 {
   uint8_t heap_kind;
   int8_t sh_tcache_slot;	/* cached shared-heap tcache_slot for MEMSEG_KIND_SHARED (-1 otherwise) */
+  uint8_t ext_flags;		/* MEMSEG_EXT_FLAG_* */
   uint32_t seg_granule_offset;
   uint32_t gap_granule_offset;	/* of a work buffer: its granules nobody wrote yet, which are not counted */
   uint32_t gap_granules;
@@ -706,7 +709,7 @@ static bool memseg_side_table_set_range (void *base, size_t size, memseg_extent_
 
 /* All pages of query contexts have this one entry in the side table: the address of a chunk tells its context. */
 static memseg_extent_meta_t g_qctx_page_meta = {
-  MEMSEG_KIND_QCTX_PAGE, -1, 0U, 0U, 0U, NULL, 0U,
+  MEMSEG_KIND_QCTX_PAGE, -1, 0U, 0U, 0U, 0U, NULL, 0U,
 #if !defined (NDEBUG)
   0ULL,
 #endif
@@ -1553,9 +1556,16 @@ workmem_heap_set_no_abort (UINTPTR heap_id)
 void
 workmem_set_limit_error (const char *file, int line, size_t bytes)
 {
+  static thread_local bool tl_in_workmem_limit_error = false;
+  if (tl_in_workmem_limit_error)
+    {
+      return;
+    }
+  tl_in_workmem_limit_error = true;
   char reason[128];
   snprintf (reason, sizeof (reason), " The server exceeded work_memory_limit (%zu bytes).", workmem_get_limit_bytes ());
   er_set_with_reason (ER_ERROR_SEVERITY, file, line, ER_OUT_OF_VIRTUAL_MEMORY, reason, 1, bytes);
+  tl_in_workmem_limit_error = false;
 }
 
 size_t
@@ -7768,6 +7778,7 @@ struct shmem_tcache
 };
 
 #define SHMEM_EVICT_ROUNDS 6
+#define SHMEM_ERROR_MGR_OVERFLOW_CAP ((size_t) (512U * 1024U))
 
 struct alignas (64) shmem_limit_line
 {
@@ -7786,10 +7797,11 @@ struct alignas (64) shmem_limit_line
   uint64_t proactive_last_ns;
   int64_t proactive_last_held;
   uint32_t proactive_pending;
+  int64_t error_mgr_overflow_bytes;
 };
 
 static shmem_shard_t g_shared_shards[SHMEM_MAX_TOTAL_SHARDS];
-static shmem_limit_line g_shmem_limit = { 0, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0, 0U };
+static shmem_limit_line g_shmem_limit = { 0, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0, 0U, 0 };
 
 static shmem_evict_cb_t g_shmem_evict_cb = NULL;
 static shmem_evictable_cb_t g_shmem_evictable_cb = NULL;
@@ -8484,6 +8496,42 @@ shmem_wake_evict_async (size_t wanted_bytes)
     }
 }
 
+static bool
+shmem_try_charge_error_overflow (size_t bytes)
+{
+  if (bytes == 0U || bytes > SHMEM_ERROR_MGR_OVERFLOW_CAP)
+    {
+      return false;
+    }
+  int64_t cur = __atomic_load_n (&g_shmem_limit.error_mgr_overflow_bytes, __ATOMIC_ACQUIRE);
+  while (true)
+    {
+      if (cur < 0 || (uint64_t) cur > (uint64_t) (SHMEM_ERROR_MGR_OVERFLOW_CAP - bytes))
+	{
+	  return false;
+	}
+      int64_t next = cur + (int64_t) bytes;
+      if (__atomic_compare_exchange_n (&g_shmem_limit.error_mgr_overflow_bytes, &cur, next, true, __ATOMIC_ACQ_REL,
+				       __ATOMIC_ACQUIRE))
+	{
+	  __atomic_fetch_add (&g_shmem_limit.held_bytes, (int64_t) bytes, __ATOMIC_RELEASE);
+	  return true;
+	}
+    }
+}
+
+static void
+shmem_uncharge_error_overflow (size_t bytes)
+{
+  if (bytes == 0U)
+    {
+      return;
+    }
+  int64_t prev = __atomic_fetch_sub (&g_shmem_limit.error_mgr_overflow_bytes, (int64_t) bytes, __ATOMIC_SEQ_CST);
+  assert (prev >= (int64_t) bytes);
+  (void) prev;
+}
+
 static void
 shmem_uncharge (size_t bytes)
 {
@@ -8512,6 +8560,7 @@ shmem_trim_empty_extents (void)
     void *raw_base;
     size_t raw_size;
     size_t logical_size;
+    uint8_t ext_flags;
     memseg_extent_meta_t *meta;
   } gone[16];
 
@@ -8559,6 +8608,7 @@ shmem_trim_empty_extents (void)
 		  gone[n_gone].raw_base = meta->owner_heap;
 		  gone[n_gone].raw_size = (size_t) meta->seg_granule_offset << 12;
 		  gone[n_gone].logical_size = meta->size;
+		  gone[n_gone].ext_flags = meta->ext_flags;
 		  gone[n_gone].meta = meta;
 		  n_gone++;
 		}
@@ -8567,6 +8617,10 @@ shmem_trim_empty_extents (void)
 	      for (int k = 0; k < n_gone; k++)
 		{
 		  memseg_os_munmap (gone[k].raw_base, gone[k].raw_size);
+		  if ((gone[k].ext_flags & MEMSEG_EXT_FLAG_ERR_OVERFLOW) != 0U)
+		    {
+		      shmem_uncharge_error_overflow (gone[k].logical_size);
+		    }
 		  shmem_uncharge (gone[k].logical_size);
 		  memseg_boot_free (gone[k].meta);
 		}
@@ -8595,16 +8649,23 @@ shmem_trim_tier1 (void)
 void
 shmem_set_limit_error (const char *file, int line, size_t bytes)
 {
+  static thread_local bool tl_in_shmem_limit_error = false;
   if (__atomic_load_n (&g_shmem_evict_tid, __ATOMIC_RELAXED) == memseg_self_tid ())
+    {
+      return;
+    }
+  if (tl_in_shmem_limit_error)
     {
       return;
     }
   if (er_is_initialized ())
     {
+      tl_in_shmem_limit_error = true;
       char reason[128];
       snprintf (reason, sizeof (reason), " The server exceeded shared_memory_limit (%zu bytes).",
 		shmem_get_limit_bytes ());
       er_set_with_reason (ER_ERROR_SEVERITY, file, line, ER_OUT_OF_VIRTUAL_MEMORY, reason, 1, bytes);
+      tl_in_shmem_limit_error = false;
     }
 }
 
@@ -9018,6 +9079,8 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out)
   bool allow_rv_reserve = false;
   bool skip_reclaim = false;
   (void) shmem_rv_policy (heap, &allow_rv_reserve, &skip_reclaim);
+  bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
+  bool from_err_overflow = false;
   size_t map_sz = memseg_align_up (size, MEMSEG_GRANULE_SIZE);
   bool preacc = heap->preaccounted;
   if (!preacc && !shmem_try_charge (map_sz))
@@ -9026,7 +9089,11 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out)
 	{
 	  return NULL;
 	}
-      if (allow_rv_reserve)
+      if (is_error_mgr && shmem_try_charge_error_overflow (map_sz))
+	{
+	  from_err_overflow = true;
+	}
+      else if (allow_rv_reserve)
 	{
 	  /* Never wait synchronously on shmem-evict: RV callers may hold a page latch that Tier 2b needs. */
 	  shmem_trim_tier1 ();
@@ -9057,6 +9124,10 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out)
     {
       if (!preacc)
 	{
+	  if (from_err_overflow)
+	    {
+	      shmem_uncharge_error_overflow (map_sz);
+	    }
 	  shmem_uncharge (map_sz);
 	}
       return NULL;
@@ -9067,12 +9138,17 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out)
       memseg_os_munmap (raw_base, raw_size);
       if (!preacc)
 	{
+	  if (from_err_overflow)
+	    {
+	      shmem_uncharge_error_overflow (map_sz);
+	    }
 	  shmem_uncharge (map_sz);
 	}
       return NULL;
     }
   meta->heap_kind = MEMSEG_KIND_SHARED_LARGE;
   meta->sh_tcache_slot = -1;
+  meta->ext_flags = from_err_overflow ? MEMSEG_EXT_FLAG_ERR_OVERFLOW : 0U;
   meta->base = base;
   meta->size = map_sz;
   meta->ext_owner = heap;
@@ -9084,6 +9160,10 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out)
       memseg_os_munmap (raw_base, raw_size);
       if (!preacc)
 	{
+	  if (from_err_overflow)
+	    {
+	      shmem_uncharge_error_overflow (map_sz);
+	    }
 	  shmem_uncharge (map_sz);
 	}
       return NULL;
@@ -9168,6 +9248,8 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk)
   /* Refill strictly outside shard lock (PAR-05). */
   bool preacc = heap->preaccounted;
   bool from_rv_reserve = false;
+  bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
+  bool from_err_overflow = false;
   size_t min_ext_sz = memseg_extent_bytes_for (req_chunk, MEMSEG_MIN_EXTENT_BYTES);
   if (!preacc)
     {
@@ -9189,7 +9271,13 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk)
 	    {
 	      return NULL;
 	    }
-	  if (allow_rv_reserve)
+	  if (is_error_mgr && shmem_try_charge_error_overflow (min_ext_sz))
+	    {
+	      /* Bound error-manager overflow outside the normal limit so limit errors format without recursing. */
+	      ext_sz = min_ext_sz;
+	      from_err_overflow = true;
+	    }
+	  else if (allow_rv_reserve)
 	    {
 	      /* Draw only the smallest extent from the RV reserve, strictly last, without blocking on shmem-evict. */
 	      ext_sz = min_ext_sz;
@@ -9233,6 +9321,10 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk)
     {
       if (!preacc)
 	{
+	  if (from_err_overflow)
+	    {
+	      shmem_uncharge_error_overflow (ext_sz);
+	    }
 	  shmem_uncharge (ext_sz);
 	}
       if (ext_sz > min_ext_sz)
@@ -9274,12 +9366,17 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk)
       memseg_os_munmap (raw_base, raw_size);
       if (!preacc)
 	{
+	  if (from_err_overflow)
+	    {
+	      shmem_uncharge_error_overflow (ext_sz);
+	    }
 	  shmem_uncharge (ext_sz);
 	}
       return NULL;
     }
   meta->heap_kind = MEMSEG_KIND_SHARED;
   meta->sh_tcache_slot = heap->tcache_slot;
+  meta->ext_flags = from_err_overflow ? MEMSEG_EXT_FLAG_ERR_OVERFLOW : 0U;
   meta->base = base;
   meta->size = ext_sz;
   meta->ext_owner = sh;
@@ -9291,13 +9388,17 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk)
       memseg_os_munmap (raw_base, raw_size);
       if (!preacc)
 	{
+	  if (from_err_overflow)
+	    {
+	      shmem_uncharge_error_overflow (ext_sz);
+	    }
 	  shmem_uncharge (ext_sz);
 	}
       return NULL;
     }
 
   pthread_mutex_lock (&sh->lock);
-  if (!from_rv_reserve)
+  if (!from_rv_reserve && !from_err_overflow)
     {
       sh->next_extent_bytes = memseg_next_extent_step (MAX (ext_sz, sh->next_extent_bytes));
     }
@@ -9396,6 +9497,7 @@ shmem_free_meta (memseg_extent_meta_t * meta, void *ptr)
     {
       shmem_heap_t *heap = (shmem_heap_t *) meta->ext_owner;
       bool preacc = heap->preaccounted;
+      bool err_overflow = (meta->ext_flags & MEMSEG_EXT_FLAG_ERR_OVERFLOW) != 0U;
       size_t logical_sz = meta->size;
       pthread_mutex_lock (&heap->large_lock);
       workmem_session_unlink_ext (&heap->large_head, meta);
@@ -9408,6 +9510,10 @@ shmem_free_meta (memseg_extent_meta_t * meta, void *ptr)
       memseg_os_munmap (raw_base, raw_size);
       if (!preacc)
 	{
+	  if (err_overflow)
+	    {
+	      shmem_uncharge_error_overflow (logical_sz);
+	    }
 	  shmem_uncharge (logical_sz);
 	}
       memseg_boot_free (meta);
@@ -9426,6 +9532,7 @@ shmem_free_meta (memseg_extent_meta_t * meta, void *ptr)
   void *unmap_raw = NULL;
   size_t unmap_sz = 0;
   size_t unmap_logical_sz = 0;
+  bool unmap_err_overflow = false;
   memseg_extent_meta_t *free_meta = NULL;
 
   pthread_mutex_lock (&sh->lock);
@@ -9436,7 +9543,8 @@ shmem_free_meta (memseg_extent_meta_t * meta, void *ptr)
   __atomic_store_n (&sh->live_bytes, sh->live_bytes - csz, __ATOMIC_RELAXED);
   if (ext_empty)
     {
-      bool pressure = workmem_under_pressure_fast () || shmem_under_pressure_fast ();
+      bool err_overflow = (meta->ext_flags & MEMSEG_EXT_FLAG_ERR_OVERFLOW) != 0U;
+      bool pressure = err_overflow || workmem_under_pressure_fast () || shmem_under_pressure_fast ();
       if (!pressure && (sh->empty_extent == NULL || sh->empty_extent == meta
 			|| !memseg_extent_is_empty (sh->empty_extent)))
 	{
@@ -9457,6 +9565,7 @@ shmem_free_meta (memseg_extent_meta_t * meta, void *ptr)
 	  unmap_raw = meta->owner_heap;
 	  unmap_sz = (size_t) meta->seg_granule_offset << 12;
 	  unmap_logical_sz = meta->size;
+	  unmap_err_overflow = err_overflow;
 	  free_meta = meta;
 	}
     }
@@ -9467,6 +9576,10 @@ shmem_free_meta (memseg_extent_meta_t * meta, void *ptr)
       memseg_os_munmap (unmap_raw, unmap_sz);
       if (!preacc)
 	{
+	  if (unmap_err_overflow)
+	    {
+	      shmem_uncharge_error_overflow (unmap_logical_sz);
+	    }
 	  shmem_uncharge (unmap_logical_sz);
 	}
       memseg_boot_free (free_meta);

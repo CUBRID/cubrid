@@ -377,8 +377,11 @@ namespace cuberr
   void
   context::clear_stack (void)
   {
-    // clear stack by swapping; I hope this works
-    er_stack_type (shmem_heap_id (SHMEM_ID_ERROR_MGR)).swap (m_stack);
+    /* Pop in place so ~context () does not allocate a temporary deque on SHMEM_ID_ERROR_MGR. */
+    while (!m_stack.empty ())
+      {
+	m_stack.pop ();
+      }
     m_spare_level.clear_error ();
     m_spare_level.clear_message_area ();
     m_spare_depth = 0;
