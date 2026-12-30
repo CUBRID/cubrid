@@ -9062,9 +9062,12 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
        * for replication,
        * We have to set UPDATE LSA number to the log info.
        * The target log info was already created when the locator_update_index
+       * A statement with the NO_LOGGING hint created none, and an earlier one of
+       * the same row must keep the LSA of its own change.
        */
       if (!LOG_CHECK_LOG_APPLIER (thread_p) && log_does_allow_replication () == true
-	  && repl_info.need_replication == true)
+	  && repl_info.need_replication == true
+	  && !repl_is_skipped_by_hint (thread_p, LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p))))
 	{
 	  repl_add_update_lsa (thread_p, oid);
 	}

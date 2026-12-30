@@ -110,6 +110,7 @@ extern void repl_data_delete_log_dump (FILE * fp, int length, void *data);
 #endif
 extern void repl_schema_log_dump (FILE * fp, int length, void *data);
 extern void repl_log_send (void);
+extern bool repl_is_skipped_by_hint (const THREAD_ENTRY * thread_p, const LOG_TDES * tdes);
 extern int repl_add_update_lsa (THREAD_ENTRY * thread_p, const OID * inst_oid);
 struct or_index;
 struct or_classrep;

@@ -268,6 +268,19 @@ repl_clear_records (LOG_TDES * tdes)
 }
 
 /*
+ * repl_is_skipped_by_hint - does the NO_LOGGING hint keep the changes of the running statement from being replicated?
+ *
+ * return: true if no replication record is written for them
+ *
+ *   tdes(in): transaction descriptor
+ */
+bool
+repl_is_skipped_by_hint (const THREAD_ENTRY * thread_p, const LOG_TDES * tdes)
+{
+  return thread_p->no_logging && tdes->fl_mark_repl_recidx == -1;
+}
+
+/*
  * repl_add_update_lsa - update the LSA of the target transaction lo
  *
  * return: NO_ERROR or error code
@@ -569,7 +582,7 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
       return NO_ERROR;
     }
 
-  if (thread_p->no_logging && tdes->fl_mark_repl_recidx == -1)
+  if (repl_is_skipped_by_hint (thread_p, tdes))
     {
       return NO_ERROR;
     }
