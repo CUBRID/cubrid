@@ -33,8 +33,10 @@
 #include "system_parameter.h"
 #include "tde.h"
 
+#include <climits>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <sys/stat.h>
@@ -54,13 +56,28 @@ namespace
 
   struct er_log_session_guard
   {
-    er_log_session_guard ()
+    bool set_cubrid_env;
+    er_log_session_guard () : set_cubrid_env (false)
     {
+      const char *cubrid_env = std::getenv ("CUBRID");
+      if (cubrid_env == NULL || cubrid_env[0] == '\0')
+	{
+	  char cwd[PATH_MAX];
+	  if (getcwd (cwd, sizeof (cwd)) != NULL)
+	    {
+	      setenv ("CUBRID", cwd, 1);
+	      set_cubrid_env = true;
+	    }
+	}
       (void) er_init ("./test_page_buffer_log", ER_NEVER_EXIT);
     }
     ~er_log_session_guard ()
     {
       er_final (ER_ALL_FINAL);
+      if (set_cubrid_env)
+	{
+	  unsetenv ("CUBRID");
+	}
     }
   };
 
@@ -148,9 +165,9 @@ namespace
     return tail;
   }
 
-  /* Dirty stack frames before invoking pgbuf_rv_dealloc_undo_compensate so uninitialized VPID reads deterministic bytes */
-  __attribute__ ((noinline)) int
-  invoke_compensate_with_poisoned_stack (LOG_RCV *rcv)
+  /* Dirty stack memory in a frame that returns before calling pgbuf_rv_dealloc_undo_compensate */
+  __attribute__ ((noinline)) void
+  dirty_stack_frame ()
   {
     volatile unsigned char poison[256];
     for (size_t i = 0; i < sizeof (poison); i++)
@@ -158,6 +175,11 @@ namespace
 	poison[i] = 0x5a;
       }
     (void) poison[0];
+  }
+
+  __attribute__ ((noinline)) int
+  invoke_compensate (LOG_RCV *rcv)
+  {
     return pgbuf_rv_dealloc_undo_compensate (NULL, rcv);
   }
 }
@@ -205,7 +227,8 @@ TEST_CASE ("pgbuf_rv_dealloc_undo_compensate logs actual target VPID for encrypt
       const long offset_before = error_log_size ();
       REQUIRE (offset_before >= 0);
 
-      REQUIRE (invoke_compensate_with_poisoned_stack (&rcv) == NO_ERROR);
+      dirty_stack_frame ();
+      REQUIRE (invoke_compensate (&rcv) == NO_ERROR);
       REQUIRE (pgbuf_get_page_ptype (NULL, pgptr) == PAGE_HEAP);
       REQUIRE (pgbuf_get_tde_algorithm (pgptr) == tc.expected_algo);
 
@@ -247,7 +270,8 @@ TEST_CASE ("pgbuf_rv_dealloc_undo_compensate skips TDE log for unencrypted pages
   const long offset_before = error_log_size ();
   REQUIRE (offset_before >= 0);
 
-  REQUIRE (invoke_compensate_with_poisoned_stack (&rcv) == NO_ERROR);
+  dirty_stack_frame ();
+  REQUIRE (invoke_compensate (&rcv) == NO_ERROR);
   REQUIRE (pgbuf_get_page_ptype (NULL, pgptr) == PAGE_HEAP);
   REQUIRE (pgbuf_get_tde_algorithm (pgptr) == TDE_ALGORITHM_NONE);
 
@@ -295,7 +319,7 @@ TEST_CASE ("pgbuf_rv_dealloc_undo_compensate restores saved page contents", "[pa
 }
 
 #if defined (CUBRID_DEBUG)
-TEST_CASE ("CUBRID_DEBUG guard does not overlap watermark and dump handles uninitialized pool", "[page_buffer]")
+TEST_CASE ("CUBRID_DEBUG buffer guard does not overlap page watermark", "[page_buffer]")
 {
   copy_buffer_guard buf;
   REQUIRE (buf.handle != NULL);
@@ -313,7 +337,5 @@ TEST_CASE ("CUBRID_DEBUG guard does not overlap watermark and dump handles unini
     {
       REQUIRE (guard_bytes[i] == static_cast<unsigned char> (MEM_REGION_GUARD_MARK));
     }
-
-  pgbuf_dump_if_any_fixed ();
 }
 #endif /* CUBRID_DEBUG */

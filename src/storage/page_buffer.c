@@ -3246,12 +3246,6 @@ pgbuf_unfix (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
       er_log_debug (ARG_FILE_LINE,
 		    "pgbuf_unfix: WARNING: No logging on dirty pageid = %d of Volume = %s.\n Recovery problems"
 		    " may happen\n", bufptr->vpid.pageid, fileio_get_volume_label (bufptr->vpid.volid, PEEK));
-      /*
-       * Do not give warnings on this page any longer. Set the LSA of the
-       * buffer for this purposes
-       */
-      pgbuf_set_lsa (thread_p, pgptr, log_get_restart_lsa ());
-      LSA_COPY (&bufptr->oldest_unflush_lsa, &bufptr->iopage_buffer->iopage.prv.lsa);
     }
 
   /* Check for over runs */
@@ -12691,6 +12685,12 @@ pgbuf_dump_if_any_fixed (void)
     {
       return;
     }
+#if defined (SERVER_MODE)
+  if (pgbuf_Monitor_locks && pgbuf_Pool.monitor.bcb_locks == NULL)
+    {
+      return;
+    }
+#endif /* SERVER_MODE */
 
   /* Make sure that each buffer is unfixed and consistent */
   for (bufid = 0; bufid < pgbuf_Pool.num_buffers; bufid++)
