@@ -9789,35 +9789,44 @@ pr_is_midxkey_column_compressible (const TP_DOMAIN * column)
 }
 
 /*
- * pr_is_euckr_bin_column () - Check that a column is a string of euckr_bin that is compared with its trailing spaces.
+ * pr_is_column_compressible_by_value () - Check that the lower fence value decides if a column can be compressed.
  *
- *    return: true if it is. Whether it can be compressed depends on its value in the lower fence.
+ *    return: true for FLOAT, DOUBLE and a string of euckr_bin that is compared with its trailing spaces.
  *    column(in): Domain of a column of a midxkey.
  */
 static bool
-pr_is_euckr_bin_column (const TP_DOMAIN * column)
+pr_is_column_compressible_by_value (const TP_DOMAIN * column)
 {
   DB_TYPE type = TP_DOMAIN_TYPE (column);
+
+  if (type == DB_TYPE_FLOAT || type == DB_TYPE_DOUBLE)
+    {
+      return true;
+    }
 
   return ((type == DB_TYPE_CHAR || (type == DB_TYPE_VARCHAR && !prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE)))
 	  && TP_DOMAIN_COLLATION (column) == LANG_COLL_EUCKR_BINARY);
 }
 
 /*
- * pr_is_euckr_bin_value_compressible () - Check that no other bytes compare equal to a value of a euckr_bin column.
+ * pr_is_value_compressible () - Check that no other bytes compare equal to a value of a column that depends on it.
  *
- *    return: true if the value is NULL or has no character that weighs 0: a space, an EUC space or a zero byte.
+ *    return: true if the value is NULL, a number other than 0 and NaN, or a string that has no character that weighs
+ *	      0: a space, an EUC space or a zero byte.
  *    key(in): Lower fence.
  *    index(in): Index of the column.
  *
- * Note: These are the only characters of euckr_bin that weigh the same. The value with zero bytes added to its end
- *	 still compares equal, and it cannot be told from the fence alone.
+ * Note: 0 equals -0, and a NaN equals a NaN of any bits (MR_CMP_FLOATING ()).
+ *
+ *	 The characters above are the only ones of euckr_bin that weigh the same. The string with zero bytes added to
+ *	 its end still compares equal, and it cannot be told from the fence alone.
  */
 static bool
-pr_is_euckr_bin_value_compressible (const DB_MIDXKEY * key, int index)
+pr_is_value_compressible (const DB_MIDXKEY * key, int index)
 {
   DB_VALUE value;
   const unsigned char *str, *str_end;
+  double number;
   int trail = 0;
   bool compressible = true;
 
@@ -9827,7 +9836,12 @@ pr_is_euckr_bin_value_compressible (const DB_MIDXKEY * key, int index)
       return false;
     }
 
-  if (!DB_IS_NULL (&value))
+  if (DB_VALUE_TYPE (&value) == DB_TYPE_FLOAT || DB_VALUE_TYPE (&value) == DB_TYPE_DOUBLE)
+    {
+      number = (DB_VALUE_TYPE (&value) == DB_TYPE_FLOAT) ? db_get_float (&value) : db_get_double (&value);
+      compressible = (number < 0 || number > 0);
+    }
+  else if (!DB_IS_NULL (&value))
     {
       str = REINTERPRET_CAST (const unsigned char *, db_get_string (&value));
       str_end = str + db_get_string_size (&value);
@@ -9863,8 +9877,8 @@ pr_midxkey_compressible_prefix (const TP_DOMAIN * domain, const DB_MIDXKEY * low
   for (i = 0, column = domain->setdomain; i < prefix && column != NULL; i++, column = column->next)
     {
       if (!pr_is_midxkey_column_compressible (column)
-	  && !(lower_fence != NULL && pr_is_euckr_bin_column (column)
-	       && pr_is_euckr_bin_value_compressible (lower_fence, i)))
+	  && !(lower_fence != NULL && pr_is_column_compressible_by_value (column)
+	       && pr_is_value_compressible (lower_fence, i)))
 	{
 	  break;
 	}
