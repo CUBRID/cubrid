@@ -13229,6 +13229,7 @@ plcsql_compile (const PLCSQL_COMPILE_REQUEST & compile_request, PLCSQL_COMPILE_R
       if (data_reply_size > 0)
 	{
 	  unpacker.unpack_all (compile_response);
+	  req_error = unpacker.get_error_code ();
 	}
     }
 
@@ -13241,6 +13242,10 @@ error:
 	  if (data_reply_size > 0)
 	    {
 	      unpacker.unpack_all (compile_response);
+	      if (unpacker.has_error ())
+		{
+		  compile_response.err_code = NO_ERROR;	/* what was read of it is not used: set below */
+		}
 	    }
 	}
 
