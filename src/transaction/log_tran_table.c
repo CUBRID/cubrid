@@ -415,15 +415,6 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
   /*
    * Notify other modules of new number of transaction indices
    */
-#if defined(ENABLE_UNUSED_FUNCTION)
-  error_code = wfg_alloc_nodes (thread_p, total_indices);
-  if (error_code != NO_ERROR)
-    {
-      logtb_rollback_tdes_area (thread_p, area, old_total_indices, num_new_indices);
-      goto error;
-    }
-#endif
-
   if (qmgr_allocate_tran_entries (thread_p, total_indices) != NO_ERROR)
     {
       logtb_rollback_tdes_area (thread_p, area, old_total_indices, num_new_indices);
@@ -805,10 +796,6 @@ logtb_undefine_trantable (THREAD_ENTRY * thread_p)
 	      logtb_finalize_tdes (thread_p, tdes);
 	    }
 	}
-
-#if defined(ENABLE_UNUSED_FUNCTION)
-      wfg_free_nodes (thread_p);
-#endif
 
       if (log_Gl.trantable.all_tdes != NULL)
 	{
