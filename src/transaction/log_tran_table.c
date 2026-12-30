@@ -164,6 +164,7 @@ static void logtb_free_tran_mvcc_info (LOG_TDES * tdes);
 static void logtb_assign_subtransaction_mvccid (THREAD_ENTRY * thread_p, MVCC_INFO * curr_mvcc_info, MVCCID mvcc_subid);
 
 static int logtb_check_kill_tran_auth (THREAD_ENTRY * thread_p, int tran_id, bool * has_authorization);
+static bool logtb_is_listed_tran (const LOG_TDES * tdes);
 static void logtb_find_thread_entry_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper, int tran_index,
 					     bool except_me, REFPTR (THREAD_ENTRY, found_ptr));
 
@@ -2269,6 +2270,9 @@ logtb_count_clients_with_type (THREAD_ENTRY * thread_p, int client_type)
 /*
  * logtb_count_clients - count number of transaction indices
  *   return: number of clients
+ *
+ * Note: a loose end is not counted (for example, a 2PC prepared transaction
+ *       left by a disconnected client); it has no connection left to drain.
  */
 int
 logtb_count_clients (THREAD_ENTRY * thread_p)
@@ -2282,7 +2286,7 @@ logtb_count_clients (THREAD_ENTRY * thread_p)
   for (i = 0; i < log_Gl.trantable.num_total_indices; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes != NULL && tdes->trid != NULL_TRANID)
+      if (tdes != NULL && tdes->trid != NULL_TRANID && !tdes->isloose_end)
 	{
 	  if (BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type))
 	    {
@@ -2528,6 +2532,23 @@ logtb_get_client_ids (int tran_index, CLIENTIDS * client_info)
 }
 
 /*
+ * logtb_is_listed_tran - whether the list of client transactions has a transaction index
+ *   return: false if the index is not assigned, or no client is behind it
+ *   tdes(in): transaction descriptor of the index, NULL if it has none
+ *
+ * Note: the caller is in the critical section of the transaction table.
+ *	 The server borrows an index without client credentials for its own work, such as the check of the password at a
+ *	 login. The type of such a client is unknown. A prepared transaction whose client has gone has another type, so it
+ *	 stays in the list.
+ */
+static bool
+logtb_is_listed_tran (const LOG_TDES * tdes)
+{
+  return (tdes != NULL && tdes->trid != NULL_TRANID && tdes->tran_index != LOG_SYSTEM_TRAN_INDEX
+	  && tdes->client.client_type != DB_CLIENT_TYPE_UNKNOWN);
+}
+
+/*
  * xlogtb_get_pack_tran_table - return transaction info stored on transaction table
  *
  * return: NO_ERROR if all OK, ER status otherwise
@@ -2586,9 +2607,8 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
   for (i = 0; i < num_total_indices; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes == NULL || tdes->trid == NULL_TRANID || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX)
+      if (!logtb_is_listed_tran (tdes))
 	{
-	  /* The index is not assigned or is system transaction (no-client) */
 	  continue;
 	}
 
@@ -2695,9 +2715,8 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
   for (i = 0; i < num_total_indices; i++)
     {
       tdes = log_Gl.trantable.all_tdes[i];
-      if (tdes == NULL || tdes->trid == NULL_TRANID || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX)
+      if (!logtb_is_listed_tran (tdes))
 	{
-	  /* The index is not assigned or is system transaction (no-client) */
 	  continue;
 	}
 
