@@ -27,6 +27,9 @@
 
 #include <memory>
 #include <variant>
+#if !defined (WINDOWS)
+#include <pthread.h>
+#endif
 
 namespace cubcompress
 {
@@ -59,6 +62,7 @@ namespace cubcompress
     }
   };
 
+#if defined (WINDOWS)
   inline LZ4_stream_t *lz4_stream ()
   {
     thread_local std::unique_ptr<LZ4_stream_t, LZ4ContextDeleter> context { nullptr };
@@ -73,6 +77,57 @@ namespace cubcompress
       }
     return context.get ();
   }
+#else
+  struct lz4_stream_tls
+  {
+    inline static pthread_once_t once = PTHREAD_ONCE_INIT;
+    inline static pthread_key_t key;
+    inline static bool key_ready = false;
+
+    static void destroy (void *ptr) noexcept
+    {
+      if (ptr != nullptr)
+	{
+	  (void) LZ4_freeStream (static_cast<LZ4_stream_t *> (ptr));
+	}
+    }
+
+    static void init_key () noexcept
+    {
+      if (pthread_key_create (&key, destroy) == 0)
+	{
+	  key_ready = true;
+	}
+    }
+  };
+
+  /* Use pthread_key_t instead of thread_local unique_ptr to avoid __cxa_thread_atexit () -> operator new () in
+   * cpp_runtime on first use inside RV/undo paths (asserts in optdebug and can throw std::bad_alloc in release). */
+  inline LZ4_stream_t *lz4_stream ()
+  {
+    pthread_once (&lz4_stream_tls::once, lz4_stream_tls::init_key);
+    if (!lz4_stream_tls::key_ready)
+      {
+	return nullptr;
+      }
+    LZ4_stream_t *ctx = static_cast<LZ4_stream_t *> (pthread_getspecific (lz4_stream_tls::key));
+    if (ctx == nullptr)
+      {
+	ctx = LZ4_createStream ();
+	if (ctx == nullptr)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, "failed to create LZ4 stream context");
+	    return nullptr;
+	  }
+	if (pthread_setspecific (lz4_stream_tls::key, ctx) != 0)
+	  {
+	    (void) LZ4_freeStream (ctx);
+	    return nullptr;
+	  }
+      }
+    return ctx;
+  }
+#endif
 
   inline int lz4_bound (int size)
   {

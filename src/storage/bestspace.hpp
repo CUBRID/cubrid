@@ -645,7 +645,13 @@ namespace cubstorage
       alignas (64) std::atomic<uint64_t> m_generation;
       alignas (64) std::atomic<uint64_t> m_creates;	// bumped under m_mutex once a created entry is in the list
 
+#if defined (WINDOWS)
       inline static thread_local registry_cache TLS_cache;
+#else
+      static void init_tls_cache_key (void);
+      static void destroy_tls_cache (void *ptr);
+#endif
+      static registry_cache *get_tls_cache (bool create);
 
       bestspace *find_from_cache (HFID *hfid);
       bestspace *find_from_global (HFID *hfid);

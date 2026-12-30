@@ -4122,21 +4122,24 @@ er_print_crash_callstack (int sig)
     }
   fprintf (fp, "\n\n");
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  memseg_debug_rv_guard_suspend ();
+#endif
   if (!fname_table)
     {
-      if (er_call_stack_init () == ER_FAILED)
+      if (er_call_stack_init () != ER_FAILED)
 	{
-	  fclose (fp);
-	  chdir (cdir);
-	  return;
+	  er_dump_call_stack (fp);
+	  er_call_stack_final ();
 	}
-      er_dump_call_stack (fp);
-      er_call_stack_final ();
     }
   else
     {
       er_dump_call_stack (fp);
     }
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  memseg_debug_rv_guard_resume ();
+#endif
   fclose (fp);
 
   /* chdir orignal path */

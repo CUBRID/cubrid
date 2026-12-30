@@ -34,6 +34,9 @@
 #include <cstdlib>
 #include <chrono>
 #include <limits>
+#if !defined (WINDOWS)
+#include <pthread.h>
+#endif
 
 #include "memory_private_allocator.hpp"
 #include "memory_segment.h"
@@ -2513,28 +2516,93 @@ namespace cubstorage
     return m_head == nullptr;
   }
 
+#if !defined (WINDOWS)
+  namespace
+  {
+    pthread_once_t bestspace_Tls_cache_once = PTHREAD_ONCE_INIT;
+    pthread_key_t bestspace_Tls_cache_key;
+    bool bestspace_Tls_cache_key_ready = false;
+  }
+
+  void
+  bestspace_registry::init_tls_cache_key (void)
+  {
+    if (pthread_key_create (&bestspace_Tls_cache_key, bestspace_registry::destroy_tls_cache) == 0)
+      {
+	bestspace_Tls_cache_key_ready = true;
+      }
+  }
+
+  void
+  bestspace_registry::destroy_tls_cache (void *ptr)
+  {
+    if (ptr != nullptr)
+      {
+	shmem_delete (SHMEM_ID_BESTSPACE, static_cast<registry_cache *> (ptr));
+      }
+  }
+#endif
+
+  /* Use pthread_key_t instead of thread_local to avoid __cxa_thread_atexit () -> operator new () in cpp_runtime
+   * on first use inside RV paths. */
+  bestspace_registry::registry_cache *
+  bestspace_registry::get_tls_cache (bool create)
+  {
+#if defined (WINDOWS)
+    (void) create;
+    return &TLS_cache;
+#else
+    pthread_once (&bestspace_Tls_cache_once, bestspace_registry::init_tls_cache_key);
+    if (!bestspace_Tls_cache_key_ready)
+      {
+	return nullptr;
+      }
+    registry_cache *cache = static_cast<registry_cache *> (pthread_getspecific (bestspace_Tls_cache_key));
+    if (cache == nullptr && create)
+      {
+	cache = shmem_new (SHMEM_ID_BESTSPACE, registry_cache);
+	if (cache == nullptr)
+	  {
+	    return nullptr;
+	  }
+	if (pthread_setspecific (bestspace_Tls_cache_key, cache) != 0)
+	  {
+	    shmem_delete (SHMEM_ID_BESTSPACE, cache);
+	    return nullptr;
+	  }
+      }
+    return cache;
+#endif
+  }
+
   bestspace *
   bestspace_registry::find_from_cache (HFID *hfid)
   {
+    registry_cache *tls_cache = get_tls_cache (true);
     registry_entry *cache;
     std::uint64_t generation;
 
-    generation = m_generation.load ();
-    if (TLS_cache.generation != generation)
+    if (tls_cache == nullptr)
       {
-	TLS_cache.generation = generation;
-	invalidate_entries (TLS_cache.head);
 	return nullptr;
       }
 
-    cache = get_node_from_list (TLS_cache.head, hfid);
+    generation = m_generation.load ();
+    if (tls_cache->generation != generation)
+      {
+	tls_cache->generation = generation;
+	invalidate_entries (tls_cache->head);
+	return nullptr;
+      }
+
+    cache = get_node_from_list (tls_cache->head, hfid);
     if (!cache)
       {
 	return nullptr;
       }
 
     // make this cache the first (LRU)
-    insert_entry (TLS_cache.head, cache);
+    insert_entry (tls_cache->head, cache);
     return cache->entry;
   }
 
@@ -2544,6 +2612,7 @@ namespace cubstorage
     registry_entry *cache;
     bestspace *entry;
     std::size_t cache_count;
+    registry_cache *tls_cache;
 
     std::unique_lock<std::mutex> ulock (m_mutex);
 
@@ -2558,10 +2627,16 @@ namespace cubstorage
 
     ulock.unlock ();
 
+    tls_cache = get_tls_cache (true);
+    if (tls_cache == nullptr)
+      {
+	return entry;
+      }
+
     // register in TLS list.
-    // the entries are recycled, never freed, so TLS_cache.size always matches the number of nodes in the list. once
+    // the entries are recycled, never freed, so tls_cache->size always matches the number of nodes in the list. once
     // the size reaches the count the list cannot be empty, hence get_tail_from_list () cannot return null here.
-    if (TLS_cache.size < cache_count)
+    if (tls_cache->size < cache_count)
       {
 	cache = shmem_new (SHMEM_ID_BESTSPACE, registry_entry);	// does not throw, see memory_wrapper.hpp
 	if (cache == nullptr)
@@ -2569,17 +2644,17 @@ namespace cubstorage
 	    // the next call looks in the global list again
 	    return entry;
 	  }
-	TLS_cache.size++;
+	tls_cache->size++;
       }
     else
       {
-	cache = get_tail_from_list (TLS_cache.head);
+	cache = get_tail_from_list (tls_cache->head);
       }
     assert (cache != nullptr);
     cache->hfid = *hfid;
     cache->entry = entry;
 
-    insert_entry (TLS_cache.head, cache);
+    insert_entry (tls_cache->head, cache);
     return entry;
   }
 

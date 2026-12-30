@@ -507,7 +507,9 @@ static void
 er_addr2line (int first, int count, const Dl_info * dl_info, const void *const *func_addr, char **func_name)
 {
   const char *module = dl_info[first].dli_fname;
-  string_buffer cmd_line;
+  char cmd_line[4096];
+  size_t pos = 0;
+  int n;
   char line[BUFFER_SIZE], key[BUFFER_SIZE];
   char *end, *key_copy, *data;
   const void *address;
@@ -516,22 +518,36 @@ er_addr2line (int first, int count, const Dl_info * dl_info, const void *const *
 
   if (strchr (module, '/') == NULL)
     {
-      cmd_line ("addr2line -a -f -C -p -e %s/bin/%s", getenv ("CUBRID"), module);
+      n = snprintf (cmd_line, sizeof (cmd_line), "addr2line -a -f -C -p -e %s/bin/%s", getenv ("CUBRID"), module);
     }
   else
     {
-      cmd_line ("addr2line -a -f -C -p -e %s", module);
+      n = snprintf (cmd_line, sizeof (cmd_line), "addr2line -a -f -C -p -e %s", module);
     }
+  if (n < 0 || (size_t) n >= sizeof (cmd_line))
+    {
+      return;
+    }
+  pos = (size_t) n;
   for (i = first; i < count; i++)
     {
       if (func_name[i] == NULL && dl_info[i].dli_fname != NULL && strcmp (dl_info[i].dli_fname, module) == 0)
 	{
-	  cmd_line (" %p", func_addr[i]);
+	  n = snprintf (cmd_line + pos, sizeof (cmd_line) - pos, " %p", func_addr[i]);
+	  if (n < 0 || (size_t) n >= sizeof (cmd_line) - pos)
+	    {
+	      return;
+	    }
+	  pos += (size_t) n;
 	}
     }
-  cmd_line (" 2>/dev/null");
+  n = snprintf (cmd_line + pos, sizeof (cmd_line) - pos, " 2>/dev/null");
+  if (n < 0 || (size_t) n >= sizeof (cmd_line) - pos)
+    {
+      return;
+    }
 
-  output = popen (cmd_line.get_buffer (), "r");
+  output = popen (cmd_line, "r");
   if (output == NULL)
     {
       return;
