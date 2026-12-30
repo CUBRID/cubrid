@@ -142,8 +142,7 @@ struct qmgr_outer_query_exec_info
 };
 
 /*
- * Global query table variable used to keep track of query entries and
- * the anchor for the out of space in the temp vol WFG.
+ * Global query table variable used to keep track of query entries.
  */
 typedef struct qmgr_query_table QMGR_QUERY_TABLE;
 struct qmgr_query_table
@@ -3842,8 +3841,6 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
     }
   else
     {
-      /* Add transaction to wfg as a holder of temporary file space, but only do so for the first temp file that we
-       * create.  From the wfg's point of view, there's no difference between holding one file or holding one hundred. */
       tfile_vfid_p->next = tfile_vfid_p;
       tfile_vfid_p->prev = tfile_vfid_p;
     }

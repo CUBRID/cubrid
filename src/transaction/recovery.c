@@ -975,7 +975,13 @@ struct rvfun RV_fun[] = {
    NULL,
    NULL,
    NULL,
-   repl_data_insert_log_dump}
+   repl_data_insert_log_dump},
+  {RVHF_UNDO_CREATE_AUX_FILES,
+   "RVHF_UNDO_CREATE_AUX_FILES",
+   heap_rv_undo_create_aux_files,
+   NULL,
+   log_rv_dump_hexa,
+   NULL}
 };
 
 /*
