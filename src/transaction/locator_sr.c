@@ -391,7 +391,7 @@ static DB_LOGICAL locator_mvcc_reev_cond_and_assignment (THREAD_ENTRY * thread_p
 static int locator_lob_make_dir_path (char *buf, const HFID * hfid, int attrid);
 
 static int locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * recdes,
-					     bool require_all_oos_attrs, RECDES * old_recdes);
+					     RECDES * old_recdes);
 static int locator_oos_repl_find_lob_chain (LOG_TDES * tdes, int attrid);
 static int locator_copy_reused_oos_stub (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * old_recdes,
 					 const OR_ATTRIBUTE * attrepr, char *stub);
@@ -10897,11 +10897,11 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
 	    }
 
 	  /* Legacy UPDATE logs did not carry an attribute id and cannot be mapped more safely than the old behavior.
-	   * New typed UPDATE logs repair only the changed OOS attributes; INSERT must account for every OOS attribute. */
+	   * INSERT logs and typed UPDATE logs must account for every OOS attribute. */
 	  if ((is_heap_insert || (is_heap_update && has_typed_oos)) && heap_recdes_contains_oos (&recdes))
 	    {
 	      error_code =
-		locator_fixup_oos_oids_in_recdes (thread_p, &obj->class_oid, &recdes, is_heap_insert,
+		locator_fixup_oos_oids_in_recdes (thread_p, &obj->class_oid, &recdes,
 						  is_heap_update ? &old_recdes : NULL);
 	      if (error_code != NO_ERROR)
 		{
@@ -19738,10 +19738,14 @@ locator_copy_reused_oos_stub (THREAD_ENTRY * thread_p, const OID * class_oid, RE
  *
  *   old_recdes(in): the replica's previous version of an updated row, NULL for an inserted row; the stubs of the
  *		     columns the master reused come from it
+ *
+ * Note: Every OOS column of the row needs an OOS item of its own, for an UPDATE too: the master sends one also for a
+ *	 column whose chain it reused. A column without one has another id on the master, and the master's stub, which
+ *	 names no chain here, would stay in the row. Looking for items that no column took instead would refuse good
+ *	 rows: the LOB chunks of a row the applier skipped after it sent them stay on the transaction.
  */
 static int
-locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * recdes,
-				  bool require_all_oos_attrs, RECDES * old_recdes)
+locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * recdes, RECDES * old_recdes)
 {
   HEAP_CACHE_ATTRINFO attr_info;
   OR_CLASSREP *classrep = NULL;
@@ -19922,11 +19926,6 @@ for (int attrid:thread_p->oos_attrids)
 	       * transaction, then release the chain so no later record of the transaction can point at this value. */
 	      int chain_index = locator_oos_repl_find_lob_chain (repl_tdes, attrepr->id);
 
-	      if (chain_index < 0 && !require_all_oos_attrs)
-		{
-		  /* An UPDATE of other columns leaves this attribute's value, and its chain, untouched. */
-		  continue;
-		}
 	      if (chain_index < 0 || repl_tdes->oos_repl_lob_chains[chain_index].last_chunk_index != 0)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
@@ -19938,10 +19937,6 @@ for (int attrid:thread_p->oos_attrids)
 	      COPY_OID (&oos_oid, &repl_tdes->oos_repl_lob_chains[chain_index].last_chunk_oid);
 	      oos_identity_stamp = repl_tdes->oos_repl_lob_chains[chain_index].last_chunk_identity_stamp;
 	      repl_tdes->oos_repl_lob_chains.erase (repl_tdes->oos_repl_lob_chains.begin () + chain_index);
-	    }
-	  else if (attr_oos_oid_count == 0 && !require_all_oos_attrs)
-	    {
-	      continue;
 	    }
 	  else if (attr_oos_oid_count != oos_oid_consume_count)
 	    {
@@ -19997,8 +19992,7 @@ bridge_locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * cl
       thread_p->oos_is_internal_lob.clear ();
       thread_p->pair_oos_oids (thread_p->oos_oids.size (), NULL_ATTRID, false);
     }
-  /* Without a previous version, exercise the INSERT contract: every OOS attribute must be accounted for. */
-  return locator_fixup_oos_oids_in_recdes (thread_p, class_oid, recdes, old_recdes == NULL, old_recdes);
+  return locator_fixup_oos_oids_in_recdes (thread_p, class_oid, recdes, old_recdes);
 }
 #endif
 
