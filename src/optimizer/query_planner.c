@@ -6346,6 +6346,11 @@ qo_node_filtered_rows (QO_NODE * node)
  *   term(in):
  *   node(in):
  *   other(out): the segment on the other side
+ *
+ * Note: both sides of the term must be plain columns (qo_is_equi_join_term ()). A term with an expression, as
+ *	 node.a = mod (other.b, 100), also has two segments of two nodes, but the number of values of the expression is
+ *	 unknown: it is at most the NDV of other.b, so taking that NDV would only err towards "the key does not
+ *	 repeat" (CBRD-29498). Nor does an expression of a unique column, as mod (node.a, 100) = other.b, stay unique.
  */
 static QO_SEGMENT *
 qo_term_seg_of_node (QO_TERM * term, QO_NODE * node, QO_SEGMENT ** other)
@@ -6357,7 +6362,8 @@ qo_term_seg_of_node (QO_TERM * term, QO_NODE * node, QO_SEGMENT ** other)
 
   *other = NULL;
   if (!QO_INNER_JOIN_TERM (term) || !QO_TERM_IS_FLAGED (term, QO_TERM_EQUAL_OP)
-      || bitset_cardinality (&QO_TERM_SEGS (term)) != 2 || bitset_cardinality (&QO_TERM_NODES (term)) != 2)
+      || bitset_cardinality (&QO_TERM_SEGS (term)) != 2 || bitset_cardinality (&QO_TERM_NODES (term)) != 2
+      || !qo_is_equi_join_term (term))
     {
       return NULL;
     }
@@ -6518,7 +6524,7 @@ qo_node_rows_in_join (QO_ENV * env, QO_NODE * node, BITSET * outer_nodes, double
       mine = qo_term_seg_of_node (term, node, &other);
       if (mine == NULL)
 	{
-	  /* a join term on node that is not a simple equi join: what it removes is unknown */
+	  /* a join term on node that is not a simple equi join of two columns: what it removes is unknown */
 	  return -1.0;
 	}
 
