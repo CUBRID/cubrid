@@ -1282,6 +1282,7 @@ static int btree_split_record_space (THREAD_ENTRY * thread_p, BTID_INT * btid, P
 				     int restore_prefix_bytes);
 static int btree_split_restore_record (THREAD_ENTRY * thread_p, BTID_INT * btid, RECDES * peek_rec, RECDES * rec,
 				       DB_VALUE * lower_fence_key, int prefix);
+static bool btree_leaf_has_overflow_key (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr);
 static bool btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr,
 						  int new_data_size);
 static bool btree_leaf_sep_key_can_be_fence (BTID_INT * btid, DB_VALUE * sep_key, int max_key_len);
@@ -17477,6 +17478,34 @@ btree_split_record_space (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pag
 }
 
 /*
+ * btree_leaf_has_overflow_key () - Does a leaf hold a record with an overflow key?
+ *
+ * return	 : True if it does.
+ * thread_p (in) : Thread entry.
+ * page_ptr (in) : Leaf node.
+ */
+static bool
+btree_leaf_has_overflow_key (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr)
+{
+  const SPAGE_SLOT *first_slot, *slot;
+
+  /* Every insert into a large compressed leaf comes here, so walk the slot array (it grows downward) directly. */
+  first_slot = spage_get_slot (page_ptr, 1);
+  slot = spage_get_slot (page_ptr, btree_node_number_of_keys (thread_p, page_ptr));
+  assert (first_slot != NULL && slot != NULL);
+
+  for (; slot <= first_slot; slot++)
+    {
+      if ((OR_GET_SHORT (page_ptr + slot->offset_to_record + OR_OID_SLOTID) & BTREE_LEAF_RECORD_OVERFLOW_KEY) != 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * btree_leaf_restored_size_exceeds_cap () - Would a compressed leaf, with its prefix put back on every record, be too
  *					     large to split into two uncompressed leaves after this insert?
  *
@@ -17487,10 +17516,10 @@ btree_split_record_space (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR pag
  * new_data_size (in)  : Largest size the insert adds to the leaf.
  *
  * Note: A leaf split without a fence key leaves both halves uncompressed (btree_split_node ()). A compressed leaf
- *	 kept under this cap, after the insert, fits both halves of that split for any later insert. An index without
- *	 an overflow key never splits that way, so its leaves are not capped, unless they were compressed on more
- *	 columns than pr_midxkey_compressible_prefix () allows. The ones already over the cap when the first overflow
- *	 key arrives are split before their next insert.
+ *	 kept under this cap, after the insert, fits both halves of that split for any later insert. The separator
+ *	 comes from two neighboring keys of the leaf, so a leaf without an overflow key never splits that way and is
+ *	 not capped, unless it was compressed on more columns than pr_midxkey_compressible_prefix () allows. A leaf
+ *	 already over the cap when its first overflow key arrives is split before its next insert.
  *
  *	 The cap reserves the old fences, the largest new entry three times (btree_find_split_point () reserves
  *	 it on both sides and counts it in the total) and one largest leaf record, which a split by size can leave on
@@ -17500,7 +17529,7 @@ static bool
 btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int new_data_size)
 {
   int prefix, compressible_prefix, prefix_bytes, prefix_space, key_cnt, i, growth;
-  bool is_every_separator_fence;
+  bool is_capped_by_overflow_key;
   int max_size, fences_size, records_size, cap, restored_size;
   const int max_entry_size = LEAF_ENTRY_MAX_SIZE (BTREE_MAX_KEYLEN_INPAGE) + SPAGE_SLOT_SIZE;
   const int max_record_size = LEAF_ENTRY_MAX_SIZE (BTREE_MAX_KEYLEN_INPAGE) + BTREE_MAX_OIDLEN_INPAGE + SPAGE_SLOT_SIZE;
@@ -17512,8 +17541,9 @@ btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, 
     }
 
   /* Read the lower fence only if the types and collations alone do not allow the prefix. */
-  is_every_separator_fence = VFID_ISNULL (&btid->ovfid) && prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY);
-  if (is_every_separator_fence && pr_midxkey_compressible_prefix (btid->key_type, NULL, prefix) == prefix)
+  is_capped_by_overflow_key = prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY);
+  if (is_capped_by_overflow_key && VFID_ISNULL (&btid->ovfid)
+      && pr_midxkey_compressible_prefix (btid->key_type, NULL, prefix) == prefix)
     {
       return false;
     }
@@ -17523,7 +17553,8 @@ btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, 
     {
       return true;
     }
-  if (is_every_separator_fence && compressible_prefix == prefix)
+  is_capped_by_overflow_key = is_capped_by_overflow_key && compressible_prefix == prefix;
+  if (is_capped_by_overflow_key && VFID_ISNULL (&btid->ovfid))
     {
       return false;
     }
@@ -17542,6 +17573,10 @@ btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, 
 
   /* Bound first: each record grows by at most the aligned prefix. */
   if (records_size + (key_cnt - 2) * prefix_space <= cap)
+    {
+      return false;
+    }
+  if (is_capped_by_overflow_key && !btree_leaf_has_overflow_key (thread_p, page_ptr))
     {
       return false;
     }
@@ -18886,8 +18921,8 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	btree_find_split_point (thread_p, btid, Q, &leftcnt, key, helper, &clear_sep_key, prefix_bytes, -1, &fits);
       if (sep_key == NULL && !fits)
 	{
-	  /* The restored records do not fit two pages: the leaf grew past the cap before the index had an overflow
-	   * key, or by a binary without the cap. Split it with a fence at another point, even with fences turned off.
+	  /* The restored records do not fit two pages: the leaf grew past the cap before it had an overflow key,
+	   * or by a binary without the cap. Split it with a fence at another point, even with fences turned off.
 	   * The insert fails only if no point has a separator that can be a fence. */
 	  sep_key = btree_find_fence_split_point (thread_p, btid, Q, &leftcnt, key, helper, &clear_sep_key);
 	  if (sep_key == NULL)
