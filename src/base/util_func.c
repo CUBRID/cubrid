@@ -151,7 +151,7 @@ static SIG_HANDLER user_interrupt_handler = NULL;
 static SIG_HANDLER user_quit_handler = NULL;
 
 /*
- * system_interrupt_handler - Internal system handler for SIGINT
+ * system_interrupt_handler - Internal system handler for SIGINT and SIGTERM
  *   return: none
  *   sig(in): signal no
  *
@@ -160,7 +160,7 @@ static SIG_HANDLER user_quit_handler = NULL;
 static void
 system_interrupt_handler (int sig)
 {
-  (void) os_set_signal_handler (SIGINT, system_interrupt_handler);
+  (void) os_set_signal_handler (sig, system_interrupt_handler);
   if (user_interrupt_handler != NULL)
     {
       (*user_interrupt_handler) ();
@@ -200,6 +200,10 @@ util_disarm_signal_handlers (void)
 	{
 	  (void) os_set_signal_handler (SIGINT, SIG_DFL);
 	}
+      if (os_set_signal_handler (SIGTERM, SIG_IGN) != SIG_IGN)
+	{
+	  (void) os_set_signal_handler (SIGTERM, SIG_DFL);
+	}
     }
 #if !defined(WINDOWS)
   if (user_quit_handler != NULL)
@@ -214,10 +218,10 @@ util_disarm_signal_handlers (void)
 }
 
 /*
- * util_arm_signal_handlers - Install signal handlers for the two most
- *                            important signals SIGINT and SIGQUIT
+ * util_arm_signal_handlers - Install signal handlers for SIGINT, SIGTERM
+ *                            and SIGQUIT
  *   return: none
- *   sigint_handler(in): SIGINT signal handler
+ *   sigint_handler(in): SIGINT and SIGTERM signal handler
  *   sigquit_handler(in): SIGQUIT signal handler
  */
 void
@@ -229,6 +233,7 @@ util_arm_signal_handlers (SIG_HANDLER sigint_handler, SIG_HANDLER sigquit_handle
   if (sigint_handler != NULL)
     {
       (void) os_set_signal_handler (SIGINT, system_interrupt_handler);
+      (void) os_set_signal_handler (SIGTERM, system_interrupt_handler);
       user_interrupt_handler = sigint_handler;
     }
 #if !defined(WINDOWS)

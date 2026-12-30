@@ -369,7 +369,8 @@ backupdb (UTIL_FUNCTION_ARG * arg)
     }
 
   /* some other utilities may need interrupt handler too */
-  if (os_set_signal_handler (SIGINT, backupdb_sig_interrupt_handler) == SIG_ERR)
+  if (os_set_signal_handler (SIGINT, backupdb_sig_interrupt_handler) == SIG_ERR
+      || os_set_signal_handler (SIGTERM, backupdb_sig_interrupt_handler) == SIG_ERR)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
@@ -3230,6 +3231,7 @@ statdump (UTIL_FUNCTION_ARG * arg)
       SetConsoleCtrlHandler ((PHANDLER_ROUTINE) intr_handler, TRUE);
 #else
       os_set_signal_handler (SIGINT, intr_handler);
+      os_set_signal_handler (SIGTERM, intr_handler);
 #endif
     }
 
@@ -4735,6 +4737,7 @@ applyinfo (UTIL_FUNCTION_ARG * arg)
   SetConsoleCtrlHandler ((PHANDLER_ROUTINE) intr_handler, TRUE);
 #else
   os_set_signal_handler (SIGINT, intr_handler);
+  os_set_signal_handler (SIGTERM, intr_handler);
 #endif
 
   do

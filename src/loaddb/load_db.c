@@ -1842,7 +1842,7 @@ register_signal_handlers ()
   };
   /* *INDENT-ON* */
 
-  // register handlers for SIGINT and SIGQUIT signals
+  // register handlers for SIGINT, SIGTERM and SIGQUIT signals
   util_arm_signal_handlers (sig_handler, sig_handler);
 }
 
