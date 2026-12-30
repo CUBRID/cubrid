@@ -871,8 +871,7 @@ qmgr_allocate_tran_entries (THREAD_ENTRY * thread_p, int num_new_entries)
   else
     {
       qmgr_Query_table.tran_entries_p =
-	(QMGR_TRAN_ENTRY *) shmem_realloc (SHMEM_ID_QUERY_MGR, qmgr_Query_table.tran_entries_p,
-					      tran_entry_size);
+	(QMGR_TRAN_ENTRY *) shmem_realloc (SHMEM_ID_QUERY_MGR, qmgr_Query_table.tran_entries_p, tran_entry_size);
     }
 
   if (qmgr_Query_table.tran_entries_p == NULL)
@@ -3223,8 +3222,7 @@ qmgr_add_modified_class (THREAD_ENTRY * thread_p, const OID * class_oid_p)
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
   if (tran_entry_p->modified_classes_p == NULL)
     {
-      tran_entry_p->modified_classes_p =
-	(OID_BLOCK_LIST *) shmem_alloc (SHMEM_ID_QUERY_MGR, sizeof (OID_BLOCK_LIST));
+      tran_entry_p->modified_classes_p = (OID_BLOCK_LIST *) shmem_alloc (SHMEM_ID_QUERY_MGR, sizeof (OID_BLOCK_LIST));
       if (tran_entry_p->modified_classes_p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OID_BLOCK_LIST));
@@ -3257,9 +3255,7 @@ qmgr_add_modified_class (THREAD_ENTRY * thread_p, const OID * class_oid_p)
 	{
 	  oid_block_p->oid_array[oid_block_p->last_oid_idx++] = *class_oid_p;
 	}
-      else
-	if ((oid_block_p->next =
-	     (OID_BLOCK_LIST *) shmem_alloc (SHMEM_ID_QUERY_MGR, sizeof (OID_BLOCK_LIST))))
+      else if ((oid_block_p->next = (OID_BLOCK_LIST *) shmem_alloc (SHMEM_ID_QUERY_MGR, sizeof (OID_BLOCK_LIST))))
 	{
 	  oid_block_p = oid_block_p->next;
 	  oid_block_p->last_oid_idx = 0;
@@ -4253,7 +4249,8 @@ qmgr_is_query_interrupted (THREAD_ENTRY * thread_p, QUERY_ID query_id)
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
 
-  if (workmem_heap_is_aborted_fast (thread_p->private_heap_id, true) || workmem_heap_must_fail (thread_p->private_heap_id))
+  if (workmem_heap_is_aborted_fast (thread_p->private_heap_id, true)
+      || workmem_heap_must_fail (thread_p->private_heap_id))
     {
       return true;
     }

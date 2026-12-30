@@ -7699,8 +7699,7 @@ qdata_regexp_function (THREAD_ENTRY * thread_p, FUNCTION_TYPE * function_p, VAL_
     if (function_p->tmp_obj == NULL)
       {
 #if defined (SERVER_MODE)
-	function_p->tmp_obj =
-	  cubmem::alloc_new < function_tmp_obj > (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
+	function_p->tmp_obj = cubmem::alloc_new < function_tmp_obj > (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
 	if (function_p->tmp_obj == NULL)
 	  {
 	    error_status = ER_OUT_OF_VIRTUAL_MEMORY;

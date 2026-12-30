@@ -1042,8 +1042,7 @@ util_make_ha_conf (HA_CONF * ha_conf)
     }
   num_ha_nodes = i;
 
-  ha_conf->node_conf = (HA_NODE_CONF *) shmem_alloc (SHMEM_ID_BOOT_CONFIG,
-							sizeof (HA_NODE_CONF) * num_ha_nodes);
+  ha_conf->node_conf = (HA_NODE_CONF *) shmem_alloc (SHMEM_ID_BOOT_CONFIG, sizeof (HA_NODE_CONF) * num_ha_nodes);
   if (ha_conf->node_conf == NULL)
     {
       const char *message = utility_get_generic_message (MSGCAT_UTIL_GENERIC_NO_MEM);

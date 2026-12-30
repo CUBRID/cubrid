@@ -518,8 +518,7 @@ logwr_initialize (const char *db_name, const char *log_path, int mode, LOG_PAGEI
       int i;
 
       logwr_Gl.max_toflush = log_nbuffers - 1;
-      logwr_Gl.toflush =
-	(LOG_PAGE **) shmem_calloc (SHMEM_ID_LOG_MGR, logwr_Gl.max_toflush, sizeof (logwr_Gl.toflush));
+      logwr_Gl.toflush = (LOG_PAGE **) shmem_calloc (SHMEM_ID_LOG_MGR, logwr_Gl.max_toflush, sizeof (logwr_Gl.toflush));
       if (logwr_Gl.toflush == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

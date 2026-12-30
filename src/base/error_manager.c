@@ -662,8 +662,7 @@ er_call_stack_init (void)
 #if defined(LINUX)
 #if defined (SERVER_MODE)
   fname_table =
-    mht_create_on_heap (shmem_get_heap_id (SHMEM_ID_ERROR_MGR), 0, 100, mht_5strhash,
-			mht_compare_strings_are_equal);
+    mht_create_on_heap (shmem_get_heap_id (SHMEM_ID_ERROR_MGR), 0, 100, mht_5strhash, mht_compare_strings_are_equal);
 #else
   fname_table = mht_create (0, 100, mht_5strhash, mht_compare_strings_are_equal);
 #endif

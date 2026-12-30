@@ -765,8 +765,7 @@ fileio_allocate_and_initialize_volume_info (FILEIO_VOLUME_HEADER * header_p, int
   memseg_rv_reserve_enter ();
 #endif
   vol_info_p =
-    (FILEIO_VOLUME_INFO *) shmem_alloc (SHMEM_ID_FILE_IO,
-					   sizeof (FILEIO_VOLUME_INFO) * FILEIO_VOLINFO_INCREMENT);
+    (FILEIO_VOLUME_INFO *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_VOLUME_INFO) * FILEIO_VOLINFO_INCREMENT);
 #if defined (SERVER_MODE)
   memseg_rv_reserve_leave ();
 #endif
@@ -5944,8 +5943,7 @@ fileio_alloc_system_volume_info (void)
 #if defined (SERVER_MODE)
   memseg_rv_reserve_enter ();
 #endif
-  sys_vol_info_p =
-    (FILEIO_SYSTEM_VOLUME_INFO *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_SYSTEM_VOLUME_INFO));
+  sys_vol_info_p = (FILEIO_SYSTEM_VOLUME_INFO *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_SYSTEM_VOLUME_INFO));
 #if defined (SERVER_MODE)
   memseg_rv_reserve_leave ();
 #endif

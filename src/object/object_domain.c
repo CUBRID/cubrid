@@ -679,8 +679,7 @@ tp_init (void)
     }
 
   /* create our allocation area */
-  tp_Domain_area =
-    area_create_on_heap (shmem_heap_id (SHMEM_ID_DOMAIN_CACHE), "Domains", sizeof (TP_DOMAIN), 1024);
+  tp_Domain_area = area_create_on_heap (shmem_heap_id (SHMEM_ID_DOMAIN_CACHE), "Domains", sizeof (TP_DOMAIN), 1024);
   if (tp_Domain_area == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -1243,8 +1242,7 @@ tp_domain_copy_enumeration (DB_ENUMERATION * dest, const DB_ENUMERATION * src)
 
   dest->count = src->count;
 
-  dest->elements =
-    (DB_ENUM_ELEMENT *) shmem_alloc (SHMEM_ID_DOMAIN_CACHE, src->count * sizeof (DB_ENUM_ELEMENT));
+  dest->elements = (DB_ENUM_ELEMENT *) shmem_alloc (SHMEM_ID_DOMAIN_CACHE, src->count * sizeof (DB_ENUM_ELEMENT));
   if (dest->elements == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, src->count * sizeof (DB_ENUM_ELEMENT));
@@ -1261,8 +1259,7 @@ tp_domain_copy_enumeration (DB_ENUMERATION * dest, const DB_ENUMERATION * src)
 
       if (DB_GET_ENUM_ELEM_STRING (src_elem) != NULL)
 	{
-	  dest_str =
-	    (char *) shmem_alloc (SHMEM_ID_DOMAIN_CACHE, DB_GET_ENUM_ELEM_STRING_SIZE (src_elem) + 1);
+	  dest_str = (char *) shmem_alloc (SHMEM_ID_DOMAIN_CACHE, DB_GET_ENUM_ELEM_STRING_SIZE (src_elem) + 1);
 	  if (dest_str == NULL)
 	    {
 	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -3403,8 +3400,7 @@ tp_domain_from_packed (const char *packed, int size)
   er_stack_push ();
   memseg_rv_optional_enter ();
   entry =
-    (TP_PACKED_DOMAIN_ENTRY *) shmem_alloc (SHMEM_ID_DOMAIN_CACHE,
-					       offsetof (TP_PACKED_DOMAIN_ENTRY, packed) + size);
+    (TP_PACKED_DOMAIN_ENTRY *) shmem_alloc (SHMEM_ID_DOMAIN_CACHE, offsetof (TP_PACKED_DOMAIN_ENTRY, packed) + size);
   memseg_rv_optional_leave ();
   er_stack_pop ();
   if (entry == NULL)

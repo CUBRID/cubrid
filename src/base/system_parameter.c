@@ -9798,8 +9798,7 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
-      if (prm->id == PRM_ID_WORK_MEMORY_TARGET && value->bi != 0ULL
-	  && value->bi < PRM_WORK_MEMORY_TARGET_MIN_BYTES)
+      if (prm->id == PRM_ID_WORK_MEMORY_TARGET && value->bi != 0ULL && value->bi < PRM_WORK_MEMORY_TARGET_MIN_BYTES)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}

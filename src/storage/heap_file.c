@@ -1506,7 +1506,7 @@ heap_classrepr_initialize_cache (void)
 
   heap_Classrepr_cache.area =
     (HEAP_CLASSREPR_ENTRY *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-					     sizeof (HEAP_CLASSREPR_ENTRY) * heap_Classrepr_cache.num_entries);
+					  sizeof (HEAP_CLASSREPR_ENTRY) * heap_Classrepr_cache.num_entries);
   if (heap_Classrepr_cache.area == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1533,8 +1533,7 @@ heap_classrepr_initialize_cache (void)
       OID_SET_NULL (&cache_entry[i].class_oid);
       cache_entry[i].max_reprid = DEFAULT_REPR_INCREMENT;
       cache_entry[i].repr =
-	(OR_CLASSREP **) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-					 cache_entry[i].max_reprid * sizeof (OR_CLASSREP *));
+	(OR_CLASSREP **) shmem_alloc (SHMEM_ID_HEAP_CACHE, cache_entry[i].max_reprid * sizeof (OR_CLASSREP *));
       if (cache_entry[i].repr == NULL)
 	{
 	  ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1550,7 +1549,7 @@ heap_classrepr_initialize_cache (void)
   heap_Classrepr_cache.num_hash = CLASSREPR_HASH_SIZE;
   heap_Classrepr_cache.hash_table =
     (HEAP_CLASSREPR_HASH *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-					    heap_Classrepr_cache.num_hash * sizeof (HEAP_CLASSREPR_HASH));
+					 heap_Classrepr_cache.num_hash * sizeof (HEAP_CLASSREPR_HASH));
   if (heap_Classrepr_cache.hash_table == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -3629,8 +3628,7 @@ heap_file_order_cache_get (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_CACHE ** cac
     {
       /* the private heap belongs to this thread, and the next call may come on another */
       cache->sectors =
-	(FILE_PARTIAL_SECTOR *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-						collector.nsects * sizeof (FILE_PARTIAL_SECTOR));
+	(FILE_PARTIAL_SECTOR *) shmem_alloc (SHMEM_ID_HEAP_CACHE, collector.nsects * sizeof (FILE_PARTIAL_SECTOR));
       if (cache->sectors == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -12837,8 +12835,7 @@ heap_attrinfo_recache_record (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACH
 	  if (attr_info->fetch_copy.area_size < recdes->length)
 	    {
 	      /* the global heap: the attribute cache may be ended on another thread than the one that read it */
-	      char *area =
-		(char *) shmem_realloc (SHMEM_ID_HEAP_CACHE, attr_info->fetch_copy.data, recdes->length);
+	      char *area = (char *) shmem_realloc (SHMEM_ID_HEAP_CACHE, attr_info->fetch_copy.data, recdes->length);
 
 	      if (area == NULL)
 		{
@@ -20722,9 +20719,7 @@ heap_get_referenced_by (THREAD_ENTRY * thread_p, OID * class_oid, const OID * ob
 			      new_max_oid = 10;
 			    }
 
-			  oid_ptr =
-			    (OID *) shmem_realloc (SHMEM_ID_HEAP_CACHE, *oid_list,
-						      new_max_oid * sizeof (OID));
+			  oid_ptr = (OID *) shmem_realloc (SHMEM_ID_HEAP_CACHE, *oid_list, new_max_oid * sizeof (OID));
 			  if (oid_ptr == NULL)
 			    {
 			      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -21302,8 +21297,8 @@ heap_bestspace_audit (THREAD_ENTRY * thread_p, HFID * hfid, bool repair, HEAP_BS
 		{
 		  orphans =
 		    (HEAP_BSMAP_AUDIT_PAGE *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-							      HEAP_BSMAP_AUDIT_MAX_ORPHANS *
-							      sizeof (HEAP_BSMAP_AUDIT_PAGE));
+							   HEAP_BSMAP_AUDIT_MAX_ORPHANS *
+							   sizeof (HEAP_BSMAP_AUDIT_PAGE));
 		  if (orphans == NULL)
 		    {
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -22494,8 +22489,7 @@ heap_chkreloc_start (HEAP_CHKALL_RELOCOIDS * chk)
     }
 
   chk->unfound_reloc_oids =
-    (OID *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-			    sizeof (*chk->unfound_reloc_oids) * HEAP_CHK_ADD_UNFOUND_RELOCOIDS);
+    (OID *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*chk->unfound_reloc_oids) * HEAP_CHK_ADD_UNFOUND_RELOCOIDS);
   if (chk->unfound_reloc_oids == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -23014,7 +23008,7 @@ heap_chnguess_initialize (void)
 
   heap_Guesschn_area.entries =
     (HEAP_CHNGUESS_ENTRY *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-					    sizeof (HEAP_CHNGUESS_ENTRY) * heap_Guesschn_area.num_entries);
+					 sizeof (HEAP_CHNGUESS_ENTRY) * heap_Guesschn_area.num_entries);
   if (heap_Guesschn_area.entries == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -23024,8 +23018,7 @@ heap_chnguess_initialize (void)
     }
 
   heap_Guesschn_area.bitindex =
-    (unsigned char *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-				      heap_Guesschn_area.nbytes * heap_Guesschn_area.num_entries);
+    (unsigned char *) shmem_alloc (SHMEM_ID_HEAP_CACHE, heap_Guesschn_area.nbytes * heap_Guesschn_area.num_entries);
   if (heap_Guesschn_area.bitindex == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;

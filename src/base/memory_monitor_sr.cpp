@@ -66,7 +66,7 @@ namespace cubmem
     explicit maps (HL_HEAPID heap_id)
       : stat_name_map (MMON_MAP_RESERVE_SIZE, stat_map_type::allocator_type (heap_id))
 #if !defined (NDEBUG) && (MMON_DEBUG_LEVEL > 1)
-	, error_tracking_map (error_map_type::allocator_type (heap_id))
+      , error_tracking_map (error_map_type::allocator_type (heap_id))
 #endif
     {
     }
@@ -797,7 +797,7 @@ mmon_collect_summary (mmon_summary &out, int top_n)
   out.overflow_bytes = 0;
   out.max_stripe_ns = 0;
   size_t n_raw = workmem_snapshot_accounts (g_mmon_raw, MMON_MAX_SNAP, &out.total_active, &out.overflow_bytes,
-					  &out.max_stripe_ns);
+		 &out.max_stripe_ns);
   out.overflow_accounts = (out.total_active > n_raw) ? (out.total_active - n_raw) : 0;
   for (size_t i = 0; i < n_raw; i++)
     {

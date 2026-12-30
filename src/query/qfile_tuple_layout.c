@@ -108,8 +108,7 @@ qfile_type_list_alloc (QFILE_TUPLE_VALUE_TYPE_LIST * type_list, int type_cnt, in
   if (type_cnt > 0)
     {
       type_list->domp =
-	(TP_DOMAIN **) shmem_alloc (SHMEM_ID_LIST_CACHE,
-				       type_cnt * (sizeof (TP_DOMAIN *) + sizeof (QFILE_COL_LAYOUT)));
+	(TP_DOMAIN **) shmem_alloc (SHMEM_ID_LIST_CACHE, type_cnt * (sizeof (TP_DOMAIN *) + sizeof (QFILE_COL_LAYOUT)));
       if (type_list->domp == NULL)
 	{
 	  return ER_FAILED;

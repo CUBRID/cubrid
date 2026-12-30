@@ -1036,8 +1036,8 @@ hjoin_arena_alloc (workmem_query_ctx_t * qctx, HJOIN_ARENA_CHUNK ** head, size_t
 }
 
 static inline char *
-hjoin_arena_alloc_rec (workmem_query_ctx_t * qctx, HJOIN_ARENA_CHUNK ** head, size_t * next_cap, size_t * resident_bytes,
-		       size_t rec_len)
+hjoin_arena_alloc_rec (workmem_query_ctx_t * qctx, HJOIN_ARENA_CHUNK ** head, size_t * next_cap,
+		       size_t * resident_bytes, size_t rec_len)
 {
   assert ((rec_len & 3) == 0);
   return hjoin_arena_alloc_align (qctx, head, next_cap, resident_bytes, rec_len, 4);
@@ -4880,7 +4880,7 @@ hjoin_exch_batch_alloc (workmem_query_ctx_t * qctx, size_t min_cap)
   size_t cap = MAX ((size_t) HJOIN_EXCH_SCATTER_BYTES, DB_ALIGN (min_cap, 4096));
   assert (qctx != NULL);
   HJOIN_EXCH_BATCH *b = (HJOIN_EXCH_BATCH *) workmem_qctx_alloc_for (qctx, sizeof (HJOIN_EXCH_BATCH) + cap,
-								   "batch between hash join workers");
+								     "batch between hash join workers");
   if (b == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_EXCH_BATCH) + cap);
@@ -6281,7 +6281,8 @@ hjoin_upstream_clear (HJOIN_UPSTREAM_TUPLE * up)
 }
 
 static int
-hjoin_upstream_init (workmem_query_ctx_t * qctx, XASL_NODE * root_xasl, XASL_NODE * stop_xasl, HJOIN_UPSTREAM_TUPLE * up)
+hjoin_upstream_init (workmem_query_ctx_t * qctx, XASL_NODE * root_xasl, XASL_NODE * stop_xasl,
+		     HJOIN_UPSTREAM_TUPLE * up)
 {
   memset (up, 0, sizeof (*up));
   up->qctx = qctx;

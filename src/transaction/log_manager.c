@@ -3244,8 +3244,7 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
   node = prior_lsa_alloc_and_copy_data (thread_p, LOG_POSTPONE, rcvindex, addr, 0, NULL, length, (char *) data);
   if (node == NULL)
     {
-      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
-						   "cannot allocate LOG_POSTPONE log record");
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE, "cannot allocate LOG_POSTPONE log record");
       ASSERT_ERROR_AND_SET (error_code);
       return error_code;
     }
@@ -5044,8 +5043,7 @@ log_prepare_sysop_end_node (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * sysop_e
   node = prior_lsa_alloc_and_copy_data (thread_p, LOG_SYSOP_END, RV_NOT_DEFINED, NULL, data_size, data, 0, NULL);
   if (node == NULL)
     {
-      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
-						   "cannot allocate LOG_SYSOP_END log record");
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE, "cannot allocate LOG_SYSOP_END log record");
       return NULL;
     }
   else
@@ -8329,8 +8327,7 @@ log_rollback_wait_for_memory (int *wait_msecs, size_t size)
     {
       char msg[160];
 
-      snprintf (msg, sizeof (msg),
-		"Rollback/postpone waiting for memory (%zu bytes); retrying up to 8s.", size);
+      snprintf (msg, sizeof (msg), "Rollback/postpone waiting for memory (%zu bytes); retrying up to 8s.", size);
       er_stack_push ();
       er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_EMERGENCY_ERROR, 1, msg);
       er_stack_pop ();
@@ -12886,8 +12883,7 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	    }
 	  else
 	    {
-	      CDC_LOGINFO_ENTRY *piece =
-		(CDC_LOGINFO_ENTRY *) shmem_alloc (SHMEM_ID_CDC, sizeof (CDC_LOGINFO_ENTRY));
+	      CDC_LOGINFO_ENTRY *piece = (CDC_LOGINFO_ENTRY *) shmem_alloc (SHMEM_ID_CDC, sizeof (CDC_LOGINFO_ENTRY));
 	      if (piece == NULL || cdc_lob_out_make_piece (thread_p, piece) != NO_ERROR)
 		{
 		  /* short of memory: the piece is made later, from where it stopped */
@@ -13032,8 +13028,7 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
       /* when refined log info is queued, update cdc_Gl */
       if (error == ER_CDC_LOGINFO_ENTRY_GENERATED)
 	{
-	  CDC_LOGINFO_ENTRY *tmp =
-	    (CDC_LOGINFO_ENTRY *) shmem_alloc (SHMEM_ID_CDC, sizeof (CDC_LOGINFO_ENTRY));
+	  CDC_LOGINFO_ENTRY *tmp = (CDC_LOGINFO_ENTRY *) shmem_alloc (SHMEM_ID_CDC, sizeof (CDC_LOGINFO_ENTRY));
 	  if (tmp == NULL)
 	    {
 	      cdc_log
@@ -13605,8 +13600,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		      }
 
 		    undo_data =
-		      (char *) shmem_alloc (SHMEM_ID_CDC,
-					       tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type));
+		      (char *) shmem_alloc (SHMEM_ID_CDC, tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type));
 		    if (undo_data == NULL)
 		      {
 
@@ -13836,8 +13830,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		      }
 
 		    undo_data =
-		      (char *) shmem_alloc (SHMEM_ID_CDC,
-					       tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type));
+		      (char *) shmem_alloc (SHMEM_ID_CDC, tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type));
 		    if (undo_data == NULL)
 		      {
 			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -20087,8 +20080,7 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	  if ((int) (total_length + consume->length + MAX_ALIGNMENT) > cdc_Gl.consumer.log_info_size)
 	    {
 	      temp_log_infos =
-		(char *) shmem_realloc (SHMEM_ID_CDC, log_infos,
-					   total_length + consume->length + MAX_ALIGNMENT);
+		(char *) shmem_realloc (SHMEM_ID_CDC, log_infos, total_length + consume->length + MAX_ALIGNMENT);
 	      if (temp_log_infos == NULL)
 		{
 		  goto end;

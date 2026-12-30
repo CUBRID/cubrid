@@ -573,7 +573,7 @@ size_t
 qfile_evict_list_cache_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
 {
   constexpr int CAND_CAP = 64;
-  cubmem::oldest_candidate_heap<qfile_evict_item, CAND_CAP> cands;
+  cubmem::oldest_candidate_heap < qfile_evict_item, CAND_CAP > cands;
   size_t freed_bytes = 0;
 
   if (target_bytes == 0 || QFILE_IS_LIST_CACHE_DISABLED || qfile_List_cache.list_hts == NULL)
@@ -1326,8 +1326,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
 
 #if defined (SERVER_MODE)
   list_id_p->tpl_descr.heap_id = (list_id_p->tfile_vfid != NULL && list_id_p->tfile_vfid->qctx != NULL)
-    ? workmem_qctx_to_heap_id (list_id_p->tfile_vfid->qctx)
-    : qfile_tpl_descr_heap_id_for_query (thread_p, query_id);
+    ? workmem_qctx_to_heap_id (list_id_p->tfile_vfid->qctx) : qfile_tpl_descr_heap_id_for_query (thread_p, query_id);
 #endif
 
   /* allocate the type list's own domain/column block; hdr_size records the backward-capability header size */
@@ -1835,9 +1834,8 @@ qfile_tpl_descr_col_src (QFILE_TUPLE_DESCRIPTOR * tuple_descr_p, int n)
 	  HL_HEAPID req_hid = db_get_request_heap ();
 	  tuple_descr_p->heap_id = (req_hid != 0) ? req_hid : shmem_get_heap_id (SHMEM_ID_LIST_CACHE);
 	}
-      QFILE_TUPLE_COL_SRC *src =
-	(QFILE_TUPLE_COL_SRC *) memseg_realloc (tuple_descr_p->heap_id, tuple_descr_p->col_src,
-					       n * sizeof (QFILE_TUPLE_COL_SRC));
+      QFILE_TUPLE_COL_SRC *src = (QFILE_TUPLE_COL_SRC *) memseg_realloc (tuple_descr_p->heap_id, tuple_descr_p->col_src,
+									 n * sizeof (QFILE_TUPLE_COL_SRC));
 #else
       QFILE_TUPLE_COL_SRC *src =
 	(QFILE_TUPLE_COL_SRC *) realloc (tuple_descr_p->col_src, n * sizeof (QFILE_TUPLE_COL_SRC));
@@ -7339,8 +7337,7 @@ qfile_initialize_list_cache (THREAD_ENTRY * thread_p)
       qfile_List_cache.n_hts = prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_ENTRIES) + 10;
       qfile_List_cache.list_hts =
 	(MHT_TABLE **) shmem_calloc (SHMEM_ID_LIST_CACHE, qfile_List_cache.n_hts, sizeof (MHT_TABLE *));
-      qfile_List_cache.free_ht_list =
-	(int *) shmem_calloc (SHMEM_ID_LIST_CACHE, qfile_List_cache.n_hts, sizeof (int));
+      qfile_List_cache.free_ht_list = (int *) shmem_calloc (SHMEM_ID_LIST_CACHE, qfile_List_cache.n_hts, sizeof (int));
       if (qfile_List_cache.list_hts == NULL)
 	{
 	  goto error;
@@ -7382,8 +7379,8 @@ qfile_initialize_list_cache (THREAD_ENTRY * thread_p)
   qfile_List_cache_entry_pool.n_entries = prm_get_integer_value (PRM_ID_LIST_MAX_QUERY_CACHE_ENTRIES) + 10;
   qfile_List_cache_entry_pool.pool =
     (QFILE_POOLED_LIST_CACHE_ENTRY *) shmem_calloc (SHMEM_ID_LIST_CACHE,
-						       qfile_List_cache_entry_pool.n_entries,
-						       sizeof (QFILE_POOLED_LIST_CACHE_ENTRY));
+						    qfile_List_cache_entry_pool.n_entries,
+						    sizeof (QFILE_POOLED_LIST_CACHE_ENTRY));
   if (qfile_List_cache_entry_pool.pool == NULL)
     {
       goto error;
@@ -7614,7 +7611,7 @@ qfile_allocate_list_cache_entry (int req_size)
       /* malloc from the heap if required memory size is bigger than reserved, or the pool is exhausted */
       pent =
 	(QFILE_POOLED_LIST_CACHE_ENTRY *) shmem_alloc (SHMEM_ID_LIST_CACHE,
-							  req_size + ADDITION_FOR_POOLED_LIST_CACHE_ENTRY);
+						       req_size + ADDITION_FOR_POOLED_LIST_CACHE_ENTRY);
       if (pent != NULL)
 	{
 	  /* mark as to be freed rather than returning back to the pool */
@@ -8213,8 +8210,7 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
   if (holders != NULL)
     {
       /* allocated before the critical section; without it the use could not be ended, so it is a miss */
-      holder =
-	(QFILE_LIST_CACHE_HOLDER *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_CACHE_HOLDER));
+      holder = (QFILE_LIST_CACHE_HOLDER *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_CACHE_HOLDER));
       if (holder == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_CACHE_HOLDER));

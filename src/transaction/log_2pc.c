@@ -2151,8 +2151,7 @@ log_2pc_read_prepare (THREAD_ENTRY * thread_p, int acquire_locks, log_tdes * tde
 	  /* Read and re-acquire in batches: the array is as large as the transaction's lock set, which is not bounded
 	   * by anything the record itself carries. */
 	  locks =
-	    (LK_ACQ_LOCK *) shmem_alloc (SHMEM_ID_TRAN_2PC,
-					    MIN (remaining, LOG_2PC_LOCK_CHUNK) * sizeof (LK_ACQ_LOCK));
+	    (LK_ACQ_LOCK *) shmem_alloc (SHMEM_ID_TRAN_2PC, MIN (remaining, LOG_2PC_LOCK_CHUNK) * sizeof (LK_ACQ_LOCK));
 	  if (locks == NULL)
 	    {
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_2pc_read_prepare");
@@ -2234,8 +2233,7 @@ log_2pc_read_prepare (THREAD_ENTRY * thread_p, int acquire_locks, log_tdes * tde
 	  /* Read and re-acquire in batches: the array is as large as the transaction's lock set, which is not bounded
 	   * by anything the record itself carries. */
 	  locks =
-	    (LK_ACQ_LOCK *) shmem_alloc (SHMEM_ID_TRAN_2PC,
-					    MIN (remaining, LOG_2PC_LOCK_CHUNK) * sizeof (LK_ACQ_LOCK));
+	    (LK_ACQ_LOCK *) shmem_alloc (SHMEM_ID_TRAN_2PC, MIN (remaining, LOG_2PC_LOCK_CHUNK) * sizeof (LK_ACQ_LOCK));
 	  if (locks == NULL)
 	    {
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_2pc_read_prepare");
@@ -2322,8 +2320,7 @@ log_2pc_append_start (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 				   (char *) tdes->coord->block_particps_ids, 0, NULL);
   if (node == NULL)
     {
-      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
-						   "cannot allocate LOG_2PC_START log record");
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE, "cannot allocate LOG_2PC_START log record");
       return;
     }
 
@@ -3342,8 +3339,7 @@ log_2pc_dblink_collect_row (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg)
       int capacity = (prepared->capacity == 0) ? 4 : prepared->capacity * 2;
 
       participants =
-	(DBLINK_CONN_INFO *) shmem_realloc (SHMEM_ID_TRAN_2PC, participants,
-					       capacity * sizeof (DBLINK_CONN_INFO));
+	(DBLINK_CONN_INFO *) shmem_realloc (SHMEM_ID_TRAN_2PC, participants, capacity * sizeof (DBLINK_CONN_INFO));
       if (participants == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, capacity * sizeof (DBLINK_CONN_INFO));
@@ -4276,8 +4272,7 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
   if (log_2pc_Num_heuristics > 0)
     {
       heuristics =
-	(LOG_2PC_HEURISTIC *) shmem_alloc (SHMEM_ID_TRAN_2PC,
-					      log_2pc_Num_heuristics * sizeof (LOG_2PC_HEURISTIC));
+	(LOG_2PC_HEURISTIC *) shmem_alloc (SHMEM_ID_TRAN_2PC, log_2pc_Num_heuristics * sizeof (LOG_2PC_HEURISTIC));
       if (heuristics == NULL)
 	{
 	  pthread_mutex_unlock (&log_2pc_Heuristic_mutex);

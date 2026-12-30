@@ -9093,7 +9093,7 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
 	{
 	  QEXEC_GBY_PX_READER *wr = &readers[w];
 	  int wi = w;
-	  parallel_query::callable_task *task = NULL;
+	  parallel_query::callable_task * task = NULL;
 
 	  if (!(w == n - 1 && FI_TEST (thread_p, FI_TEST_QEXEC_GBY_PX_TASK_ALLOC_FAIL, 0) != NO_ERROR))
 	    {
@@ -15333,7 +15333,7 @@ qexec_nl_batch_add (THREAD_ENTRY * thread_p, XASL_NODE * xasl, QEXEC_NL_BATCH * 
       batch->rows = new_rows;
       new_vals =
 	(DB_VALUE *) memseg_realloc (batch->heap_id, batch->vals,
-				    (size_t) new_cap * MAX (batch->n_vals, 1) * sizeof (DB_VALUE));
+				     (size_t) new_cap * MAX (batch->n_vals, 1) * sizeof (DB_VALUE));
       if (new_vals == NULL)
 	{
 	  return S_ERROR;

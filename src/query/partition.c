@@ -651,8 +651,7 @@ partition_pruning_context_to_cache_entry (PRUNING_CONTEXT * pinfo)
 
   entry_p->count = pinfo->count;
 
-  entry_p->partitions =
-    (OR_PARTITION *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, entry_p->count * sizeof (OR_PARTITION));
+  entry_p->partitions = (OR_PARTITION *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, entry_p->count * sizeof (OR_PARTITION));
   if (entry_p->partitions == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2095,8 +2094,7 @@ partition_lookup_build (PRUNING_CONTEXT * pinfo, const OR_PARTITION * partitions
       if (size >= PARTITION_LIST_LOOKUP_MIN_VALUES)
 	{
 	  lookup->values =
-	    (PARTITION_LIST_VALUE *) shmem_alloc (SHMEM_ID_PARTITION_CACHE,
-						     size * sizeof (PARTITION_LIST_VALUE));
+	    (PARTITION_LIST_VALUE *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, size * sizeof (PARTITION_LIST_VALUE));
 	  built = lookup->values != NULL
 	    && partition_list_lookup_order (pinfo, domain, partitions, n, lookup->values, &lookup->value_count,
 					    &lookup->null_pos)

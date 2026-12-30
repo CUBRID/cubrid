@@ -113,8 +113,8 @@ extern "C"
 	      {
 		scan_id->s.phsid.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::HEAP);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
@@ -142,8 +142,8 @@ extern "C"
 	      {
 		scan_id->s.phsid.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::HEAP);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
@@ -171,8 +171,8 @@ extern "C"
 	      {
 		scan_id->s.phsid.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::HEAP);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
@@ -266,8 +266,8 @@ extern "C"
 	      {
 		scan_id->s.phsid.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::HEAP);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    manager_p->close();
@@ -299,8 +299,8 @@ extern "C"
 	      {
 		scan_id->s.phsid.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::HEAP);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    manager_p->close();
@@ -332,8 +332,8 @@ extern "C"
 	      {
 		scan_id->s.phsid.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::HEAP);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    manager_p->close();
@@ -685,8 +685,8 @@ extern "C"
 	      {
 		scan_id->s.pllsid_parallel.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::LIST);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::LIST);
 		if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
@@ -714,8 +714,8 @@ extern "C"
 	      {
 		scan_id->s.pllsid_parallel.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::LIST);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::LIST);
 		if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
@@ -800,8 +800,8 @@ extern "C"
 	      {
 		scan_id->s.pllsid_parallel.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::LIST);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::LIST);
 		if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 		  {
 		    manager_p->close();
@@ -833,8 +833,8 @@ extern "C"
 	      {
 		scan_id->s.pllsid_parallel.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::LIST);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::LIST);
 		if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 		  {
 		    manager_p->close();
@@ -1132,8 +1132,8 @@ extern "C"
 	      {
 		scan_id->s.pisid.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::INDEX);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::INDEX);
 		if (scan_id->s.pisid.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
@@ -1161,8 +1161,8 @@ extern "C"
 	      {
 		scan_id->s.pisid.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::INDEX);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::INDEX);
 		if (scan_id->s.pisid.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
@@ -1247,8 +1247,8 @@ extern "C"
 	      {
 		scan_id->s.pisid.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::INDEX);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::INDEX);
 		if (scan_id->s.pisid.trace_storage == nullptr)
 		  {
 		    manager_p->close();
@@ -1280,8 +1280,8 @@ extern "C"
 	      {
 		scan_id->s.pisid.trace_storage =
 			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
-							    manager_p->get_result_type(),
-							    parallel_scan::SCAN_TYPE::INDEX);
+			    manager_p->get_result_type(),
+			    parallel_scan::SCAN_TYPE::INDEX);
 		if (scan_id->s.pisid.trace_storage == nullptr)
 		  {
 		    manager_p->close();

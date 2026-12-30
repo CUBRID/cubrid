@@ -1376,8 +1376,8 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
     (void) session_get_session_id (thread_p, &sid);
     qctx =
       (sid != DB_EMPTY_SESSION)
-        ? workmem_qctx_create_with_session_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p), sid)
-        : workmem_qctx_create_with_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+      ? workmem_qctx_create_with_session_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p), sid)
+      : workmem_qctx_create_with_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
     if (qctx == NULL)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
@@ -3235,7 +3235,7 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
       return error;
     }
 #if defined (SERVER_MODE)
-  provider = cubmem::alloc_new<BT_LOAD_PROVIDER> (bt_load_effective_hid (qctx_hid));
+  provider = cubmem::alloc_new < BT_LOAD_PROVIDER > (bt_load_effective_hid (qctx_hid));
 #else
   provider = new (std::nothrow) BT_LOAD_PROVIDER ();
 #endif
@@ -3269,9 +3269,9 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
   VFID_SET_NULL (&provider->ovf_vfid);
   provider->est_ovf_pages = need_ovf_file ? MAX (est_ovf_pages, 0) : 0;
   provider->n_workers = n_workers;
-  provider->slots =
-    (BT_LOAD_WORKER_SLOT *) bt_load_calloc (qctx_hid, (size_t) n_workers, sizeof (*provider->slots));
-  provider->cond_worker = (pthread_cond_t *) bt_load_alloc (qctx_hid, (size_t) n_workers * sizeof (*provider->cond_worker));
+  provider->slots = (BT_LOAD_WORKER_SLOT *) bt_load_calloc (qctx_hid, (size_t) n_workers, sizeof (*provider->slots));
+  provider->cond_worker =
+    (pthread_cond_t *) bt_load_alloc (qctx_hid, (size_t) n_workers * sizeof (*provider->cond_worker));
   provider->mail_capacity = n_workers * BT_LOAD_MAIL_PER_WORKER;
   provider->mails =
     (BT_LOAD_MAIL *) bt_load_alloc (qctx_hid, (size_t) provider->mail_capacity * sizeof (*provider->mails));
@@ -3279,8 +3279,8 @@ bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const B
   provider->mail_count = 0;
   provider->first_error = NO_ERROR;
 #if defined (SERVER_MODE)
-  provider->first_error_msg = cubmem::alloc_new<cuberr::er_message> (bt_load_effective_hid (qctx_hid),
-								     bt_load_er_message_logging);
+  provider->first_error_msg = cubmem::alloc_new < cuberr::er_message > (bt_load_effective_hid (qctx_hid),
+									bt_load_er_message_logging);
 #else
   provider->first_error_msg = new (std::nothrow) cuberr::er_message (bt_load_er_message_logging);
 #endif
@@ -5625,8 +5625,7 @@ bt_load_alloc_shard_load_args (THREAD_ENTRY * thread_p, const LOAD_ARGS * src, B
 
   load_args->leaf_nleaf_recdes.data = NULL;
   load_args->ovf_recdes.data = NULL;
-  load_args->leaf_nleaf_recdes.data =
-    (char *) bt_load_alloc (load_args->qctx_hid, src->leaf_nleaf_recdes.area_size);
+  load_args->leaf_nleaf_recdes.data = (char *) bt_load_alloc (load_args->qctx_hid, src->leaf_nleaf_recdes.area_size);
   load_args->ovf_recdes.data = (char *) bt_load_alloc (load_args->qctx_hid, src->ovf_recdes.area_size);
   if (load_args->leaf_nleaf_recdes.data == NULL || load_args->ovf_recdes.data == NULL)
     {

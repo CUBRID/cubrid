@@ -1520,8 +1520,7 @@ lock_expand_tran_lock_slots (int total_indices)
   int error_code;
 
   new_table =
-    (LK_TRAN_LOCK *) shmem_realloc (SHMEM_ID_LOCK_TABLE, lk_Gl.tran_lock_table,
-				       SIZEOF_LK_TRAN_LOCK * total_indices);
+    (LK_TRAN_LOCK *) shmem_realloc (SHMEM_ID_LOCK_TABLE, lk_Gl.tran_lock_table, SIZEOF_LK_TRAN_LOCK * total_indices);
   if (new_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1711,8 +1710,7 @@ lock_initialize_deadlock_detection (void)
   gettimeofday (&lk_Gl.last_deadlock_run, NULL);
 
   /* allocate transaction WFG node table */
-  lk_Gl.TWFG_node =
-    (LK_WFG_NODE *) shmem_alloc (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_WFG_NODE * lk_Gl.num_tran_indices);
+  lk_Gl.TWFG_node = (LK_WFG_NODE *) shmem_alloc (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_WFG_NODE * lk_Gl.num_tran_indices);
   if (lk_Gl.TWFG_node == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1740,7 +1738,7 @@ lock_initialize_deadlock_detection (void)
 
   lk_Gl.victims =
     (LK_DEADLOCK_VICTIM *) shmem_alloc (SHMEM_ID_LOCK_TABLE,
-					   SIZEOF_LK_DEADLOCK_VICTIM * lk_Gl.config.max_deadlock_victims);
+					SIZEOF_LK_DEADLOCK_VICTIM * lk_Gl.config.max_deadlock_victims);
   if (lk_Gl.victims == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1784,8 +1782,7 @@ lock_expand_twfg_node (int total_indices)
   LK_WFG_NODE *new_node;	/* grown node table */
   int i;			/* loop variable */
 
-  new_node =
-    (LK_WFG_NODE *) shmem_realloc (SHMEM_ID_LOCK_TABLE, lk_Gl.TWFG_node, SIZEOF_LK_WFG_NODE * total_indices);
+  new_node = (LK_WFG_NODE *) shmem_realloc (SHMEM_ID_LOCK_TABLE, lk_Gl.TWFG_node, SIZEOF_LK_WFG_NODE * total_indices);
   if (new_node == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2941,8 +2938,7 @@ lock_set_error_for_timeout (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr)
 	}
     }
 
-  if (nwaits == 0
-      || (waitfor_client_users = (char *) db_private_alloc (thread_p, unit_size * nwaits)) == NULL)
+  if (nwaits == 0 || (waitfor_client_users = (char *) db_private_alloc (thread_p, unit_size * nwaits)) == NULL)
     {
       waitfor_client_users = waitfor_client_users_default;
     }
@@ -6264,9 +6260,8 @@ lock_add_WFG_edge (int from_tran_index, int to_tran_index, int holder_flag, INT6
 	}
       else if (lk_Gl.max_TWFG_edge == lk_Gl.config.mid_twfg_edge_count)
 	{
-	  LK_WFG_EDGE *new_edge =
-	    (LK_WFG_EDGE *) shmem_alloc (SHMEM_ID_LOCK_TABLE,
-					    SIZEOF_LK_WFG_EDGE * lk_Gl.config.max_twfg_edge_count);
+	  LK_WFG_EDGE *new_edge = (LK_WFG_EDGE *) shmem_alloc (SHMEM_ID_LOCK_TABLE,
+							       SIZEOF_LK_WFG_EDGE * lk_Gl.config.max_twfg_edge_count);
 	  if (new_edge == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -6741,8 +6736,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 
       log_num_entries = 0;
       log_entries =
-	(LK_DEADLOCK_LOG_ENTRY *) shmem_alloc (SHMEM_ID_LOCK_TABLE,
-						  sizeof (LK_DEADLOCK_LOG_ENTRY) * log_max_entries);
+	(LK_DEADLOCK_LOG_ENTRY *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (LK_DEADLOCK_LOG_ENTRY) * log_max_entries);
 
       if (log_entries != NULL)
 	{
@@ -8018,8 +8012,7 @@ lock_transient_scope_start (THREAD_ENTRY * thread_p)
   if (scope - 1 > tran_lock->transient.outer_size)
     {
       size = MAX (8, 2 * tran_lock->transient.outer_size);
-      grown =
-	(int *) shmem_realloc (SHMEM_ID_LOCK_TABLE, tran_lock->transient.outer_total, size * sizeof (int));
+      grown = (int *) shmem_realloc (SHMEM_ID_LOCK_TABLE, tran_lock->transient.outer_total, size * sizeof (int));
       if (grown == NULL)
 	{
 	  tran_lock->transient.uncounted_from = scope;
@@ -8244,7 +8237,7 @@ lock_count_transient (LK_TRAN_TRANSIENT * transient, LK_ENTRY * entry_ptr)
 	  size = MAX (8, 2 * transient->overlap_size);
 	  grown =
 	    (LK_TRANSIENT_OVERLAP *) shmem_realloc (SHMEM_ID_LOCK_TABLE, transient->overlap,
-						       size * sizeof (LK_TRANSIENT_OVERLAP));
+						    size * sizeof (LK_TRANSIENT_OVERLAP));
 	  if (grown == NULL)
 	    {
 	      return;
@@ -11389,7 +11382,9 @@ lock_build_degraded_WFG (THREAD_ENTRY * thread_p)
 
   /* Pass A: mark waiting transactions (0 allocations). */
   {
-    lk_hashmap_iterator it_a { thread_p, lk_Gl.m_obj_hash_table };
+    lk_hashmap_iterator it_a
+    {
+    thread_p, lk_Gl.m_obj_hash_table};
     for (LK_RES * res_ptr = it_a.iterate (); res_ptr != NULL; res_ptr = it_a.iterate ())
       {
 	for (LK_ENTRY * hi = res_ptr->holder; hi != NULL && hi->blocked_mode != NULL_LOCK; hi = hi->next)
@@ -11411,7 +11406,9 @@ lock_build_degraded_WFG (THREAD_ENTRY * thread_p)
 
   /* Pass B: add at most 1 pseudo-random waiting edge per waiter (<= num_tran_indices <= mid_twfg_edge_count). */
   {
-    lk_hashmap_iterator it_b { thread_p, lk_Gl.m_obj_hash_table };
+    lk_hashmap_iterator it_b
+    {
+    thread_p, lk_Gl.m_obj_hash_table};
     for (LK_RES * res_ptr = it_b.iterate (); res_ptr != NULL; res_ptr = it_b.iterate ())
       {
 	for (LK_ENTRY * hi = res_ptr->holder; hi != NULL && hi->blocked_mode != NULL_LOCK; hi = hi->next)
@@ -11480,140 +11477,140 @@ lock_detect_local_deadlock (THREAD_ENTRY * thread_p)
   // *INDENT-OFF*
   lk_hashmap_iterator iterator { thread_p, lk_Gl.m_obj_hash_table };
   // *INDENT-ON*
-  for (res_ptr = iterator.iterate (); res_ptr != NULL; res_ptr = iterator.iterate ())
-    {
-      /* holding resource mutex */
-      if (res_ptr->holder == NULL)
-	{
-	  for (hi = res_ptr->waiter; hi != NULL; hi = hi->next)
-	    {
-	      if (lock_entry_is_prequeued (hi))
-		{
-		  break;
-		}
-	    }
-	  if (res_ptr->waiter == NULL || hi != NULL)
-	    {
-	      /* no waiter; or the last holder left while an owner queued here is not asleep yet: it grants itself
-	       * (lock_ask_row_handoff ()) */
-	      continue;
-	    }
-	  else
-	    {
+    for (res_ptr = iterator.iterate (); res_ptr != NULL; res_ptr = iterator.iterate ())
+      {
+	/* holding resource mutex */
+	if (res_ptr->holder == NULL)
+	  {
+	    for (hi = res_ptr->waiter; hi != NULL; hi = hi->next)
+	      {
+		if (lock_entry_is_prequeued (hi))
+		  {
+		    break;
+		  }
+	      }
+	    if (res_ptr->waiter == NULL || hi != NULL)
+	      {
+		/* no waiter; or the last holder left while an owner queued here is not asleep yet: it grants itself
+		 * (lock_ask_row_handoff ()) */
+		continue;
+	      }
+	    else
+	      {
 #if defined(CUBRID_DEBUG)
-	      FILE *lk_fp;
-	      time_t cur_time;
-	      char time_val[CTIME_MAX];
+		FILE *lk_fp;
+		time_t cur_time;
+		char time_val[CTIME_MAX];
 
-	      lk_fp = fopen ("lock_waiter_only_info.log", "a");
-	      if (lk_fp != NULL)
-		{
-		  cur_time = time (NULL);
-		  (void) ctime_r (&cur_time, time_val);
-		  fprintf (lk_fp, "##########################################\n");
-		  fprintf (lk_fp, "# current time: %s\n", time_val);
-		  lock_dump_resource (lk_fp, res_ptr);
-		  fprintf (lk_fp, "##########################################\n");
-		  fclose (lk_fp);
-		}
+		lk_fp = fopen ("lock_waiter_only_info.log", "a");
+		if (lk_fp != NULL)
+		  {
+		    cur_time = time (NULL);
+		    (void) ctime_r (&cur_time, time_val);
+		    fprintf (lk_fp, "##########################################\n");
+		    fprintf (lk_fp, "# current time: %s\n", time_val);
+		    lock_dump_resource (lk_fp, res_ptr);
+		    fprintf (lk_fp, "##########################################\n");
+		    fclose (lk_fp);
+		  }
 #endif /* CUBRID_DEBUG */
-	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_LK_LOCK_WAITER_ONLY, 1, "lock_waiter_only_info.log");
+		er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_LK_LOCK_WAITER_ONLY, 1, "lock_waiter_only_info.log");
 
-	      if (res_ptr->total_holders_mode != NULL_LOCK)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_TOTAL_HOLDERS_MODE, 1, res_ptr->total_holders_mode);
-		  res_ptr->total_holders_mode = NULL_LOCK;
-		}
-	      (void) lock_grant_blocked_waiter (thread_p, res_ptr);
-	    }
-	}
+		if (res_ptr->total_holders_mode != NULL_LOCK)
+		  {
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_TOTAL_HOLDERS_MODE, 1, res_ptr->total_holders_mode);
+		    res_ptr->total_holders_mode = NULL_LOCK;
+		  }
+		(void) lock_grant_blocked_waiter (thread_p, res_ptr);
+	      }
+	  }
 
-      /* among holders */
-      for (hi = res_ptr->holder; hi != NULL && !wfg_overflow; hi = hi->next)
-	{
-	  if (hi->blocked_mode == NULL_LOCK)
-	    {
-	      break;
-	    }
-	  for (hj = hi->next; hj != NULL && !wfg_overflow; hj = hj->next)
-	    {
-	      assert (hi->granted_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
-	      assert (hj->granted_mode >= NULL_LOCK && hj->blocked_mode >= NULL_LOCK);
+	/* among holders */
+	for (hi = res_ptr->holder; hi != NULL && !wfg_overflow; hi = hi->next)
+	  {
+	    if (hi->blocked_mode == NULL_LOCK)
+	      {
+		break;
+	      }
+	    for (hj = hi->next; hj != NULL && !wfg_overflow; hj = hj->next)
+	      {
+		assert (hi->granted_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
+		assert (hj->granted_mode >= NULL_LOCK && hj->blocked_mode >= NULL_LOCK);
 
-	      compat1 = lock_compat (hj->blocked_mode, hi->granted_mode);
-	      compat2 = lock_compat (hj->blocked_mode, hi->blocked_mode);
-	      if (compat1 == LOCK_COMPAT_NO || compat2 == LOCK_COMPAT_NO)
-		{
-		  if (lock_add_WFG_edge (hj->tran_index, hi->tran_index, true, hj->thrd_entry->lockwait_stime, hi,
-					 hj) != NO_ERROR)
-		    {
-		      wfg_overflow = true;
-		      break;
-		    }
-		}
+		compat1 = lock_compat (hj->blocked_mode, hi->granted_mode);
+		compat2 = lock_compat (hj->blocked_mode, hi->blocked_mode);
+		if (compat1 == LOCK_COMPAT_NO || compat2 == LOCK_COMPAT_NO)
+		  {
+		    if (lock_add_WFG_edge (hj->tran_index, hi->tran_index, true, hj->thrd_entry->lockwait_stime, hi,
+					   hj) != NO_ERROR)
+		      {
+			wfg_overflow = true;
+			break;
+		      }
+		  }
 
-	      compat1 = lock_compat (hi->blocked_mode, hj->granted_mode);
-	      if (compat1 == LOCK_COMPAT_NO)
-		{
-		  if (lock_add_WFG_edge (hi->tran_index, hj->tran_index, true, hi->thrd_entry->lockwait_stime, hj,
-					 hi) != NO_ERROR)
-		    {
-		      wfg_overflow = true;
-		      break;
-		    }
-		}
-	    }
-	}
+		compat1 = lock_compat (hi->blocked_mode, hj->granted_mode);
+		if (compat1 == LOCK_COMPAT_NO)
+		  {
+		    if (lock_add_WFG_edge (hi->tran_index, hj->tran_index, true, hi->thrd_entry->lockwait_stime, hj,
+					   hi) != NO_ERROR)
+		      {
+			wfg_overflow = true;
+			break;
+		      }
+		  }
+	      }
+	  }
 
-      /* from waiters in the waiter to holders */
-      for (hi = res_ptr->holder; hi != NULL && !wfg_overflow; hi = hi->next)
-	{
-	  for (hj = res_ptr->waiter; hj != NULL && !wfg_overflow; hj = hj->next)
-	    {
-	      assert (hi->granted_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
-	      assert (hj->granted_mode >= NULL_LOCK && hj->blocked_mode >= NULL_LOCK);
+	/* from waiters in the waiter to holders */
+	for (hi = res_ptr->holder; hi != NULL && !wfg_overflow; hi = hi->next)
+	  {
+	    for (hj = res_ptr->waiter; hj != NULL && !wfg_overflow; hj = hj->next)
+	      {
+		assert (hi->granted_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
+		assert (hj->granted_mode >= NULL_LOCK && hj->blocked_mode >= NULL_LOCK);
 
-	      compat1 = lock_compat (hj->blocked_mode, hi->granted_mode);
-	      compat2 = lock_compat (hj->blocked_mode, hi->blocked_mode);
-	      if (compat1 == LOCK_COMPAT_NO || compat2 == LOCK_COMPAT_NO)
-		{
-		  if (lock_add_WFG_edge (hj->tran_index, hi->tran_index, true, hj->thrd_entry->lockwait_stime, hi,
-					 hj) != NO_ERROR)
-		    {
-		      wfg_overflow = true;
-		      break;
-		    }
-		}
-	    }
-	}
+		compat1 = lock_compat (hj->blocked_mode, hi->granted_mode);
+		compat2 = lock_compat (hj->blocked_mode, hi->blocked_mode);
+		if (compat1 == LOCK_COMPAT_NO || compat2 == LOCK_COMPAT_NO)
+		  {
+		    if (lock_add_WFG_edge (hj->tran_index, hi->tran_index, true, hj->thrd_entry->lockwait_stime, hi,
+					   hj) != NO_ERROR)
+		      {
+			wfg_overflow = true;
+			break;
+		      }
+		  }
+	      }
+	  }
 
-      /* from waiters in the waiter to other waiters in the waiter */
-      for (hi = res_ptr->waiter; hi != NULL && !wfg_overflow; hi = hi->next)
-	{
-	  for (hj = hi->next; hj != NULL && !wfg_overflow; hj = hj->next)
-	    {
-	      assert (hj->blocked_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
+	/* from waiters in the waiter to other waiters in the waiter */
+	for (hi = res_ptr->waiter; hi != NULL && !wfg_overflow; hi = hi->next)
+	  {
+	    for (hj = hi->next; hj != NULL && !wfg_overflow; hj = hj->next)
+	      {
+		assert (hj->blocked_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
 
-	      compat1 = lock_compat (hj->blocked_mode, hi->blocked_mode);
-	      if (compat1 == LOCK_COMPAT_NO)
-		{
-		  if (lock_add_WFG_edge (hj->tran_index, hi->tran_index, false, hj->thrd_entry->lockwait_stime, hi,
-					 hj) != NO_ERROR)
-		    {
-		      wfg_overflow = true;
-		      break;
-		    }
-		}
-	    }
-	}
+		compat1 = lock_compat (hj->blocked_mode, hi->blocked_mode);
+		if (compat1 == LOCK_COMPAT_NO)
+		  {
+		    if (lock_add_WFG_edge (hj->tran_index, hi->tran_index, false, hj->thrd_entry->lockwait_stime, hi,
+					   hj) != NO_ERROR)
+		      {
+			wfg_overflow = true;
+			break;
+		      }
+		  }
+	      }
+	  }
 
-      if (wfg_overflow)
-	{
-	  lk_Gl.m_obj_hash_table.unlock (thread_p, res_ptr);
-	  iterator.restart ();
-	  break;
-	}
-    }
+	if (wfg_overflow)
+	  {
+	    lk_Gl.m_obj_hash_table.unlock (thread_p, res_ptr);
+	    iterator.restart ();
+	    break;
+	  }
+      }
   }
 
   if (wfg_overflow)
@@ -12148,8 +12145,7 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
 	}
 
       /* allocate momory space for saving exclusive lock information */
-      acqlocks->locks =
-	(LK_ACQ_LOCK *) shmem_alloc (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks);
+      acqlocks->locks = (LK_ACQ_LOCK *) shmem_alloc (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks);
       if (acqlocks->locks == NULL)
 	{
 	  pthread_mutex_unlock (&tran_lock->hold_mutex);

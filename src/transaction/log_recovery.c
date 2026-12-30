@@ -4011,20 +4011,19 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
   const int log_recovery_redo_parallel_count = log_recovery_get_redo_parallel_count ();
 
   try
-    {
-      reusable_jobs.initialize (log_recovery_redo_parallel_count);
+  {
+    reusable_jobs.initialize (log_recovery_redo_parallel_count);
       // *INDENT-OFF*
       parallel_recovery_redo.reset (cubmem::alloc_new<cublog::redo_parallel> (shmem_get_heap_id (SHMEM_ID_LOG_RECOVERY), log_recovery_redo_parallel_count, false, MAX_LSA, redo_context));
       // *INDENT-ON*
-    }
+  }
   catch (const std::bad_alloc &)
-    {
-      parallel_recovery_redo.reset (nullptr);
-    }
+  {
+    parallel_recovery_redo.reset (nullptr);
+  }
   if (parallel_recovery_redo == nullptr)
     {
-      _er_log_debug (ARG_FILE_LINE,
-		     "parallel recovery redo fell back to serial redo due to shared_memory_limit\n");
+      _er_log_debug (ARG_FILE_LINE, "parallel recovery redo fell back to serial redo due to shared_memory_limit\n");
       er_clear ();
     }
 #endif
@@ -4462,7 +4461,7 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 
 			if ((tdes->coord->ack_received =
 			     (bool *) shmem_alloc (SHMEM_ID_TRAN_2PC,
-						      sizeof (bool) * tdes->coord->num_particps)) == NULL)
+						   sizeof (bool) * tdes->coord->num_particps)) == NULL)
 			  {
 			    /* Out of memory */
 			    LSA_SET_NULL (&log_Gl.unique_stats_table.curr_rcv_rec_lsa);

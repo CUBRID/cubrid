@@ -1608,23 +1608,23 @@ vacuum_boot (THREAD_ENTRY * thread_p)
 
   // create context managers
   try
-    {
-      vacuum_Master_entry_manager = shmem_new (SHMEM_ID_VACUUM, vacuum_master_entry_manager);
-      vacuum_Worker_entry_manager = shmem_new (SHMEM_ID_VACUUM, vacuum_worker_entry_manager);
-      if (vacuum_Master_entry_manager == NULL || vacuum_Worker_entry_manager == NULL)
-	{
-	  throw std::bad_alloc ();
-	}
-    }
+  {
+    vacuum_Master_entry_manager = shmem_new (SHMEM_ID_VACUUM, vacuum_master_entry_manager);
+    vacuum_Worker_entry_manager = shmem_new (SHMEM_ID_VACUUM, vacuum_worker_entry_manager);
+    if (vacuum_Master_entry_manager == NULL || vacuum_Worker_entry_manager == NULL)
+      {
+	throw std::bad_alloc ();
+      }
+  }
   catch (const std::bad_alloc &)
-    {
-      shmem_delete (SHMEM_ID_VACUUM, vacuum_Worker_entry_manager);
-      vacuum_Worker_entry_manager = NULL;
-      shmem_delete (SHMEM_ID_VACUUM, vacuum_Master_entry_manager);
-      vacuum_Master_entry_manager = NULL;
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (vacuum_worker_entry_manager));
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
+  {
+    shmem_delete (SHMEM_ID_VACUUM, vacuum_Worker_entry_manager);
+    vacuum_Worker_entry_manager = NULL;
+    shmem_delete (SHMEM_ID_VACUUM, vacuum_Master_entry_manager);
+    vacuum_Master_entry_manager = NULL;
+    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (vacuum_worker_entry_manager));
+    return ER_OUT_OF_VIRTUAL_MEMORY;
+  }
 
 #if defined (SERVER_MODE)
 
@@ -5164,10 +5164,10 @@ vacuum_process_log_record (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, LOG_
 	{
 	  /* Not enough space to save all undo data. Expand worker's undo data buffer. */
 #if defined (SERVER_MODE)
-	  new_undo_data_buffer = (char *) memseg_realloc (worker->scratch_heap_id, worker->undo_data_buffer, *undo_data_size);
-#else
 	  new_undo_data_buffer =
-	    (char *) shmem_realloc (SHMEM_ID_VACUUM, worker->undo_data_buffer, *undo_data_size);
+	    (char *) memseg_realloc (worker->scratch_heap_id, worker->undo_data_buffer, *undo_data_size);
+#else
+	  new_undo_data_buffer = (char *) shmem_realloc (SHMEM_ID_VACUUM, worker->undo_data_buffer, *undo_data_size);
 #endif
 	  if (new_undo_data_buffer == NULL)
 	    {
@@ -5492,8 +5492,7 @@ vacuum_load_dropped_files_from_disk (THREAD_ENTRY * thread_p)
       vacuum_Dropped_files_count += (INT32) page_count;
 
 #if !defined (NDEBUG)
-      track_new =
-	(VACUUM_TRACK_DROPPED_FILES *) shmem_alloc (SHMEM_ID_VACUUM, VACUUM_TRACK_DROPPED_FILES_SIZE);
+      track_new = (VACUUM_TRACK_DROPPED_FILES *) shmem_alloc (SHMEM_ID_VACUUM, VACUUM_TRACK_DROPPED_FILES_SIZE);
       if (track_new == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, VACUUM_TRACK_DROPPED_FILES_SIZE);
@@ -8488,11 +8487,11 @@ vacuum_collect_heap_objects (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, OI
 #if defined (SERVER_MODE)
       new_buffer =
 	(VACUUM_HEAP_OBJECT *) memseg_realloc (worker->scratch_heap_id, worker->heap_objects,
-					      new_capacity * sizeof (VACUUM_HEAP_OBJECT));
+					       new_capacity * sizeof (VACUUM_HEAP_OBJECT));
 #else
       new_buffer =
 	(VACUUM_HEAP_OBJECT *) shmem_realloc (SHMEM_ID_VACUUM, worker->heap_objects,
-						 new_capacity * sizeof (VACUUM_HEAP_OBJECT));
+					      new_capacity * sizeof (VACUUM_HEAP_OBJECT));
 #endif
       if (new_buffer == NULL)
 	{

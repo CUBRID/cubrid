@@ -278,7 +278,7 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
 	}
 
       context = shmem_new (SHMEM_ID_SESSION_TABLE, internal_lob_xasl_dml_context, slot_configs, xasl_id,
-			      dbval_count, ptr, dbval_data_size, query_flag, client_cache_time, query_timeout);
+			   dbval_count, ptr, dbval_data_size, query_flag, client_cache_time, query_timeout);
     }
   catch (std::bad_alloc &)
     {

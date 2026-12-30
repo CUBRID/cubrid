@@ -148,7 +148,7 @@ _DEFUN (Balloc, (ptr, k), struct _reent * ptr _AND int k)
     {
 #if defined (SERVER_MODE)
       struct _Bigint **new_list = (struct _Bigint **) memseg_realloc ((UINTPTR) ptr->_workmem_heap, ptr->_freelist,
-								     new_k * sizeof (struct _Bigint *));
+								      new_k * sizeof (struct _Bigint *));
 #else
       struct _Bigint **new_list = (struct _Bigint **) realloc (ptr->_freelist,
 							       new_k * sizeof (struct _Bigint *));

@@ -221,13 +221,13 @@ namespace cubthread
     , m_error ()
     , m_cleared (false)
     , m_alloc_tracker (*alloc_thread_mgr_or_throw<cubbase::alloc_tracker> (
-				      ALLOC_TRACK_NAME, ENABLE_TRACKERS, ALLOC_TRACK_MAX_ITEMS, ALLOC_TRACK_RES_NAME))
+			       ALLOC_TRACK_NAME, ENABLE_TRACKERS, ALLOC_TRACK_MAX_ITEMS, ALLOC_TRACK_RES_NAME))
     , m_element_tracker (*alloc_thread_mgr_or_throw<cubbase::alloc_tracker> (
-					"Area Elements and Cache Fixes", ENABLE_TRACKERS, ALLOC_TRACK_MAX_ITEMS, ALLOC_TRACK_RES_NAME,
-					ELEMENT_TRACK_MAX_AMOUNT))
+				 "Area Elements and Cache Fixes", ENABLE_TRACKERS, ALLOC_TRACK_MAX_ITEMS, ALLOC_TRACK_RES_NAME,
+				 ELEMENT_TRACK_MAX_AMOUNT))
     , m_pgbuf_tracker (*alloc_thread_mgr_or_throw<cubbase::pgbuf_tracker> (
-				      PGBUF_TRACK_NAME, ENABLE_TRACKERS, PGBUF_TRACK_MAX_ITEMS, PGBUF_TRACK_RES_NAME,
-				      PGBUF_TRACK_MAX_AMOUNT))
+			       PGBUF_TRACK_NAME, ENABLE_TRACKERS, PGBUF_TRACK_MAX_ITEMS, PGBUF_TRACK_RES_NAME,
+			       PGBUF_TRACK_MAX_AMOUNT))
     , m_csect_tracker (*alloc_thread_mgr_or_throw<cubsync::critical_section_tracker> (ENABLE_TRACKERS))
     , m_csect_hold_count (0)
 #if defined (SERVER_MODE)

@@ -490,7 +490,7 @@ xcache_initialize (THREAD_ENTRY * thread_p)
 
   xcache_Cleanup_array =
     (XCACHE_CLEANUP_CANDIDATE *) shmem_alloc (SHMEM_ID_XCACHE_META,
-						 xcache_Soft_capacity * sizeof (XCACHE_CLEANUP_CANDIDATE));
+					      xcache_Soft_capacity * sizeof (XCACHE_CLEANUP_CANDIDATE));
   if (xcache_Cleanup_array == NULL)
     {
       xcache_Hashmap.destroy ();
@@ -575,7 +575,7 @@ xcache_stats_slots_alloc (void)
 
   xcache_Global.stats_slots =
     (XCACHE_STATS_SLOT *) shmem_heap_alloc_aligned (SHMEM_ID_XCACHE_META, alignof (XCACHE_STATS_SLOT),
-						      n_slots * sizeof (XCACHE_STATS_SLOT));
+						    n_slots * sizeof (XCACHE_STATS_SLOT));
   if (xcache_Global.stats_slots == NULL)
     {
       xcache_log ("could not allocate statistics slots; counting in the shared statistics.\n");
@@ -711,8 +711,7 @@ xasl_cache_ent::init_clone_cache ()
 static void *
 xcache_entry_alloc (void)
 {
-  XASL_CACHE_ENTRY *xcache_entry =
-    (XASL_CACHE_ENTRY *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (XASL_CACHE_ENTRY));
+  XASL_CACHE_ENTRY *xcache_entry = (XASL_CACHE_ENTRY *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (XASL_CACHE_ENTRY));
   if (xcache_entry == NULL)
     {
       return NULL;
@@ -2984,7 +2983,7 @@ xcache_evict_clones_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
 {
   constexpr int CAND_CAP = 64;
   constexpr int TMP_CAP = 32;
-  cubmem::oldest_candidate_heap<XASL_ID, CAND_CAP> cands;
+  cubmem::oldest_candidate_heap < XASL_ID, CAND_CAP > cands;
   XASL_CLONE tmp[TMP_CAP];
   size_t freed_bytes = 0;
 
@@ -3082,7 +3081,7 @@ size_t
 xcache_evict_no_list_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
 {
   constexpr int CAND_CAP = 64;
-  cubmem::oldest_candidate_heap<XASL_ID, CAND_CAP> cands;
+  cubmem::oldest_candidate_heap < XASL_ID, CAND_CAP > cands;
   size_t evicted = 0;
   size_t freed_bytes = 0;
 
@@ -3402,8 +3401,7 @@ xcache_retire_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, X
 	      if (xcache_entry->cache_clones == &xcache_entry->one_clone)
 		{
 		  assert (xcache_entry->cache_clones_capacity == 1);
-		  new_clones =
-		    (XASL_CLONE *) shmem_alloc (SHMEM_ID_XCACHE_META, new_capacity * sizeof (XASL_CLONE));
+		  new_clones = (XASL_CLONE *) shmem_alloc (SHMEM_ID_XCACHE_META, new_capacity * sizeof (XASL_CLONE));
 		  if (new_clones != NULL)
 		    {
 		      new_clones[0].xasl = xcache_entry->cache_clones[0].xasl;
@@ -3414,7 +3412,7 @@ xcache_retire_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, X
 		{
 		  new_clones =
 		    (XASL_CLONE *) shmem_realloc (SHMEM_ID_XCACHE_META, xcache_entry->cache_clones,
-						     new_capacity * sizeof (XASL_CLONE));
+						  new_capacity * sizeof (XASL_CLONE));
 		}
 	      if (new_clones == NULL)
 		{

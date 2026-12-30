@@ -1264,7 +1264,7 @@ namespace cubload
 			     LOADDB_INTERNAL_LOB_RING_SLOTS, (std::size_t) DB_PAGESIZE, m_heap_id);
 #else
 	      ring = std::make_shared<internal_lob_load_ring> (LOADDB_INTERNAL_LOB_RING_SLOTS,
-							       (std::size_t) DB_PAGESIZE, m_heap_id);
+		     (std::size_t) DB_PAGESIZE, m_heap_id);
 #endif
 	    }
 	  catch (const std::bad_alloc &)

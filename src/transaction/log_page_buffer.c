@@ -696,7 +696,7 @@ logpb_initialize_pool (THREAD_ENTRY * thread_p)
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error;
     }
-  size = (size_t) logpb_chkpt_trans_cap * sizeof (*logpb_chkpt_topops_buf);
+  size = (size_t) logpb_chkpt_trans_cap *sizeof (*logpb_chkpt_topops_buf);
   logpb_chkpt_topops_cap = logpb_chkpt_trans_cap;
   logpb_chkpt_topops_buf = (LOG_INFO_CHKPT_SYSOP *) shmem_alloc (SHMEM_ID_LOG_MGR, size);
   if (logpb_chkpt_topops_buf == NULL)
@@ -7712,9 +7712,8 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   if (tmp_chkpt.ntrans > logpb_chkpt_trans_cap)
     {
-      LOG_INFO_CHKPT_TRANS *ptr =
-	(LOG_INFO_CHKPT_TRANS *) shmem_realloc (SHMEM_ID_LOG_MGR, logpb_chkpt_trans_buf,
-						   (size_t) length_all_chkpt_trans);
+      LOG_INFO_CHKPT_TRANS *ptr = (LOG_INFO_CHKPT_TRANS *) shmem_realloc (SHMEM_ID_LOG_MGR, logpb_chkpt_trans_buf,
+									  (size_t) length_all_chkpt_trans);
       if (ptr == NULL)
 	{
 	  TR_TABLE_CS_EXIT (thread_p);
@@ -11994,8 +11993,7 @@ logpb_initialize_flush_info (void)
 
   flush_info->max_toflush = log_Pb.num_buffers - 1;
   flush_info->num_toflush = 0;
-  flush_info->toflush =
-    (LOG_PAGE **) shmem_calloc (SHMEM_ID_LOG_MGR, log_Pb.num_buffers, sizeof (flush_info->toflush));
+  flush_info->toflush = (LOG_PAGE **) shmem_calloc (SHMEM_ID_LOG_MGR, log_Pb.num_buffers, sizeof (flush_info->toflush));
   if (flush_info->toflush == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

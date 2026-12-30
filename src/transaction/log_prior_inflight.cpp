@@ -1075,7 +1075,7 @@ log_prior_inflight_initialize ()
   try
     {
       table = shmem_new (SHMEM_ID_TRAN_TABLE, lockfree::tran::table, cubthread::get_thread_entry_lftransys (),
-			    log_Inflight_no_owner);
+			 log_Inflight_no_owner);
     }
   catch (const std::bad_alloc &)
     {

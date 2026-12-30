@@ -1528,7 +1528,7 @@ namespace cubthread
   {
     void *p = (alignof (worker_elastic) > 16U)
 	      ? shmem_heap_alloc_aligned (SHMEM_ID_THREAD_MGR, alignof (worker_elastic),
-					    sizeof (worker_elastic))
+					  sizeof (worker_elastic))
 	      : shmem_heap_alloc (SHMEM_ID_THREAD_MGR, sizeof (worker_elastic));
     worker_elastic *w = nullptr;
     try

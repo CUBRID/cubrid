@@ -142,8 +142,8 @@ namespace parallel_query_execute
     is_on_root_thread = cur_thread_p == parent_thread_p;
     is_outer_worker = !is_on_root_thread && px_orig_thread_entry == nullptr;
     workmem_worker_guard mem_guard ((!is_on_root_thread) ? cur_thread_p->private_heap_id : 0,
-				  (!is_on_root_thread) ? workmem_account : nullptr,
-				  (!is_on_root_thread) ? xasl_state->qctx : nullptr, is_outer_worker);
+				    (!is_on_root_thread) ? workmem_account : nullptr,
+				    (!is_on_root_thread) ? xasl_state->qctx : nullptr, is_outer_worker);
 #if !defined (NDEBUG)
     if (is_outer_worker)
       {

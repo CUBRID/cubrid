@@ -745,8 +745,7 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
       goto error;
     }
 
-  session_p->bkup.bkuphdr =
-    (FILEIO_BACKUP_HEADER *) shmem_alloc (SHMEM_ID_FILE_IO, FILEIO_BACKUP_HEADER_IO_SIZE);
+  session_p->bkup.bkuphdr = (FILEIO_BACKUP_HEADER *) shmem_alloc (SHMEM_ID_FILE_IO, FILEIO_BACKUP_HEADER_IO_SIZE);
   if (session_p->bkup.bkuphdr == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, FILEIO_BACKUP_HEADER_IO_SIZE);
@@ -3695,7 +3694,7 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
     {
       {
 	char *new_buf = (char *) shmem_realloc (SHMEM_ID_FILE_IO, session_p->bkup.buffer,
-						   backup_header_p->bkup_iosize);
+						backup_header_p->bkup_iosize);
 	if (new_buf == NULL)
 	  {
 	    return NULL;
@@ -5277,8 +5276,7 @@ fileio_allocate_backup_info (int which_bkvinf)
   else
     {
       /* allocate one */
-      temp_entry_p =
-	((FILEIO_BACKUP_INFO_ENTRY *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_BACKUP_INFO_ENTRY)));
+      temp_entry_p = ((FILEIO_BACKUP_INFO_ENTRY *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_BACKUP_INFO_ENTRY)));
       if (temp_entry_p != NULL)
 	{
 	  temp_entry_p->link = NULL;
@@ -5695,8 +5693,7 @@ fileio_page_bitmap_create (int vol_id, int total_pages, const char *vol_label)
   FILEIO_RESTORE_PAGE_BITMAP *page_bitmap;
   int page_bitmap_size;
 
-  page_bitmap =
-    (FILEIO_RESTORE_PAGE_BITMAP *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_RESTORE_PAGE_BITMAP));
+  page_bitmap = (FILEIO_RESTORE_PAGE_BITMAP *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_RESTORE_PAGE_BITMAP));
   if (page_bitmap == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (FILEIO_RESTORE_PAGE_BITMAP));

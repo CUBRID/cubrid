@@ -195,8 +195,7 @@ repl_log_info_alloc (LOG_TDES * tdes)
   LOG_REPL_RECORD *records;
 
   records =
-    (LOG_REPL_RECORD *) shmem_realloc (SHMEM_ID_TRAN_TABLE, tdes->repl_records,
-					  size * DB_SIZEOF (LOG_REPL_RECORD));
+    (LOG_REPL_RECORD *) shmem_realloc (SHMEM_ID_TRAN_TABLE, tdes->repl_records, size * DB_SIZEOF (LOG_REPL_RECORD));
   if (records == NULL)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
@@ -355,8 +354,7 @@ repl_pack_key_metadata (const OR_INDEX * index, char **data, int *length)
       return ER_HA_GENERIC_ERROR;
     }
 
-  REPL_KEY_COLUMN *columns =
-    (REPL_KEY_COLUMN *) shmem_calloc (SHMEM_ID_TRAN_TABLE, index->n_atts, sizeof (*columns));
+  REPL_KEY_COLUMN *columns = (REPL_KEY_COLUMN *) shmem_calloc (SHMEM_ID_TRAN_TABLE, index->n_atts, sizeof (*columns));
   if (columns == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, index->n_atts * sizeof (*columns));

@@ -1920,8 +1920,7 @@ int
 pr_area_init (void)
 {
   Value_area =
-    area_create_on_heap (shmem_heap_id (SHMEM_ID_VALUE_AREA), "Value containers", sizeof (DB_VALUE),
-			 VALUE_AREA_COUNT);
+    area_create_on_heap (shmem_heap_id (SHMEM_ID_VALUE_AREA), "Value containers", sizeof (DB_VALUE), VALUE_AREA_COUNT);
   if (Value_area == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -2067,7 +2066,7 @@ pr_clear_value (DB_VALUE * value)
       value->data.op = NULL;
       break;
 
-    /* set_free () ignores need_clear, so never pass a peeked SET/VOBJ (e.g. from set_get_element_nocopy ()). */
+      /* set_free () ignores need_clear, so never pass a peeked SET/VOBJ (e.g. from set_get_element_nocopy ()). */
     case DB_TYPE_SET:
     case DB_TYPE_MULTISET:
     case DB_TYPE_SEQUENCE:

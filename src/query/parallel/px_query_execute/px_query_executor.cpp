@@ -46,14 +46,14 @@ namespace parallel_query_execute
      m_workmem_account (workmem_heap_get_account (root_thread_p->private_heap_id)),
      m_worker_manager_p (worker_manager_p),
      m_job_execution_queue (shmem_new (SHMEM_ID_THREAD_MGR, queue, estimated_jobs,
-					 cubmem::qctx_heap_id (xasl_state != nullptr ? xasl_state->qctx : nullptr,
-							       SHMEM_ID_QUERY_MGR))),
+				       cubmem::qctx_heap_id (xasl_state != nullptr ? xasl_state->qctx : nullptr,
+					   SHMEM_ID_QUERY_MGR))),
      m_wake_event_p (shmem_new (SHMEM_ID_THREAD_MGR, wake_event)),
      m_is_task_running_p (shmem_new (SHMEM_ID_THREAD_MGR, bool, false)),
      m_interrupt_p (shmem_new (SHMEM_ID_THREAD_MGR, interrupt)),
      m_error_messages_p (shmem_new (SHMEM_ID_THREAD_MGR, err_messages_with_lock,
-				       cubmem::qctx_heap_id (xasl_state != nullptr ? xasl_state->qctx : nullptr,
-							     SHMEM_ID_ERROR_MGR))),
+				    cubmem::qctx_heap_id (xasl_state != nullptr ? xasl_state->qctx : nullptr,
+					SHMEM_ID_ERROR_MGR))),
      m_parallelism (parallelism),
      m_xasl_state (qexec_deep_copy_xasl_state (root_thread_p, xasl_state)),
      m_join_context (),
@@ -254,7 +254,7 @@ namespace parallel_query_execute
     if (!*m_is_task_running_p)
       {
 	task *new_task = shmem_new (SHMEM_ID_THREAD_MGR, task, m_root_thread_p, m_workmem_account,
-				       m_job_execution_queue, m_wake_event_p, m_error_messages_p, m_interrupt_p, m_worker_manager_p);
+				    m_job_execution_queue, m_wake_event_p, m_error_messages_p, m_interrupt_p, m_worker_manager_p);
 	if (new_task == nullptr)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (task));
@@ -512,7 +512,7 @@ extern "C" {
 	      if (executor_p == NULL)
 		{
 		  executor_p = shmem_new (SHMEM_ID_THREAD_MGR, query_executor, thread_p, worker_manager_p, parallelism,
-					     estimated_jobs, on_trace, xasl_state);
+					  estimated_jobs, on_trace, xasl_state);
 		  xasl_p->px_executor = executor_p;
 		  if (executor_p == NULL || !executor_p->is_valid ())
 		    {

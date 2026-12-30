@@ -312,7 +312,7 @@ struct btsort_param
 				 * as each ends; btsort's cleanup merges them into the main thread once all are done */
 #if defined(SERVER_MODE)
   workmem_query_ctx_t *qctx;
-  std::atomic<int> *px_active_workers;
+    std::atomic < int >*px_active_workers;
   pthread_mutex_t *px_mtx;	/* px_status mutex */
   pthread_cond_t *complete_cond;	/* complete condition */
 #endif
@@ -1078,7 +1078,9 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
 #if defined(SERVER_MODE)
   pthread_mutex_t px_mtx;	/* px_status mutex */
   pthread_cond_t complete_cond;	/* complete condition */
-  std::atomic<int> px_active_workers { 0 };
+  std::atomic < int >px_active_workers
+  {
+  0};
 #endif
 
 #if defined(SERVER_MODE)
@@ -1258,8 +1260,7 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
   else
     {
       px_sort_param =
-	(BTSORT_PARAM *) bt_load_alloc (sort_param->qctx_hid,
-					sizeof (BTSORT_PARAM) * sort_param->px_parallel_num);
+	(BTSORT_PARAM *) bt_load_alloc (sort_param->qctx_hid, sizeof (BTSORT_PARAM) * sort_param->px_parallel_num);
       if (px_sort_param == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -5283,8 +5284,7 @@ btsort_run_add_new (HL_HEAPID qctx_hid, BTSORT_FILE_CONTENTS * file_contents, in
     {
       new_total_elements = ((int) (((float) file_contents->num_slots * BTSORT_EXPAND_DYN_ARRAY_RATIO) + 0.5));
       new_num_pages =
-	(int *) bt_load_realloc (qctx_hid, file_contents->num_pages,
-				 (size_t) new_total_elements * sizeof (int));
+	(int *) bt_load_realloc (qctx_hid, file_contents->num_pages, (size_t) new_total_elements * sizeof (int));
       if (new_num_pages == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

@@ -7636,7 +7636,7 @@ expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots, struct shme
       prog->slots =
 #if defined (SERVER_MODE)
 	(DB_VALUE *) shmem_heap_alloc_aligned (SHMEM_ID_XCACHE_META, EXPR_CACHE_LINE,
-						 sizeof (DB_VALUE) * MAX (1, prog->n_slots));
+					       sizeof (DB_VALUE) * MAX (1, prog->n_slots));
 #else
 	(DB_VALUE *) cub_aligned_alloc (EXPR_CACHE_LINE, sizeof (DB_VALUE) * MAX (1, prog->n_slots), __FILE__,
 					__LINE__);

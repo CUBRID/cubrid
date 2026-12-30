@@ -341,8 +341,7 @@ global_tran_queue_expand (void)
 
   new_size = global_tran_queue_size + GLOBAL_TRAN_QUEUE_GROW_SIZE;
   new_queue =
-    (GLOBAL_TRAN_QUEUE_ENTRY *) shmem_alloc (SHMEM_ID_DBLINK_2PC,
-						new_size * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+    (GLOBAL_TRAN_QUEUE_ENTRY *) shmem_alloc (SHMEM_ID_DBLINK_2PC, new_size * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
   if (new_queue == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -841,7 +840,7 @@ static int
 global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, int end_in_flight_slot)
 {
   GLOBAL_TRAN_QUEUE_ENTRY queued_entry;
-  cubthread::entry_callable_task *worker_task = NULL;
+  cubthread::entry_callable_task * worker_task = NULL;
   bool is_first;
 
   assert (entry != NULL);
@@ -1159,7 +1158,7 @@ dblink_2pc_daemon_init (void)
 
   global_tran_queue =
     (GLOBAL_TRAN_QUEUE_ENTRY *) shmem_alloc (SHMEM_ID_DBLINK_2PC,
-						GLOBAL_TRAN_QUEUE_INIT_SIZE * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+					     GLOBAL_TRAN_QUEUE_INIT_SIZE * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
   if (global_tran_queue == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

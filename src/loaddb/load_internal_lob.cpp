@@ -38,7 +38,7 @@ namespace cubload
 {
 
   internal_lob_load_ring::internal_lob_load_ring (std::size_t slot_count, std::size_t slot_size,
-						  cubmem::heap_id heap_id)
+      cubmem::heap_id heap_id)
     : m_heap_id (heap_id)
     , m_mutex ()
     , m_not_full ()

@@ -1100,7 +1100,7 @@ dwb_create_blocks (THREAD_ENTRY *thread_p, unsigned int num_blocks, unsigned int
   for (i = 0; i < num_blocks; i++)
     {
       blocks[i].ordered_slots =
-	(DWB_SLOT *) shmem_alloc (SHMEM_ID_DWB_CTRL, (num_block_pages + 1) * sizeof (DWB_SLOT));
+	      (DWB_SLOT *) shmem_alloc (SHMEM_ID_DWB_CTRL, (num_block_pages + 1) * sizeof (DWB_SLOT));
       if (blocks[i].ordered_slots == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2275,7 +2275,7 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
 
   /* Order slots by VPID, to flush faster. */
   error_code = dwb_block_create_ordered_slots (block, &p_dwb_ordered_slots, &ordered_slots_length,
-					       &ordered_slots_allocated);
+	       &ordered_slots_allocated);
   if (error_code != NO_ERROR)
     {
       error_code = ER_FAILED;
@@ -3328,7 +3328,7 @@ dwb_load_and_recover_pages (THREAD_ENTRY *thread_p, const char *dwb_path_p, cons
 
 	  /* Order slots by VPID, to flush faster. */
 	  error_code = dwb_block_create_ordered_slots (rcv_block, &p_dwb_ordered_slots, &ordered_slots_length,
-						       &ordered_slots_allocated);
+		       &ordered_slots_allocated);
 	  if (error_code != NO_ERROR)
 	    {
 	      error_code = ER_FAILED;

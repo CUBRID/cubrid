@@ -265,11 +265,11 @@ namespace test_lockfree
       g_uninit_calls = 0;
       tran::system transys { 1,
 #if defined (SERVER_MODE)
-	shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			     shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-	0
+			     0
 #endif
-      };
+			   };
       tran::index idx = transys.assign_index ();
       {
 	adv_hashmap hash;
@@ -307,11 +307,11 @@ namespace test_lockfree
       g_uninit_calls = 0;
       tran::system transys { ABANDONED,
 #if defined (SERVER_MODE)
-	shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			     shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-	0
+			     0
 #endif
-      };
+			   };
       {
 	adv_hashmap hash;
 	if (hash.init (transys, HASH_SIZE, 2, 100, ed) != NO_ERROR)
@@ -425,11 +425,11 @@ namespace test_lockfree
     {
       tran::system l_transys { 2,
 #if defined (SERVER_MODE)
-      shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-      0
+			       0
 #endif
-    };
+			     };
       tran::index l_index = l_transys.assign_index ();
       adv_hashmap l_hash;
       l_hash.init (l_transys, HASH_SIZE, BLOCK_SIZE, BLOCK_COUNT, g_adv_edesc);
@@ -461,11 +461,11 @@ namespace test_lockfree
       lf_tran_system l_transys;
       lf_tran_system_init_on_heap (&l_transys, 2,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-				 0
+				   0
 #endif
-				);
+				  );
       adv_lf_hash l_hash;
       l_hash.init (l_transys, (int) HASH_SIZE, (int) BLOCK_COUNT, (int) BLOCK_SIZE, g_adv_edesc);
       lf_tran_entry *l_tran = lf_tran_request_entry (&l_transys);
@@ -522,11 +522,11 @@ namespace test_lockfree
 
     tran::system *l_transys = new tran::system { 2,
 #if defined (SERVER_MODE)
-      shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+	shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-      0
+	0
 #endif
-    };
+					       };
     freelist<adv_oom_data> *l_freelist = new freelist<adv_oom_data> { *l_transys, BLOCK_SIZE, BLOCK_COUNT };
     tran::index l_index = l_transys->assign_index ();
 
@@ -585,11 +585,11 @@ namespace test_lockfree
 
     tran::system l_transys { 2,
 #if defined (SERVER_MODE)
-      shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			     shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-      0
+			     0
 #endif
-    };
+			   };
     tran::index l_index = l_transys.assign_index ();
     adv_hashmap l_hash;
     l_hash.init (l_transys, CAP_HASH_SIZE, CAP_BLOCK_SIZE, CAP_BLOCK_COUNT, g_adv_edesc);
@@ -801,11 +801,11 @@ namespace test_lockfree
     {
       tran::system l_transys { 2,
 #if defined (SERVER_MODE)
-      shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-      0
+			       0
 #endif
-    };
+			     };
       tran::index l_index = l_transys.assign_index ();
       adv_hashmap l_hash;
       l_hash.init (l_transys, ITER_HASH_SIZE, 16, 4, g_adv_edesc);
@@ -907,11 +907,11 @@ namespace test_lockfree
       lf_tran_system l_transys;
       lf_tran_system_init_on_heap (&l_transys, 2,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-				 0
+				   0
 #endif
-				);
+				  );
       adv_lf_hash l_hash;
       l_hash.init (l_transys, (int) ITER_HASH_SIZE, 4, 16, g_adv_edesc);
       lf_tran_entry *l_tran = lf_tran_request_entry (&l_transys);
@@ -1172,11 +1172,11 @@ namespace test_lockfree
 
       tran::system l_transys { THREADS,
 #if defined (SERVER_MODE)
-	shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-	0
+			       0
 #endif
-      };
+			     };
       std::vector<tran::index> l_indexes;
       for (size_t i = 0; i < THREADS; i++)
 	{
@@ -1230,11 +1230,11 @@ namespace test_lockfree
       lf_tran_system l_transys;
       lf_tran_system_init_on_heap (&l_transys, (int) THREADS,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-				 0
+				   0
 #endif
-				);
+				  );
       std::vector<lf_tran_entry *> l_trans;
       for (size_t i = 0; i < THREADS; i++)
 	{
@@ -1438,11 +1438,11 @@ namespace test_lockfree
 
 	tran::system l_transys { TINY_THREADS + 1,
 #if defined (SERVER_MODE)
-	  shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-	  0
+				 0
 #endif
-	};
+			       };
 	freelist<adv_item> l_freelist { l_transys, block_size, 2 };
 
 	std::vector<std::thread> l_threads;
@@ -1799,11 +1799,11 @@ namespace test_lockfree
 
 	  tran::system l_transys { MPI_THREADS + 1,
 #if defined (SERVER_MODE)
-	    shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-	    0
+				   0
 #endif
-	  };
+				 };
 	  std::vector<tran::index> l_indexes;
 	  for (size_t i = 0; i < MPI_THREADS; i++)
 	    {
@@ -1845,11 +1845,11 @@ namespace test_lockfree
 	  lf_tran_system l_transys;
 	  lf_tran_system_init_on_heap (&l_transys, (int) MPI_THREADS + 1,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-				 0
+				       0
 #endif
-				);
+				      );
 	  std::vector<lf_tran_entry *> l_trans;
 	  for (size_t i = 0; i < MPI_THREADS; i++)
 	    {
@@ -2038,11 +2038,11 @@ namespace test_lockfree
 
 	  tran::system l_transys { CAPL_THREADS + 1,
 #if defined (SERVER_MODE)
-	    shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-	    0
+				   0
 #endif
-	  };
+				 };
 	  std::vector<tran::index> l_indexes;
 	  for (size_t i = 0; i < CAPL_THREADS; i++)
 	    {
@@ -2090,11 +2090,11 @@ namespace test_lockfree
 	  lf_tran_system l_transys;
 	  lf_tran_system_init_on_heap (&l_transys, (int) CAPL_THREADS + 1,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-				 0
+				       0
 #endif
-				);
+				      );
 	  std::vector<lf_tran_entry *> l_trans;
 	  for (size_t i = 0; i < CAPL_THREADS; i++)
 	    {
@@ -2278,11 +2278,11 @@ namespace test_lockfree
 
       tran::system l_transys { SHT_THREADS + 1,
 #if defined (SERVER_MODE)
-	shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-	0
+			       0
 #endif
-      };
+			     };
       std::vector<tran::index> l_indexes;
       for (size_t i = 0; i < SHT_THREADS; i++)
 	{
@@ -2359,11 +2359,11 @@ namespace test_lockfree
 	  lf_tran_system *sys = new lf_tran_system ();
 	  lf_tran_system_init_on_heap (sys, (int) SHT_THREADS + 1,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-				 0
+				       0
 #endif
-				);
+				      );
 	  l_transys.push_back (sys);
 	  adv_lf_hash *h = new adv_lf_hash ();
 	  test_common::custom_assert (h->init (*sys, 16, 2, 16, l_edesc) == NO_ERROR);
@@ -2601,11 +2601,11 @@ namespace test_lockfree
 
     tran::system l_transys { ICH_THREADS + 1,
 #if defined (SERVER_MODE)
-      shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			     shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-      0
+			     0
 #endif
-    };
+			   };
     std::vector<tran::index> l_indexes;
     for (size_t i = 0; i < resident; i++)
       {
@@ -2959,11 +2959,11 @@ namespace test_lockfree
 
       tran::system l_transys { THREADS + 1,
 #if defined (SERVER_MODE)
-	shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-	0
+			       0
 #endif
-      };
+			     };
       std::vector<tran::index> l_indexes;
       for (size_t i = 0; i < THREADS + 1; i++)
 	{
@@ -3028,11 +3028,11 @@ namespace test_lockfree
       lf_tran_system l_transys;
       lf_tran_system_init_on_heap (&l_transys, (int) THREADS + 1,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-				 0
+				   0
 #endif
-				);
+				  );
       std::vector<lf_tran_entry *> l_trans;
       for (size_t i = 0; i < THREADS + 1; i++)
 	{
@@ -3251,11 +3251,11 @@ namespace test_lockfree
       adv_edesc_init (*l_edesc, true, LF_ENTRY_DESCRIPTOR_MAX_ALLOC);
       tran::system *l_transys = new tran::system { 4,
 #if defined (SERVER_MODE)
-	shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+	  shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-	0
+	  0
 #endif
-      };
+						 };
       adv_hashmap *l_hash = new adv_hashmap ();
       test_common::custom_assert (l_hash->init (*l_transys, 1, 8, 2, *l_edesc) == NO_ERROR);
 
@@ -3296,11 +3296,11 @@ namespace test_lockfree
       lf_tran_system *l_transys = new lf_tran_system ();
       lf_tran_system_init_on_heap (l_transys, 4,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-				 0
+				   0
 #endif
-				);
+				  );
       adv_lf_hash *l_hash = new adv_lf_hash ();
       test_common::custom_assert (l_hash->init (*l_transys, 1, 2, 8, *l_edesc) == NO_ERROR);
 
@@ -3525,11 +3525,11 @@ namespace test_lockfree
 
     tran::system l_transys { IGP_THREADS + 1,
 #if defined (SERVER_MODE)
-      shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			     shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-      0
+			     0
 #endif
-    };
+			   };
     std::vector<tran::index> l_indexes;
     for (size_t i = 0; i < IGP_THREADS; i++)
       {
@@ -3728,11 +3728,11 @@ namespace test_lockfree
       adv_edesc_init (l_edesc, true, LF_ENTRY_DESCRIPTOR_MAX_ALLOC);
       tran::system l_transys { 2,
 #if defined (SERVER_MODE)
-      shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-      0
+			       0
 #endif
-    };
+			     };
       adv_hashmap l_hash;
       test_common::custom_assert (l_hash.init (l_transys, 1, 8, 2, l_edesc) == NO_ERROR);
       tran::index l_holder = l_transys.assign_index ();
@@ -3751,11 +3751,11 @@ namespace test_lockfree
       lf_tran_system l_transys;
       lf_tran_system_init_on_heap (&l_transys, 2,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
 #else
-				 0
+				   0
 #endif
-				);
+				  );
       adv_lf_hash l_hash;
       test_common::custom_assert (l_hash.init (l_transys, 1, 2, 8, l_edesc) == NO_ERROR);
       lf_tran_entry *l_holder = lf_tran_request_entry (&l_transys);

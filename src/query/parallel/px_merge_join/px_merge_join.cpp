@@ -150,7 +150,7 @@ namespace parallel_query
       degree = px_worker_manager->get_reserved_workers ();
 
       merge_partitions parts (cubmem::qctx_heap_id ((vd != nullptr && vd->xasl_state != nullptr)
-						    ? vd->xasl_state->qctx : nullptr, SHMEM_ID_QUERY_MGR));
+			      ? vd->xasl_state->qctx : nullptr, SHMEM_ID_QUERY_MGR));
       bool can_partition = false;
       error = compute_partitions (thread_p, outer_list_id, inner_list_id, *merge_infop, (int) degree, parts,
 				  can_partition);
@@ -164,7 +164,7 @@ namespace parallel_query
       assert (range_cnt >= 2 && range_cnt <= (int) degree);
 
       merge_manager manager (cubmem::qctx_heap_id ((vd != nullptr && vd->xasl_state != nullptr)
-						   ? vd->xasl_state->qctx : nullptr, SHMEM_ID_QUERY_MGR));
+			     ? vd->xasl_state->qctx : nullptr, SHMEM_ID_QUERY_MGR));
       manager.m_outer_list_id = outer_list_id;
       manager.m_inner_list_id = inner_list_id;
       manager.m_merge_info = merge_infop;

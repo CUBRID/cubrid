@@ -61,9 +61,9 @@ namespace parallel_scan
     bool is_worker = (&thread_ref != m_parent_thread_p);
     workmem_query_ctx_t *qctx = (m_query_entry != nullptr) ? m_query_entry->qctx : nullptr;
     workmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				  is_worker ? m_workmem_account : nullptr,
-				  is_worker ? qctx : nullptr,
-				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
+				    is_worker ? m_workmem_account : nullptr,
+				    is_worker ? qctx : nullptr,
+				    is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
 #if !defined (NDEBUG)
     if (is_worker)
       {

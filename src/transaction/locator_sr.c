@@ -696,8 +696,7 @@ start:
 		   * There is a possibility of returning to this top LSA
 		   * (savepoint). Save the action.. just in case
 		   */
-		  old_action =
-		    (LOCATOR_CLASSNAME_ACTION *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
+		  old_action = (LOCATOR_CLASSNAME_ACTION *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
 
 		  if (old_action == NULL)
 		    {
@@ -1017,8 +1016,7 @@ start:
 	       * There is a possibility of returning to this top LSA (savepoint).
 	       * Save the action.. just in case
 	       */
-	      old_action =
-		(LOCATOR_CLASSNAME_ACTION *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
+	      old_action = (LOCATOR_CLASSNAME_ACTION *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
 	      if (old_action == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*old_action));

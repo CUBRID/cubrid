@@ -49,8 +49,8 @@ namespace parallel_scan
 	return err;
       }
     cubmem::heap_id qctx_hid =
-      cubmem::qctx_heap_id ((vd != nullptr && vd->xasl_state != nullptr) ? vd->xasl_state->qctx : nullptr,
-			    SHMEM_ID_QUERY_MGR);
+	    cubmem::qctx_heap_id ((vd != nullptr && vd->xasl_state != nullptr) ? vd->xasl_state->qctx : nullptr,
+				  SHMEM_ID_QUERY_MGR);
     m_ovf.init (parallelism, qctx_hid);
     m_parallelism = MAX (parallelism, 1);
     err = bitmap_init_on_main (thread_p, scan_id, parallelism);

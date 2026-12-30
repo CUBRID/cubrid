@@ -157,7 +157,7 @@ extern CSS_CONN_ENTRY *css_find_conn_from_fd (SOCKET fd);
 extern int css_get_session_ids_for_active_connections (SESSION_ID ** ids, int *count);
 extern int css_shutdown_conn_by_tran_index (int tran_index, int wait_time);
 extern int css_shutdown_conn_for_workmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index,
-					      int wait_time);
+						int wait_time);
 extern bool css_try_claim_emergency_dba_slot (CSS_CONN_ENTRY * conn, int deadline_ms);
 extern void css_confirm_emergency_dba_slot (CSS_CONN_ENTRY * conn);
 extern void css_release_emergency_dba_slot (CSS_CONN_ENTRY * conn);

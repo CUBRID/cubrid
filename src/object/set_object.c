@@ -178,8 +178,7 @@ set_area_init (void)
   if (Set_Obj_Area == NULL)
     {
       Set_Obj_Area =
-	area_create_on_heap (shmem_heap_id (SHMEM_ID_VALUE_AREA), "Set objects", sizeof (COL),
-			     SET_AREA_COUNT);
+	area_create_on_heap (shmem_heap_id (SHMEM_ID_VALUE_AREA), "Set objects", sizeof (COL), SET_AREA_COUNT);
       if (Set_Obj_Area == NULL)
 	{
 	  goto error;

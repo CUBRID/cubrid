@@ -290,8 +290,7 @@ logtb_allocate_tdes_area (THREAD_ENTRY * thread_p, int num_indices)
     }
 
 #if defined (SERVER_MODE)
-  area->tdesarea =
-    cubmem::alloc_new_array < LOG_TDES > (shmem_get_heap_id (SHMEM_ID_TRAN_TABLE), (size_t) num_indices);
+  area->tdesarea = cubmem::alloc_new_array < LOG_TDES > (shmem_get_heap_id (SHMEM_ID_TRAN_TABLE), (size_t) num_indices);
 #else
   area->tdesarea = new LOG_TDES[num_indices];
 #endif
@@ -314,7 +313,7 @@ logtb_allocate_tdes_area (THREAD_ENTRY * thread_p, int num_indices)
       logtb_initialize_tdes (tdes, tran_index);
       tdes->topops.stack =
 	(LOG_TOPOPS_ADDRESSES *) shmem_calloc (SHMEM_ID_TRAN_TABLE, (size_t) LOG_TOPOPS_INITIAL_ENTRIES,
-						  sizeof (*tdes->topops.stack));
+					       sizeof (*tdes->topops.stack));
       if (tdes->topops.stack == NULL)
 	{
 	  logtb_rollback_tdes_area (thread_p, area, NUM_TOTAL_TRAN_INDICES, i + 1);
@@ -2053,8 +2052,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
     mht_create_on_heap (shmem_heap_id (SHMEM_ID_TRAN_TABLE), "Tran_unique_stats", 101,
 			logtb_tran_btid_hash_func, logtb_tran_btid_hash_cmp_func);
   tdes->log_upd_stats.classes_cos_hash =
-    mht_create_on_heap (shmem_heap_id (SHMEM_ID_TRAN_TABLE), "Tran_classes_cos", 101, oid_hash,
-			oid_compare_equals);
+    mht_create_on_heap (shmem_heap_id (SHMEM_ID_TRAN_TABLE), "Tran_classes_cos", 101, oid_hash, oid_compare_equals);
 
   tdes->block_global_oldest_active_until_commit = false;
   tdes->is_user_active = false;

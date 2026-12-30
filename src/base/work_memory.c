@@ -121,7 +121,7 @@ workmem_detect_eff_ram (void)
   long page_sz = sysconf (_SC_PAGESIZE);
   if (pages > 0 && page_sz > 0)
     {
-      host_bytes = (uint64_t) pages * (uint64_t) page_sz;
+      host_bytes = (uint64_t) pages *(uint64_t) page_sz;
     }
   uint64_t eff_bytes = host_bytes;
   if (auto cg_limit = os::cgroup::memory::limit ())
@@ -319,8 +319,7 @@ workmem_apply_config (void)
   UINT64 cfg_target = prm_get_bigint_value (PRM_ID_WORK_MEMORY_TARGET);
   UINT64 cfg_limit = prm_get_bigint_value (PRM_ID_WORK_MEMORY_LIMIT);
   int cfg_policy = prm_get_integer_value (PRM_ID_WORK_MEMORY_POLICY);
-  bool limit_is_auto = prm_is_default_val_used (PRM_ID_WORK_MEMORY_LIMIT)
-    || (cfg_limit == PRM_WORK_MEMORY_LIMIT_AUTO);
+  bool limit_is_auto = prm_is_default_val_used (PRM_ID_WORK_MEMORY_LIMIT) || (cfg_limit == PRM_WORK_MEMORY_LIMIT_AUTO);
 
   size_t target = 0;
   if (cfg_target > 0ULL)
@@ -532,7 +531,9 @@ workmem_finalize (void)
 /* Rank-2 mutex/condvar: never held across reclaim or eviction work. */
 static pthread_mutex_t g_shmem_evict_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_shmem_evict_done_cond = PTHREAD_COND_INITIALIZER;
+// *INDENT-OFF*
 static cubthread::daemon *g_shmem_evict_daemon = NULL;
+// *INDENT-ON*
 static bool g_shmem_evict_running = false;
 static bool g_shmem_evict_req_a = false;
 static bool g_shmem_evict_req_b = false;
@@ -566,12 +567,11 @@ shmem_still_needed (size_t wanted, size_t margin)
 }
 
 static void
-shmem_evict_execute (cubthread::entry &entry_p)
+shmem_evict_execute (cubthread::entry & entry_p)
 {
   shmem_set_evict_tid (shmem_self_tid ());
   bool do_a = __atomic_exchange_n (&g_shmem_evict_req_a, false, __ATOMIC_ACQ_REL);
-  bool do_b = __atomic_exchange_n (&g_shmem_evict_req_b, false, __ATOMIC_ACQ_REL)
-    || shmem_consume_proactive_evict ();
+  bool do_b = __atomic_exchange_n (&g_shmem_evict_req_b, false, __ATOMIC_ACQ_REL) || shmem_consume_proactive_evict ();
   size_t wanted = __atomic_exchange_n (&g_shmem_evict_wanted_bytes, 0U, __ATOMIC_ACQ_REL);
   size_t limit = shmem_get_limit_bytes ();
   size_t withhold = shmem_get_dba_reserve_bytes () + shmem_get_rv_reserve_bytes ();
@@ -744,17 +744,19 @@ shmem_evict_start (void)
       return;
     }
   cubthread::looper looper = cubthread::looper (std::chrono::seconds (1));
+// *INDENT-OFF*
   cubthread::entry_callable_task *task =
     cubmem::alloc_new<cubthread::entry_callable_task> (shmem_heap_id (SHMEM_ID_BOOT_CONFIG),
 						       [] (cubthread::entry &entry_p)
   {
     shmem_evict_execute (entry_p);
   });
+// *INDENT-ON*
   if (task == NULL)
     {
       return;
     }
-  cubthread::daemon *d = cubthread::get_manager ()->create_daemon (looper, task, "shmem-evict");
+  cubthread::daemon * d = cubthread::get_manager ()->create_daemon (looper, task, "shmem-evict");
   pthread_mutex_lock (&g_shmem_evict_mutex);
   g_shmem_evict_daemon = d;
   __atomic_store_n (&g_shmem_evict_running, (d != NULL), __ATOMIC_RELEASE);
@@ -773,7 +775,7 @@ shmem_evict_stop (void)
   shmem_set_evictable_cb (NULL);
   pthread_mutex_lock (&g_shmem_evict_mutex);
   __atomic_store_n (&g_shmem_evict_running, false, __ATOMIC_RELEASE);
-  cubthread::daemon *d = g_shmem_evict_daemon;
+  cubthread::daemon * d = g_shmem_evict_daemon;
   g_shmem_evict_daemon = NULL;
   pthread_cond_broadcast (&g_shmem_evict_done_cond);
   pthread_mutex_unlock (&g_shmem_evict_mutex);
@@ -1117,7 +1119,7 @@ workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
       if (actual_delta > 0 || (actual_delta < 0 && (workmem_is_under_pressure ())))
 	{
 	  workmem_check_growth ((actual_delta > 0) ? area->account : NULL,
-			      (actual_delta > 0) ? (size_t) actual_delta : 0, 0);
+				(actual_delta > 0) ? (size_t) actual_delta : 0, 0);
 	}
     }
 }

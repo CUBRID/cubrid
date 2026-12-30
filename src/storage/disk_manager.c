@@ -7848,8 +7848,7 @@ disk_map_clone_create (THREAD_ENTRY * thread_p, DISK_VOLMAP_CLONE ** disk_map_cl
   int error_code = NO_ERROR;
 
   *disk_map_clone =
-    (DISK_VOLMAP_CLONE *) shmem_calloc (SHMEM_ID_DISK_MGR, disk_Cache->nvols_perm,
-					   sizeof (DISK_VOLMAP_CLONE));
+    (DISK_VOLMAP_CLONE *) shmem_calloc (SHMEM_ID_DISK_MGR, disk_Cache->nvols_perm, sizeof (DISK_VOLMAP_CLONE));
   if (*disk_map_clone == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -7873,8 +7872,7 @@ disk_map_clone_create (THREAD_ENTRY * thread_p, DISK_VOLMAP_CLONE ** disk_map_cl
 	}
 
       (*disk_map_clone)[iter].size_map = volheader->nsect_total / CHAR_BIT;
-      (*disk_map_clone)[iter].map =
-	(char *) shmem_alloc (SHMEM_ID_DISK_MGR, (*disk_map_clone)[iter].size_map);
+      (*disk_map_clone)[iter].map = (char *) shmem_alloc (SHMEM_ID_DISK_MGR, (*disk_map_clone)[iter].size_map);
       if ((*disk_map_clone)[iter].map == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (*disk_map_clone)[iter].size_map);

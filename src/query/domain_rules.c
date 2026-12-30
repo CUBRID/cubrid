@@ -2860,8 +2860,7 @@ domain_key_pairs_free (DOMAIN_TYPE_PAIR_TABLE * pairs)
 static DOMAIN_TYPE_PAIR_TABLE *
 domain_key_pairs_make (void)
 {
-  DOMAIN_TYPE_PAIR_TABLE *pairs =
-    (DOMAIN_TYPE_PAIR_TABLE *) shmem_calloc (SHMEM_ID_DOMAIN_CACHE, 1, sizeof (*pairs));
+  DOMAIN_TYPE_PAIR_TABLE *pairs = (DOMAIN_TYPE_PAIR_TABLE *) shmem_calloc (SHMEM_ID_DOMAIN_CACHE, 1, sizeof (*pairs));
   if (pairs == NULL)
     {
       return NULL;
@@ -2960,7 +2959,7 @@ domain_key_pairs_make (void)
       return NULL;
     }
   DOMAIN_COMPARE *pool = (DOMAIN_COMPARE *) shmem_realloc (SHMEM_ID_DOMAIN_CACHE, pairs->pool,
-							      sizeof (DOMAIN_COMPARE) * pairs->n_pool);
+							   sizeof (DOMAIN_COMPARE) * pairs->n_pool);
   if (pool != NULL)
     {
       pairs->pool = pool;

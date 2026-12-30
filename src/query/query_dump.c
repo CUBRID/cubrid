@@ -2370,8 +2370,7 @@ qdump_find_check_node_for (XASL_NODE * xasl_p, QDUMP_XASL_CHECK_NODE * chk_nodes
   if (!check_node_p)
     {
       /* forward reference */
-      check_node_p =
-	(QDUMP_XASL_CHECK_NODE *) shmem_alloc (SHMEM_ID_COMM_BUF, sizeof (QDUMP_XASL_CHECK_NODE));
+      check_node_p = (QDUMP_XASL_CHECK_NODE *) shmem_alloc (SHMEM_ID_COMM_BUF, sizeof (QDUMP_XASL_CHECK_NODE));
       if (check_node_p == NULL)
 	{
 	  return NULL;

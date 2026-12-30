@@ -622,7 +622,7 @@ css_init_conn_list (void)
    */
   css_Num_max_conn = css_Num_max_client * 2;
   css_Conn_array = (CSS_CONN_ENTRY *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE,
-							  sizeof (CSS_CONN_ENTRY) * (css_Num_max_conn));
+							sizeof (CSS_CONN_ENTRY) * (css_Num_max_conn));
   if (css_Conn_array == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -711,7 +711,7 @@ css_final_conn_list (void)
 	{
 	  next = conn->next;
 	  css_release_emergency_dba_slot (conn);
-  css_shutdown_conn (conn);
+	  css_shutdown_conn (conn);
 	  css_dealloc_conn (conn);
 
 	  css_Num_active_conn--;
@@ -1474,8 +1474,7 @@ css_get_session_ids_for_active_connections (SESSION_ID ** session_ids, int *coun
 
   START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
   *count = css_Num_active_conn;
-  sessions_p = (SESSION_ID *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE,
-						  css_Num_active_conn * sizeof (SESSION_ID));
+  sessions_p = (SESSION_ID *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, css_Num_active_conn * sizeof (SESSION_ID));
 
   if (sessions_p == NULL)
     {
@@ -1561,7 +1560,7 @@ css_shutdown_conn_by_tran_index (int tran_index, int wait_time)
  */
 int
 css_shutdown_conn_for_workmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index,
-				   int wait_time)
+				     int wait_time)
 {
   CSS_CONN_ENTRY *conn = NULL;
   int error = ER_FAILED;

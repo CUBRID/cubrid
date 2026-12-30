@@ -1116,19 +1116,19 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	  logtb_invalidate_snapshot_data (thread_p);
 	}
       try
-	{
-	  (*func) (thread_p, rid, buffer, size);
-	}
+      {
+	(*func) (thread_p, rid, buffer, size);
+      }
       catch (const std::bad_alloc &)
-	{
-	  cubthread::on_bad_alloc_in_worker (thread_p, get_net_request_name (request), false);
-	  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
-	    }
-	  return_error_to_client (thread_p, rid);
-	  css_send_abort_to_client (conn, rid);
-	}
+      {
+	cubthread::on_bad_alloc_in_worker (thread_p, get_net_request_name (request), false);
+	if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	  }
+	return_error_to_client (thread_p, rid);
+	css_send_abort_to_client (conn, rid);
+      }
 
       thread_p->pop_resource_tracks ();
 

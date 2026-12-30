@@ -182,7 +182,7 @@ struct session_state
   workmem_session_heap_t *workmem_heap;	/* lazily allocated Owner 3 heap bound to workmem_account */
 #endif
   int64_t workmem_max_bytes;	/* the most work memory the session has held, its statement and its own together */
-  bool workmem_limit_hit;		/* a statement of the session was ended for the work memory limit */
+  bool workmem_limit_hit;	/* a statement of the session was ended for the work memory limit */
   bool force_destroy;		/* set when killed by work memory hard limit for immediate teardown */
 
   // *INDENT-OFF*
@@ -263,7 +263,8 @@ static int session_add_variable (THREAD_ENTRY * thread_p, SESSION_STATE * state_
 
 static int session_drop_variable (SESSION_STATE * state_p, const DB_VALUE * name);
 
-static void free_session_variable (SESSION_VARIABLE * var, workmem_session_heap_t * sheap, workmem_query_account_t * acc);
+static void free_session_variable (SESSION_VARIABLE * var, workmem_session_heap_t * sheap,
+				   workmem_query_account_t * acc);
 
 static int update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value,
 				    workmem_session_heap_t * sheap, workmem_query_account_t * acc);
@@ -448,8 +449,7 @@ session_state_uninit (void *st)
 
   if (session->internal_lob_upload_store_p != NULL)
     {
-      cubmem::alloc_delete (session->internal_lob_upload_store_p->get_heap_id (),
-			    session->internal_lob_upload_store_p);
+      cubmem::alloc_delete (session->internal_lob_upload_store_p->get_heap_id (), session->internal_lob_upload_store_p);
       session->internal_lob_upload_store_p = NULL;
     }
   if (session->internal_lob_issued_p != NULL)
@@ -1582,7 +1582,8 @@ session_get_workmem_heap_id (THREAD_ENTRY * thread_p)
 }
 #endif
 
-static cubmem::heap_id
+static
+  cubmem::heap_id
 session_obj_heap_id (SESSION_STATE * state_p, THREAD_ENTRY * thread_p, cubmem::heap_id fallback_hid)
 {
 #if defined (SERVER_MODE)
@@ -1614,7 +1615,7 @@ session_ensure_internal_lob_upload_store (SESSION_STATE * state_p, THREAD_ENTRY 
   internal_lob_upload_store *fresh = NULL;
   try
   {
-    fresh = cubmem::alloc_new<internal_lob_upload_store> (heap_id, heap_id);
+    fresh = cubmem::alloc_new < internal_lob_upload_store > (heap_id, heap_id);
   }
   catch (const std::bad_alloc &)
   {
@@ -1652,7 +1653,7 @@ session_ensure_internal_lob_issued (SESSION_STATE * state_p, THREAD_ENTRY * thre
   internal_lob_issued_locators *fresh = NULL;
   try
   {
-    fresh = cubmem::alloc_new<internal_lob_issued_locators> (heap_id, heap_id);
+    fresh = cubmem::alloc_new < internal_lob_issued_locators > (heap_id, heap_id);
   }
   catch (const std::bad_alloc &)
   {
@@ -1690,7 +1691,7 @@ session_ensure_pl_session (SESSION_STATE * state_p, THREAD_ENTRY * thread_p)
   PL_SESSION *fresh = NULL;
   try
   {
-    fresh = cubmem::alloc_new<PL_SESSION> (heap_id, state_p->id, heap_id);
+    fresh = cubmem::alloc_new < PL_SESSION > (heap_id, state_p->id, heap_id);
   }
   catch (const std::bad_alloc &)
   {
@@ -4826,7 +4827,7 @@ session_get_stream_handles (THREAD_ENTRY * thread_p, bool create, stream_handle_
 	  stream_handle_table *fresh = NULL;
 	  try
 	  {
-	    fresh = cubmem::alloc_new<stream_handle_table> (heap_id, heap_id);
+	    fresh = cubmem::alloc_new < stream_handle_table > (heap_id, heap_id);
 	  }
 	  catch (const std::bad_alloc &)
 	  {
@@ -4943,8 +4944,7 @@ session_end_pl_call_for_workmem_limit (THREAD_ENTRY * thread_p, size_t bytes)
       PL_SESSION *pl_session = session_get_session_state (thread_p)->pl_session_p;
 
       snprintf (bytes_buf, sizeof (bytes_buf), "%zu", bytes);
-      pl_session->set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY,
-				 cubpl::pl_str (pl_session->get_heap_id (), bytes_buf));
+      pl_session->set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY, cubpl::pl_str (pl_session->get_heap_id (), bytes_buf));
     }
 }
 

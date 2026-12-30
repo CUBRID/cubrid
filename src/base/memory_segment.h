@@ -82,9 +82,9 @@ typedef enum shmem_id
 {
   SHMEM_ID_PAGE_BUFFER = 0,	/* PREACCOUNTED */
   SHMEM_ID_PGBUF_CTRL,
-  SHMEM_ID_LOG_BUFFER,	/* PREACCOUNTED */
+  SHMEM_ID_LOG_BUFFER,		/* PREACCOUNTED */
   SHMEM_ID_LOG_MGR,
-  SHMEM_ID_DWB_BUFFER,	/* PREACCOUNTED */
+  SHMEM_ID_DWB_BUFFER,		/* PREACCOUNTED */
   SHMEM_ID_DWB_CTRL,
   SHMEM_ID_DISK_MGR,
   SHMEM_ID_FILE_MGR,
@@ -448,7 +448,7 @@ typedef struct workmem_account_snap
   uint8_t is_session;
 } workmem_account_snap_t;
 extern size_t workmem_snapshot_accounts (workmem_account_snap_t * out, size_t max_out, size_t * total_active_out,
-				       uint64_t * overflow_bytes_out, uint64_t * max_stripe_ns_out);
+					 uint64_t * overflow_bytes_out, uint64_t * max_stripe_ns_out);
 extern void workmem_heap_get_stats (UINTPTR heap_id, uint64_t * untunable_out, uint64_t * freeable_out);
 
 /* Global accounting queries and updates (used by work_memory and session states) */

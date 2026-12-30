@@ -1646,15 +1646,15 @@ namespace
 	  {
 	  case value_category::integer:
 	    return cubmem::alloc_new<col_collector_t<std::int64_t>> (hid, hid, id, t, value_category::integer, cap,
-								    sample_seed);
+		   sample_seed);
 	  case value_category::real:
 	    return cubmem::alloc_new<col_collector_t<double>> (hid, hid, id, t, value_category::real, cap, sample_seed);
 	  case value_category::string:
 	    return cubmem::alloc_new<col_collector_t<std::string_view>> (hid, hid, id, t, value_category::string, cap,
-									 sample_seed);
+		   sample_seed);
 	  case value_category::datetime:
 	    return cubmem::alloc_new<col_collector_t<std::uint64_t>> (hid, hid, id, t, value_category::datetime, cap,
-								      sample_seed);
+		   sample_seed);
 	  default:
 	    return NULL;
 	  }
@@ -2107,9 +2107,9 @@ cleanup:
       {
 	multi_scan_task *task =
 		cubmem::alloc_new<multi_scan_task> (qhid, class_oid, hfid, attr_ids, attr_cnt, snapshot,
-						    std::move (parts[w]), *out_sample_fraction, sample_seed, demote,
-						    &results[w], thread_p, wm, qctx_scope.qctx (), qhid,
-						    &active_workers, &abort_flag);
+		    std::move (parts[w]), *out_sample_fraction, sample_seed, demote,
+		    &results[w], thread_p, wm, qctx_scope.qctx (), qhid,
+		    &active_workers, &abort_flag);
 	if (task == NULL)
 	  {
 	    /* non-throwing operator new: OOM. The partitions of the unpushed workers would go

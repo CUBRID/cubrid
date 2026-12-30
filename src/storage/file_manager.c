@@ -9675,8 +9675,7 @@ file_tempcache_expand (int total_indices)
     }
 
   memsize = ntrans * sizeof (FILE_TEMPCACHE_TRAN_ENTRY);
-  new_tran_files =
-    (FILE_TEMPCACHE_TRAN_ENTRY *) shmem_realloc (SHMEM_ID_FILE_MGR, file_Tempcache.tran_files, memsize);
+  new_tran_files = (FILE_TEMPCACHE_TRAN_ENTRY *) shmem_realloc (SHMEM_ID_FILE_MGR, file_Tempcache.tran_files, memsize);
   if (new_tran_files == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);

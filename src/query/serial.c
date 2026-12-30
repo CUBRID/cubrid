@@ -3233,8 +3233,8 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 	  merged.set_recdes (old_recdes);
 	  if (end != SERIAL_RV_END_REPLACED)
 	    {
-	      DB_VALUE *end_val = (end == SERIAL_RV_END_PAGE) ? &page_val : (end == SERIAL_RV_END_WRITTEN) ? &written_val
-		: &bound_val;
+	      DB_VALUE *end_val =
+		(end == SERIAL_RV_END_PAGE) ? &page_val : (end == SERIAL_RV_END_WRITTEN) ? &written_val : &bound_val;
 	      char field[SERIAL_DDL_UNDO_VALUE_SIZE];
 	      OR_BUF buf;
 	      int field_length = pr_data_writeval_disk_size (end_val);
@@ -3644,8 +3644,7 @@ serial_entry::~serial_entry ()
 static void *
 serial_cache_entry_alloc (void)
 {
-  SERIAL_CACHE_ENTRY *entry =
-    (SERIAL_CACHE_ENTRY *) shmem_alloc (SHMEM_ID_CATALOG_REPR, sizeof (SERIAL_CACHE_ENTRY));
+  SERIAL_CACHE_ENTRY *entry = (SERIAL_CACHE_ENTRY *) shmem_alloc (SHMEM_ID_CATALOG_REPR, sizeof (SERIAL_CACHE_ENTRY));
   if (entry == NULL)
     {
       return NULL;

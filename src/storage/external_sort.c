@@ -4358,8 +4358,8 @@ sort_listfile_execute (cubthread::entry & thread_ref, SORT_PARAM * sort_param)
   THREAD_ENTRY *thread_p = &thread_ref;
   bool is_worker = (&thread_ref != sort_param->px_orig_thread_p);
   workmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				is_worker ? sort_param->px_workmem_account : nullptr,
-				nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
+				  is_worker ? sort_param->px_workmem_account : nullptr,
+				  nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   PX_STATUS px_status;
 
   thread_p->push_resource_tracks ();
@@ -8217,8 +8217,8 @@ sort_merge_nruns_queue_cb (cubthread::entry & thread_ref, SORT_PARAM * ctx, SORT
 
   bool is_worker = (&thread_ref != ctx->px_orig_thread_p);
   workmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				is_worker ? ctx->px_workmem_account : nullptr,
-				nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
+				  is_worker ? ctx->px_workmem_account : nullptr,
+				  nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   thread_ref.tran_index = ctx->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = ctx->px_orig_thread_p;
   thread_ref.conn_entry = ctx->px_orig_thread_p->conn_entry;
@@ -8566,8 +8566,8 @@ sort_put_result_for_parallel (cubthread::entry & thread_ref, SORT_PARAM * sort_p
 
   bool is_worker = (&thread_ref != sort_param->px_orig_thread_p);
   workmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				is_worker ? sort_param->px_workmem_account : nullptr,
-				nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
+				  is_worker ? sort_param->px_workmem_account : nullptr,
+				  nullptr, is_worker && (thread_ref.m_px_orig_thread_entry == NULL));
   thread_ref.tran_index = sort_param->px_orig_thread_p->tran_index;
   thread_ref.m_px_orig_thread_entry = sort_param->px_orig_thread_p;
   thread_ref.conn_entry = sort_param->px_orig_thread_p->conn_entry;
