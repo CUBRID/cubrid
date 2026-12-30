@@ -7450,7 +7450,7 @@ logpb_checkpoint_trans (LOG_INFO_CHKPT_TRANS * chkpt_entries, log_tdes * tdes, i
       LSA_COPY (&chkpt_entry->start_postpone_lsa, &tdes->rcv.tran_start_postpone_lsa);
       strncpy_bufsize (chkpt_entry->user_name, tdes->client.get_db_user ());
       ntrans++;
-      if (in_sysop_postpone)
+      if (in_sysop_postpone || !LSA_ISNULL (&tdes->rcv.atomic_sysop_start_lsa))
 	{
 	  /* makes logpb_checkpoint call logpb_checkpoint_topops, which stores the system operation */
 	  ntops++;
