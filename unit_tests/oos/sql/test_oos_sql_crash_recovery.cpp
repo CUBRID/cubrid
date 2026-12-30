@@ -73,7 +73,9 @@
 #include <vector>
 
 #include "environment_variable.h"
+#include "file_manager.h"
 #include "heap_oos.hpp"
+#include "log_impl.h"
 #include "object_representation.h"
 #include "object_representation_sr.h"
 #include "oos_file.hpp"
@@ -1034,6 +1036,118 @@ TEST_F (OosCrashRecoveryTest, RestartRecoveryLeavesAndReportsAChainWithAnUnreada
   EXPECT_EQ (count, 0) << "the DELETE committed before its reclaim failed";
   EXPECT_EQ (oos_live_records (table), left_records)
       << "the rerun must leave whole the chains with an unreadable page, and reclaim the others";
+}
+
+static int
+count_oos_and_lob_files ()
+{
+  SPACEDB_FILES spacedb[SPACEDB_FILE_COUNT];
+  std::memset (spacedb, 0, sizeof (spacedb));
+  if (file_spacedb (thread_get_thread_entry_info (), spacedb) != NO_ERROR)
+    {
+      return -1;
+    }
+  return spacedb[SPACEDB_OOS_FILE].nfile;
+}
+
+static void
+crash_with_uncommitted_table_oos_and_lob (const char *table, const char *create_suffix)
+{
+  const std::string ddl = "CREATE TABLE " + std::string (table)
+			  + " (id INT, vb BIT VARYING, c CLOB) " + std::string (create_suffix);
+  if (exec_sql (ddl.c_str ()) < 0)
+    {
+      _exit (12);
+    }
+  const std::string ins = "INSERT INTO " + std::string (table)
+			  + " VALUES (1, CAST(REPEAT('A1', 30000) AS BIT VARYING), CHAR_TO_CLOB(REPEAT('L', 20000)))";
+  if (exec_sql (ins.c_str ()) < 0)
+    {
+      _exit (13);
+    }
+  DB_OBJECT *cls = db_find_class (table);
+  if (cls == nullptr)
+    {
+      _exit (14);
+    }
+  OID class_oid = *reinterpret_cast<OID *> (db_identifier (cls));
+  THREAD_ENTRY *thread = thread_get_thread_entry_info ();
+  HFID hfid = HFID_INITIALIZER;
+  if (heap_get_class_hfid (thread, &class_oid, &hfid, nullptr) != NO_ERROR)
+    {
+      _exit (15);
+    }
+  VFID oos_vfid = VFID_INITIALIZER;
+  VFID lob_vfid = VFID_INITIALIZER;
+  if (!heap_oos_find_both_vfids (thread, &hfid, &oos_vfid, &lob_vfid)
+      || VFID_ISNULL (&oos_vfid) || VFID_ISNULL (&lob_vfid))
+    {
+      _exit (16);
+    }
+  logpb_force_flush_pages (thread);
+  _exit (0);
+}
+
+/* CBRD-29468: crashing after creating a table and inserting its first OOS and internal LOB values in the same
+ * uncommitted transaction must destroy both auxiliary files during restart recovery undo. */
+TEST_F (OosCrashRecoveryTest, CrashDuringUncommittedCreateWithOosAndLobCleansUpAuxFiles)
+{
+  const char *table = "oos_crash_create_aux";
+
+  boot_and_record ("aux_crash_preparer");
+  exec_sql (("DROP TABLE IF EXISTS " + std::string (table)).c_str ());
+  db_commit_transaction ();
+  const int baseline_files = count_oos_and_lob_files ();
+  ASSERT_GE (baseline_files, 0);
+  shutdown ();
+  forget_database_error_logs ();
+
+  const int child_rc = run_booted_child ("aux_crash_writer", [] () {}, [table] ()
+  {
+    crash_with_uncommitted_table_oos_and_lob (table, "");
+  });
+  ASSERT_EQ (child_rc, 0) << "uncommitted crash writer failed before simulated crash";
+
+  boot_and_record ("aux_crash_recoverer");
+  const std::string logged = database_error_log_text ();
+  EXPECT_TRUE (test_oos_error_log::text_mentions_error (logged, ER_LOG_RECOVERY_STARTED));
+  EXPECT_EQ (db_find_class (table), nullptr) << "uncommitted table survived restart recovery";
+  EXPECT_EQ (count_oos_and_lob_files (), baseline_files)
+      << "orphan FILE_OOS or FILE_INTERNAL_LOB survived restart recovery undo";
+}
+
+/* CBRD-29468: when an uncommitted CREATE TABLE reuses a mark-deleted heap and creates OOS and internal LOB files
+ * before crashing, restart recovery undo must destroy both auxiliary files before re-marking the heap deleted. */
+TEST_F (OosCrashRecoveryTest, CrashDuringUncommittedReusedHeapWithOosAndLobCleansUpAuxFiles)
+{
+  const char *seed_table = "oos_crash_reuse_seed";
+  const char *table = "oos_crash_reuse_aux";
+
+  boot_and_record ("reuse_crash_preparer");
+  exec_sql (("DROP TABLE IF EXISTS " + std::string (table)).c_str ());
+  exec_sql (("DROP TABLE IF EXISTS " + std::string (seed_table)).c_str ());
+  ASSERT_GE (exec_sql (("CREATE TABLE " + std::string (seed_table) + " (id INT, s VARCHAR(64)) DONT_REUSE_OID").c_str ()),
+	     0);
+  ASSERT_GE (exec_sql (("INSERT INTO " + std::string (seed_table) + " VALUES (1, 'seed')").c_str ()), 0);
+  ASSERT_GE (exec_sql (("DROP TABLE " + std::string (seed_table)).c_str ()), 0);
+  ASSERT_EQ (db_commit_transaction (), NO_ERROR);
+  const int baseline_files = count_oos_and_lob_files ();
+  ASSERT_GE (baseline_files, 0);
+  shutdown ();
+  forget_database_error_logs ();
+
+  const int child_rc = run_booted_child ("reuse_crash_writer", [] () {}, [table] ()
+  {
+    crash_with_uncommitted_table_oos_and_lob (table, "DONT_REUSE_OID");
+  });
+  ASSERT_EQ (child_rc, 0) << "uncommitted reused-heap crash writer failed before simulated crash";
+
+  boot_and_record ("reuse_crash_recoverer");
+  const std::string logged = database_error_log_text ();
+  EXPECT_TRUE (test_oos_error_log::text_mentions_error (logged, ER_LOG_RECOVERY_STARTED));
+  EXPECT_EQ (db_find_class (table), nullptr) << "uncommitted reused-heap table survived restart recovery";
+  EXPECT_EQ (count_oos_and_lob_files (), baseline_files)
+      << "orphan FILE_OOS or FILE_INTERNAL_LOB survived reused-heap restart recovery undo";
 }
 
 int

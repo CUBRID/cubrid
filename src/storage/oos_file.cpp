@@ -1501,6 +1501,7 @@ oos_bestspace_drop_file (THREAD_ENTRY *thread_p, const VFID &oos_vfid)
     }
 
   (void) oos_stats_del_bestspace_by_vfid (thread_p, &oos_vfid);
+  oos_reclaim_forget_file (oos_vfid);
 }
 
 // ****************************************************************************
