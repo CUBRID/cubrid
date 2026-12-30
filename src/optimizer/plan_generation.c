@@ -1357,7 +1357,7 @@ is_iss_with_mixed_order_ranges (INDX_INFO * indexptr, PT_NODE * order_by)
 }
 
 /*
- * add_sort_spec () - set up the ORDER BY and its limit in the XASL node of a sort plan
+ * add_sort_spec () - set up the ORDER BY and its limit in the XASL node, only for a SORT-LIMIT plan
  *   return: XASL_NODE *
  *   env(in): The optimizer environment
  *   xasl(in): The XASL node that should build a sorted result
