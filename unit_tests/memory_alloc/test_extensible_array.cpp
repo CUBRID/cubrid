@@ -112,7 +112,7 @@ namespace test_memalloc
 
     test_common::custom_assert (step == result.get_step_count ());
 
-    delete str;
+    delete [] str;
 
     return 0;
   }
