@@ -9122,6 +9122,14 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
     parser_walk_tree (parser, agg_sel->info.query.q.select.where, mq_rewrite_agg_names, &info,
 		      mq_rewrite_agg_names_post, &info);
 
+  /* An aggregate function of ORDER BY is computed with those of the select list, so it moves to the derived table as
+   * they do. Left in agg_sel, it has no column to read. A caller that runs after the semantic check finds positions
+   * here, and they do not change. */
+  info.depth = 0;		/* init */
+  agg_sel->info.query.order_by =
+    parser_walk_tree (parser, agg_sel->info.query.order_by, mq_rewrite_agg_names, &info, mq_rewrite_agg_names_post,
+		      &info);
+
   /* cleanup */
   (void) pt_pointer_stack_pop (parser, info.select_stack, NULL);
 

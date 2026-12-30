@@ -17663,16 +17663,6 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	  PT_NODE head;
 	  PT_NODE *last = &head;
 	  PT_NODE *order_by = query->info.query.order_by;
-	  bool has_aggregate_out_of_order_by;
-
-	  /* An aggregate function of ORDER BY is removed only when the query has one elsewhere. When ORDER BY has the only
-	   * ones, the query without them is no aggregate query any more: its text, which a view keeps as its definition,
-	   * would return every row. */
-	  query->info.query.order_by = NULL;
-	  PT_SELECT_INFO_CLEAR_FLAG (query, PT_SELECT_INFO_HAS_AGG);
-	  has_aggregate_out_of_order_by = pt_has_aggregate (parser, query);
-	  query->info.query.order_by = order_by;
-	  PT_SELECT_INFO_SET_FLAG (query, PT_SELECT_INFO_HAS_AGG);
 
 	  last->next = NULL;
 	  while (order_by != NULL)
@@ -17681,8 +17671,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	      order_by->next = NULL;
 
 	      if (order_by->info.sort_spec.expr->node_type == PT_NAME
-		  || order_by->info.sort_spec.expr->node_type == PT_EXPR
-		  || (order_by->info.sort_spec.expr->node_type == PT_FUNCTION && has_aggregate_out_of_order_by))
+		  || order_by->info.sort_spec.expr->node_type == PT_EXPR)
 		{
 		  parser_free_node (parser, order_by);
 		  skip_orderby_num = true;
@@ -17718,6 +17707,33 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	      return ER_FAILED;
 	    }
 
+	  /* The query reads the one row of the derived table now, and the aggregate functions of its ORDER BY are
+	   * columns of that table. ORDER BY sorts nothing, so its items are removed. A position stays: its range is
+	   * checked below against the select list of this query, which select_list is set to after the names are
+	   * resolved again. */
+	  {
+	    PT_NODE *sort_spec, *sort_next, *kept = NULL;
+
+	    for (sort_spec = query->info.query.order_by; sort_spec != NULL; sort_spec = sort_next)
+	      {
+		sort_next = sort_spec->next;
+		sort_spec->next = NULL;
+
+		if (sort_spec->info.sort_spec.expr != NULL
+		    && (sort_spec->info.sort_spec.expr->node_type == PT_VALUE
+			|| sort_spec->info.sort_spec.expr->node_type == PT_HOST_VAR))
+		  {
+		    kept = parser_append_node (sort_spec, kept);
+		  }
+		else
+		  {
+		    parser_free_tree (parser, sort_spec);
+		  }
+	      }
+
+	    query->info.query.order_by = kept;
+	  }
+
 	  /* clear spec_ids of names referring derived table and re-run name resolving; their types are not resolved
 	   * and, since we're on the post stage of the tree walk, this will not happen naturally; */
 	  query->info.query.q.select.list =
@@ -17733,6 +17749,9 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	    }
 
 	  query->info.query.limit = limit;
+
+	  /* the select list is the one of the query that reads the derived table now, not the list that moved */
+	  select_list = query->info.query.q.select.list;
 	}
     }
 
