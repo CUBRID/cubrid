@@ -268,15 +268,16 @@ repl_clear_records (LOG_TDES * tdes)
 }
 
 /*
- * repl_is_skipped_by_hint - does the NO_LOGGING hint keep the changes of the running statement from being replicated?
+ * repl_is_skipped_by_hint - are the rows that the statement changes left out of replication by the NO_LOGGING hint?
  *
- * return: true if no replication record is written for them
+ * return: true if no replication record is written for the rows
  *
  *   thread_p(in): thread entry
  *   tdes(in): transaction descriptor
  *
  * NOTE: Changes made under a flush mark (repl_start_flush_mark ()) are committed on their own, apart from the statement
- *	 that made them, and are replicated even with the hint.
+ *	 that made them, and are replicated even with the hint. So are the values that a serial issues
+ *	 (repl_log_insert_serial_issue ()).
  */
 bool
 repl_is_skipped_by_hint (const THREAD_ENTRY * thread_p, const LOG_TDES * tdes)
