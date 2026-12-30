@@ -215,7 +215,7 @@ $set 5 MSGCAT_SET_ERROR
 143 Encountered a class with no owner.
 144 Unable to access user object.
 145 Cannot issue grant/revoke commands to yourself.
-146 Cannot issue GRANT/REVOKE to owner of a %1$s.
+146 Cannot issue GRANT to owner of a %1$s.
 147 No GRANT option.
 148 Cannot obtain write lock on authorization object.
 149 Cannot create instance of authorization object.
@@ -1559,7 +1559,6 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1425 Vacuum could not finish reclaiming the OOS chains that an UPDATE of heap file %1$d|%2$d dropped (OOS file %3$d|%4$d, error %5$d). The current log block is left for a later run, which reclaims the rest.
 
-$ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them together.
 1426 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d). The restore of database %1$s stopped before it changed the database (barrier record LSA = %2$s).
 
 1427 Bestspace map of heap file %1$d|%2$d (header page %3$d): %4$d of %5$d pages under-reported, %6$d missing, %7$d unverified%8$s.
@@ -1591,7 +1590,54 @@ $ The first sentence of 1426 is message 31 of MSGCAT_SET_LOG: change them togeth
 
 1444 Writeset key construction failed: %1$s.
 
-1445 Last Error
+1445 No prepared transaction branch matches %1$s.
+
+1446 %1$d prepared transaction branches match XID %2$s. Specify the branch with its transaction index (-i).
+
+1447 Heuristic %1$s of the prepared transaction branch XID %2$s (transaction index %3$d), decided by the DBA.
+
+1448 The %1$s decision for the transaction branch XID %2$s conflicts with the heuristic %3$s decided on this database. Check the data of the global transaction, then remove the heuristic record with cubrid killtran --forget.
+
+1449 Nothing to forget matches %1$s.
+
+1450 The %1$s decision for GTRID %2$d, BQUAL %3$d is being delivered now. Try again.
+
+1451 Forgot %1$s, as the DBA requested.
+
+1452 The prepared transaction branch %1$s (transaction index %2$d) is in use by a client. Try again after the client disconnects, or disconnect it with cubrid killtran -i and that transaction index.
+
+1453 %1$d undelivered decisions match %2$s, and none of them is queued. Restart the server so that recovery queues them, then forget them again.
+
+1454 Cannot define class %1$s because its fixed-length columns alone make every record at least %2$d bytes, which exceeds the maximum record size (%3$d bytes). A record must fit in one page, and fixed-length columns take their full size even when NULL and cannot move to out-of-row storage (OOS). Reduce the size or number of fixed-length columns.
+
+1455 The stored DEFAULT expression of "%1$s" cannot be restored.
+
+1456 The limit of the memory that statements use (runtime_memory_limit) is %1$zu bytes. The page buffer (data_buffer_size), the log buffer (log_buffer_size) and the plan cache (max_plan_cache_entries) leave %2$zu of %3$zu bytes of memory for them. A statement that exceeds a small limit ends with an error, and a limit above what is left can exhaust the memory: lower those parameters, or set runtime_memory_limit.
+
+1457 Package "%1$s" already exists.
+1458 Package Body "%1$s" already exists.
+1459 Package "%1$s" does not exist.
+1460 Package Body "%1$s" does not exist.
+1461 Package compile error: %1$s
+1462 The owner or a member of DBA group can %1$s a package.
+1463 Dropping a system generated package is not allowed.
+1464 Package procedure's unique name must be shorter than 255 bytes.
+1465 Duplicate package name '%1$s' in the name list.
+
+1466 Neither stored %1$s '%2$s' nor package %3$s '%4$s' exists.
+
+1467 %1$s cannot be applied to package routine '%2$s'.
+1468 Ambiguous: '%1$s' matches both <user>.<name> pattern and <package>.<name> pattern.
+1469 Creating a system generated package or its body is not allowed.
+1470 Altering a system generated package is not allowed.
+
+1471 EXECUTE authorization failure on %1$s '%2$s'.
+
+1472 Vacuum is late: its buffer of log blocks is full, and more blocks wait in memory. No block is lost.
+
+1473 Vacuum stopped taking new log blocks at block %1$lld: out of memory. Archive logs pile up until the server restarts. Restart it with the TDE key file (_keys) in place; vacuum then processes those blocks.
+
+1474 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -1761,6 +1807,10 @@ $set 7 MSGCAT_SET_PARSER_SYNTAX
 140 FILL_FACTOR argument must be between %1$d and %2$d.
 141 Length of a sensitivity label name must be between 1 and %1$d bytes.
 142 invalid use of clob_to_char\n  CLOB_TO_CHAR ( expression [using charset] )\n
+143 PARALLEL n is for an offline index build. Use WITH ONLINE PARALLEL n for an online one.
+144 invalid create package.\n  CREATE [OR REPLACE] PACKAGE [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>] [COMMENT 'comment_string']
+145 END has no matching BEGIN, IF, LOOP or CASE.
+146 invalid create package body.\n  CREATE [OR REPLACE] PACKAGE BODY [<schema_name>.]<package_name> {IS|AS} <package_item> {<package_item>}... END [<package_name>]
 
 $set 8 MSGCAT_SET_PARSER_SEMANTIC
 1 Out of memory.
@@ -1989,7 +2039,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 224 KEYLIMIT can not be used in INDEX NONE clause.
 225 Session variable not allowed in this context.
 226 Index hint conflict between '%1$s' and '%2$s'.
-227 '%1$s' function can not be used in DEFAULT clause.
+227 '%1$s' can not be used in DEFAULT clause.
 228 Updating derived tables is not allowed.
 229 Updating class attributes and instance attributes not allowed in the same statement.
 230 Updating virtual class hierarchies is not allowed.
@@ -2095,7 +2145,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 328 Only trailing default parameter is allowed: invalid at '%1$s'.
 329 Grant option is not allowed for %1$s.
 
-330 String representation of a default value of a Stored procedure/function parameter may not exceed %1$d characters.
+330 String representation of a default value may not exceed %1$d characters.
 331 A host expression in a Static SQL must be a variable or record field: '%1$s'.
 332 Stored Procedures can be invoked only through CALL statements.
 333 CALL statements invoking a Stored Procedure may not have an INTO clause.
@@ -2121,7 +2171,10 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 352 Column "%1$s" of "%2$s" is specified more than once for a sensitivity label.
 353 CLOB literal exceeds 1 GiB. Values over 1 GiB can be loaded with CLOB_FROM_FILE or CFILE_TO_CLOB (up to 4 GiB).
 354 BLOB literal exceeds 128 MiB. Values over 128 MiB can be loaded with BLOB_FROM_FILE or BFILE_TO_BLOB (up to 4 GiB).
+355 Invalid DEFAULT clause: '%1$s' cannot be used in an expression without parentheses, which stands for its value at DDL time; wrap the expression in parentheses to evaluate it each time, e.g. DEFAULT (...).
 
+356 Package "%1$s" does not exist.
+357 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME
@@ -2207,6 +2260,7 @@ $set 9 MSGCAT_SET_PARSER_RUNTIME
 81 '%1$s' is an 'auto_increment' object, which is not allowed to be altered as a serial.
 82 Invalid JSON: '%1$s'.
 83 Vclass %1$s is not updatable. Please check if any of its related classes are marked as REUSE_OID.
+84 Column %1$s cannot be updated: it is an expression of a view that is not merged into the statement (e.g. a view with LIMIT or ROWNUM).
 
 $set 11 MSGCAT_SET_AUTHORIZATION
 1 *** invalid cache ***
@@ -2415,8 +2469,6 @@ including those from the current backup level and higher.\n
 29 COMMENT: Log archive %1$s, which contains log pages before %2$lld, is not needed any longer by any HA utilities.\n
 30 Number of active log archives has been exceeded the max desired number.
 
-$ The first sentence of 31 is also the first sentence of 1426 in MSGCAT_SET_ERROR: change them together.
-31 This backup and log chain contains a no-logging index build (loaddb) and cannot be replayed past that point; restore from a backup taken after loaddb, or restore only up to a time before it (-d).
 32 An error occurred during a database restore, while formatting the pages that no backup level holds\n\
    Database Volume: %1$s\n\
     Database Volid: %2$d\n\
@@ -2428,3 +2480,5 @@ $set 17 MSGCAT_SET_GLOSSARY
 4 server
 5 synonym
 6 procedure
+7 package
+8 function

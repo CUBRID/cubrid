@@ -48,6 +48,12 @@
 
    s4: delete a locator to be create out of transaction
        LOB_UNKNOWN -> LOB_TRANSIENT_DELETED
+       a rollback to a savepoint taken before the deletion forgets the deletion and keeps the file
+       binding the locator to a row again changes the state to LOB_PERMANENT_CREATED, and keeps the deletion
+       as the previous state when a rollback can undo the binding alone (a savepoint lies between them, or the
+       locator was bound and deleted before); such a rollback brings back the deletion, and a rollback of the
+       whole transaction keeps the file; deleting it again makes
+       LOB_TRANSIENT_DELETED, not LOB_PERMANENT_DELETED, so that binding it once more keeps its name
 
  */
 enum lob_locator_state
@@ -66,8 +72,6 @@ int lob_locator_add (const char *locator, LOB_LOCATOR_STATE state);
 int lob_locator_change_state (const char *locator, const char *new_locator, LOB_LOCATOR_STATE state);
 int lob_locator_drop (const char *locator);
 
-bool lob_locator_is_valid (const char *locator);
 const char *lob_locator_key (const char *locator);      // pointer in locator to key
-const char *lob_locator_meta (const char *locator);     // pointer in locator to meta
 
 #endif // _LOB_LOCATOR_HPP_

@@ -97,10 +97,12 @@ struct lob_rb_root
 };
 
 LOB_LOCATOR_STATE xtx_find_lob_locator (cubthread::entry *thread_p, const char *locator, char *real_locator);
+bool xtx_has_lob_locator (cubthread::entry *thread_p);
 int xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATOR_STATE state);
 int xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, const char *new_locator,
 				 LOB_LOCATOR_STATE state);
 int xtx_drop_lob_locator (cubthread::entry *thread_p, const char *locator);
 void tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit, LOG_LSA *savept_lsa);
+void tx_lob_locator_separate_sysop (cubthread::entry *thread_p);
 
 #endif // !_TRANSACTION_TRANSIENT_HPP_

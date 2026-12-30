@@ -46,6 +46,9 @@
 #include "storage_common.h"
 #include "thread_compat.hpp"
 #include "tde.h"
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_origin.hpp"
+#endif
 
 // forward declarations
 class multi_index_unique_stats;
@@ -183,13 +186,25 @@ struct heap_scancache
     int insert_hint_l1_pos;	/* position of insert_hint_vpid in the bestspace L1 arrays, -1 if unknown;
 				 * lets bestspace::update_freespace skip the sweep over all shards */
     HEAP_SCAN_READ_MODE read_mode;	/* HEAP_SCAN_READ_COPY or HEAP_SCAN_READ_LOCAL_CACHE */
+    /* Changing oos_storage keeps the existing repr_id, so callers must invalidate via reset_oos_prep ()
+     * on class update/delete/switch and keep scan_cache scoped to one request under schema locks. */
+    OID oos_prep_class_oid;	/* class OID whose OOS preparation gate is cached below */
+    REPR_ID oos_prep_repr_id;	/* cached current representation id of oos_prep_class_oid */
+    bool oos_prep_has_force_outline;	/* true if any variable attribute of oos_prep_class_oid uses FORCE_OUTLINE */
+
+    void reset_oos_prep ()
+    {
+      OID_SET_NULL (&oos_prep_class_oid);
+      oos_prep_repr_id = NULL_REPRID;
+      oos_prep_has_force_outline = false;
+    }
 
     void start_area ();
     void end_area ();
-    void reserve_area (size_t size = 0);
-    void assign_recdes_to_area (RECDES & recdes, size_t size = 0);
+    /* NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY with the error set: then the area and recdes stay as they were */
+    int reserve_area (size_t size = 0);
+    int assign_recdes_to_area (RECDES & recdes, size_t size = 0);
     bool is_recdes_assigned_to_area (const RECDES & recdes) const;
-    const cubmem::block_allocator &get_area_block_allocator ();
 
     // todo - add constructor/destructor; should automatically call heap_scancache_end on destructor if started
 
@@ -352,7 +367,8 @@ struct heap_operation_context
   LOG_LSA supp_redo_lsa;
 
   /* Performance stat dump. */
-  PERF_UTIME_TRACKER *time_track;
+  PERF_UTIME_TRACKER *time_track;	/* time_track_buf while a logical operation runs, NULL before the first one */
+  PERF_UTIME_TRACKER time_track_buf;
 };
 
 enum
@@ -656,6 +672,8 @@ extern int heap_attrinfo_start (THREAD_ENTRY * thread_p, const OID * class_oid, 
 extern void heap_attrinfo_end (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * attr_info);
 extern int heap_attrinfo_switch_class (THREAD_ENTRY * thread_p, const OID * class_oid, HEAP_CACHE_ATTRINFO * attr_info);
 extern int heap_attrinfo_clear_dbvalues (HEAP_CACHE_ATTRINFO * attr_info);
+extern void heap_attrinfo_bind_unset_to_null (HEAP_CACHE_ATTRINFO * attr_info);
+extern int heap_attrvalue_ensure_oos_buf (THREAD_ENTRY * thread_p, HEAP_ATTRVALUE * value, int needed_size);
 /* *INDENT-OFF* */
 extern int heap_attrinfo_read_dbvalues (THREAD_ENTRY * thread_p, const OID * inst_oid, RECDES * recdes,
 					HEAP_CACHE_ATTRINFO * attr_info, const heap_pending_record *pending = nullptr);
@@ -766,6 +784,14 @@ extern int heap_dump_capacity (THREAD_ENTRY * thread_p, FILE * fp, const HFID * 
 extern OR_CLASSREP *heap_classrepr_get (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * class_recdes,
 					REPR_ID reprid, int *idx_incache);
 extern int heap_classrepr_free (OR_CLASSREP * classrep, int *idx_incache);
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/* a fix that is not given back names the caller of these */
+#define heap_classrepr_get(thread_p, class_oid, class_recdes, reprid, idx_incache) \
+  (RESTRACK_HERE ("class representation"), heap_classrepr_get (thread_p, class_oid, class_recdes, reprid, idx_incache))
+#define heap_attrinfo_start(thread_p, class_oid, requested_num_attrs, attrid, attr_info) \
+  (RESTRACK_HERE ("attribute information"), \
+   heap_attrinfo_start (thread_p, class_oid, requested_num_attrs, attrid, attr_info))
+#endif /* SERVER_MODE && !NDEBUG */
 extern void heap_classrepr_pin_begin (void);
 extern void heap_classrepr_pin_end (void);
 extern REPR_ID heap_get_class_repr_id (THREAD_ENTRY * thread_p, OID * class_oid);
@@ -836,6 +862,17 @@ extern int heap_get_btid_from_index_name (THREAD_ENTRY * thread_p, const OID * p
 
 extern int heap_object_upgrade_domain (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache,
 				       HEAP_CACHE_ATTRINFO * attr_info, OID * oid, const ATTR_ID att_id);
+/* Put a LOB this transaction created that a client workspace record carries outside the column directory of
+ * CLASS_OID (of its partitioned class when CLASS_OID is a partition) into that directory: a transient source,
+ * or a top-level ces source the locator entry still names, is moved; any other source is copied (CBRD-27892).
+ * heap_relocate_workspace_lob_values () changes only the values of ATTR_INFO, for a caller that rebuilds the record
+ * itself; heap_relocate_workspace_lobs () also rebuilds the record into PENDING. */
+extern int heap_relocate_workspace_lob_values (THREAD_ENTRY * thread_p, const OID * class_oid,
+					       HEAP_CACHE_ATTRINFO * attr_info, bool * relocated);
+extern int heap_relocate_workspace_lobs (THREAD_ENTRY * thread_p, const OID * class_oid, RECDES * source,
+					 heap_pending_record * pending, bool * relocated);
+extern int heap_object_relocate_lobs (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache,
+				      HEAP_CACHE_ATTRINFO * attr_info, OID * oid, bool * relocated);
 
 extern int heap_header_capacity_start_scan (THREAD_ENTRY * thread_p, int show_type, DB_VALUE ** arg_values, int arg_cnt,
 					    void **ptr);
@@ -1058,7 +1095,8 @@ using HEAP_OOS_REFERENCE_SMALL_VECTOR = oos_small_vector<HEAP_OOS_REFERENCE, 8>;
 extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_VECTOR & oos_refs);
 /* *INDENT-OFF* */
 extern int heap_recdes_get_oos_refs (const RECDES * record, OOS_REF_SMALL_VECTOR & oos_refs);
-/* The same references with the kind each stub holds (CLOB, BLOB or ordinary OOS) and its length. */
+/* The same references with the kind each stub holds (CLOB, BLOB or ordinary OOS) and its length; errors are reported
+ * as by heap_recdes_get_oos_refs. */
 /* skip_pending_stubs: the record is prepared, not finalized; its deferred values are left out. */
 extern int heap_recdes_get_oos_references (THREAD_ENTRY * thread_p, const RECDES * record,
 					   HEAP_OOS_REFERENCE_VECTOR & oos_references, bool skip_pending_stubs = false);

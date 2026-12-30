@@ -58,6 +58,7 @@
 #include "replication_key.h"
 #include "oid.h"
 #include "oos_file.hpp"
+#include "internal_lob_unit.hpp"
 #include "db_value_printer.hpp"
 #include "db.h"
 #include "boot_cl.h"
@@ -386,6 +387,7 @@ struct la_info
   /* slave info */
   char *log_data;
   int apply_state;
+  int done_source_state;	/* source state when the slave server got the done it holds, or HA_SERVER_STATE_NA */
   int max_mem_size;
 
   /* master info */
@@ -567,6 +569,9 @@ static thread_local unsigned long la_Flush_uncounted_deletes = 0;
  * template: sl_write_insert_sql () / sl_write_update_sql () write them from the cached chunks. */
 /* *INDENT-OFF* */
 static thread_local std::vector<SL_LOB> la_sql_log_lobs;
+/* the stored and the plain bytes of the internal LOB unit decoded last (la_decode_sql_log_lob_unit) */
+static thread_local std::vector<char> la_sql_log_lob_stored;
+static thread_local std::vector<char> la_sql_log_lob_plain;
 /* *INDENT-ON* */
 
 static bool la_applier_need_shutdown = false;
@@ -650,8 +655,9 @@ static thread_local int la_sql_compile_depth = 0;
  * it. The coordinator only copies what the row is to hold into la_Apply_info_values (la_apply_info_publish), as it
  * retires tasks and at the interval of its main loop; the thread stores the latest copy once per
  * ha_applylogdb_max_commit_interval_in_msecs when it changed. The coordinator still stores by itself where it must
- * know the row is stored before it goes on (la_log_commit: a change of state, a server state record, the final
- * store), and whenever the thread is not running. A store holds la_sql_compile_mutex for its whole transaction
+ * know the row is stored before it goes on (la_log_commit: a change of state; the final store). When the thread is not
+ * running, a retire and the interval of the main loop only request a store, and the top of the main loop makes it
+ * (la_coordinator_store_requested_apply_info). A store holds la_sql_compile_mutex for its whole transaction
  * (la_coordinator_tran_begin), so one transaction at a time writes the row and the statistics. */
 typedef struct la_apply_info_values LA_APPLY_INFO_VALUES;
 struct la_apply_info_values
@@ -690,13 +696,17 @@ static pthread_cond_t la_Apply_info_cond = PTHREAD_COND_INITIALIZER;
 static bool la_Apply_info_cond_monotonic = false;
 static LA_APPLY_INFO_VALUES la_Apply_info_values;	/* the latest values the coordinator published */
 static UINT64 la_Apply_info_publish_count = 0;	/* bumped by every publish */
-static unsigned long la_Apply_info_store_failures = 0;	/* stores that failed; published with fail_counter */
+static unsigned long la_Apply_info_store_failures = 0;	/* stores that failed; stored with fail_counter */
 static bool la_Apply_info_thread_stop = false;
 static la_apply_info_thread_state la_Apply_info_thread_state = LA_APPLY_INFO_THREAD_NONE;
 static int la_Apply_info_thread_error = NO_ERROR;	/* the server went down while the thread stored */
 /* the coordinator's own: whether the thread runs and stores what is published */
 static bool la_Apply_info_thread_running = false;
 static pthread_t la_Apply_info_thread;
+/* the coordinator's own, used while the thread does not run: progress waits for the main loop to store it, and when
+ * the coordinator last tried to store, whether it succeeded or not */
+static bool la_Apply_info_store_requested = false;
+static UINT64 la_Apply_info_store_attempt_ns = 0;
 
 /* another bounded delete of markers is needed even when no new task retires; set by the store, read by the
  * coordinator's main loop */
@@ -825,7 +835,7 @@ static void la_skip_failed_item (LA_APPLY_WORKER_CONTEXT * context, LA_ITEM * it
 static void la_end_item_of_row (LA_APPLY_WORKER_CONTEXT * context, LA_APPLY * apply, LA_ITEM * item, LA_STATS * stats);
 static int la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att,
 					     DB_VALUE * value);
-static const char *la_read_sql_log_lob_chunk (const void **chunk, int *length);
+static const char *la_read_sql_log_lob_unit (const void **chunk, int *length);
 static int la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att);
 static int la_get_current (OR_BUF * buf, SM_CLASS * sm_class, int bound_bit_flag, DB_OTMPL * def, DB_VALUE * key,
 			   int offset_size);
@@ -882,6 +892,8 @@ static bool la_coordinator_set_commit_dependency (LA_TASK * task);
 static int la_coordinator_process_commit (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_ptr);
 static bool la_is_done_state (int ha_server_state);
 static bool la_record_end_is_stale (void);
+static bool la_needs_recovering (const LOG_HEADER * log_hdr);
+static int la_notify_recovering (const LOG_HEADER * log_hdr);
 static int la_change_state (void);
 static int la_log_commit (bool update_commit_time);
 static int la_log_commit_in_background (bool update_commit_time);
@@ -895,7 +907,8 @@ static void la_init (const char *log_path, const int max_mem_size);
 
 static int la_check_duplicated (const char *logpath, const char *dbname, int *lockf_vdes, int *last_deleted_arv_num);
 static int la_lock_dbname (int *lockf_vdes, char *db_name, char *log_path);
-static int la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner);
+static int la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER * stale_hdr,
+			     bool * ended_stale);
 
 static void la_shutdown (void);
 
@@ -936,7 +949,7 @@ static int la_apply_info_thread_get_error (void);
 static void *la_apply_info_thread_main (void *arg);
 static void la_coordinator_release_apply_slot (LA_INFLIGHT_ENTRY * entry);
 static void la_coordinator_add_result_stats (const LA_RESULT * result);
-static int la_coordinator_store_apply_info_at_interval (void);
+static int la_coordinator_store_requested_apply_info (void);
 static int la_coordinator_before_dispatch (void *context, const LA_TASK * task);
 static void la_coordinator_discard_task (void *context, LA_TASK * task);
 static void la_coordinator_retire_entry (void *context, LA_INFLIGHT_ENTRY * entry, const LOG_LSA * frontier);
@@ -1155,50 +1168,59 @@ la_coordinator_add_result_stats (const LA_RESULT * result)
 }
 
 /*
- * la_coordinator_store_apply_info_at_interval() - store _db_ha_apply_info at most once per
- *   ha_applylogdb_max_commit_interval_in_msecs
- *   return: NO_ERROR, or an error from storing the apply info, or the server error the apply info thread met
+ * la_coordinator_store_requested_apply_info() - store the progress requested while the apply info thread does not run
+ *   return: NO_ERROR, or ER_NET_CANT_CONNECT_SERVER when the server is down
  *
  * Note:
- *   Storing on every retire makes each retire a commit on this server. In a mutual HA pair the peer applier
- *   retires it as an empty commit and stores again, and the two appliers feed each other empty transactions
- *   without end. While the apply info thread runs, each retire only publishes the progress and the thread stores
- *   it at that interval, also after the last retire. Without the thread, progress retired within an interval is
- *   stored by the first retire after it, or, when no task retires any more, by the main loop's periodic commit
- *   (la_log_commit).
+ *   Called where the coordinator waits for more to do: at the top of the main loop, which every wait for the log comes
+ *   back to, and while a replica delay or time bound holds a transaction. The last progress is therefore stored also after the
+ *   master has gone idle. Tries at most once per ha_applylogdb_max_commit_interval_in_msecs, counted from the last try:
+ *   storing on every retire makes each retire a commit on this server, and in a mutual HA pair the two appliers would
+ *   feed each other empty transactions without end. A store that fails keeps the request for the next interval.
  */
 static int
-la_coordinator_store_apply_info_at_interval (void)
+la_coordinator_store_requested_apply_info (void)
 {
-  static UINT64 last_store_ns = 0;
-  UINT64 now_ns;
   UINT64 interval_ns;
+  int error;
 
-  if (la_Apply_info_thread_running)
-    {
-      la_apply_info_publish ();
-
-      return la_apply_info_thread_get_error ();
-    }
-
-  now_ns = la_monotonic_now_ns ();
-  interval_ns = (UINT64) prm_get_integer_value (PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS) * 1000000ULL;
-  if (now_ns - last_store_ns < interval_ns)
+  if (la_Apply_info_thread_running || !la_Apply_info_store_requested)
     {
       return NO_ERROR;
     }
 
-  last_store_ns = now_ns;
+  interval_ns = (UINT64) prm_get_integer_value (PRM_ID_HA_APPLYLOGDB_MAX_COMMIT_INTERVAL_IN_MSECS) * 1000000ULL;
+  if (la_monotonic_now_ns () - la_Apply_info_store_attempt_ns < interval_ns)
+    {
+      return NO_ERROR;
+    }
 
-  return la_coordinator_commit_apply_info (false);
+  error = la_coordinator_commit_apply_info (false);
+
+  return ER_IS_SERVER_DOWN_ERROR (error) ? error : NO_ERROR;
 }
 
+/*
+ * la_coordinator_store_progress() - hand the retired progress over to be stored
+ *   return: NO_ERROR, or the server error the apply info thread met
+ *   context(in): unused
+ *
+ * Note: a retire also runs in the middle of a hand-over, so it does no database work itself.
+ */
 static int
 la_coordinator_store_progress (void *context)
 {
   (void) context;
 
-  return la_coordinator_store_apply_info_at_interval ();
+  if (!la_Apply_info_thread_running)
+    {
+      la_Apply_info_store_requested = true;
+      return NO_ERROR;
+    }
+
+  la_apply_info_publish ();
+
+  return la_apply_info_thread_get_error ();
 }
 
 static bool
@@ -1810,16 +1832,24 @@ la_stop_apply_workers (void)
  *   final_store(in): the applier is stopping; store the statistics regardless of their interval, so the last
  *                    second of them is not lost
  *
- * Note: runs on the coordinator, for the stores it must see done before it goes on (see la_Apply_info_values).
+ * Note:
+ *   Runs on the coordinator, for the stores it must see done before it goes on (see la_Apply_info_values) and for the
+ *   ones requested while the thread does not run. A row that was not stored is stored again at the next interval: by
+ *   the thread, as the publish here is newer than what it stored, or by la_coordinator_store_requested_apply_info.
  */
 static int
 la_coordinator_commit_apply_info (bool final_store)
 {
   bool stored;
+  int error;
 
+  la_Apply_info_store_attempt_ns = la_monotonic_now_ns ();
   la_apply_info_publish ();
 
-  return la_apply_info_store (final_store, &stored);
+  error = la_apply_info_store (final_store, &stored);
+  la_Apply_info_store_requested = !stored && !la_Apply_info_thread_running;
+
+  return error;
 }
 
 /*
@@ -1861,7 +1891,8 @@ la_apply_info_delete_markers (const LOG_LSA * upto_lsa)
  * la_apply_info_store() - store the latest published values in _db_ha_apply_info and commit
  *   return: NO_ERROR, or the commit error, or ER_NET_CANT_CONNECT_SERVER when the server is down
  *   final_store(in): store the statistics regardless of their interval
- *   stored(out): whether the row was stored; a failed update is reported and counted but returns NO_ERROR
+ *   stored(out): whether the row was stored; a failed update is reported and counted but returns NO_ERROR, a failed
+ *                commit is reported and counted and returns its error
  *
  * Note:
  *   Runs on the apply info thread, or on the coordinator (la_coordinator_commit_apply_info). The values are taken
@@ -1877,8 +1908,10 @@ la_apply_info_delete_markers (const LOG_LSA * upto_lsa)
  *   archives a restart still needs. A delete that fails only leaves the markers for the next store; the markers it
  *   would delete are at or below a position already stored.
  *   A failed update is counted and reported but does not stop the applier unless the server is down, as
- *   in the serial applier. The positions stay at their last stored values until the next store succeeds; a
- *   restart reads that range again and skips the commits marked as applied.
+ *   in the serial applier. A failed commit is too, and its error is returned for a caller that must not go on without
+ *   the row (la_change_state); a store made at an interval ignores it and is tried again. The positions stay at
+ *   their last stored values until the next store succeeds; a restart reads that range again and skips the commits
+ *   marked as applied.
  *   The transaction runs in a coordinator section and always ends with a commit or an abort in it, so it holds no
  *   lock when it leaves the section (see la_sql_compile_mutex).
  */
@@ -1889,8 +1922,9 @@ la_apply_info_store (bool final_store, bool * stored)
   int save_wait_msecs;
   int res;
   static UINT64 last_stat_store_ns = 0, last_marker_delete_ns = 0;
-  UINT64 now_ns;
+  UINT64 now_ns, updated_ns, stat_ns, committed_ns;
   bool do_stat_store, do_marker_delete;
+  int commit_error = NO_ERROR;
 
   *stored = false;
 
@@ -1898,6 +1932,8 @@ la_apply_info_store (bool final_store, bool * stored)
 
   pthread_mutex_lock (&la_Apply_info_mutex);
   values = la_Apply_info_values;
+  /* added here, not when the values are published: a store tried again without a new publish counts its failures */
+  values.fail_counter += la_Apply_info_store_failures;
   pthread_mutex_unlock (&la_Apply_info_mutex);
 
   /* the statistics and the marker delete cost a statement each; the stored position alone bounds what a restart
@@ -1908,6 +1944,7 @@ la_apply_info_store (bool final_store, bool * stored)
 		      || la_Marker_cleanup_pending);
 
   res = la_update_ha_last_applied_info (&values);
+  updated_ns = la_monotonic_now_ns ();
   if (res > 0)
     {
       if (do_stat_store)
@@ -1919,9 +1956,11 @@ la_apply_info_store (bool final_store, bool * stored)
 	{
 	  res = NO_ERROR;
 	}
+      stat_ns = la_monotonic_now_ns ();
       if (res == NO_ERROR)
 	{
-	  res = db_commit_transaction ();
+	  res = commit_error = db_commit_transaction ();
+	  committed_ns = la_monotonic_now_ns ();
 	  if (res == NO_ERROR)
 	    {
 	      /* a restart now starts from here; la_remove_archive_logs keeps the archives from it on */
@@ -1935,25 +1974,39 @@ la_apply_info_store (bool final_store, bool * stored)
 		  la_apply_info_delete_markers (&values.committed_lsa);
 		  last_marker_delete_ns = now_ns;
 		}
+
+	      la_coordinator_tran_end (save_wait_msecs);
+
+	      LA_WSET_TRACE (1, "store_apply_info committed_lsa=%lld|%d usec update=%llu stat=%llu commit=%llu "
+			     "marker_delete=%llu\n", LSA_AS_ARGS (&values.committed_lsa),
+			     (unsigned long long) (updated_ns - now_ns) / 1000,
+			     (unsigned long long) (stat_ns - updated_ns) / 1000,
+			     (unsigned long long) (committed_ns - stat_ns) / 1000,
+			     (unsigned long long) (la_monotonic_now_ns () - committed_ns) / 1000);
+
+	      return NO_ERROR;
 	    }
 
-	  la_coordinator_tran_end (save_wait_msecs);
-
-	  return res;
+	  if (do_stat_store)
+	    {
+	      /* the statistics are lost with the commit: the next store writes them again, whatever their interval */
+	      la_stat_store_rolled_back (&values.applier);
+	      last_stat_store_ns = 0;
+	    }
 	}
     }
 
-  /* The apply info update (a lock wait may have timed out) or the statistics failed. Abort also when the update
-   * failed alone, or the transaction would leave the section holding its locks. The markers stay: a restart reads
-   * that range again from the stored position and needs them to skip the commits already applied. */
+  /* The apply info update (a lock wait may have timed out), the statistics or the commit failed. Abort also when the
+   * update failed alone, or the transaction would leave the section holding its locks. The markers stay: a restart
+   * reads that range again from the stored position and needs them to skip the commits already applied. */
   (void) db_abort_transaction ();
   la_coordinator_tran_end (save_wait_msecs);
 
   pthread_mutex_lock (&la_Apply_info_mutex);
   la_Apply_info_store_failures++;
   pthread_mutex_unlock (&la_Apply_info_mutex);
-  er_log_debug (ARG_FILE_LINE, "log applied but cannot update last committed LSA (%lld|%d)",
-		LSA_AS_ARGS (&values.committed_lsa));
+  er_log_debug (ARG_FILE_LINE, "log applied but cannot update last committed LSA (%lld|%d) (error %d)",
+		LSA_AS_ARGS (&values.committed_lsa), res);
 
   if (ER_IS_SERVER_DOWN_ERROR (res))
     {
@@ -1962,14 +2015,14 @@ la_apply_info_store (bool final_store, bool * stored)
 
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, "failed to update _db_ha_apply_info");
 
-  return NO_ERROR;
+  return commit_error;
 }
 
 /*
  * la_apply_info_collect() - copy from la_Info what the apply info row is to hold
  *   values(out): the values
  *
- * Note: runs on the coordinator, which owns la_Info, with la_Apply_info_mutex held (for the failed stores).
+ * Note: runs on the coordinator, which owns la_Info. The stores that failed are added to fail_counter by the store.
  */
 static void
 la_apply_info_collect (LA_APPLY_INFO_VALUES * values)
@@ -2002,7 +2055,7 @@ la_apply_info_collect (LA_APPLY_INFO_VALUES * values)
   values->delete_counter = la_Info.delete_counter;
   values->schema_counter = la_Info.schema_counter;
   values->commit_counter = la_Info.commit_counter;
-  values->fail_counter = la_Info.fail_counter + la_Apply_info_store_failures;
+  values->fail_counter = la_Info.fail_counter;
   la_stat_describe_applier (&values->applier);
 }
 
@@ -2038,7 +2091,7 @@ la_apply_info_thread_get_error (void)
  *
  * Note:
  *   Called once the workers have started. When the thread cannot run (no sub-client connections in this build,
- *   or its connection does not open), the coordinator goes on storing the apply info by itself.
+ *   or its connection does not open), the coordinator stores the apply info by itself, in its main loop.
  */
 static void
 la_apply_info_thread_start (void)
@@ -2122,7 +2175,7 @@ la_apply_info_thread_stop (void)
  * Note:
  *   The thread opens its own client connection as a worker does (la_worker_start_session); the main client must
  *   not run statements from two threads. A failed store is retried at the next interval even when nothing new is
- *   published, so the last progress is stored also after the applier has gone idle. When the server goes down
+ *   published, so the last progress is stored also after the applier has gone idle. Only when the server goes down
  *   the thread leaves the error for the coordinator (la_apply_info_thread_get_error) and ends.
  */
 static void *
@@ -2166,6 +2219,11 @@ la_apply_info_thread_main (void *arg)
       pthread_mutex_unlock (&la_Apply_info_mutex);
 
       error = la_apply_info_store (false, &stored);
+      if (!ER_IS_SERVER_DOWN_ERROR (error))
+	{
+	  /* a failed commit was aborted and counted; stored_count stays behind, so the next interval stores again */
+	  error = NO_ERROR;
+	}
 
       pthread_mutex_lock (&la_Apply_info_mutex);
       if (stored)
@@ -7161,12 +7219,121 @@ la_resolve_oos_value_for_sql_log (const OID * head_oid, DB_BIGINT oos_length, SM
   return error;
 }
 
+/* where a read is in the cached chunks of a chain */
+typedef struct la_lob_cursor LA_LOB_CURSOR;
+struct la_lob_cursor
+{
+  const LA_OOS_CACHE_ENTRY *chunk;	/* NULL past the last chunk */
+  int used;			/* bytes of chunk already taken */
+};
+
 /*
- * la_read_sql_log_lob_chunk () - SL_LOB_READ_FUNC over a chain la_add_sql_log_lob () checked: the payload of
- *   *chunk, moving *chunk to the next chunk of the chain (NULL after the last one)
+ * la_lob_pull () - copy the next n payload bytes of a cached chain into dest, or pass over them when dest is NULL
+ *   return: false when the chain ends first
+ */
+static bool
+la_lob_pull (LA_LOB_CURSOR * cursor, char *dest, int n)
+{
+  while (n > 0)
+    {
+      int piece;
+
+      if (cursor->chunk == NULL)
+	{
+	  return false;
+	}
+      if (cursor->used == cursor->chunk->length)
+	{
+	  cursor->chunk = OID_ISNULL (&cursor->chunk->next_chunk_oid) ? NULL
+	    : la_lookup_oos_value (&cursor->chunk->next_chunk_oid);
+	  cursor->used = 0;
+	  continue;
+	}
+      piece = MIN (cursor->chunk->length - cursor->used, n);
+      if (dest != NULL)
+	{
+	  memcpy (dest, cursor->chunk->data + cursor->used, piece);
+	  dest += piece;
+	}
+      cursor->used += piece;
+      n -= piece;
+    }
+  return true;
+}
+
+/*
+ * la_decode_sql_log_lob_unit () - decode the unit (internal_lob_unit.hpp) that starts at *chunk into
+ *   la_sql_log_lob_plain, and move *chunk to the chunk the next unit starts at (NULL after the last unit)
+ *   return: NO_ERROR, or an error when the chunks do not hold a unit
+ *   max_plain(in): the most plain bytes the unit may hold
+ *   plain_length(out): the plain bytes it holds
+ *
+ * A unit takes whole chunks, its last one holding only what is left of it, so the next one always starts at a chunk
+ * and the position in the chain is a chunk alone.
+ */
+static int
+la_decode_sql_log_lob_unit (const LA_OOS_CACHE_ENTRY ** chunk, DB_BIGINT max_plain, int *plain_length)
+{
+  LA_LOB_CURSOR cursor = { *chunk, 0 };
+  char header_bytes[INTERNAL_LOB_UNIT_HEADER_SIZE];
+  internal_lob_unit_header header;
+
+  /* no unit is larger than its chunks, so a damaged header cannot ask for more memory than that */
+  max_plain = MIN (max_plain, (DB_BIGINT) INTERNAL_LOB_UNIT_CHUNKS * IO_MAX_PAGE_SIZE);
+  if (!la_lob_pull (&cursor, header_bytes, INTERNAL_LOB_UNIT_HEADER_SIZE)
+      || !internal_lob_unit_get_header (header_bytes, max_plain, header))
+    {
+      return ER_FAILED;
+    }
+
+  /* *INDENT-OFF* */
+  try
+    {
+      if (la_sql_log_lob_plain.size () < (size_t) header.plain_length)
+	{
+	  la_sql_log_lob_plain.resize ((size_t) header.plain_length);
+	}
+      if (header.compressed && la_sql_log_lob_stored.size () < (size_t) header.stored_length)
+	{
+	  la_sql_log_lob_stored.resize ((size_t) header.stored_length);
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) header.plain_length + (size_t) header.stored_length);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
+
+  if (header.compressed)
+    {
+      if (!la_lob_pull (&cursor, la_sql_log_lob_stored.data (), header.stored_length)
+	  || internal_lob_unit_decode (header, la_sql_log_lob_stored.data (), la_sql_log_lob_plain.data ()) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+  else if (!la_lob_pull (&cursor, la_sql_log_lob_plain.data (), header.stored_length))
+    {
+      return ER_FAILED;
+    }
+  if (cursor.used != cursor.chunk->length)
+    {
+      return ER_FAILED;
+    }
+
+  *chunk = OID_ISNULL (&cursor.chunk->next_chunk_oid) ? NULL : la_lookup_oos_value (&cursor.chunk->next_chunk_oid);
+  *plain_length = header.plain_length;
+  return NO_ERROR;
+}
+
+/*
+ * la_read_sql_log_lob_unit () - SL_LOB_READ_FUNC over a chain la_add_sql_log_lob () checked: the plain bytes of the
+ *   unit that starts at *chunk, moving *chunk to the next unit (NULL after the last one)
  */
 static const char *
-la_read_sql_log_lob_chunk (const void **chunk, int *length)
+la_read_sql_log_lob_unit (const void **chunk, int *length)
 {
   const LA_OOS_CACHE_ENTRY *entry = (const LA_OOS_CACHE_ENTRY *) *chunk;
 
@@ -7174,10 +7341,15 @@ la_read_sql_log_lob_chunk (const void **chunk, int *length)
     {
       return NULL;
     }
-
-  *length = entry->length;
-  *chunk = OID_ISNULL (&entry->next_chunk_oid) ? NULL : la_lookup_oos_value (&entry->next_chunk_oid);
-  return entry->data;
+  if (la_decode_sql_log_lob_unit (&entry, DB_BIGINT_MAX, length) != NO_ERROR)
+    {
+      /* la_add_sql_log_lob () decoded every unit of the chain, and the cache has not changed since */
+      assert (false);
+      *chunk = NULL;
+      return NULL;
+    }
+  *chunk = entry;
+  return la_sql_log_lob_plain.data ();
 }
 
 /*
@@ -7190,10 +7362,12 @@ static int
 la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * att)
 {
   LA_OOS_CACHE_ENTRY *entry, *chunk;
+  const LA_OOS_CACHE_ENTRY *unit;
   /* an internal LOB stub keeps its kind in the top bits of the length, and a BLOB's length in bits */
   int kind = OR_OOS_KIND_OF (oos_length);
   DB_BIGINT length = oos_length & OR_OOS_LENGTH_MASK;
   DB_BIGINT size, offset;
+  int plain_length;
   SL_LOB lob;
 
   assert (OR_OOS_IS_LOB_KIND (kind));
@@ -7217,17 +7391,17 @@ la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * a
       return ER_FAILED;
     }
 
-  /* an internal LOB chain holds the plain value, not a disk image, and a streamed chain is applied (and cached)
-   * chunk by chunk: check that the chain from the head holds the whole value */
+  /* an internal LOB chain holds the value's units (internal_lob_unit.hpp), not a disk image, and a streamed chain is
+   * applied (and cached) chunk by chunk: check that the units from the head decode to the whole value. Every unit
+   * holds at least a byte, so a chain that loops ends at the size. */
   size = (kind == OR_OOS_KIND_BLOB) ? (length + 7) / 8 : length;
   offset = 0;
-  chunk = entry;
-  while (chunk != NULL && (DB_BIGINT) chunk->length <= size - offset)
+  unit = entry;
+  while (unit != NULL && offset < size && la_decode_sql_log_lob_unit (&unit, size - offset, &plain_length) == NO_ERROR)
     {
-      offset += chunk->length;
-      chunk = OID_ISNULL (&chunk->next_chunk_oid) ? NULL : la_lookup_oos_value (&chunk->next_chunk_oid);
+      offset += plain_length;
     }
-  if (chunk != NULL || offset != size)
+  if (unit != NULL || offset != size)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1,
 	      "OOS cached value length mismatches inline length");
@@ -7240,7 +7414,7 @@ la_add_sql_log_lob (const OID * head_oid, DB_BIGINT oos_length, SM_ATTRIBUTE * a
   lob.codeset = TP_DOMAIN_CODESET (att->domain);
   lob.length = length;
   lob.head = entry;
-  lob.read = la_read_sql_log_lob_chunk;
+  lob.read = la_read_sql_log_lob_unit;
 
   /* *INDENT-OFF* */
   try
@@ -7270,6 +7444,43 @@ bridge_la_oos_cache_store (const OID * oid, const char *data, int length)
 {
   return la_cache_oos_value (oid, &oid_Null_oid, data, length);
 }
+
+int
+bridge_la_oos_cache_store_chunk (const OID * oid, const OID * next_chunk_oid, const char *data, int length)
+{
+  return la_cache_oos_value (oid, next_chunk_oid, data, length);
+}
+
+/* *INDENT-OFF* */
+/* the bytes the SQL log reads for an internal LOB column whose stub holds packed_length */
+int
+bridge_la_sql_log_lob_bytes (const OID *oid, DB_BIGINT packed_length, TP_DOMAIN *domain, std::vector<char> &bytes)
+{
+  SM_ATTRIBUTE att;
+  int error;
+
+  memset (&att, 0, sizeof (att));
+  att.header.name = "lob";
+  att.domain = domain;
+  att.type = domain->type;
+  la_sql_log_lobs.clear ();
+  error = la_add_sql_log_lob (oid, packed_length, &att);
+  if (error == NO_ERROR)
+    {
+      const SL_LOB &lob = la_sql_log_lobs[0];
+      const void *chunk = lob.head;
+      const char *data;
+      int length;
+
+      while ((data = lob.read (&chunk, &length)) != NULL)
+	{
+	  bytes.insert (bytes.end (), data, data + length);
+	}
+    }
+  la_sql_log_lobs.clear ();
+  return error;
+}
+/* *INDENT-ON* */
 
 int
 bridge_la_oos_cache_resolve (const OID * oid, int length, TP_DOMAIN * domain, DB_VALUE * value)
@@ -9605,7 +9816,11 @@ la_can_log_repl_sql (LA_ITEM * item, DB_OBJECT * class_obj)
 
   if (error == NO_ERROR)
     {
-      matches = repl_key_matches_digest (item->rk_metadata, item->rk_metadata_length, local, length);
+      /* Only the RK digest that leads the metadata is compared here. The layout digest after it is checked by the
+       * server when it applies the row image, after this SQL log is written. */
+      int digest_length = item->rk_metadata_length < REPL_KEY_DIGEST_SIZE ? item->rk_metadata_length
+	: REPL_KEY_DIGEST_SIZE;
+      matches = repl_key_matches_digest (item->rk_metadata, digest_length, local, length);
     }
 
   if (local != NULL)
@@ -10045,7 +10260,22 @@ end:
       /* An ordinary OOS record must be forced with the heap record that refers to it (the server fills the
        * placeholder with the OID the same call produced). An internal LOB chunk must not hold the flush back:
        * the chain has any length, the slave rebuilds it across calls, and holding it would keep it in memory. */
-      la_oos_pending_flush = (item->item_type != RVREPL_INTERNAL_LOB_INSERT);
+      if (item->item_type != RVREPL_INTERNAL_LOB_INSERT)
+	{
+	  la_oos_pending_flush = true;
+	}
+      else
+	{
+	  error = la_flush_repl_items (false, stats, NULL);
+	  /* a flush takes objects from the head of the list even when it fails: of this row's chunks, added last,
+	   * only the ones still in the list wait for the row */
+	  la_oos_unpaired_count = MIN (la_oos_unpaired_count, __gv_loc_repl.ws_get_repl_obj_count ());
+	  if (error == NO_ERROR && __gv_loc_repl.ws_get_repl_obj_count () == 0)
+	    {
+	      /* the flushed chunks no longer refer to the pool's records */
+	      la_release_oversized_recdes (context);
+	    }
+	}
     }
 
   if (old_pageid != NULL_PAGEID)
@@ -10443,6 +10673,10 @@ la_apply_statement_log (LA_ITEM * item, LA_STATS * stats)
     case CUBRID_STMT_CREATE_STORED_PROCEDURE:
     case CUBRID_STMT_ALTER_STORED_PROCEDURE:
     case CUBRID_STMT_DROP_STORED_PROCEDURE:
+
+    case CUBRID_STMT_CREATE_PACKAGE:
+    case CUBRID_STMT_ALTER_PACKAGE:
+    case CUBRID_STMT_DROP_PACKAGE:
 
       /* TODO: check it */
     case CUBRID_STMT_CREATE_SERVER:
@@ -11672,7 +11906,7 @@ la_log_record_process (LOG_RECORD_HEADER * lrec, LOG_LSA * final, LOG_PAGE * pg_
 	       * still hold units read before it. Its time shows when they are applied, at once when none is left
 	       * (la_coordinator_show_applied_record_time). The apply info thread stores it: a commit here would stop
 	       * the coordinator for the server's log flush each time the master writes this record, while the
-	       * workers drain their queues. Without the thread, la_log_commit_in_background stores it now. */
+	       * workers drain their queues. Without the thread, the main loop stores it. */
 	      la_gate_defer_record_time (final, ha_server_state->at_time);
 	      la_coordinator_show_applied_record_time ();
 	      error = la_log_commit_in_background (true);
@@ -11816,6 +12050,86 @@ la_record_end_is_stale (void)
   const LOG_HEADER *log_hdr = la_Info.act_log.log_hdr;
 
   return la_is_done_state (log_hdr->ha_server_state) && la_Info.final_lsa < log_hdr->eof_lsa;
+}
+
+/*
+ * la_needs_recovering() - check whether the done the slave server holds for this applier is stale
+ *   return: true if the source is active or to-be-standby, or log was copied after a done on a dead source
+ *   log_hdr(in): a copy of the copied log header, taken under the cache mutex
+ *
+ * Note: a done on a standby or maintenance source is left alone when its log grows, or the state would go back
+ *       and forth.
+ */
+static bool
+la_needs_recovering (const LOG_HEADER * log_hdr)
+{
+  if (la_Info.done_source_state == HA_SERVER_STATE_NA)
+    {
+      return false;
+    }
+
+  if (log_hdr->ha_server_state == HA_SERVER_STATE_ACTIVE || log_hdr->ha_server_state == HA_SERVER_STATE_TO_BE_STANDBY)
+    {
+      return true;
+    }
+
+  return la_Info.done_source_state == HA_SERVER_STATE_DEAD && la_Info.final_lsa < log_hdr->eof_lsa;
+}
+
+/*
+ * la_notify_recovering() - take back the done the slave server holds, before the applier applies again
+ *   return: NO_ERROR or the error of the notification
+ *   log_hdr(in): the header copy la_needs_recovering judged
+ *
+ * Note: when the local server is already active, a promotion may have passed on the done, so this is logged if the
+ *       done came from a dead source and the source is now active, to-be-standby or still dead. It is a hint, not
+ *       proof: it also shows after a normal promotion when the old source restarts, some of its log is copied, and
+ *       it dies again before this applier sees it as a standby. A source back as a standby or in maintenance is
+ *       taken as a failback or a restart and not logged, so a switchover that ends before the take-back is missed.
+ *       The server state is read after the notification, so a promotion that starts later waits instead.
+ */
+static int
+la_notify_recovering (const LOG_HEADER * log_hdr)
+{
+  int error;
+  char buffer[1024];
+  int done_source_state = la_Info.done_source_state;
+  int source_state = log_hdr->ha_server_state;
+
+  error = boot_notify_ha_log_applier_state (HA_LOG_APPLIER_STATE_RECOVERING);
+  if (error != NO_ERROR)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_LA_FAILED_TO_CHANGE_STATE, 2,
+	      css_ha_applier_state_string (HA_LOG_APPLIER_STATE_DONE),
+	      css_ha_applier_state_string (HA_LOG_APPLIER_STATE_RECOVERING));
+      return error;
+    }
+
+  snprintf (buffer, sizeof (buffer), "change log apply state from '%s' to '%s'. last committed LSA: %lld|%d",
+	    css_ha_applier_state_string (HA_LOG_APPLIER_STATE_DONE),
+	    css_ha_applier_state_string (HA_LOG_APPLIER_STATE_RECOVERING),
+	    (long long int) la_Info.committed_lsa.pageid, (int) la_Info.committed_lsa.offset);
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+
+  la_Info.apply_state = HA_LOG_APPLIER_STATE_RECOVERING;
+  la_Info.done_source_state = HA_SERVER_STATE_NA;
+  /* la_change_state must judge again at the record end, or a source that is dead again there gets no done */
+  la_Info.last_is_end_of_record = false;
+
+  if (done_source_state == HA_SERVER_STATE_DEAD
+      && (source_state == HA_SERVER_STATE_ACTIVE || source_state == HA_SERVER_STATE_TO_BE_STANDBY
+	  || source_state == HA_SERVER_STATE_DEAD) && css_ha_server_state () == HA_SERVER_STATE_ACTIVE)
+    {
+      snprintf (buffer, sizeof (buffer), "%s is active and this applier takes back the done it reported when %s was "
+		"dead: a promotion may not have waited for the log copied since (applied up to %lld|%d, copied up to "
+		"%lld|%d)", la_slave_db_name, la_peer_host, (long long int) la_Info.final_lsa.pageid,
+		(int) la_Info.final_lsa.offset, (long long int) log_hdr->eof_lsa.load ().pageid,
+		(int) log_hdr->eof_lsa.load ().offset);
+      /* not ER_WARNING_SEVERITY: a warning is not logged unless error_log_warning is set */
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+    }
+
+  return NO_ERROR;
 }
 
 static int
@@ -11976,6 +12290,8 @@ la_change_state (void)
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 
 	  la_Info.apply_state = new_state;
+	  la_Info.done_source_state =
+	    (new_state == HA_LOG_APPLIER_STATE_DONE) ? la_Info.act_log.log_hdr->ha_server_state : HA_SERVER_STATE_NA;
 	}
       else
 	{
@@ -12065,23 +12381,17 @@ la_coordinator_wait_caught_up (void)
 
 /*
  * la_log_commit_in_background() - have the apply info thread store the apply info at its next interval
- *   return: NO_ERROR, or the server error the thread met, or the error of storing it now
+ *   return: NO_ERROR, or the server error the thread met
  *   update_commit_time(in): also set log_commit_time to now
  *
- * Note: without the thread, it stores now as la_log_commit does.
+ * Note: without the thread, the main loop stores it at that interval (la_coordinator_store_requested_apply_info).
  */
 static int
 la_log_commit_in_background (bool update_commit_time)
 {
-  if (!la_Apply_info_thread_running)
-    {
-      return la_log_commit (update_commit_time);
-    }
-
   la_log_commit_prepare (update_commit_time);
-  la_apply_info_publish ();
 
-  return la_apply_info_thread_get_error ();
+  return la_coordinator_store_progress (NULL);
 }
 
 /*
@@ -12296,7 +12606,7 @@ la_check_time_commit (struct timeval *time_commit, unsigned int threshold)
 	  error = la_log_commit_in_background (need_commit);
 	  if (error == NO_ERROR)
 	    {
-	      /* sync with new one */
+	      /* handed over: the thread or the main loop tries until it is stored */
 	      la_Info.prev_total_rows = la_Info.total_rows;
 	      la_Info.is_apply_info_updated = false;
 	    }
@@ -12414,11 +12724,25 @@ la_lock_dbname (int *lockf_vdes, char *db_name, char *log_path)
 }
 
 
+/*
+ * la_unlock_dbname() - release the dbname lock; with clear_owner, give an applier of another source 60 s to take it
+ *   return: NO_ERROR or ER_FAILED
+ *   stale_hdr(out): if not NULL, the 60 s ends once the done the slave server holds is stale (la_needs_recovering),
+ *                   and stale_hdr gets the copied log header that showed it
+ *   ended_stale(out): with stale_hdr, whether the wait ended that way
+ */
 static int
-la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
+la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner, LOG_HEADER * stale_hdr, bool * ended_stale)
 {
   int error = NO_ERROR;
   int result;
+  UINT64 deadline_ns;
+  static LOG_PAGE *hdr_page = NULL;
+
+  if (ended_stale != NULL)
+    {
+      *ended_stale = false;
+    }
 
   if ((*lockf_vdes) == NULL_VOLDES)
     {
@@ -12433,9 +12757,41 @@ la_unlock_dbname (int *lockf_vdes, char *db_name, bool clear_owner)
 
   la_Info.is_role_changed = false;
 
-  if (clear_owner)
+  if (!clear_owner)
+    {
+      return error;
+    }
+
+  if (stale_hdr != NULL && hdr_page == NULL)
+    {
+      hdr_page = (LOG_PAGE *) malloc (la_Info.act_log.db_logpagesize);
+    }
+
+  if (stale_hdr == NULL || hdr_page == NULL)
     {
       LA_SLEEP (60, 0);
+      return error;
+    }
+
+  /* the header is read into a page of its own: the apply workers re-read the shared one in place */
+  deadline_ns = la_monotonic_now_ns () + 60 * 1000000000ULL;
+  while (la_monotonic_now_ns () < deadline_ns && la_applier_need_shutdown == false)
+    {
+      LA_SLEEP (1, 0);
+
+      if (la_log_io_read_with_max_retries (la_Info.act_log.path, la_Info.act_log.log_vdes, hdr_page, 0,
+					   la_Info.act_log.db_logpagesize, 10) != NO_ERROR)
+	{
+	  /* the main loop reads the header next and ends the applier if it cannot */
+	  break;
+	}
+
+      if (la_needs_recovering ((LOG_HEADER *) hdr_page->area))
+	{
+	  memcpy ((void *) stale_hdr, hdr_page->area, sizeof (LOG_HEADER));
+	  *ended_stale = true;
+	  break;
+	}
     }
 
   return error;
@@ -12468,6 +12824,7 @@ la_init (const char *log_path, const int max_mem_size)
   LSA_SET_NULL (&la_Info.last_committed_rep_lsa);
 
   la_Info.last_deleted_archive_num = -1;
+  la_Info.done_source_state = HA_SERVER_STATE_NA;
   la_Info.is_role_changed = false;
   la_Info.is_apply_info_updated = false;
   la_Marker_cleanup_pending = false;
@@ -12519,6 +12876,8 @@ la_init (const char *log_path, const int max_mem_size)
    * not counted on top of it, as in the serial applier, which keeps such a failure only in memory. The apply info
    * thread is not running here. */
   la_Apply_info_store_failures = 0;
+  la_Apply_info_store_requested = false;
+  la_Apply_info_store_attempt_ns = 0;
 
   la_Info.last_time_archive_deleted = la_Info.start_time;
 
@@ -12660,7 +13019,7 @@ la_shutdown (void)
       int error;
       bool clear_owner = false;
 
-      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner);
+      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL, NULL);
       if (error == NO_ERROR)
 	{
 	  la_Info.db_lockf_vdes = NULL_VOLDES;
@@ -13811,6 +14170,8 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
   struct timeval time_commit;
   int last_nxarv_num = 0;
   bool clear_owner;
+  bool ended_stale;
+  LOG_HEADER stale_hdr;
   int now = 0, last_eof_time = 0;
   LOG_LSA last_eof_lsa;
   int time_commit_interval;
@@ -14030,6 +14391,10 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 
 	  /* a slice at a time: a worker's whole commit retired here at once kept the workers waiting for tasks */
 	  error = la_coordinator_collect_and_retire_some ();
+	  if (error == NO_ERROR)
+	    {
+	      error = la_coordinator_store_requested_apply_info ();
+	    }
 	  if (error != NO_ERROR)
 	    {
 	      la_coordinator_exit ("collect_and_retire", error);
@@ -14085,16 +14450,13 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      last_nxarv_num = la_Info.act_log.log_hdr->nxarv_num;
 	    }
 
-	  if (remove_arv_interval_in_secs == 0)
+	  /* remove all that can go when a new archive is copied and, with the interval not 0, every interval: the
+	   * applied position may release archives after the last one is copied */
+	  if (last_nxarv_num != la_Info.act_log.log_hdr->nxarv_num
+	      || (remove_arv_interval_in_secs > 0
+		  && time (NULL) - la_Info.last_time_archive_deleted > remove_arv_interval_in_secs))
 	    {
-	      if (last_nxarv_num != la_Info.act_log.log_hdr->nxarv_num)
-		{
-		  max_arv_count_to_delete = INT_MAX;
-		}
-	    }
-	  else if (time (NULL) - la_Info.last_time_archive_deleted > remove_arv_interval_in_secs)
-	    {
-	      max_arv_count_to_delete = 1;
+	      max_arv_count_to_delete = INT_MAX;
 	    }
 
 	  if (max_arv_count_to_delete > 0)
@@ -14128,7 +14490,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 		      && la_coordinator_drain_complete ())
 		    {
 		      clear_owner = true;
-		      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner);
+		      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL, NULL);
 		      assert_release (error == NO_ERROR);
 		    }
 		}
@@ -14140,6 +14502,18 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      last_eof_lsa = final_log_hdr.eof_lsa;
 	    }
 
+	  /* a stale done is taken back before anything is applied */
+	  if (la_needs_recovering (&final_log_hdr))
+	    {
+	      error = la_notify_recovering (&final_log_hdr);
+	      if (error != NO_ERROR)
+		{
+		  la_coordinator_exit ("notify_recovering", error);
+		  la_applier_need_shutdown = true;
+		  break;
+		}
+	    }
+
 	  /* check log hdr's master state */
 	  if (la_Info.apply_state == HA_LOG_APPLIER_STATE_DONE
 	      && (final_log_hdr.ha_server_state != HA_SERVER_STATE_ACTIVE)
@@ -14147,8 +14521,21 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	    {
 	      /* if there's no replication log to be applied, we should release dbname lock */
 	      clear_owner = true;
-	      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner);
+	      error =
+		la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, &stale_hdr, &ended_stale);
 	      assert_release (error == NO_ERROR);
+
+	      /* take the done back on the header that showed it stale, before the apply info is saved */
+	      if (ended_stale)
+		{
+		  error = la_notify_recovering (&stale_hdr);
+		  if (error != NO_ERROR)
+		    {
+		      la_coordinator_exit ("notify_recovering", error);
+		      la_applier_need_shutdown = true;
+		      break;
+		    }
+		}
 
 	      if (final_log_hdr.ha_server_state != HA_SERVER_STATE_DEAD)
 		{
@@ -14178,7 +14565,10 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 
 	      la_Info.apply_state = HA_LOG_APPLIER_STATE_RECOVERING;
 
-	      LA_SLEEP (1, 0);
+	      if (!ended_stale)
+		{
+		  LA_SLEEP (1, 0);
+		}
 	      continue;
 	    }
 
@@ -14547,7 +14937,7 @@ la_apply_log_file (const char *database_name, const char *log_path, const int ma
 	      /* everything read is applied: no record time is left held */
 	      la_coordinator_show_applied_record_time ();
 	      clear_owner = true;
-	      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner);
+	      error = la_unlock_dbname (&la_Info.db_lockf_vdes, la_slave_db_name, clear_owner, NULL, NULL);
 	      assert_release (error == NO_ERROR);
 	    }
 
@@ -14723,6 +15113,12 @@ la_delay_replica (time_t eot_time)
 	      /* This COMMIT is outside the bound; a signal must not let it fall through to submission. */
 	      while (!la_applier_need_shutdown)
 		{
+		  /* the store above may have failed, and the main loop does not run while this waits */
+		  error = la_coordinator_store_requested_apply_info ();
+		  if (error != NO_ERROR)
+		    {
+		      return error;
+		    }
 		  LA_SLEEP (0, 100 * 1000);
 		}
 	      return ER_INTERRUPTED;
@@ -14737,6 +15133,10 @@ la_delay_replica (time_t eot_time)
 		  return ER_INTERRUPTED;
 		}
 	      error = la_coordinator_collect_and_retire ();
+	      if (error == NO_ERROR)
+		{
+		  error = la_coordinator_store_requested_apply_info ();
+		}
 	      if (error != NO_ERROR)
 		{
 		  return error;

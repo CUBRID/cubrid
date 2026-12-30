@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -44,7 +43,7 @@ int
 internal_lob_stream_session::init (THREAD_ENTRY *thread_p, DB_TYPE type, DB_BIGINT data_length,
 				   DB_BIGINT logical_length)
 {
-  int error = session_internal_lob_upload_begin (thread_p, type, data_length, logical_length, &m_token);
+  int error = session_internal_lob_upload_begin (thread_p, type, data_length, logical_length, 0, &m_token);
   if (error == NO_ERROR)
     {
       m_active = true;

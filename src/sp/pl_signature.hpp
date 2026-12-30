@@ -55,6 +55,8 @@ namespace cubpl
     // Only used in runtime
     int   *arg_default_value_size;
     char **arg_default_value;
+    int   *arg_default_expr_size; // 0 unless the default is an expression evaluated at each call
+    char **arg_default_expr;      // its Compact DEFAULT Tree
 
     void pack (cubpacking::packer &serializator) const override;
     void unpack (cubpacking::unpacker &deserializator) override;
@@ -64,7 +66,7 @@ namespace cubpl
     pl_arg (int num_args);
     ~pl_arg () override;
 
-    void set_arg_size (int num_args);
+    int set_arg_size (int num_args);
     void clear ();
   };
 
@@ -72,9 +74,11 @@ namespace cubpl
   {
     struct pl_sp_info
     {
+      char *compile_id;
       char *target_class_name;
       char *target_method_name;
       OID code_oid; // PL/CSQL
+      bool is_pkg_code; // code_oid is the code row of the package of a package member
     } sp;
     struct pl_method_info
     {
@@ -85,7 +89,7 @@ namespace cubpl
 
   struct pl_signature : public cubpacking::packable_object
   {
-    bool is_disposable;
+    bool is_disposable; /* false: kept with a cached XASL clone; set by the creator */
     int type; // PL_TYPE
     char *name;
     char *auth;
@@ -111,7 +115,7 @@ namespace cubpl
 
   struct pl_signature_array : public cubpacking::packable_object
   {
-    bool is_disposable;
+    bool is_disposable; /* false: kept with a cached XASL clone; set by the creator */
 
     int num_sigs;
     pl_signature *sigs;

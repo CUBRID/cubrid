@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -182,7 +181,6 @@ extern bool dblink_2pc_completion_wait_and_release (DBLINK_2PC_COMPLETION * comp
  */
 extern int dblink_2pc_daemon_enqueue (int gtrid, char state, const DBLINK_CONN_INFO * participant,
 				      DBLINK_2PC_COMPLETION * completion);
-extern int dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e);
 
 /*
  * Copy the decisions not delivered yet - queued, or being delivered - for tranlist --global.
@@ -190,13 +188,20 @@ extern int dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e);
  */
 extern int dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p);
 
-/* Start the send_2pc_decision daemon thread. Called during server boot.
+/*
+ * Stop delivering the decision for (gtrid, bqual), for cubrid killtran --forget: take it off the queue and delete its
+ * _db_global_tran row in a sub-transaction of thread_p that commits by itself (the transaction of thread_p does not
+ * have to commit). Refused while the decision is being delivered.
+ */
+extern int dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual);
+
+/* Start the threads that deliver the decisions (dblink_2pc_daemon.c). Called during server boot.
  * Returns NO_ERROR on success, ER_OUT_OF_VIRTUAL_MEMORY if queue alloc failed,
  * ER_FAILED if thread creation failed. On failure, caller should not proceed (e.g. fatal error).
  */
 extern void dblink_2pc_daemon_init (void);
 
-/* Stop the daemon thread. Called during server shutdown. */
+/* Stop them. Called during server shutdown. */
 extern void dblink_2pc_daemon_stop (void);
 
 /*

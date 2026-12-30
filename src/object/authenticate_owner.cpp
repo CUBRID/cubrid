@@ -688,6 +688,7 @@ au_change_sp_owner (PARSER_CONTEXT *parser, MOP sp, MOP owner)
     {
       goto end;
     }
+  Au_cache.reset_cache_for_user_and_proc_or_pkg (sp);
 
   /* check lang */
   error = db_get (sp, SP_ATTR_LANG, &sp_lang_val);
@@ -779,6 +780,12 @@ au_change_sp_owner_with_transfer_privileges (PARSER_CONTEXT *parser, MOP sp_mop,
     {
       error = ER_FAILED;
       ASSERT_ERROR_AND_SET (error);
+      goto end;
+    }
+
+  /* changing the owner to the current one changes nothing, and the procedure is not compiled again */
+  if (ws_is_same_object (owner, new_owner_mop))
+    {
       goto end;
     }
 

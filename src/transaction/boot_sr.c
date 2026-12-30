@@ -85,6 +85,8 @@
 #include "log_manager.h"
 #include "catalog_class.h"
 #include "system_metadata_version.h"
+#include "work_memory.h"
+#include "es_posix.h"
 
 #if defined(SERVER_MODE)
 #include "connection_sr.h"
@@ -117,8 +119,9 @@
 #define BOOT_FORMAT_MAX_LENGTH	500
 #define BOOTSR_MAX_LINE	 500
 
-/* ends in '_' so that fileio_lob_remove_matching_dir () matches it as a prefix (ces_NNN) */
-#define BOOT_LOB_TEMP_DIR_KEYWORD "ces_"
+/* Only the transient dirs (ces_temp_NNN) are swept: base-level ces_NNN dirs hold permanent files (e.g. migrated from
+ * older versions). The trailing '_' makes it a prefix match. */
+#define BOOT_LOB_TEMP_DIR_KEYWORD ES_POSIX_TEMP_DIR_PREFIX
 
 typedef struct boot_dbparm BOOT_DB_PARM;
 struct boot_dbparm
@@ -312,7 +315,7 @@ boot_get_db_parm (THREAD_ENTRY * thread_p, BOOT_DB_PARM * dbparm, OID * dbparm_o
 
   if (scan != S_SUCCESS)
     {
-      assert (false);
+      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
     }
 
@@ -1105,7 +1108,7 @@ boot_find_rest_permanent_volumes (THREAD_ENTRY * thread_p, bool newvolpath, bool
       if (use_volinfo == true)
 	{
 	  /* The volume info was not found.. Recreate it with the current information */
-	  (void) logpb_recreate_volume_info (thread_p);
+	  (void) logpb_recreate_volume_info (thread_p, false);
 	}
     }
   else
@@ -1127,7 +1130,7 @@ boot_find_rest_permanent_volumes (THREAD_ENTRY * thread_p, bool newvolpath, bool
 	      return error_code;
 	    }
 
-	  (void) logpb_recreate_volume_info (thread_p);
+	  (void) logpb_recreate_volume_info (thread_p, false);
 	  return NO_ERROR;
 	}
     }
@@ -2541,6 +2544,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
       goto error;
     }
 
+  workmem_initialize ();
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
       error_code = ER_FAILED;
@@ -2644,7 +2648,7 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 	  goto error;
 	}
 
-      /* remove lob ces temp dir */
+      /* remove lob transient dirs */
       error_code = fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
 
       if (error_code != NO_ERROR)
@@ -2860,6 +2864,17 @@ error:
   log_stop_checkpoint_daemon ();
   /* its system worker must be retired before log_final () */
   heap_bestspace_daemon_destroy ();
+#if defined (SA_MODE)
+  if (vacuum_is_booted ())
+    {
+      /* a server saves the log blocks of the block buffer to vacuum data when its vacuum master stops; a stand-alone
+       * process has no vacuum master. save them as its shutdown does, before log_final () writes a log header that no
+       * longer caches the block the log left, and before vacuum_stop_master () ends the booted state. log them as the
+       * system transaction: the transaction index of the boot is freed above. */
+      logtb_set_to_system_tran_index (thread_p);
+      vacuum_sa_reflect_last_blockid (thread_p);
+    }
+#endif /* SA_MODE */
   vacuum_stop_master (thread_p);
 
 #if defined(SERVER_MODE)
@@ -3194,7 +3209,7 @@ xboot_shutdown_server (REFPTR (THREAD_ENTRY, thread_p), ER_FINAL_CODE is_er_fina
 
   (void) boot_remove_all_temp_volumes (thread_p, REMOVE_TEMP_VOL_DEFAULT_ACTION);
 
-  /* remove lob ces temp dir */
+  /* remove lob transient dirs */
   (void) fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
 
 #if defined (SA_MODE)
@@ -3353,6 +3368,37 @@ boot_check_client_admission (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * c
 }
 #endif /* SERVER_MODE */
 
+#if defined(SERVER_MODE)
+/*
+ * boot_recheck_ha_state_after_release () - recheck HA to-be-standby transition
+ *   after a normal client's transaction index has been released
+ *   return: void
+ *   thread_p(in): worker thread entry
+ *   preserve_error(in): preserve caller error stack around state change logging
+ */
+static void
+boot_recheck_ha_state_after_release (THREAD_ENTRY * thread_p, bool preserve_error)
+{
+  int save_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+
+  if (preserve_error)
+    {
+      er_stack_push ();
+    }
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, LOG_SYSTEM_TRAN_INDEX);
+  if (css_check_ha_server_state_for_client (thread_p, CSS_HA_STATE_CHECK_UNREGISTER_CLIENT) != NO_ERROR)
+    {
+      er_log_debug (ARG_FILE_LINE,
+		    "boot_recheck_ha_state_after_release: css_check_ha_server_state_for_client() error\n");
+    }
+  LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_index);
+  if (preserve_error)
+    {
+      er_stack_pop ();
+    }
+}
+#endif /* SERVER_MODE */
+
 /*
  * xboot_register_client () - register a client
  *
@@ -3481,8 +3527,15 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
   if (thread_p->conn_entry->status != CONN_OPEN)
     {
       /* the connection is going down. stop it */
-      logtb_release_tran_index (thread_p, tran_index);
-      tran_index = NULL_TRAN_INDEX;
+      if (tran_index != NULL_TRAN_INDEX)
+	{
+	  logtb_release_tran_index (thread_p, tran_index);
+	  if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
+	    {
+	      boot_recheck_ha_state_after_release (thread_p, true);
+	    }
+	  tran_index = NULL_TRAN_INDEX;
+	}
     }
   else if (tran_index != NULL_TRAN_INDEX && !thread_p->conn_entry->claim_tran_index (tran_index))
     {
@@ -3490,6 +3543,10 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
        * registration on this connection, run at the same time, passed the check
        * above too and got its index in first: give this one back */
       logtb_release_tran_index (thread_p, tran_index);
+      if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
+	{
+	  boot_recheck_ha_state_after_release (thread_p, true);
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       *tran_state = TRAN_UNACTIVE_UNKNOWN;
       tran_index = NULL_TRAN_INDEX;
@@ -3526,9 +3583,10 @@ xboot_register_client (THREAD_ENTRY * thread_p, BOOT_CLIENT_CREDENTIAL * client_
       /* Check the server's state for HA action for this client */
       if (BOOT_NORMAL_CLIENT_TYPE (client_credential->client_type))
 	{
-	  if (css_check_ha_server_state_for_client (thread_p, 1) != NO_ERROR)
+	  if (css_check_ha_server_state_for_client (thread_p, CSS_HA_STATE_CHECK_REGISTER_CLIENT) != NO_ERROR)
 	    {
 	      logtb_release_tran_index (thread_p, tran_index);
+	      boot_recheck_ha_state_after_release (thread_p, true);
 	      er_log_debug (ARG_FILE_LINE, "xboot_register_client: css_check_ha_server_state_for_client() error\n");
 	      *tran_state = TRAN_UNACTIVE_UNKNOWN;
 	      client_credential->db_user = db_user_save;
@@ -3576,6 +3634,7 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 #if defined(SERVER_MODE)
   int client_id;
   CSS_CONN_ENTRY *conn;
+  bool is_normal_client = false;
 #endif /* SERVER_MODE */
 
   if (BO_IS_SERVER_RESTARTED () && tran_index != NULL_TRAN_INDEX)
@@ -3603,14 +3662,8 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 	{
 	  css_notify_ha_log_applier_state (thread_p, HA_LOG_APPLIER_STATE_UNREGISTERED);
 	}
-      /* Check the server's state for HA action for this client */
-      if (BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type))
-	{
-	  if (css_check_ha_server_state_for_client (thread_p, 2) != NO_ERROR)
-	    {
-	      er_log_debug (ARG_FILE_LINE, "xboot_unregister_client: css_check_ha_server_state_for_client() error\n");
-	    }
-	}
+      /* Check the server's state for HA action for this client after releasing tran_index */
+      is_normal_client = BOOT_NORMAL_CLIENT_TYPE (tdes->client.client_type);
 #else
       if (tdes == NULL)
 	{
@@ -3657,6 +3710,13 @@ xboot_unregister_client (REFPTR (THREAD_ENTRY, thread_p), int tran_index)
 
       /* Release the transaction index */
       logtb_release_tran_index (thread_p, tran_index);
+
+#if defined(SERVER_MODE)
+      if (is_normal_client)
+	{
+	  boot_recheck_ha_state_after_release (thread_p, false);
+	}
+#endif /* SERVER_MODE */
 
       LOG_SET_CURRENT_TRAN_INDEX (thread_p, save_index);
     }
@@ -4119,6 +4179,7 @@ boot_server_all_finalize (THREAD_ENTRY * thread_p, ER_FINAL_CODE is_er_final,
   spage_finalize (thread_p);
   catalog_finalize ();
   qmgr_finalize (thread_p);
+  workmem_finalize ();
   (void) heap_manager_finalize ();
   fileio_dismount_all (thread_p);
   disk_manager_final ();
@@ -5394,6 +5455,7 @@ boot_create_all_volumes (THREAD_ENTRY * thread_p, const BOOT_CLIENT_CREDENTIAL *
       goto error;
     }
 
+  workmem_initialize ();
   if (qmgr_initialize (thread_p) != NO_ERROR)
     {
       goto error;
@@ -5582,7 +5644,7 @@ boot_remove_all_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const
       boot_server_status (BOOT_SERVER_UP);
       log_final (thread_p);
 
-      /* remove lob ces temp dir */
+      /* remove lob transient dirs */
       error_code = fileio_lob_remove_matching_dir (BOOT_LOB_TEMP_DIR_KEYWORD);
       if (error_code != NO_ERROR)
 	{
@@ -5968,7 +6030,10 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 
   boot_server_status (BOOT_SERVER_UP);
 
-  (void) xtran_server_commit (thread_p, false);
+  if (xtran_server_commit (thread_p, false) != TRAN_UNACTIVE_COMMITTED)
+    {
+      ASSERT_ERROR_AND_SET (error_code);
+    }
   (void) xboot_shutdown_server (thread_p, ER_ALL_FINAL);
 
   return error_code;

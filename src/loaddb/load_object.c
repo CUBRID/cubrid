@@ -1392,7 +1392,8 @@ clear_errid:
 void
 get_ignored_errors (std::vector<int> &vec)
 {
-  for (int i = 0; i < -ER_LAST_ERROR; i++)
+  /* index 0 is not an error code but the flag to ignore warnings (er_filter_errid ()), as in er_filter_fileset () */
+  for (int i = 1; i < -ER_LAST_ERROR; i++)
     {
       if (filter_ignore_errors[i])
 	{

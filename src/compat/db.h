@@ -257,6 +257,7 @@ extern int db_value_put_db_data (DB_VALUE * value, const DB_DATA * data);
 extern DB_DATA *db_value_get_db_data (DB_VALUE * value);
 
 extern DB_OBJECT *db_create_internal (DB_OBJECT * obj);
+extern DB_OBJECT *db_create_without_defaults (DB_OBJECT * obj);
 extern DB_OBJECT *db_create_by_name_internal (const char *name);
 extern int db_put_internal (DB_OBJECT * obj, const char *name, DB_VALUE * value);
 extern DB_OTMPL *dbt_create_object_internal (DB_OBJECT * classobj, bool is_read_only);

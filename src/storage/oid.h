@@ -207,6 +207,12 @@ enum
   OID_CACHE_SENSITIVITY_LABEL_GRADE_CLASS_ID,
   OID_CACHE_SENSITIVITY_LABEL_INFO_TYPE_CLASS_ID,
   OID_CACHE_SENSITIVITY_LABEL_SOURCE_CLASS_ID,
+  OID_CACHE_PACKAGE_CLASS_ID,
+  OID_CACHE_PACKAGE_CODE_CLASS_ID,
+  OID_CACHE_PACKAGE_VAR_CLASS_ID,
+  OID_CACHE_PACKAGE_EXCEPTION_CLASS_ID,
+  OID_CACHE_PACKAGE_CURSOR_CLASS_ID,
+  OID_CACHE_PACKAGE_RECORD_TYPE_CLASS_ID,
 
   OID_CACHE_SIZE
 };
@@ -216,6 +222,7 @@ extern OID *oid_Root_class_oid;
 extern OID *oid_Serial_class_oid;
 extern OID *oid_User_class_oid;
 extern OID *oid_Sp_code_class_oid;
+extern OID *oid_Pkg_code_class_oid;
 
 extern CUB_THREAD_LOCAL PAGEID oid_Next_tempid;
 
@@ -242,4 +249,5 @@ extern const char *oid_get_cached_class_name (const int cache_id);
 extern bool oid_is_cached_class_oid (const OID * class_oid);
 extern OID *oid_get_rep_read_tran_oid (void);
 extern bool oid_is_system_class (const OID * class_oid);
+extern bool oid_is_oos_excluded_class (const OID * class_oid);
 #endif /* _OID_H_ */

@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -48,5 +47,6 @@ struct la_stat_applier
 
 extern int la_stat_init_rows (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execute);
 extern int la_stat_store (const LA_STAT_APPLIER *applier, LA_STAT_EXECUTE_FUNC execute);
+extern void la_stat_store_rolled_back (const LA_STAT_APPLIER *applier);
 
 #endif /* _LOG_APPLIER_STAT_STORE_HPP_ */

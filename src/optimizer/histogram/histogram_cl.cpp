@@ -1,5 +1,4 @@
 /*
- * Copyright 2008 Search Solution Corporation
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -387,7 +386,8 @@ analyze_classes_multi_by_reservoir (THREAD_ENTRY *thread_p, const char *tbl_name
   int error =
 	  histogram_build_multi_by_reservoir_request (class_oid, n, attr_ids.data (), attr_types.data (),
 	      attr_unique.data (), max_number_of_buckets, 0, with_fullscan, sample_seed, null_freqs.data (),
-	      blobs.data (), blob_lens.data (), ndvs.data (), &total_rows, out_pages_seen, out_pages_kept);
+	      blobs.data (), blob_lens.data (), ndvs.data (), &total_rows, out_pages_seen, out_pages_kept,
+	      out_ndv_info);
   if (error != NO_ERROR)
     {
       for (int i = 0; i < n; i++)
@@ -1205,6 +1205,15 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
       return false;
     }
 
+  if (reader.total_rows () > 0 && reader.null_frequency () < 1.0 && reader.mcv_count () == 0
+      && reader.bucket_count () == 0)
+    {
+      /* the column has non-null rows but the blob holds no value of them: every one was too long to be sampled
+       * (HISTOGRAM_MAX_SAMPLE_VALUE_BYTES). It tells nothing about the values, so the caller takes the estimate it
+       * takes for a column without a histogram. */
+      return false;
+    }
+
   return true;
 }
 
@@ -1252,7 +1261,7 @@ histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histog
     case DB_TYPE_FLOAT:
       key.kind = hist::histogram_key_kind::dbl;
       key.dbl = static_cast<double> (db_get_float (db_val));
-      return true;
+      break;
 
     case DB_TYPE_DOUBLE:
       key.kind = hist::histogram_key_kind::dbl;
@@ -1262,7 +1271,7 @@ histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histog
     case DB_TYPE_MONETARY:
       key.kind = hist::histogram_key_kind::dbl;
       key.dbl = db_get_monetary (db_val)->amount;
-      return true;
+      break;
 
     case DB_TYPE_NUMERIC:
       key.kind = hist::histogram_key_kind::dbl;
@@ -1353,6 +1362,14 @@ histogram_extract_key (const DB_VALUE *db_val, DB_TYPE column_type, hist::histog
     }
 
     default:
+      return false;
+    }
+
+  if (key.kind == hist::histogram_key_kind::dbl && std::isnan (key.dbl))
+    {
+      /* NaN has no place on the histogram's ordered axis: a probe with it interpolates to a NaN selectivity,
+       * which every caller -- a comparison, a range, NOT BETWEEN, an equality, a bind fingerprint -- would have to
+       * catch on its own. No key: the caller takes its estimate without a value. */
       return false;
     }
 
@@ -1529,7 +1546,9 @@ comp_parts (const hist::HistogramReader &r, const T &v, FracFn frac,
 	    {
 	      const T hi2 = r.bucket_hi<T> (1);
 	      const double q = frac (v, hi2, hi);
-	      f = (q >= 0.5) ? 0.0 : clamp01 (1.0 - q / (1.0 - q));
+	      /* a probe at -inf measures infinity against infinity (q is NaN): it is as far below as a value can be,
+	       * so it takes nothing from the bucket, like any q past one bucket-width */
+	      f = ! (q < 0.5) ? 0.0 : clamp01 (1.0 - q / (1.0 - q));
 	    }
 	  else
 	    {
@@ -4609,36 +4628,20 @@ bind_term_key (PT_NODE *name, int op, DB_VALUE *v1, DB_VALUE *v2)
 /* value behind a comparison operand: a bound host variable, or a constant the rewriter left in
  * place. Auto-parameterized literals arrive as host variables too and are resolved here -- for
  * a range term they are part of the term's selectivity even though they are not what makes the
- * term value-dependent (that test stays histogram_is_user_host_var). */
+ * term value-dependent (that test stays histogram_is_user_host_var).
+ * The optimizer prices these operands with the same function (qo_operand_value), so the
+ * cardinality this walk derives tracks the one the plan was costed with -- a cast of a constant
+ * included. It computes that cast without raising a parser error (pt_value_to_db could, on a
+ * tree that is only being measured, and the statement itself would fail). The caller clears
+ * buf with db_value_clear () when done with the value. */
 static DB_VALUE *
-bind_card_arg_value (PARSER_CONTEXT *parser, PT_NODE *arg)
+bind_card_arg_value (PARSER_CONTEXT *parser, PT_NODE *arg, PT_NODE *column, DB_VALUE *buf)
 {
   if (arg == NULL)
     {
       return NULL;
     }
-
-  /* same classification the optimizer prices these bounds with (qo_between_range_arg_value), so
-   * the cardinality this walk derives tracks the one the plan was costed with. Materializing a
-   * value here instead (pt_value_to_db) could raise a parser error on a tree that is only being
-   * measured, which would surface as a failure of the statement itself. */
-  switch (qo_classify (arg))
-    {
-    case PC_HOST_VAR:
-    {
-      int idx = arg->info.host_var.index;
-
-      if (parser->host_variables == NULL || idx < 0 || idx >= parser->host_var_count + parser->auto_param_count)
-	{
-	  return NULL;
-	}
-      return &parser->host_variables[idx];
-    }
-    case PC_CONST:
-      return &arg->info.value.db_value;
-    default:
-      return NULL;
-    }
+  return qo_operand_value (parser, arg, column, buf);
 }
 
 /* does a (column RANGE {...}) term move with the bound values? A property of the statement. */
@@ -4669,15 +4672,22 @@ bind_range_key (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *name)
   for (range_node = node->info.expr.arg2; range_node != NULL; range_node = range_node->or_next)
     {
       DB_VALUE *v1, *v2;
+      DB_VALUE b1, b2;
+      bool mixed;
 
       if (range_node->node_type != PT_EXPR)
 	{
 	  return 0;
 	}
-      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1);
-      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2);
+      db_make_null (&b1);
+      db_make_null (&b2);
+      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1, name, &b1);
+      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2, name, &b2);
       h = bind_fp_mix (h, (std::uint64_t) range_node->info.expr.op);
-      if ((v1 != NULL && !bind_value_image_mix (&h, v1)) || (v2 != NULL && !bind_value_image_mix (&h, v2)))
+      mixed = (v1 == NULL || bind_value_image_mix (&h, v1)) && (v2 == NULL || bind_value_image_mix (&h, v2));
+      db_value_clear (&b1);
+      db_value_clear (&b2);
+      if (!mixed)
 	{
 	  return 0;
 	}
@@ -4717,10 +4727,13 @@ bind_card_range_selectivity (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *nam
   for (range_node = node->info.expr.arg2; range_node != NULL && priced; range_node = range_node->or_next)
     {
       DB_VALUE *v1, *v2;
+      DB_VALUE b1, b2;
       double item_sel = 0.0;
 
-      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1);
-      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2);
+      db_make_null (&b1);
+      db_make_null (&b2);
+      v1 = bind_card_arg_value (parser, range_node->info.expr.arg1, name, &b1);
+      v2 = bind_card_arg_value (parser, range_node->info.expr.arg2, name, &b2);
       if (v1 == NULL)
 	{
 	  priced = false;
@@ -4741,6 +4754,8 @@ bind_card_range_selectivity (PARSER_CONTEXT *parser, PT_NODE *node, PT_NODE *nam
 	{
 	  priced = qo_between_range_histogram_selectivity (name, range_node->info.expr.op, v1, v2, &item_sel);
 	}
+      db_value_clear (&b1);
+      db_value_clear (&b2);
       total += item_sel;
     }
 
@@ -4792,7 +4807,10 @@ bind_term_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_
     }
 
   {
-    DB_VALUE *val = bind_card_arg_value (parser, hv);
+    /* hv is a host variable (histogram_split_hv_predicate): with no column, nothing is computed into the buffer */
+    DB_VALUE unused;
+    db_make_null (&unused);
+    DB_VALUE *val = bind_card_arg_value (parser, hv, NULL, &unused);
 
     if (val == NULL)
       {
@@ -5152,7 +5170,9 @@ struct bind_target_term
 {
   UINTPTR spec_id;
   PT_NODE *name;
-  bool equality;
+  bool equality;		/* some predicate on the column is an equality */
+  bool all_equality;		/* every predicate on the column is an equality */
+  int values;			/* the values those equalities compare it with (the elements of an IN list) */
   bool has_mcv;
 };
 
@@ -5160,6 +5180,7 @@ struct bind_target_ctx
 {
   PARSER_CONTEXT *parser;
   int specs;			/* specs over real classes anywhere in the statement, subqueries included */
+  bool ordered;			/* some query of the statement groups, orders or limits its rows */
   int terms;
   bind_target_term term[BIND_WATCH_MAX_TERMS];
 };
@@ -5176,8 +5197,9 @@ bind_target_column_has_mcv (PT_NODE *name)
   return reader.mcv_count () > 0;
 }
 
+/* values (in): how many values an equality compares the column with; not read for another predicate */
 static void
-bind_target_add (bind_target_ctx *ctx, PT_NODE *name, bool equality)
+bind_target_add (bind_target_ctx *ctx, PT_NODE *name, bool equality, int values)
 {
   int i;
 
@@ -5194,6 +5216,8 @@ bind_target_add (bind_target_ctx *ctx, PT_NODE *name, bool equality)
 	  && intl_identifier_casecmp (ctx->term[i].name->info.name.original, name->info.name.original) == 0)
 	{
 	  ctx->term[i].equality = ctx->term[i].equality || equality;
+	  ctx->term[i].all_equality = ctx->term[i].all_equality && equality;
+	  ctx->term[i].values += values;
 	  return;
 	}
     }
@@ -5202,6 +5226,8 @@ bind_target_add (bind_target_ctx *ctx, PT_NODE *name, bool equality)
   ctx->term[i].spec_id = name->info.name.spec_id;
   ctx->term[i].name = name;
   ctx->term[i].equality = equality;
+  ctx->term[i].all_equality = equality;
+  ctx->term[i].values = values;
   ctx->term[i].has_mcv = bind_target_column_has_mcv (name);
 }
 
@@ -5223,16 +5249,28 @@ bind_target_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continu
       return node;
     }
 
+  if ((node->node_type == PT_SELECT
+       && (node->info.query.q.select.group_by != NULL || node->info.query.order_by != NULL
+	   || node->info.query.limit != NULL || node->info.query.orderby_for != NULL
+	   || node->info.query.all_distinct == PT_DISTINCT))
+      || (node->node_type == PT_UPDATE && node->info.update.order_by != NULL))
+    {
+      ctx->ordered = true;
+      return node;
+    }
+
   if (histogram_split_hv_range (parser, node, &name))
     {
       PT_NODE *r;
       bool equality = false;
+      int values = 0;
 
       for (r = node->info.expr.arg2; r != NULL; r = r->or_next)
 	{
 	  if (r->node_type == PT_EXPR && r->info.expr.op == PT_BETWEEN_EQ_NA)
 	    {
 	      equality = true;
+	      values++;
 	    }
 	  else
 	    {
@@ -5240,7 +5278,7 @@ bind_target_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continu
 	      break;
 	    }
 	}
-      bind_target_add (ctx, name, equality);
+      bind_target_add (ctx, name, equality, values);
       return node;
     }
 
@@ -5248,7 +5286,7 @@ bind_target_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continu
     {
       /* an aggregate equal to a value does not pin the column's rows */
       bind_target_add (ctx, name, node->info.expr.op == PT_EQ && node->info.expr.arg1->node_type != PT_FUNCTION
-		       && node->info.expr.arg2->node_type != PT_FUNCTION);
+		       && node->info.expr.arg2->node_type != PT_FUNCTION, 1);
     }
   return node;
 }
@@ -5329,10 +5367,74 @@ bind_target_spec_is_unique_pinned (PARSER_CONTEXT *parser, PT_NODE *statement, b
   return false;
 }
 
+/* can the values of this predicate move the plan of a statement over one table? The table is read by a scan of it
+ * or through one of its indexes, and what the values move is the rows the predicate keeps:
+ *   - equalities whose most common value keeps fewer than BIND_WATCH_ROW_FLOOR rows never leave the range where two
+ *     fingerprints are taken as the same (bind_fingerprint_distance ()): the statement would check its values for a
+ *     second plan it cannot get;
+ *   - without an index on the column, the table is scanned whatever the values are, unless another index gives the
+ *     rows in an order the statement asks for: whether that saves more than the scan does depends on the rows kept.
+ * An answer of true for a predicate that moves nothing only widens the watch. */
+static bool
+bind_target_moves_single_table_plan (PARSER_CONTEXT *parser, PT_NODE *statement, const bind_target_ctx *ctx,
+				     const bind_target_term *term)
+{
+  hist::HistogramReader reader;
+  const char *class_name;
+  DB_OBJECT *classop;
+  SM_CLASS_CONSTRAINT *c;
+
+  if (term->all_equality && histogram_init_reader_from_lhs (term->name, reader))
+    {
+      double max_freq = 0.0;
+      std::uint32_t i;
+
+      for (i = 0; i < reader.mcv_count (); i++)
+	{
+	  max_freq = MAX (max_freq, reader.mcv_freq (i));
+	}
+      if (max_freq * static_cast<double> (reader.total_rows ()) * term->values < BIND_WATCH_ROW_FLOOR)
+	{
+	  return false;
+	}
+    }
+
+  if (ctx->ordered)
+    {
+      return true;
+    }
+  class_name = histogram_spec_class_name (parser, statement, term->name);
+  classop = (class_name != NULL) ? db_find_class (class_name) : NULL;
+  if (classop == NULL)
+    {
+      er_clear ();
+      return true;
+    }
+  for (c = sm_class_constraints (classop); c != NULL; c = c->next)
+    {
+      SM_ATTRIBUTE **att;
+
+      if (!SM_IS_CONSTRAINT_INDEX_FAMILY (c->type) || c->attributes == NULL)
+	{
+	  continue;
+	}
+      for (att = c->attributes; *att != NULL; att++)
+	{
+	  if (term->name->info.name.original != NULL
+	      && intl_identifier_casecmp (term->name->info.name.original, (*att)->header.name) == 0)
+	    {
+	      return true;
+	    }
+	}
+    }
+  return false;
+}
+
 bool
 histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement)
 {
   bind_target_ctx ctx;
+  bool found = false;
   int i;
 
   /* judged whether or not this session has the feature on: the flag lives in the cached plan,
@@ -5345,6 +5447,7 @@ histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement)
     }
   ctx.parser = parser;
   ctx.specs = 0;
+  ctx.ordered = false;
   ctx.terms = 0;
 
   /* the MCV test below reads the column's histogram; give the probes the statement so a column
@@ -5354,23 +5457,13 @@ histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement)
 
   (void) parser_walk_tree (parser, statement, bind_target_walk, &ctx, NULL, NULL);
 
-  bind_fp_active_parser = NULL;
-  bind_fp_active_statement = NULL;
-
-  /* single-table queries are out of scope by contract: their worst case is a full scan, so the
-   * table bounds the damage, while a join's error multiplies at every probe with no bound.
-   * The specs are counted over the whole statement, subqueries included: an IN or EXISTS
-   * subquery is usually rewritten into a join, and a correlated one runs once per outer row, so
-   * it multiplies the error just the same (a server-side UPDATE or DELETE has a single target
-   * table and reaches the others only that way). An uncorrelated scalar subquery is counted too;
-   * that only widens the watch. Use the hint when a single-table statement really needs
-   * watching. */
-  if (ctx.specs < 2 || ctx.terms == 0)
-    {
-      return false;
-    }
-
-  for (i = 0; i < ctx.terms; i++)
+  /* the specs are counted over the whole statement, subqueries included: an IN or EXISTS subquery is usually
+   * rewritten into a join, and a correlated one runs once per outer row (a server-side UPDATE or DELETE has a
+   * single target table and reaches the others only that way). A join is watched for any column with most-common
+   * values: its error multiplies at every probe. A statement over one table is watched only where the values can
+   * choose between two ways to read it (bind_target_moves_single_table_plan ()): a plan of a rare value reads most
+   * of the table through the index for a common one, many times the cost of a scan (CBRD-29324). */
+  for (i = 0; i < ctx.terms && ctx.specs > 0 && !found; i++)
     {
       /* without most-common values the estimate does not move with the value, so watching the
        * column would cost without ever finding anything */
@@ -5378,17 +5471,16 @@ histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement)
 	{
 	  continue;
 	}
-      /* a heuristic: a failed class lookup answers "not pinned", which only widens the watch */
+      /* heuristics: a failed class lookup answers "moves the plan" and "not pinned", which only widens the watch */
       er_stack_push ();
-      bool pinned = bind_target_spec_is_unique_pinned (parser, statement, &ctx, ctx.term[i].spec_id);
+      found = (ctx.specs > 1 || bind_target_moves_single_table_plan (parser, statement, &ctx, &ctx.term[i]))
+	      && !bind_target_spec_is_unique_pinned (parser, statement, &ctx, ctx.term[i].spec_id);
       er_stack_pop ();
-      if (pinned)
-	{
-	  continue;
-	}
-      return true;
     }
-  return false;
+
+  bind_fp_active_parser = NULL;
+  bind_fp_active_statement = NULL;
+  return found;
 }
 
 /*===========================================================================*/

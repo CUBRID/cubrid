@@ -99,7 +99,6 @@ typedef struct qo_info QO_INFO;
 typedef struct qo_partition QO_PARTITION;
 typedef struct qo_class_info QO_CLASS_INFO;
 typedef struct qo_attr_info QO_ATTR_INFO;
-typedef struct qo_summary QO_SUMMARY;
 typedef struct qo_index QO_INDEX;
 typedef struct qo_index_entry QO_INDEX_ENTRY;
 typedef struct qo_node_index QO_NODE_INDEX;
@@ -107,15 +106,6 @@ typedef struct qo_node_index_entry QO_NODE_INDEX_ENTRY;
 typedef struct qo_index_xasl_info QO_INDEX_XASL_INFO;
 typedef struct qo_using_index QO_USING_INDEX;
 typedef struct qo_using_index_entry QO_USING_INDEX_ENTRY;
-
-struct qo_summary
-{
-  double fixed_cpu_cost, fixed_io_cost;
-  double variable_cpu_cost, variable_io_cost;
-  double cardinality;
-  xasl_node *xasl;
-  PT_NODE *owner;		/* the select node it was made for: a copy of that node shares the pointer and gets its own */
-};
 
 typedef struct
 {
@@ -189,6 +179,7 @@ extern QO_NODE *lookup_node (PT_NODE * attr, QO_ENV * env, PT_NODE ** entity);
 extern QO_SEGMENT *lookup_seg (QO_NODE * head, PT_NODE * name, QO_ENV * env);
 
 extern void qo_expr_segs (QO_ENV * env, PT_NODE * pt_expr, BITSET * result);
+extern void qo_seg_load_histogram (QO_ENV * env, QO_SEGMENT * seg);
 
 extern void qo_get_optimization_param (void *, int, ...);
 extern bool qo_need_skip_execution (void);
@@ -210,6 +201,7 @@ extern bool qo_plan_skip_groupby (QO_PLAN * plan);
 extern double qo_groupby_skip_rows_per_group (QO_PLAN * plan, PT_NODE * select);
 extern bool qo_is_index_covering_scan (QO_PLAN * plan);
 extern bool qo_is_index_iss_scan (QO_PLAN * plan);
+extern PT_HINT_ENUM qo_iss_hint_direction (QO_PLAN * plan);
 extern bool qo_is_index_loose_scan (QO_PLAN * plan);
 extern bool qo_is_index_mro_scan (QO_PLAN * plan);
 extern bool qo_plan_multi_range_opt (QO_PLAN * plan);
@@ -241,6 +233,8 @@ extern QO_LIMIT_INFO *qo_get_key_limit_from_instnum (PARSER_CONTEXT * parser, QO
 
 extern QO_LIMIT_INFO *qo_get_key_limit_from_ordbynum (PARSER_CONTEXT * parser, QO_PLAN * plan, xasl_node * xasl,
 						      bool ignore_lower);
+
+extern bool qo_is_instnum_upper_bound (PARSER_CONTEXT * parser, xasl_node * xasl);
 
 extern bool qo_check_iscan_for_multi_range_opt (QO_PLAN * plan);
 extern bool qo_check_join_for_multi_range_opt (QO_PLAN * plan);

@@ -895,6 +895,7 @@ namespace cubload
     , m_pcontext_loaded (false)
     , m_is_partitioned_class (false)
     , m_routes_internal_lobs (false)
+    , m_has_internal_lobs (false)
     , m_first_partition_pos (-1)
     , m_buckets ()
     , m_bucket_slots (0)
@@ -959,18 +960,19 @@ namespace cubload
 
     start_scancache (class_oid);
     start_attrinfo (class_oid);
+    for (int i = 0; m_attrinfo_started && i < m_attrinfo.num_values; i++)
+      {
+	DB_TYPE type = m_attrinfo.values[i].last_attrepr->type;
+	if (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
+	  {
+	    m_has_internal_lobs = true;
+	    break;
+	  }
+      }
     if (m_is_partitioned_class)
       {
 	start_buckets ();
-	for (int i = 0; m_attrinfo_started && i < m_attrinfo.num_values; i++)
-	  {
-	    DB_TYPE type = m_attrinfo.values[i].last_attrepr->type;
-	    if (type == DB_TYPE_BLOB || type == DB_TYPE_CLOB)
-	      {
-		m_routes_internal_lobs = true;
-		break;
-	      }
-	  }
+	m_routes_internal_lobs = m_has_internal_lobs;
       }
 
     // lock class when batch starts, check that the transaction has BU lock
@@ -996,6 +998,7 @@ namespace cubload
       }
     m_is_partitioned_class = false;
     m_routes_internal_lobs = false;
+    m_has_internal_lobs = false;
     m_first_partition_pos = -1;
 
     m_clsid = NULL_CLASS_ID;
@@ -1010,6 +1013,8 @@ namespace cubload
 
     /* A new row, nothing reported for it yet. report_value_error () keeps this. */
     m_row_reported = false;
+    /* a literal named for the last row whose failure was never reported - the session had already failed */
+    m_error_handler.clear_deferred_message ();
   }
 
   void
@@ -1192,6 +1197,9 @@ namespace cubload
 	heap_pending_record record;
 	int partition_pos = -1;
 
+	// a column the object file does not list is stored as NULL, not as its DEFAULT
+	heap_attrinfo_bind_unset_to_null (&m_attrinfo);
+
 	if (m_error_handler.current_line_has_error ())
 	  {
 	    is_record_valid = false;
@@ -1286,9 +1294,10 @@ namespace cubload
 	      {
 		m_bucket_slots += queue.capacity () - capacity_before;
 	      }
-	    /* Under HA the row's Internal LOB chains were published when it was prepared, and the next row's
-	     * preparation resets that state: insert the row now so its chunks replicate with it. */
-	    if (!HA_DISABLED () && !m_thread_ref->oos_oids.empty ())
+	    /* Under HA a row's Internal LOB chains are published when the row is prepared, and the next row's
+	     * preparation clears them. A row with OOS values finalized before it would log them as its own, so each
+	     * row of a class with a BLOB or CLOB attribute is inserted alone, right after it is prepared. */
+	    if (!HA_DISABLED () && m_has_internal_lobs)
 	      {
 		flush_records ();
 	      }
@@ -1296,7 +1305,7 @@ namespace cubload
 	    // spread over the buckets of its partitions, so the slots of all their arrays are counted.
 	    // A single large input may exceed the limit and is flushed immediately.
 	    constexpr std::size_t retained_limit = 8 * 1024 * 1024;
-	    const std::size_t queued = m_is_partitioned_class ? m_bucket_slots : m_recdes_collected.capacity ();
+	    const std::size_t queued = m_is_partitioned_class ? m_bucket_slots : m_recdes_collected.size ();
 	    if (m_retained_bytes + queued * sizeof (heap_pending_record) >= retained_limit)
 	      {
 		flush_records ();
@@ -1692,7 +1701,7 @@ namespace cubload
 	error_code = check_not_null (&attr, &db_val);
       }
 
-    if (error_code == ER_DATE_CONVERSION)
+    if (error_code == ER_DATE_CONVERSION && cons->type != LDR_STR)
       {
 	/*
 	 * Name the token, not the column. The file said "this is a date" and the date
@@ -1700,8 +1709,14 @@ namespace cubload
 	 * end of it: a collection attribute would call the element a set, and a
 	 * DATETIME column would call a date literal a datetime. The standalone loader
 	 * names the token here and this is the same answer.
+	 *
+	 * Not for a string. It is cast into the date column, not parsed as a date the
+	 * file declared, and the standalone loader says only the cast's own error for it.
+	 *
+	 * Held, not said: report_value_error () says it with the error, or drops it with
+	 * an error --error-control-file ignores.
 	 */
-	m_error_handler.log_date_time_conversion_error (tok.text (), pr_type_name (get_token_db_type (cons->type)));
+	m_error_handler.defer_date_time_conversion_error (tok.text (), pr_type_name (get_token_db_type (cons->type)));
       }
     else if (error_code == ER_OBJ_ATTRIBUTE_CANT_BE_NULL)
       {
@@ -1812,8 +1827,11 @@ namespace cubload
 
 	if (error_code == NO_ERROR)
 	  {
-	    cast_elem_to_set_domain (domain.setdomain, &db_val);
+	    error_code = cast_elem_to_set_domain (domain.setdomain, &db_val);
+	  }
 
+	if (error_code == NO_ERROR)
+	  {
 	    // add element to the set (db_val will be cloned, so it is safe to reuse same variable)
 	    error_code = set_add_element (set, &db_val);
 	  }

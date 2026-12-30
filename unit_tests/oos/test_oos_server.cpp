@@ -1,5 +1,4 @@
 /*
- *
  * Copyright 2016 CUBRID Corporation
  *
  *  Licensed under the Apache License, Version 2.0 (the "License");
@@ -23,17 +22,22 @@
  * (MVCC, threading, worker transactions).
  */
 
+#include "language_support.h"
 #include "object_representation.h"
 #include "dbtype.h"
 #include "connection_defs.h"
 #include "disk_manager.h"
 #include "heap_oos.hpp"
 #include "locator_sr.h"
+#include "replication.h"
+#include "replication_key.h"
+#include "object_representation_sr.h"
 #include "log_comm.h"
 #include "lock_manager.h"
 #include "scope_exit.hpp"
 #include "server_support.h"
 #include "thread_entry_task.hpp"
+#include "thread_manager.hpp"
 #include "xserver_interface.h"
 #include "test_oos_server_common.hpp"
 
@@ -43,8 +47,10 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <future>
+#include <thread>
 #include <vector>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -119,6 +125,16 @@ find_db_user_class_oid ()
 {
   OID class_oid = OID_INITIALIZER;
   EXPECT_EQ (xlocator_find_class_oid (thread_p, "_db_user", &class_oid, NULL_LOCK), LC_CLASSNAME_EXIST);
+  EXPECT_FALSE (OID_ISNULL (&class_oid));
+  return class_oid;
+}
+
+/* _db_serial has a primary key, so a replicated row of it passes the RK check and reaches the layout check. */
+static OID
+find_db_serial_class_oid ()
+{
+  OID class_oid = OID_INITIALIZER;
+  EXPECT_EQ (xlocator_find_class_oid (thread_p, "_db_serial", &class_oid, NULL_LOCK), LC_CLASSNAME_EXIST);
   EXPECT_FALSE (OID_ISNULL (&class_oid));
   return class_oid;
 }
@@ -1054,11 +1070,113 @@ TEST (OosServerTest, MidxkeyOosExtraSizeChecksVariableOffsetTableBounds)
   er_clear ();
 }
 
+/* Packs one replicated object the way locator_cl.c lays it out in a force area: the key and metadata lengths, the
+ * packed key, the metadata, and the record image. Returns the object length. */
+static int
+pack_replication_payload (char *start, const DB_VALUE &key, const std::string &metadata, const RECDES &recdes)
+{
+  char *ptr = PTR_ALIGN (start + 2 * OR_INT_SIZE, MAX_ALIGNMENT);
+  char *key_end = or_pack_mem_value (ptr, const_cast<DB_VALUE *> (&key), nullptr);
+  const int key_length = CAST_BUFLEN (key_end - ptr);
+  (void) or_pack_int (start, key_length);
+  (void) or_pack_int (start + OR_INT_SIZE, (int) metadata.size ());
+  ptr = PTR_ALIGN (key_end, INT_ALIGNMENT);
+  std::memcpy (ptr, metadata.data (), metadata.size ());
+  ptr += metadata.size ();
+  std::memcpy (ptr, recdes.data, recdes.length);
+  return CAST_BUFLEN (ptr + recdes.length - start);
+}
+
+/* The metadata a master writes for a row image of CLASS_OID: its RK digest and its layout digest, both computed from
+ * the local latest representation, as if the master had the same definition. */
+static std::string
+local_row_metadata (const OID &class_oid)
+{
+  int cache_index = -1;
+  OR_CLASSREP *representation = heap_classrepr_get (thread_p, &class_oid, NULL, NULL_REPRID, &cache_index);
+  EXPECT_NE (representation, nullptr);
+  if (representation == nullptr)
+    {
+      return std::string ();
+    }
+  scope_exit free_representation ([&] () noexcept
+  {
+    heap_classrepr_free_and_init (representation, &cache_index);
+  });
+
+  char digest[REPL_ROW_METADATA_SIZE];
+  for (int i = 0; i < representation->n_indexes; i++)
+    {
+      if (or_is_replication_candidate_key (&representation->indexes[i]))
+	{
+	  EXPECT_EQ (repl_get_key_digest (&representation->indexes[i], digest), NO_ERROR);
+	  EXPECT_EQ (repl_get_layout_digest (representation, digest + REPL_KEY_DIGEST_SIZE), NO_ERROR);
+	  return std::string (digest, REPL_ROW_METADATA_SIZE);
+	}
+    }
+  ADD_FAILURE () << "the test class has no replication key";
+  return std::string ();
+}
+
+/* Lays out an OOS item and the heap row that follows it in AREA. */
+static void
+fill_oos_group_area (LC_COPYAREA *area, const OID &class_oid, const RECDES &oos_recdes, const RECDES &heap_recdes,
+		     const std::string &row_metadata)
+{
+  DB_VALUE key;
+  db_make_int (&key, 1);
+  LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (area);
+  memset (many, 0, sizeof (*many));
+  many->num_objs = 2;
+  LC_COPYAREA_ONEOBJ *oos_obj = LC_START_ONEOBJ_PTR_IN_COPYAREA (many);
+  LC_COPYAREA_ONEOBJ *row_obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (oos_obj);
+  memset (oos_obj, 0, sizeof (*oos_obj));
+  memset (row_obj, 0, sizeof (*row_obj));
+
+  /* an OOS item carries only the RK digest; it is not checked on its own */
+  oos_obj->operation = LC_FLUSH_INSERT_OOS;
+  oos_obj->class_oid = class_oid;
+  oos_obj->offset = 0;
+  oos_obj->length = pack_replication_payload (area->mem, key, row_metadata.substr (0, REPL_KEY_DIGEST_SIZE),
+		    oos_recdes);
+
+  row_obj->operation = LC_FLUSH_INSERT;
+  row_obj->class_oid = class_oid;
+  row_obj->offset = DB_ALIGN (oos_obj->length, MAX_ALIGNMENT);
+  row_obj->length = pack_replication_payload (area->mem + row_obj->offset, key, row_metadata, heap_recdes);
+}
+
+/* The error message the force loop put in the reply for its first refused object. */
+static std::string
+first_reply_error (LC_COPYAREA *reply)
+{
+  LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (reply);
+  if (many->num_objs < 1)
+    {
+      return std::string ();
+    }
+  LC_COPYAREA_ONEOBJ *obj = LC_START_ONEOBJ_PTR_IN_COPYAREA (many);
+  DB_VALUE key;
+  char *ptr = or_unpack_mem_value (reply->mem + obj->offset, &key);
+  if (ptr == NULL)
+    {
+      return std::string ();
+    }
+  pr_clear_value (&key);
+  int error = NO_ERROR;
+  ptr = or_unpack_int (ptr, &error);
+  char *message = NULL;
+  (void) or_unpack_string_nocopy (ptr, &message);
+  return message != NULL ? std::string (message) : std::string ();
+}
+
 /* The force-area contract keeps OOS items with their following heap row. A truncated
  * group must fail atomically, including when an OOS publication itself fails. */
 TEST (OosServerTest, ReplicaIncompleteOosGroupRollsBackAndUnwinds)
 {
-  const OID class_oid = find_db_user_class_oid ();
+  const OID class_oid = find_db_serial_class_oid ();
+  const std::string row_metadata = local_row_metadata (class_oid);
+  ASSERT_EQ (row_metadata.size (), (size_t) REPL_ROW_METADATA_SIZE);
   OOS_STATS_INFO before;
   ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &before), NO_ERROR);
   const int original_depth = get_current_tdes ()->topops.last;
@@ -1097,15 +1215,14 @@ TEST (OosServerTest, ReplicaIncompleteOosGroupRollsBackAndUnwinds)
       });
       DB_VALUE key;
       db_make_int (&key, 1);
-      char *record = or_pack_mem_value (area->mem, &key, nullptr);
-      memcpy (record, oos_recdes.data, oos_recdes.length);
       LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (area);
       memset (many, 0, sizeof (*many));
       many->num_objs = 1;
       many->objs.operation = LC_FLUSH_INSERT_OOS;
       many->objs.class_oid = class_oid;
       many->objs.offset = 0;
-      many->objs.length = record - area->mem + oos_recdes.length;
+      many->objs.length = pack_replication_payload (area->mem, key, row_metadata.substr (0, REPL_KEY_DIGEST_SIZE),
+			  oos_recdes);
       memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
       if (fail_publication)
 	{
@@ -1113,6 +1230,8 @@ TEST (OosServerTest, ReplicaIncompleteOosGroupRollsBackAndUnwinds)
 	}
       const int error = xlocator_repl_force (thread_p, area, &reply);
       EXPECT_NE (error, NO_ERROR);
+      /* the payload must reach the OOS apply, not stop at its parsing */
+      EXPECT_EQ (std::string (er_msg ()).find ("Invalid RK metadata"), std::string::npos) << er_msg ();
       EXPECT_EQ (get_current_tdes ()->topops.last, original_depth);
       EXPECT_TRUE (thread_p->oos_oids.empty ());
       er_clear ();
@@ -1126,7 +1245,9 @@ TEST (OosServerTest, ReplicaIncompleteOosGroupRollsBackAndUnwinds)
  * succeeded, the whole force area is rejected and the already written chain is rolled back. */
 TEST (OosServerTest, ReplicaRowFailureRollsBackItsAppliedOosItem)
 {
-  const OID class_oid = find_db_user_class_oid ();
+  const OID class_oid = find_db_serial_class_oid ();
+  const std::string row_metadata = local_row_metadata (class_oid);
+  ASSERT_EQ (row_metadata.size (), (size_t) REPL_ROW_METADATA_SIZE);
   OOS_STATS_INFO before;
   ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &before), NO_ERROR);
   const int original_depth = get_current_tdes ()->topops.last;
@@ -1162,41 +1283,467 @@ TEST (OosServerTest, ReplicaRowFailureRollsBackItsAppliedOosItem)
     locator_free_copy_area (area);
     locator_free_copy_area (reply);
   });
-
-  DB_VALUE key;
-  db_make_int (&key, 1);
-  LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (area);
-  memset (many, 0, sizeof (*many));
-  many->num_objs = 2;
-  LC_COPYAREA_ONEOBJ *oos_obj = LC_START_ONEOBJ_PTR_IN_COPYAREA (many);
-  LC_COPYAREA_ONEOBJ *row_obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (oos_obj);
-  memset (row_obj, 0, sizeof (*row_obj));
-
-  char *record = or_pack_mem_value (area->mem, &key, nullptr);
-  memcpy (record, oos_recdes.data, oos_recdes.length);
-  oos_obj->operation = LC_FLUSH_INSERT_OOS;
-  oos_obj->class_oid = class_oid;
-  oos_obj->offset = 0;
-  oos_obj->length = record - area->mem + oos_recdes.length;
-
-  const int row_offset = DB_ALIGN (oos_obj->length, MAX_ALIGNMENT);
-  record = or_pack_mem_value (area->mem + row_offset, &key, nullptr);
-  memcpy (record, heap_recdes.data, heap_recdes.length);
-  row_obj->operation = LC_FLUSH_INSERT;
-  row_obj->class_oid = class_oid;
-  row_obj->offset = row_offset;
-  row_obj->length = record - (area->mem + row_offset) + heap_recdes.length;
+  fill_oos_group_area (area, class_oid, oos_recdes, heap_recdes, row_metadata);
   memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
 
   const int error = xlocator_repl_force (thread_p, area, &reply);
   EXPECT_NE (error, NO_ERROR);
   EXPECT_NE (error, ER_LC_PARTIALLY_FAILED_TO_FLUSH);
+  EXPECT_NE (std::string (er_msg ()).find ("OOS OID count does not match"), std::string::npos) << er_msg ();
   EXPECT_EQ (get_current_tdes ()->topops.last, original_depth);
   EXPECT_TRUE (thread_p->oos_oids.empty ());
   er_clear ();
   OOS_STATS_INFO after;
   ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &after), NO_ERROR);
   EXPECT_EQ (after.num_recs, before.num_recs);
+}
+
+/* An OOS group whose heap row carries metadata other than the slave's (one byte at flipped_byte changed) is refused
+ * at the row (CBRD-28300): the group's OOS item, applied first, is rolled back with the row, the force area goes on
+ * (partially failed), and the reply names the reason. The row would apply otherwise: it references the one OOS
+ * value the group carries. */
+static void
+expect_oos_group_row_refused (size_t flipped_byte, const char *reason)
+{
+  const OID class_oid = find_db_serial_class_oid ();
+  std::string row_metadata = local_row_metadata (class_oid);
+  ASSERT_EQ (row_metadata.size (), (size_t) REPL_ROW_METADATA_SIZE);
+  row_metadata[flipped_byte] ^= 0x5a;
+  OOS_STATS_INFO before;
+  ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &before), NO_ERROR);
+  const int original_depth = get_current_tdes ()->topops.last;
+  scope_exit cleanup ([&] () noexcept
+  {
+    while (get_current_tdes ()->topops.last > original_depth)
+      {
+	log_sysop_abort (thread_p);
+      }
+    clear_oos_insert_publication_state_for_test ();
+    er_clear ();
+  });
+
+  RECDES oos_recdes = RECDES_INITIALIZER;
+  ASSERT_EQ (build_oos_replication_recdes (make_filled_payload (50000, 'l'), oos_recdes), NO_ERROR);
+  RECDES heap_recdes = RECDES_INITIALIZER;
+  ASSERT_EQ (build_replicated_heap_recdes (class_oid, { make_test_oid (2, 765447, 47) }, heap_recdes), NO_ERROR);
+  scope_exit free_recdes ([&] () noexcept
+  {
+    recdes_free_data_area (&oos_recdes);
+    recdes_free_data_area (&heap_recdes);
+  });
+
+  LC_COPYAREA *area = locator_allocate_copy_area_by_length (oos_recdes.length + heap_recdes.length + 512
+		      + sizeof (LC_COPYAREA_MANYOBJS) + sizeof (LC_COPYAREA_ONEOBJ));
+  LC_COPYAREA *reply = locator_allocate_copy_area_by_length (DB_PAGESIZE);
+  ASSERT_NE (area, nullptr);
+  ASSERT_NE (reply, nullptr);
+  scope_exit free_areas ([&] () noexcept
+  {
+    locator_free_copy_area (area);
+    locator_free_copy_area (reply);
+  });
+  fill_oos_group_area (area, class_oid, oos_recdes, heap_recdes, row_metadata);
+  memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
+
+  const int error = xlocator_repl_force (thread_p, area, &reply);
+  EXPECT_EQ (error, ER_LC_PARTIALLY_FAILED_TO_FLUSH);
+  EXPECT_EQ (LC_MANYOBJS_PTR_IN_COPYAREA (reply)->num_objs, 1);
+  EXPECT_NE (first_reply_error (reply).find (reason), std::string::npos)
+      << first_reply_error (reply);
+  EXPECT_EQ (get_current_tdes ()->topops.last, original_depth);
+  EXPECT_TRUE (thread_p->oos_oids.empty ());
+  er_clear ();
+  OOS_STATS_INFO after;
+  ASSERT_EQ (xoos_get_stats_by_class_oid (thread_p, &class_oid, &after), NO_ERROR);
+  EXPECT_EQ (after.num_recs, before.num_recs);
+}
+
+/* A row image written in a column layout other than the slave's is refused before it is read. */
+TEST (OosServerTest, ReplicaRowInOtherLayoutIsRefusedWithItsOosItem)
+{
+  expect_oos_group_row_refused (REPL_KEY_DIGEST_SIZE, "Column layout mismatch");
+}
+
+/* An RK digest other than the slave's is checked at the heap row, not at the OOS item before it: the item is rolled
+ * back with the row instead of failing the whole force area. */
+TEST (OosServerTest, ReplicaRowWithOtherKeyIsRefusedWithItsOosItem)
+{
+  expect_oos_group_row_refused (0, "Replication key mismatch");
+}
+
+/* The internal LOB chunks before a refused row are attached to the outer top operation, so aborting the row leaves
+ * them: the refusal forgets their chain and reclaims it when the transaction commits (CBRD-28300). */
+TEST (OosServerTest, ReplicaRowInOtherLayoutDiscardsItsLobChain)
+{
+  const OID class_oid = find_db_serial_class_oid ();
+  std::string row_metadata = local_row_metadata (class_oid);
+  ASSERT_EQ (row_metadata.size (), (size_t) REPL_ROW_METADATA_SIZE);
+  row_metadata[REPL_KEY_DIGEST_SIZE] ^= 0x5a;
+  LOG_TDES *tdes = get_current_tdes ();
+  const int original_depth = tdes->topops.last;
+  scope_exit cleanup ([&] () noexcept
+  {
+    while (tdes->topops.last > original_depth)
+      {
+	log_sysop_abort (thread_p);
+      }
+    tdes->oos_repl_lob_chains.clear ();
+    clear_oos_insert_publication_state_for_test ();
+    er_clear ();
+  });
+
+  RECDES lob_recdes = RECDES_INITIALIZER;
+  ASSERT_EQ (build_oos_replication_recdes (make_filled_payload (3000, 'b'), lob_recdes), NO_ERROR);
+  RECDES heap_recdes = RECDES_INITIALIZER;
+  ASSERT_EQ (build_replicated_heap_recdes (class_oid, { make_test_oid (2, 765448, 48) }, heap_recdes), NO_ERROR);
+  scope_exit free_recdes ([&] () noexcept
+  {
+    recdes_free_data_area (&lob_recdes);
+    recdes_free_data_area (&heap_recdes);
+  });
+
+  LC_COPYAREA *area = locator_allocate_copy_area_by_length (lob_recdes.length + heap_recdes.length + 512
+		      + sizeof (LC_COPYAREA_MANYOBJS) + sizeof (LC_COPYAREA_ONEOBJ));
+  LC_COPYAREA *reply = locator_allocate_copy_area_by_length (DB_PAGESIZE);
+  ASSERT_NE (area, nullptr);
+  ASSERT_NE (reply, nullptr);
+  scope_exit free_areas ([&] () noexcept
+  {
+    locator_free_copy_area (area);
+    locator_free_copy_area (reply);
+  });
+  fill_oos_group_area (area, class_oid, lob_recdes, heap_recdes, row_metadata);
+  LC_COPYAREA_MANYOBJS *many = LC_MANYOBJS_PTR_IN_COPYAREA (area);
+  LC_COPYAREA_ONEOBJ *lob_obj = LC_START_ONEOBJ_PTR_IN_COPYAREA (many);
+  lob_obj->operation = LC_FLUSH_INSERT_INTERNAL_LOB;
+  lob_obj->oid.pageid = 1;	/* the target attribute id */
+
+  /* As when a long value spans calls: the chunk comes alone in the first call, its row in the second. */
+  log_sysop_start (thread_p);
+  many->num_objs = 1;
+  memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
+  ASSERT_EQ (xlocator_repl_force (thread_p, area, &reply), NO_ERROR) << er_msg ();
+  ASSERT_EQ (tdes->oos_repl_lob_chains.size (), 1u);
+  ASSERT_EQ (tdes->oos_repl_lob_chains[0].last_chunk_index, 0);
+  const OID chunk_oid = tdes->oos_repl_lob_chains[0].last_chunk_oid;
+
+  *lob_obj = *LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (lob_obj);
+  memset (LC_MANYOBJS_PTR_IN_COPYAREA (reply), 0, sizeof (LC_COPYAREA_MANYOBJS));
+  EXPECT_EQ (xlocator_repl_force (thread_p, area, &reply), ER_LC_PARTIALLY_FAILED_TO_FLUSH);
+  EXPECT_NE (first_reply_error (reply).find ("Column layout mismatch"), std::string::npos)
+      << first_reply_error (reply);
+  EXPECT_TRUE (tdes->oos_repl_lob_chains.empty ());
+  er_clear ();
+
+  bool exists = false;
+  ASSERT_EQ (oos_chunk_exists (thread_p, chunk_oid, &exists), NO_ERROR);
+  EXPECT_TRUE (exists);		/* only the commit reclaims it */
+  log_sysop_commit (thread_p);
+  ASSERT_EQ (oos_chunk_exists (thread_p, chunk_oid, &exists), NO_ERROR);
+  EXPECT_FALSE (exists);
+}
+
+/* Packs one variable column of the given domain as a column layout and returns its bytes. */
+static std::string
+pack_one_column_layout (TP_DOMAIN *domain)
+{
+  REPL_LAYOUT_COLUMN column = { "c", domain, 0, 0 };
+  char *data = NULL;
+  int length = 0;
+  EXPECT_EQ (repl_layout_pack (0, 1, 1, &column, &data, &length), NO_ERROR);
+  std::string bytes = data != NULL ? std::string (data, length) : std::string ();
+  free_and_init (data);
+  return bytes;
+}
+
+/* A LIST(STRING) column is described the same whether the domain cache holds its element domain as the built-in
+ * STRING domain or as another domain of the same definition. */
+TEST (OosServerTest, LayoutDigestIgnoresBuiltInElementDomain)
+{
+  TP_DOMAIN *built_in = tp_domain_resolve_default (DB_TYPE_STRING);
+  ASSERT_NE (built_in, nullptr);
+  ASSERT_NE (built_in->built_in_index, 0);
+  TP_DOMAIN *plain = tp_domain_copy (built_in, false);
+  ASSERT_NE (plain, nullptr);
+  ASSERT_EQ (plain->built_in_index, 0);
+
+  TP_DOMAIN list_of_built_in = *tp_domain_resolve_default (DB_TYPE_SEQUENCE);
+  list_of_built_in.built_in_index = 0;
+  list_of_built_in.setdomain = built_in;
+  TP_DOMAIN list_of_plain = list_of_built_in;
+  list_of_plain.setdomain = plain;
+
+  const std::string a = pack_one_column_layout (&list_of_built_in);
+  const std::string b = pack_one_column_layout (&list_of_plain);
+  tp_domain_free (plain);
+  ASSERT_FALSE (a.empty ());
+  EXPECT_EQ (a, b);
+
+  TP_DOMAIN list_of_int = list_of_built_in;
+  list_of_int.setdomain = tp_domain_resolve_default (DB_TYPE_INTEGER);
+  EXPECT_NE (pack_one_column_layout (&list_of_int), a);
+}
+
+/* A column is described the same whatever value the domain cache gave to a field it does not compare: the codeset of
+ * BIT, VARBIT and BLOB, the is_desc of JSON and ENUM, the collation_flag of ENUM, and the codeset of a string
+ * element. */
+TEST (OosServerTest, LayoutDigestIgnoresFieldsDomainCacheDoesNotCompare)
+{
+  for (DB_TYPE type :
+       {
+	       DB_TYPE_BIT, DB_TYPE_VARBIT, DB_TYPE_BLOB
+       })
+    {
+      TP_DOMAIN raw = *tp_domain_resolve_default (type);
+      raw.built_in_index = 0;
+      raw.precision = 48;
+      raw.codeset = INTL_CODESET_RAW_BITS;
+      TP_DOMAIN cached_by_query = raw;
+      cached_by_query.codeset = INTL_CODESET_UTF8;
+
+      const std::string bytes = pack_one_column_layout (&raw);
+      ASSERT_FALSE (bytes.empty ());
+      EXPECT_EQ (pack_one_column_layout (&cached_by_query), bytes) << pr_type_name (type);
+
+      TP_DOMAIN longer = raw;
+      longer.precision = 56;
+      EXPECT_NE (pack_one_column_layout (&longer), bytes) << pr_type_name (type);
+    }
+
+  for (DB_TYPE type :
+       {
+	       DB_TYPE_JSON, DB_TYPE_ENUMERATION
+       })
+    {
+      TP_DOMAIN column = *tp_domain_resolve_default (type);
+      column.built_in_index = 0;
+      column.is_desc = false;
+      TP_DOMAIN cached_by_query = column;
+      cached_by_query.is_desc = true;
+      EXPECT_EQ (pack_one_column_layout (&cached_by_query), pack_one_column_layout (&column)) << pr_type_name (type);
+    }
+
+  TP_DOMAIN enum_column = *tp_domain_resolve_default (DB_TYPE_ENUMERATION);
+  enum_column.built_in_index = 0;
+  enum_column.collation_id = LANG_COLL_UTF8_BINARY;
+  enum_column.collation_flag = TP_DOMAIN_COLL_NORMAL;
+  TP_DOMAIN enforced = enum_column;
+  enforced.collation_flag = TP_DOMAIN_COLL_ENFORCE;
+  EXPECT_EQ (pack_one_column_layout (&enforced), pack_one_column_layout (&enum_column));
+
+  TP_DOMAIN element = *tp_domain_resolve_default (DB_TYPE_VARCHAR);
+  element.built_in_index = 0;
+  element.codeset = INTL_CODESET_UTF8;
+  element.collation_id = LANG_COLL_UTF8_BINARY;
+  TP_DOMAIN element_by_query = element;
+  element_by_query.codeset = INTL_CODESET_ISO88591;
+  TP_DOMAIN element_in_other_collation = element;
+  element_in_other_collation.collation_id = LANG_COLL_ISO_BINARY;
+  auto pack_list_of = [] (TP_DOMAIN * setdomain)
+  {
+    TP_DOMAIN list = *tp_domain_resolve_default (DB_TYPE_SEQUENCE);
+    list.built_in_index = 0;
+    list.setdomain = setdomain;
+    return pack_one_column_layout (&list);
+  };
+  EXPECT_EQ (pack_list_of (&element_by_query), pack_list_of (&element));
+  EXPECT_NE (pack_list_of (&element_in_other_collation), pack_list_of (&element));
+
+  /* the codeset of a string column does change how its value is read */
+  TP_DOMAIN utf8 = *tp_domain_resolve_default (DB_TYPE_VARCHAR);
+  utf8.built_in_index = 0;
+  utf8.codeset = INTL_CODESET_UTF8;
+  TP_DOMAIN euckr = utf8;
+  euckr.codeset = INTL_CODESET_KSC5601_EUC;
+  EXPECT_NE (pack_one_column_layout (&euckr), pack_one_column_layout (&utf8));
+}
+
+/* The cache returns a domain it already holds in place of one that differs only in fields it does not compare, so the
+ * two must be described the same. Unlike the test above, this one takes those fields from tp_domain_cache () itself,
+ * and fails when the cache stops comparing a field the description still holds. */
+TEST (OosServerTest, LayoutDigestIsSameForDomainServedByCache)
+{
+  struct field_change
+  {
+    const char *name;
+    void (*apply) (TP_DOMAIN &domain);
+  };
+  const field_change changes[] =
+  {
+    {
+      "codeset", [] (TP_DOMAIN & d)
+      {
+	d.codeset = INTL_CODESET_ISO88591;
+      }
+    },
+    {
+      "collation_id", [] (TP_DOMAIN & d)
+      {
+	d.collation_id = LANG_COLL_ISO_BINARY;
+	if (d.type->id == DB_TYPE_ENUMERATION)
+	  {
+	    DOM_GET_ENUMERATION (&d).collation_id = LANG_COLL_ISO_BINARY;	/* the two are always set together */
+	  }
+      }
+    },
+    {
+      "collation_flag", [] (TP_DOMAIN & d)
+      {
+	d.collation_flag = TP_DOMAIN_COLL_ENFORCE;
+      }
+    },
+    {
+      "is_desc", [] (TP_DOMAIN & d)
+      {
+	d.is_desc = true;
+      }
+    },
+    {
+      "precision", [] (TP_DOMAIN & d)
+      {
+	d.precision++;
+      }
+    },
+    {
+      "scale", [] (TP_DOMAIN & d)
+      {
+	d.scale++;
+      }
+    },
+  };
+  const DB_TYPE types[] =
+  {
+    DB_TYPE_INTEGER, DB_TYPE_NUMERIC, DB_TYPE_BIT, DB_TYPE_VARBIT, DB_TYPE_BLOB, DB_TYPE_CHAR, DB_TYPE_VARCHAR,
+    DB_TYPE_CLOB, DB_TYPE_JSON, DB_TYPE_ENUMERATION
+  };
+
+  /* an ENUM column always has a label; without one it would match the built-in ENUM domain of the cache, whose
+   * enumeration.collation_id is not its collation_id */
+  char label[] = "a";
+  DB_ENUM_ELEMENT element;
+  memset (&element, 0, sizeof (element));
+  DB_SET_ENUM_ELEM_SHORT (&element, 1);
+  DB_SET_ENUM_ELEM_STRING (&element, label);
+  DB_SET_ENUM_ELEM_STRING_SIZE (&element, 1);
+
+  /* the cache owns or frees what it is given, so it is given a copy; tp_domain_copy () leaves out collation_flag */
+  auto new_domain = [] (const TP_DOMAIN & column, bool as_element) -> TP_DOMAIN *
+  {
+    TP_DOMAIN *domain = tp_domain_copy (&column, false);
+    if (domain == NULL)
+      {
+	return NULL;
+      }
+    domain->collation_flag = column.collation_flag;
+    return as_element ? tp_domain_construct (DB_TYPE_SEQUENCE, NULL, 0, 0, domain) : domain;
+  };
+
+  int n_served = 0;
+  for (bool as_element :
+       {
+	       false, true
+       })
+    {
+      for (DB_TYPE type : types)
+	{
+	  TP_DOMAIN column = *tp_domain_resolve_default (type);
+	  if (type != DB_TYPE_INTEGER && type != DB_TYPE_JSON && type != DB_TYPE_ENUMERATION)
+	    {
+	      column.precision = 24;
+	    }
+	  if (TP_TYPE_HAS_COLLATION (type))
+	    {
+	      column.codeset = INTL_CODESET_UTF8;
+	      column.collation_id = LANG_COLL_UTF8_BINARY;
+	    }
+	  if (type == DB_TYPE_ENUMERATION)
+	    {
+	      DOM_SET_ENUM (&column, &element, 1);
+	      DOM_GET_ENUMERATION (&column).collation_id = LANG_COLL_UTF8_BINARY;
+	    }
+
+	  TP_DOMAIN *held = new_domain (column, as_element);
+	  ASSERT_NE (held, nullptr);
+	  held = tp_domain_cache (held);
+	  ASSERT_NE (held, nullptr);
+
+	  for (const field_change &change : changes)
+	    {
+	      if (as_element && TP_TYPE_HAS_COLLATION (type) && strcmp (change.name, "codeset") == 0)
+		{
+		  /* the codeset follows from the collation, and the comparison of element domains asserts it; the test
+		   * above covers this field without the cache */
+		  continue;
+		}
+
+	      SCOPED_TRACE (std::string (pr_type_name (type)) + (as_element ? " element, " : " column, ") + change.name);
+	      TP_DOMAIN changed = column;
+	      change.apply (changed);
+
+	      TP_DOMAIN *asked = new_domain (changed, as_element);
+	      ASSERT_NE (asked, nullptr);
+	      const std::string asked_bytes = pack_one_column_layout (asked);
+	      ASSERT_FALSE (asked_bytes.empty ());
+
+	      TP_DOMAIN *served = tp_domain_cache (asked);	/* frees asked when it returns another domain */
+	      ASSERT_NE (served, nullptr);
+	      EXPECT_EQ (pack_one_column_layout (served), asked_bytes);
+	      n_served += served == held;
+	    }
+	}
+    }
+  EXPECT_GT (n_served, 0);	/* else nothing above was compared */
+}
+
+/* An enum label is described by its text, not by the bytes enable_string_compression would store for it. */
+TEST (OosServerTest, LayoutDigestDescribesEnumLabelByItsText)
+{
+  const std::string label (300, 'e');
+  DB_ENUM_ELEMENT element;
+  memset (&element, 0, sizeof (element));
+  DB_SET_ENUM_ELEM_SHORT (&element, 1);
+  DB_SET_ENUM_ELEM_STRING (&element, const_cast<char *> (label.c_str ()));
+  DB_SET_ENUM_ELEM_STRING_SIZE (&element, (int) label.size ());
+
+  TP_DOMAIN enum_domain = *tp_domain_resolve_default (DB_TYPE_ENUMERATION);
+  enum_domain.built_in_index = 0;
+  DOM_SET_ENUM (&enum_domain, &element, 1);
+
+  const std::string bytes = pack_one_column_layout (&enum_domain);
+  EXPECT_NE (bytes.find (label), std::string::npos);
+
+  std::string other (label);
+  other[150] = 'f';
+  DB_SET_ENUM_ELEM_STRING (&element, const_cast<char *> (other.c_str ()));
+  EXPECT_NE (pack_one_column_layout (&enum_domain), bytes);
+}
+
+/* An RK descriptor packed with an enum column passes the check the slave runs before it compares digests. */
+TEST (OosServerTest, ReplicationKeyWithEnumColumnMatchesItsDigest)
+{
+  const std::string label (300, 'k');
+  DB_ENUM_ELEMENT element;
+  memset (&element, 0, sizeof (element));
+  DB_SET_ENUM_ELEM_SHORT (&element, 1);
+  DB_SET_ENUM_ELEM_STRING (&element, const_cast<char *> (label.c_str ()));
+  DB_SET_ENUM_ELEM_STRING_SIZE (&element, (int) label.size ());
+
+  TP_DOMAIN enum_domain = *tp_domain_resolve_default (DB_TYPE_ENUMERATION);
+  enum_domain.built_in_index = 0;
+  DOM_SET_ENUM (&enum_domain, &element, 1);
+
+  REPL_KEY_COLUMN columns[] =
+  {
+    { 0, "k", &enum_domain, 0, 1 },
+    { 1, "i", tp_domain_resolve_default (DB_TYPE_INTEGER), 0, 1 }
+  };
+  char *data = NULL;
+  int length = 0;
+  ASSERT_EQ (repl_key_pack ("pk_t", BTREE_PRIMARY_KEY, 2, columns, &data, &length), NO_ERROR);
+  char digest[REPL_KEY_DIGEST_SIZE];
+  repl_key_digest (data, length, digest);
+  EXPECT_TRUE (repl_key_matches_digest (digest, REPL_KEY_DIGEST_SIZE, data, length));
+  free_and_init (data);
 }
 
 TEST (OosServerTest, ReplicaFixupRejectsInsufficientOids)
@@ -2123,6 +2670,73 @@ TEST (OosServerTest, OosInlineLengthMatchesAcrossPages)
       recdes_free_data_area (&rec_in);
       recdes_free_data_area (&rec_out);
     }
+}
+
+TEST (OosServerTest, FindVfidWithCreateDoesNotBlockOnReadLatchedHeaderWhenOosExists)
+{
+  const OID class_oid = find_db_user_class_oid ();
+  ASSERT_FALSE (OID_ISNULL (&class_oid));
+
+  HFID hfid;
+  HFID_SET_NULL (&hfid);
+  ASSERT_EQ (xheap_create (thread_p, &hfid, &class_oid, false), NO_ERROR);
+  scope_exit destroy_heap ([&] () noexcept
+  {
+    if (!HFID_IS_NULL (&hfid))
+      {
+	(void) xheap_destroy (thread_p, &hfid, &class_oid);
+	(void) xtran_server_commit (thread_p, false);
+      }
+  });
+
+  VFID oos_vfid = VFID_INITIALIZER;
+  ASSERT_TRUE (heap_oos_find_vfid (thread_p, &hfid, &oos_vfid, true));
+  ASSERT_FALSE (VFID_ISNULL (&oos_vfid));
+
+  struct lookup_result
+  {
+    std::atomic<bool> done { false };
+    bool ok = false;
+    VFID found = VFID_INITIALIZER;
+  } result;
+
+  /* Hold a READ latch on the heap header page on this thread while a worker calls heap_oos_find_vfid(..., true).
+   * If docreate=true took a WRITE latch unconditionally, the worker would block until timeout/deadlock. */
+  auto *pool = thread_create_worker_pool<cubthread::stats_t::on> (1, 1, "oos-find-vfid-reader",
+	       thread_get_entry_manager (), true);
+  ASSERT_NE (pool, nullptr);
+  scope_exit destroy_pool ([&] () noexcept
+  {
+    thread_get_manager ()->destroy_worker_pool (pool);
+  });
+
+  VPID hdr_vpid = { hfid.hpgid, hfid.vfid.volid };
+  PAGE_PTR hdr_page = pgbuf_fix (thread_p, &hdr_vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+  ASSERT_NE (hdr_page, nullptr);
+  scope_exit unfix_hdr ([&] () noexcept
+  {
+    if (hdr_page != nullptr)
+      {
+	pgbuf_unfix_and_init (thread_p, hdr_page);
+      }
+  });
+
+  auto *task = new cubthread::entry_callable_task ([hfid, &result] (cubthread::entry &e)
+  {
+    result.ok = heap_oos_find_vfid (&e, &hfid, &result.found, true);
+    result.done.store (true, std::memory_order_release);
+  });
+  thread_get_manager ()->push_task (pool, task);
+
+  for (int i = 0; i < 500 && !result.done.load (std::memory_order_acquire); ++i)
+    {
+      std::this_thread::sleep_for (std::chrono::milliseconds (10));
+    }
+
+  EXPECT_TRUE (result.done.load (std::memory_order_acquire))
+      << "heap_oos_find_vfid(docreate=true) blocked behind a READ latch even though OOS file exists";
+  EXPECT_TRUE (result.ok);
+  EXPECT_TRUE (VFID_EQ (&result.found, &oos_vfid));
 }
 
 TEST (OosServerTest, ConcurrentSectorReserveUnreserveAndOosReadsStayConsistent)
