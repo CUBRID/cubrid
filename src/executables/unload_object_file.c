@@ -101,6 +101,7 @@ static int binary_compress_output (TEXT_BUFFER_BLK * head, TEXT_BUFFER_BLK ** co
 static FILE *internal_lob_unload_fp = NULL;
 static char internal_lob_unload_path[PATH_MAX];
 static bool internal_lob_unload_failed = false;	/* a write error of this file was reported */
+static int internal_lob_unload_errno = 0;	/* errno of its last write error */
 static off_t internal_lob_unload_end = 0;	/* end of the last whole entry: a failed one is cut back to it */
 static pthread_mutex_t internal_lob_unload_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -807,14 +808,13 @@ need_append_dot (const char *val)
 static int
 internal_lob_unload_sidecar_write_error (void)
 {
-  const char *cause = strerror (errno);
-
+  internal_lob_unload_errno = errno;
   if (!internal_lob_unload_failed)
     {
       internal_lob_unload_failed = true;
       /* the newline ends a progress line of -v on the screen */
       fprintf (stderr, "\n");
-      PRINT_AND_LOG_ERR_MSG ("%s: %s.\n", internal_lob_unload_path, cause);
+      PRINT_AND_LOG_ERR_MSG ("%s: %s.\n", internal_lob_unload_path, strerror (internal_lob_unload_errno));
       fflush (stderr);
     }
   /* the cause is printed above; an older error must not pass for it */
@@ -1329,8 +1329,17 @@ fprint_internal_lob_ref_if_locator (TEXT_OUTPUT * tout, DB_VALUE * value, bool *
 	  goto exit;
 	}
       /* the row keeps its other columns; the value that could not be read becomes NULL and is logged */
-      util_log_write_errstr ("LOB %.*s could not be unloaded, written as NULL: %s\n", key_len, key,
-			     er_msg () != NULL ? er_msg () : "");
+      if (er_errid () == NO_ERROR && internal_lob_unload_failed)
+	{
+	  /* a write error is not in er_msg (), see internal_lob_unload_sidecar_write_error () */
+	  util_log_write_errstr ("LOB %.*s could not be unloaded, written as NULL: %s: %s\n", key_len, key,
+				 internal_lob_unload_path, strerror (internal_lob_unload_errno));
+	}
+      else
+	{
+	  util_log_write_errstr ("LOB %.*s could not be unloaded, written as NULL: %s\n", key_len, key,
+				 er_msg () != NULL ? er_msg () : "");
+	}
       CHECK_PRINT_ERROR (text_print (tout, "NULL", 4, NULL));
       *printed = true;
       return NO_ERROR;
