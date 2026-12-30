@@ -99,6 +99,8 @@ extern UINTPTR private_heap_id;
 #define MEMSEG_DECOMMIT_BINS       12U	/* [512K, 1M), [1M, 2M), ..., [512M, 1G), [1G, +inf) */
 #define MEMSEG_POOL_SCAN_MAX       32U	/* cap resident empty-segment scan to keep pop O(1) */
 #define WORKMEM_RETAIN_CAP          ((size_t) 1U * 1024U * 1024U)	/* 1 MiB of free memory stays in a heap */
+#define WORKMEM_QCTX_SLOT_BYTES     1024U	/* what the bootstrap allocator takes for a query context */
+#define WORKMEM_QCTX_INLINE_BYTES   256U	/* the rest of the slot: a query that asks for less takes no extent */
 #define WORKMEM_QCTX_FIRST_STEP     (MEMSEG_MIN_SEG_BYTES / 2)	/* the second segment of a query context is as small as the first */
 #define WORKMEM_RELEASE_SKIP_BYTES  ((size_t) 128U * 1024U)	/* skip OS release of <= 128 KiB */
 #define WORKMEM_GIVE_BACK_BYTES     ((size_t) 1024U * 1024U)	/* near the limit; see WORKMEM_GIVE_BACK_FROM () */
@@ -129,6 +131,8 @@ extern UINTPTR private_heap_id;
 #define MEMSEG_KIND_SESSION        7U	/* 64 KiB+ overflow extent or large block of a session heap */
 #define MEMSEG_KIND_SHARED         8U	/* 64 KiB..1 MiB extent of a named shared heap shard */
 #define MEMSEG_KIND_SHARED_LARGE   9U	/* > 1 MiB direct mmap of a named shared heap */
+
+#define MEMSEG_KIND_QCTX_PAGE      10U	/* bootstrap page of query contexts, which hold chunks in themselves (inline_mem) */
 
 #define WORKMEM_SESSION_SMALL_UNIT_BYTES ((size_t) 4096U)
 #define WORKMEM_SESSION_SMALL_UNIT_MASK  (WORKMEM_SESSION_SMALL_UNIT_BYTES - 1U)
@@ -378,20 +382,33 @@ struct alignas (64) workmem_query_ctx
   uint32_t abnormal_exit;	/* atomic 0/1 (error/abort/kill) */
   uint32_t inline_shard_used;	/* atomic 0/1: first shard embeds inline_shard without extra alloc */
   uint8_t inline_shard_inited;	/* 1 once inline_shard freelist sentinels are initialized (skip memset on reuse) */
+#if !defined (NDEBUG)
+  bool use_sys_malloc;
+#endif
   uint64_t gen;			/* globally unique generation (0 reserved) to prevent last_qctx cache ABA */
   workmem_qctx_shard_t *shards_head;	/* atomic lock-free push-only list */
   workmem_query_account_t *account;
 #if !defined (NDEBUG)
   int64_t sys_live_bytes;
   int64_t sys_live_chunks;
-  bool use_sys_malloc;
 #endif
 #if defined (WORKMEM_TRACK_QCTX)
   pthread_mutex_t track_lock;	/* any thread of the query takes and frees */
   cubbase::alloc_tracker * tracker;	/* NULL: no memory for it, the query is not tracked */
 #endif
   workmem_qctx_shard_t inline_shard;
+  alignas (MEMSEG_ALIGN) char inline_mem[WORKMEM_QCTX_INLINE_BYTES];	/* the first chunks of inline_shard, no extent */
 };
+
+static_assert (sizeof (workmem_query_ctx) <= WORKMEM_QCTX_SLOT_BYTES
+	       && sizeof (workmem_query_ctx) > WORKMEM_QCTX_SLOT_BYTES / 2, "the slot of a query context");
+
+static inline bool
+workmem_qctx_holds_inline (const workmem_query_ctx_t * qctx, const void *ptr)
+{
+  return (uintptr_t) ptr - (uintptr_t) qctx->inline_mem < WORKMEM_QCTX_INLINE_BYTES;
+}
+
 
 #if defined (WORKMEM_TRACK_QCTX)
 #define WORKMEM_QCTX_TRACK_MAX_ITEMS	32767
@@ -680,6 +697,33 @@ memseg_boot_bin_for (size_t size)
   return MEMSEG_BOOT_LARGE_BIN;
 }
 
+#if !defined (CS_MODE)
+#define MEMSEG_BOOT_QCTX_BIN    4U
+static_assert ((64U << MEMSEG_BOOT_QCTX_BIN) == WORKMEM_QCTX_SLOT_BYTES, "the pages of the query contexts");
+
+static inline void memseg_side_table_clear_range (void *base, size_t size);
+static bool memseg_side_table_set_range (void *base, size_t size, memseg_extent_meta_t * meta);
+
+/* All pages of query contexts have this one entry in the side table: the address of a chunk tells its context. */
+static memseg_extent_meta_t g_qctx_page_meta = {
+  MEMSEG_KIND_QCTX_PAGE, -1, 0U, 0U, 0U, NULL, 0U,
+#if !defined (NDEBUG)
+  0ULL,
+#endif
+  NULL, NULL, NULL, NULL, NULL, NULL
+};
+
+static inline workmem_query_ctx_t *
+workmem_qctx_of_page (const void *ptr)
+{
+  char *page = (char *) ((uintptr_t) ptr & ~MEMSEG_GRANULE_MASK);
+  size_t slot = (size_t) ((const char *) ptr - page - MEMSEG_BOOT_HDR_BYTES) / WORKMEM_QCTX_SLOT_BYTES;
+  workmem_query_ctx_t *qctx = (workmem_query_ctx_t *) (page + MEMSEG_BOOT_HDR_BYTES + slot * WORKMEM_QCTX_SLOT_BYTES);
+  assert (workmem_qctx_holds_inline (qctx, ptr));
+  return qctx;
+}
+#endif
+
 static void *
 memseg_boot_alloc (size_t size)
 {
@@ -730,6 +774,16 @@ memseg_boot_alloc (size_t size)
 	{
 	  return NULL;
 	}
+#if !defined (CS_MODE)
+      if (bin == MEMSEG_BOOT_QCTX_BIN)
+	{
+	  if (!memseg_side_table_set_range (pg, MEMSEG_GRANULE_SIZE, &g_qctx_page_meta))
+	    {
+	      memseg_os_munmap (raw_base, raw_size);
+	      return NULL;
+	    }
+	}
+#endif
       pg->magic = MEMSEG_BOOT_MAGIC;
       pg->bin = bin;
       pg->slot_bytes = (uint32_t) slot_sz;
@@ -821,6 +875,12 @@ memseg_boot_free (void *ptr)
 
   if (unmap_pg)
     {
+#if !defined (CS_MODE)
+      if (bin == MEMSEG_BOOT_QCTX_BIN)
+	{
+	  memseg_side_table_clear_range (pg, MEMSEG_GRANULE_SIZE);
+	}
+#endif
       memseg_os_munmap (raw_base, raw_size);
     }
 #endif
@@ -5382,7 +5442,11 @@ shmem_shard_drain_remote (workmem_qctx_shard_t * shard, bool release)
       shard->local_live_chunks--;
       shard->local_live_bytes -= csz;
 
-      if (__builtin_expect (ext_empty, 0))
+      if (ext_empty && workmem_qctx_holds_inline (qctx, rlist))
+	{
+	  memseg_fl_reinsert_extent (&shard->fl, qctx->inline_mem);
+	}
+      else if (__builtin_expect (ext_empty, 0))
 	{
 	  memseg_extent_meta_t *meta = memseg_side_table_lookup (rlist);
 	  assert (meta != NULL && meta->qctx_shard == shard);
@@ -5499,6 +5563,11 @@ workmem_qctx_get_or_create_shard (workmem_query_ctx_t * qctx, workmem_heap_t * c
 	{
 	  qctx->inline_shard_inited = 1;
 	}
+    }
+
+  if (is_inline)
+    {
+      memseg_extent_init_chunks (&shard->fl, qctx->inline_mem, WORKMEM_QCTX_INLINE_BYTES);
     }
 
   workmem_qctx_shard_t *old_head = __atomic_load_n (&qctx->shards_head, __ATOMIC_RELAXED);
@@ -10219,6 +10288,75 @@ workmem_free_thread_local (memseg_extent_meta_t * meta, void *ptr)
     }
 }
 
+#if !defined (CS_MODE)
+/*
+ * workmem_qctx_free_chunk () - free a chunk of a shard of a query context, on any thread
+ *   meta(in): the extent of the chunk, or NULL when the query context holds it in itself (inline_mem)
+ */
+static void
+workmem_qctx_free_chunk (UINTPTR heap_id, workmem_qctx_shard_t * shard, memseg_extent_meta_t * meta, void *ptr)
+{
+  assert (shard != NULL);
+  workmem_query_ctx_t *qctx = shard->qctx;
+  assert (__atomic_load_n (&qctx->destroyed, __ATOMIC_ACQUIRE) == 0);
+
+  memseg_chunk_hdr_t *hdr = ((memseg_chunk_hdr_t *) ptr) - 1;
+  if (__builtin_expect ((hdr->size_and_flags & MEMSEG_FLAG_ALIGNED) != 0, 0))
+    {
+      ptr = (char *) ptr - hdr->prev_size;
+      hdr = ((memseg_chunk_hdr_t *) ptr) - 1;
+    }
+#if defined (WORKMEM_TRACK_QCTX)
+  workmem_qctx_untrack (qctx, ptr);
+#endif
+  assert ((hdr->size_and_flags & MEMSEG_FLAG_IN_USE) != 0);
+
+  workmem_heap_t *cur_heap =
+    (heap_id > MEMSEG_SYS_MALLOC_ID && (heap_id & MEMSEG_TAG_MASK) == 0) ? (workmem_heap_t *) heap_id
+    : workmem_current_thread_heap ();
+  uint64_t self = workmem_tid_from_heap (cur_heap);
+  if (__builtin_expect (__atomic_load_n (&shard->owner_tid, __ATOMIC_ACQUIRE) == self, 1))
+    {
+      size_t csz = (size_t) (hdr->size_and_flags & MEMSEG_SIZE_MASK);
+      bool ext_empty = memseg_chunk_release (&shard->fl, hdr);
+      assert (shard->local_live_chunks > 0 && shard->local_live_bytes >= csz);
+      shard->local_live_chunks--;
+      shard->local_live_bytes -= csz;
+
+      if (ext_empty && meta == NULL)
+	{
+	  memseg_fl_reinsert_extent (&shard->fl, qctx->inline_mem);
+	}
+      else if (__builtin_expect (ext_empty, 0))
+	{
+	  /* The thread allocates from its last shard only: an empty extent of one it adopted would wait for the end. */
+	  if (shmem_shard_gives_empty_extent (shard, meta)
+	      || (cur_heap != NULL && cur_heap->last_qctx == qctx && cur_heap->last_shard != shard))
+	    {
+	      shmem_shard_return_empty_extent (shard, meta);
+	    }
+	  else
+	    {
+	      memseg_fl_reinsert_extent (&shard->fl, meta->base);
+	    }
+	}
+    }
+  else
+    {
+      assert ((hdr->size_and_flags & MEMSEG_FLAG_REMOTE) == 0);
+      /* only this thread writes the word while the chunk is in use */
+      __atomic_store_n (&hdr->size_and_flags, hdr->size_and_flags | MEMSEG_FLAG_REMOTE, __ATOMIC_RELAXED);
+      memseg_remote_node_t *rn = memseg_chunk_rnode (hdr);
+      memseg_chunk_hdr_t *old = __atomic_load_n (&shard->remote_free, __ATOMIC_RELAXED);
+      do
+	{
+	  rn->next = old;
+	}
+      while (!__atomic_compare_exchange_n (&shard->remote_free, &old, hdr, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
+    }
+}
+#endif /* !CS_MODE */
+
 static MEMSEG_NOINLINE_COLD bool
 memseg_free_slow (UINTPTR heap_id, void *ptr)
 {
@@ -10320,61 +10458,12 @@ memseg_free_slow (UINTPTR heap_id, void *ptr)
 #if !defined (CS_MODE)
   if (meta->heap_kind == MEMSEG_KIND_QUERY_CTX)
     {
-      workmem_qctx_shard_t *shard = meta->qctx_shard;
-      assert (shard != NULL);
-      workmem_query_ctx_t *qctx = shard->qctx;
-      assert (__atomic_load_n (&qctx->destroyed, __ATOMIC_ACQUIRE) == 0);
-
-      memseg_chunk_hdr_t *hdr = ((memseg_chunk_hdr_t *) ptr) - 1;
-      if (__builtin_expect ((hdr->size_and_flags & MEMSEG_FLAG_ALIGNED) != 0, 0))
-	{
-	  ptr = (char *) ptr - hdr->prev_size;
-	  hdr = ((memseg_chunk_hdr_t *) ptr) - 1;
-	}
-#if defined (WORKMEM_TRACK_QCTX)
-      workmem_qctx_untrack (qctx, ptr);
-#endif
-      assert ((hdr->size_and_flags & MEMSEG_FLAG_IN_USE) != 0);
-
-      workmem_heap_t *cur_heap =
-	(heap_id > MEMSEG_SYS_MALLOC_ID && (heap_id & MEMSEG_TAG_MASK) == 0) ? (workmem_heap_t *) heap_id
-	: workmem_current_thread_heap ();
-      uint64_t self = workmem_tid_from_heap (cur_heap);
-      if (__builtin_expect (__atomic_load_n (&shard->owner_tid, __ATOMIC_ACQUIRE) == self, 1))
-	{
-	  size_t csz = (size_t) (hdr->size_and_flags & MEMSEG_SIZE_MASK);
-	  bool ext_empty = memseg_chunk_release (&shard->fl, hdr);
-	  assert (shard->local_live_chunks > 0 && shard->local_live_bytes >= csz);
-	  shard->local_live_chunks--;
-	  shard->local_live_bytes -= csz;
-
-	  if (__builtin_expect (ext_empty, 0))
-	    {
-	      /* The thread allocates from its last shard only: an empty extent of one it adopted would wait for the end. */
-	      if (shmem_shard_gives_empty_extent (shard, meta)
-		  || (cur_heap != NULL && cur_heap->last_qctx == qctx && cur_heap->last_shard != shard))
-		{
-		  shmem_shard_return_empty_extent (shard, meta);
-		}
-	      else
-		{
-		  memseg_fl_reinsert_extent (&shard->fl, meta->base);
-		}
-	    }
-	}
-      else
-	{
-	  assert ((hdr->size_and_flags & MEMSEG_FLAG_REMOTE) == 0);
-	  /* only this thread writes the word while the chunk is in use */
-	  __atomic_store_n (&hdr->size_and_flags, hdr->size_and_flags | MEMSEG_FLAG_REMOTE, __ATOMIC_RELAXED);
-	  memseg_remote_node_t *rn = memseg_chunk_rnode (hdr);
-	  memseg_chunk_hdr_t *old = __atomic_load_n (&shard->remote_free, __ATOMIC_RELAXED);
-	  do
-	    {
-	      rn->next = old;
-	    }
-	  while (!__atomic_compare_exchange_n (&shard->remote_free, &old, hdr, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED));
-	}
+      workmem_qctx_free_chunk (heap_id, meta->qctx_shard, meta, ptr);
+      return false;
+    }
+  if (meta->heap_kind == MEMSEG_KIND_QCTX_PAGE)
+    {
+      workmem_qctx_free_chunk (heap_id, &workmem_qctx_of_page (ptr)->inline_shard, NULL, ptr);
       return false;
     }
 
@@ -10693,9 +10782,15 @@ memseg_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
     }
 
   void *new_ptr;
-  if (meta->qctx_shard != NULL)
+#if !defined (CS_MODE)
+  workmem_query_ctx_t *qctx = (meta->heap_kind == MEMSEG_KIND_QCTX_PAGE) ? workmem_qctx_of_page (ptr)
+    : (meta->qctx_shard != NULL) ? meta->qctx_shard->qctx : NULL;
+#else
+  workmem_query_ctx_t *qctx = NULL;
+#endif
+  if (qctx != NULL)
     {
-      new_ptr = workmem_qctx_alloc (meta->qctx_shard->qctx, new_size);
+      new_ptr = workmem_qctx_alloc (qctx, new_size);
     }
   else
     {
@@ -10714,10 +10809,9 @@ memseg_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
     }
   memcpy (new_ptr, ptr, (old_payload < new_size) ? old_payload : new_size);
 #if defined (WORKMEM_TRACK_QCTX)
-  if (meta->qctx_shard != NULL && meta->qctx_shard->qctx->tracker != NULL)
+  if (qctx != NULL && qctx->tracker != NULL)
     {
       /* the new block keeps the origin of the old one */
-      workmem_query_ctx_t *qctx = meta->qctx_shard->qctx;
       pthread_mutex_lock (&qctx->track_lock);
       qctx->tracker->inherit_origin (ptr, new_ptr);
       pthread_mutex_unlock (&qctx->track_lock);
