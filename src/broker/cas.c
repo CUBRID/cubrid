@@ -55,6 +55,7 @@
 #include "cas_sql_log2.h"
 #include "error_manager.h"
 #include "transaction_cl.h"
+#include "work_space.h"
 #include "ddl_log.h"
 
 #include "cas.h"
@@ -132,7 +133,8 @@ static T_SERVER_FUNC server_fn_table[] = {
   fn_stream_read,		/* CAS_FC_STREAM_READ */
   fn_stream_release,		/* CAS_FC_STREAM_RELEASE */
   fn_stream_upload_release,	/* CAS_FC_STREAM_UPLOAD_RELEASE */
-  fn_stream_upload_hold		/* CAS_FC_STREAM_UPLOAD_HOLD */
+  fn_stream_upload_hold,	/* CAS_FC_STREAM_UPLOAD_HOLD */
+  fn_internal_lob_read		/* CAS_FC_INTERNAL_LOB_READ */
 };
 
 static const char *server_func_name[] = {
@@ -188,7 +190,8 @@ static const char *server_func_name[] = {
   "fn_stream_read",
   "fn_stream_release",
   "fn_stream_upload_release",
-  "fn_stream_upload_hold"
+  "fn_stream_upload_hold",
+  "fn_internal_lob_read"
 };
 
 static_assert (sizeof (server_fn_table) / sizeof (server_fn_table[0]) == CAS_FC_MAX - 1,
@@ -1357,6 +1360,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
   net_buf->client_version = req_info->client_version;
   set_hang_check_time ();
   er_stmt_fail_begin (&stmt_fail_saved);
+  ws_free_deferred_objects ();
   ux_reset_executed ();
   fn_ret = (*server_fn) (sock_fd, argc, argv, net_buf, req_info);
   if (fn_ret == FN_KEEP_CONN)
@@ -1364,6 +1368,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
       cas_apply_stmt_fail (func_code, net_buf, req_info);
     }
   er_stmt_fail_end (&stmt_fail_saved);
+  ws_free_deferred_objects ();
   set_hang_check_time ();
   if (err_info.err_number == CAS_ER_STMT_POOLING)
     {

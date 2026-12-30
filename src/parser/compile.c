@@ -64,10 +64,24 @@ struct pt_class_locks
   int num_classes;
   int allocated_count;
   DB_FETCH_MODE lock_type;
+  const PT_NODE *insert_spec;	/* target of the INSERT the walk is in */
   char **classes;
   int *only_all;
   LOCK *locks;
   LC_PREFETCH_FLAGS *flags;
+};
+
+/* structure used for parser_walk_tree in pt_prelock_cached_classes */
+typedef struct pt_prelock_classes PT_PRELOCK_CLASSES;
+struct pt_prelock_classes
+{
+  int num_classes;
+  int allocated_count;
+  MOP *classes;			/* parser memory */
+  DB_FETCH_MODE *modes;		/* parser memory; parallel to classes */
+  const PT_NODE *insert_spec;	/* target of the INSERT the walk is in */
+  bool has_user_class;		/* a system class name is never looked up as a synonym */
+  bool is_excluded;		/* the statement is left to the class prefetch */
 };
 
 enum pt_order_by_adjustment
@@ -77,6 +91,8 @@ enum pt_order_by_adjustment
 };
 
 static PT_NODE *pt_add_oid_to_select_list (PARSER_CONTEXT * parser, PT_NODE * statement, VIEW_HANDLING how);
+static bool pt_add_prelock_class (PARSER_CONTEXT * parser, PT_PRELOCK_CLASSES * prelock, PT_NODE * spec);
+static PT_NODE *pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_count_entities (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spec, LC_PREFETCH_FLAGS flags);
 static PT_NODE *pt_find_lck_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -412,6 +428,194 @@ pt_compile (PARSER_CONTEXT * parser, PT_NODE * volatile statement)
 
 
 /*
+ * pt_add_prelock_class () - collect the class a spec names, if it can be locked before the class prefetch
+ *   return: false if the statement is left to the class prefetch
+ *   parser(in):
+ *   prelock(in/out):
+ *   spec(in):
+ */
+static bool
+pt_add_prelock_class (PARSER_CONTEXT * parser, PT_PRELOCK_CLASSES * prelock, PT_NODE * spec)
+{
+  PT_NODE *name = spec->info.spec.entity_name;
+  char realname[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  /* the lock that pt_find_lck_classes () asks for */
+  DB_FETCH_MODE mode = (spec == prelock->insert_spec) ? DB_FETCH_CLREAD_INSTWRITE : DB_FETCH_READ;
+  MOP class_mop;
+  int i;
+
+  /* The dblink rewrite looks up a qualified name without its owner, whether or not the class is locked. The class
+   * prefetch goes to the server for subclasses even if the class is locked, and locks a named partition as well. */
+  if (name->node_type != PT_NAME || name->info.name.original == NULL || name->info.name.resolved != NULL
+      || spec->info.spec.remote_server_name != NULL || spec->info.spec.partition != NULL
+      || spec->info.spec.only_all != PT_ONLY)
+    {
+      return false;
+    }
+
+  sm_user_specified_name (name->info.name.original, realname, DB_MAX_IDENTIFIER_LENGTH);
+  class_mop = ws_find_class (realname);
+  if (class_mop == NULL || WS_IS_DELETED (class_mop))
+    {
+      return false;
+    }
+
+  for (i = 0; i < prelock->num_classes; i++)
+    {
+      if (prelock->classes[i] == class_mop)
+	{
+	  if (mode != DB_FETCH_READ)
+	    {
+	      prelock->modes[i] = mode;
+	    }
+	  return true;
+	}
+    }
+  if (prelock->num_classes == prelock->allocated_count)
+    {
+      int new_count = MAX (8, prelock->allocated_count * 2);
+      MOP *new_classes = (MOP *) parser_alloc (parser, new_count * sizeof (MOP));
+      DB_FETCH_MODE *new_modes = (DB_FETCH_MODE *) parser_alloc (parser, new_count * sizeof (DB_FETCH_MODE));
+
+      if (new_classes == NULL || new_modes == NULL)
+	{
+	  return false;
+	}
+      if (prelock->num_classes > 0)
+	{
+	  memcpy (new_classes, prelock->classes, prelock->num_classes * sizeof (MOP));
+	  memcpy (new_modes, prelock->modes, prelock->num_classes * sizeof (DB_FETCH_MODE));
+	}
+      prelock->classes = new_classes;
+      prelock->modes = new_modes;
+      prelock->allocated_count = new_count;
+    }
+
+  prelock->classes[prelock->num_classes] = class_mop;
+  prelock->modes[prelock->num_classes++] = mode;
+  if (!sm_check_system_class_by_name (name->info.name.original))
+    {
+      prelock->has_user_class = true;
+    }
+  return true;
+}
+
+/*
+ * pt_find_prelock_classes () - collect the classes of a statement for pt_prelock_cached_classes ()
+ *   return: node, unchanged
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): PT_PRELOCK_CLASSES
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_find_prelock_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_PRELOCK_CLASSES *prelock = (PT_PRELOCK_CLASSES *) arg;
+
+  if (node->node_type == PT_WITH_CLAUSE || node->node_type == PT_DBLINK_TABLE)
+    {
+      /* a reference to a CTE still looks like a table name (pt_resolve_cte_specs ()) */
+      prelock->is_excluded = true;
+    }
+  else if (node->node_type == PT_SPEC && node->info.spec.entity_name != NULL)
+    {
+      prelock->is_excluded = !pt_add_prelock_class (parser, prelock, node);
+    }
+  else if (node->node_type == PT_INSERT)
+    {
+      /* the walk visits the target before the other specs of the INSERT */
+      prelock->insert_spec = node->info.insert.spec;
+    }
+
+  if (prelock->is_excluded)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * pt_prelock_cached_classes () - take the locks of pt_class_pre_fetch () before the dblink rewrite, which does not ask
+ *                                the server whether the name of a locked class is a synonym
+ *   return: none; as in pt_class_pre_fetch (), a lock that is not granted is an error of the parser
+ *   parser(in):
+ *   statement(in):
+ *
+ * Note: The class name cache only chooses what to lock: another client may have dropped a cached class and created a
+ *       synonym of its name. All the classes are locked in one request or none is, since the server orders the locks
+ *       by OID only within a request.
+ */
+void
+pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_PRELOCK_CLASSES prelock = { 0, 0, NULL, NULL, NULL, false, false };
+  const char **names;
+  LOCK *locks;
+  int *need_subclasses;
+  LC_PREFETCH_FLAGS *flags;
+  LOCK lock_rr_tran = NULL_LOCK;
+  int i;
+
+  if (!PT_IS_QUERY (statement) && statement->node_type != PT_INSERT && statement->node_type != PT_UPDATE
+      && statement->node_type != PT_DELETE && statement->node_type != PT_MERGE)
+    {
+      return;
+    }
+
+  (void) parser_walk_tree (parser, statement, pt_find_prelock_classes, &prelock, NULL, NULL);
+  if (prelock.is_excluded || !prelock.has_user_class)
+    {
+      return;
+    }
+
+  names = (const char **) parser_alloc (parser, prelock.num_classes * sizeof (*names));
+  locks = (LOCK *) parser_alloc (parser, prelock.num_classes * sizeof (*locks));
+  need_subclasses = (int *) parser_alloc (parser, prelock.num_classes * sizeof (*need_subclasses));
+  flags = (LC_PREFETCH_FLAGS *) parser_alloc (parser, prelock.num_classes * sizeof (*flags));
+  if (names == NULL || locks == NULL || need_subclasses == NULL || flags == NULL)
+    {
+      return;
+    }
+
+  for (i = 0; i < prelock.num_classes; i++)
+    {
+      names[i] = sm_ch_name ((MOBJ) prelock.classes[i]->object);
+      locks[i] = locator_fetch_mode_to_lock (prelock.modes[i], LC_CLASS, LC_FETCH_CURRENT_VERSION);
+      need_subclasses[i] = 0;
+      flags[i] = LC_PREF_FLAG_LOCK;
+    }
+  if (TM_TRAN_ISOLATION () >= TRAN_REPEATABLE_READ && TM_TRAN_REP_READ_LOCK () == NULL_LOCK)
+    {
+      lock_rr_tran = S_LOCK;
+    }
+
+  switch (locator_lockhint_classes (prelock.num_classes, names, locks, need_subclasses, flags, true, lock_rr_tran))
+    {
+    case LC_CLASSNAME_EXIST:
+      break;
+
+    case LC_CLASSNAME_DELETED:
+      /* The reply does not tell which class is gone. Forget them all, or every compilation would ask in vain; the class
+       * prefetch brings back the others. A name enters the cache only with its class object, so dropping the names alone
+       * would lose them. */
+      for (i = 0; i < prelock.num_classes; i++)
+	{
+	  if (ws_get_lock (prelock.classes[i]) == NULL_LOCK)
+	    {
+	      ws_decache (prelock.classes[i]);
+	    }
+	}
+      er_clear ();
+      break;
+
+    default:
+      PT_ERRORc (parser, statement, db_error_string (3));
+      break;
+    }
+}
+
+/*
  * pt_class_pre_fetch () - minimize potential deadlocks by prefetching
  *      the classes the statement will need in the correct lock mode
  *   return:
@@ -443,6 +647,7 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
   LOCK lock_rr_tran = NULL_LOCK;
   LC_FIND_CLASSNAME find_result;
 
+  lcks.insert_spec = NULL;
   lcks.classes = NULL;
   lcks.only_all = NULL;
   lcks.locks = NULL;
@@ -1158,7 +1363,8 @@ pt_add_lock_class (PARSER_CONTEXT * parser, PT_CLASS_LOCKS * lcks, PT_NODE * spe
 
 /*
  * pt_find_lck_classes () - identifies classes and adds an unique entry in the
- *                          prefetch structure with the SCH-S lock mode
+ *                          prefetch structure with the SCH-S lock mode, or
+ *                          the IX lock mode for the target of an INSERT
  *   return:
  *   parser(in):
  *   node(in): the node to check, returns node unchanged
@@ -1170,7 +1376,13 @@ pt_find_lck_classes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *co
 {
   PT_CLASS_LOCKS *lcks = (PT_CLASS_LOCKS *) arg;
 
-  lcks->lock_type = DB_FETCH_READ;
+  /* the lock do_insert_checks () asks for at the end of the compilation: taken here, it costs no request of its own and
+   * is not converted from SCH-S while another session waits for the class */
+  if (node->node_type == PT_INSERT)
+    {
+      lcks->insert_spec = node->info.insert.spec;
+    }
+  lcks->lock_type = (node == lcks->insert_spec) ? DB_FETCH_CLREAD_INSTWRITE : DB_FETCH_READ;
 
   /* Temporary disable count optimization. To enable it just restore the condition and also remove deactivation in
    * qexec_evaluate_aggregates_optimize */
@@ -1925,6 +2137,10 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
   DB_VALUE **src;
   int unhide1, unhide2;
   int server_info_bits;
+  /* a trigger that fires itself uses the parser of the firing around it, which reads its own clock after this one */
+  const DB_VALUE save_sys_datetime = parser->sys_datetime;
+  const DB_VALUE save_sys_epochtime = parser->sys_epochtime;
+  const DB_VALUE save_local_transaction_id = parser->local_transaction_id;
 
   assert (parser != NULL && trigger_stmt != NULL && trigger_stmt->node_type == PT_SCOPE);
 
@@ -2063,15 +2279,9 @@ pt_exec_trigger_stmt (PARSER_CONTEXT * parser, PT_NODE * trigger_stmt, DB_OBJECT
     }
 
   /* reset the parser values */
-  if (trigger_stmt->flag.si_datetime)
-    {
-      db_make_null (&parser->sys_datetime);
-      db_make_null (&parser->sys_epochtime);
-    }
-  if (trigger_stmt->flag.si_tran_id)
-    {
-      db_make_null (&parser->local_transaction_id);
-    }
+  parser->sys_datetime = save_sys_datetime;
+  parser->sys_epochtime = save_sys_epochtime;
+  parser->local_transaction_id = save_local_transaction_id;
 
   parser_free_tree (parser, tmp_trigger);
 
