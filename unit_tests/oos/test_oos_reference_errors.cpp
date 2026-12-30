@@ -29,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <type_traits>
 
 namespace
 {
@@ -89,13 +90,27 @@ namespace
   }
 
   template<typename RefVec>
+  RefVec
+  make_ref_vec ()
+  {
+    if constexpr (std::is_default_constructible<RefVec>::value)
+      {
+	return RefVec ();
+      }
+    else
+      {
+	return RefVec (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
+      }
+  }
+
+  template<typename RefVec>
   void
   expect_references_reject_malformed_stub (bool skip_pending_stubs)
   {
     alignas (MAX_ALIGNMENT) char bytes[256];
     RECDES record;
     make_record (bytes, 2, record);
-    RefVec refs;
+    RefVec refs = make_ref_vec<RefVec> ();
     ASSERT_EQ (heap_recdes_get_oos_references (nullptr, &record, refs, skip_pending_stubs), NO_ERROR);
     ASSERT_EQ (refs.size (), 2u);
 
@@ -185,7 +200,7 @@ TEST (OosReferenceErrors, CollectsCompleteReferences)
   alignas (MAX_ALIGNMENT) char bytes[256];
   RECDES record;
   make_record (bytes, 2, record);
-  OOS_REF_VECTOR refs;
+  OOS_REF_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_VACUUM));
   ASSERT_EQ (heap_recdes_get_oos_refs (&record, refs), NO_ERROR);
   ASSERT_EQ (refs.size (), 2u);
   EXPECT_EQ (refs[0].head_oid.pageid, 123456789);
@@ -198,7 +213,7 @@ TEST (OosReferenceErrors, RecordWithoutOosClearsPreviousOutput)
   alignas (MAX_ALIGNMENT) char bytes[256];
   RECDES record;
   make_record (bytes, 1, record);
-  OOS_REF_VECTOR refs;
+  OOS_REF_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_VACUUM));
   ASSERT_EQ (heap_recdes_get_oos_refs (&record, refs), NO_ERROR);
   OR_PUT_INT (bytes + OR_REP_OFFSET, OR_OFFSET_SIZE_4BYTE);
   EXPECT_EQ (heap_recdes_get_oos_refs (&record, refs), NO_ERROR);
@@ -210,7 +225,7 @@ TEST (OosReferenceErrors, FirstAllocationReturnsOom)
   alignas (MAX_ALIGNMENT) char bytes[256];
   RECDES record;
   make_record (bytes, 1, record);
-  OOS_REF_VECTOR refs;
+  OOS_REF_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_VACUUM));
   expect_allocation_error (1, [&] { return heap_recdes_get_oos_refs (&record, refs); });
   EXPECT_TRUE (refs.empty ());
 }
@@ -220,7 +235,7 @@ TEST (OosReferenceErrors, GrowthFailureDiscardsPartialOutput)
   alignas (MAX_ALIGNMENT) char bytes[256];
   RECDES record;
   make_record (bytes, 2, record);
-  OOS_REF_VECTOR refs;
+  OOS_REF_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_VACUUM));
   expect_allocation_error (2, [&] { return heap_recdes_get_oos_refs (&record, refs); });
   EXPECT_TRUE (refs.empty ());
 }
@@ -231,7 +246,7 @@ TEST (OosReferenceErrors, DebugFormattingFailureDiscardsCollectedOutput)
   alignas (MAX_ALIGNMENT) char bytes[256];
   RECDES record;
   make_record (bytes, 2, record);
-  OOS_REF_VECTOR refs;
+  OOS_REF_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_VACUUM));
   refs.reserve (2);
   // Both push_back calls fit; the next allocation comes from the debug string.
   expect_allocation_error (1, [&] { return heap_recdes_get_oos_refs (&record, refs); });
@@ -307,7 +322,7 @@ TEST (OosReferenceErrors, SkippingPendingStubsStillRejectsMalformedStub)
   RECDES record;
   make_record (bytes, 2, record);
   OR_PUT_OID (bytes + OR_MVCC_REP_SIZE + OR_CHN_SIZE + 3 * OR_INT_SIZE, &oid_Null_oid);
-  HEAP_OOS_REFERENCE_VECTOR refs;
+  HEAP_OOS_REFERENCE_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
   ASSERT_EQ (heap_recdes_get_oos_references (nullptr, &record, refs, true), NO_ERROR);
   ASSERT_EQ (refs.size (), 1u);
   EXPECT_EQ (refs[0].ref.head_oid.pageid, 123456790);
@@ -337,7 +352,7 @@ TEST (OosReferenceErrors, ReferencesRejectCorruptedStubContent)
       OR_PUT_BIGINT (stub + OR_OID_SIZE, &corrupted_length);
       for (const bool skip_pending_stubs : skip_options)
 	{
-	  HEAP_OOS_REFERENCE_VECTOR refs;
+	  HEAP_OOS_REFERENCE_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
 	  expect_malformed_stub_error ([&]
 	  {
 	    return heap_recdes_get_oos_references (nullptr, &record, refs, skip_pending_stubs);
@@ -353,7 +368,7 @@ TEST (OosReferenceErrors, PendingOnlyRecordHasNoReferences)
   RECDES record;
   make_record (bytes, 1, record);
   OR_PUT_OID (bytes + OR_MVCC_REP_SIZE + OR_CHN_SIZE + 2 * OR_INT_SIZE, &oid_Null_oid);
-  HEAP_OOS_REFERENCE_VECTOR refs;
+  HEAP_OOS_REFERENCE_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
   er_clear ();
   EXPECT_EQ (heap_recdes_get_oos_references (nullptr, &record, refs, true), NO_ERROR);
   EXPECT_EQ (er_errid (), NO_ERROR);

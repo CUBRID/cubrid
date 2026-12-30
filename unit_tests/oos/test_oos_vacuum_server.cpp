@@ -184,9 +184,9 @@ reclaim_record_in_sysop (THREAD_ENTRY *thread_p, const VFID *oos_vfid, const REC
 static std::vector<char>
 make_notify_payload (const VFID &oos_vfid, const RECDES &rec)
 {
-  OOS_REF_VECTOR refs;
+  OOS_REF_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_VACUUM));
   EXPECT_EQ (heap_recdes_get_oos_refs (&rec, refs), NO_ERROR);
-  return oos_test_make_reclaim_intent_payload (oos_vfid, refs);
+  return oos_test_make_reclaim_intent_payload (oos_vfid, std::vector<oos_chain_ref> (refs.begin (), refs.end ()));
 }
 
 static bool
@@ -276,7 +276,7 @@ TEST_F (OosVacuumCodePathServer, HeapRecdesGetOosRefsSingle)
   test_oos_utils::auto_freed_recdes_ptr defer_heap (&heap_rec, recdes_free_data_area);
 
   /* Extract chain references via the function vacuum relies on */
-  OOS_REF_VECTOR extracted;
+  OOS_REF_VECTOR extracted (cubmem::req_heap_id (SHMEM_ID_VACUUM));
   err = heap_recdes_get_oos_refs (&heap_rec, extracted);
   ASSERT_EQ (err, NO_ERROR);
   ASSERT_EQ ((int) extracted.size (), 1);
@@ -319,7 +319,7 @@ TEST_F (OosVacuumCodePathServer, HeapRecdesGetOosRefsMultiple)
   ASSERT_EQ (err, NO_ERROR);
   test_oos_utils::auto_freed_recdes_ptr defer_heap (&heap_rec, recdes_free_data_area);
 
-  OOS_REF_VECTOR extracted;
+  OOS_REF_VECTOR extracted (cubmem::req_heap_id (SHMEM_ID_VACUUM));
   err = heap_recdes_get_oos_refs (&heap_rec, extracted);
   ASSERT_EQ (err, NO_ERROR);
   ASSERT_EQ ((int) extracted.size (), 2);
@@ -356,7 +356,7 @@ TEST_F (OosVacuumCodePathServer, HeapRecdesGetOosRefsRejectsShortFieldBeforeAnot
   OR_PUT_INT (rec.data + HEAP_HDR_SIZE + VOT_ENTRY_SZ, vot_bytes + 16);	/* plain attribute: no OOS flag */
   const std::string before (rec.data, rec.length);
 
-  OOS_REF_VECTOR extracted;
+  OOS_REF_VECTOR extracted (cubmem::req_heap_id (SHMEM_ID_VACUUM));
   er_clear ();
   EXPECT_EQ (heap_recdes_get_oos_refs (&rec, extracted), ER_HEAP_OOS_BAD_INLINE_HEADER);
   EXPECT_EQ (er_errid (), ER_HEAP_OOS_BAD_INLINE_HEADER);
@@ -378,7 +378,7 @@ TEST_F (OosVacuumCodePathServer, HeapRecdesGetOosRefsRejectsStubFieldPastRecordE
   /* the table still claims a 24-byte field, but the record ends inside it */
   rec.length -= 1;
 
-  OOS_REF_VECTOR extracted;
+  OOS_REF_VECTOR extracted (cubmem::req_heap_id (SHMEM_ID_VACUUM));
   er_clear ();
   EXPECT_EQ (heap_recdes_get_oos_refs (&rec, extracted), ER_HEAP_OOS_BAD_INLINE_HEADER);
   EXPECT_EQ (er_errid (), ER_HEAP_OOS_BAD_INLINE_HEADER);

@@ -852,7 +852,7 @@ TEST (OosServerTest, ReplicaOosItemsAccumulateAndFixupConsumesInOrder)
   EXPECT_EQ (read_replicated_heap_oos_length (heap_recdes, n_variables, 1), 1001);
 
   /* the rewritten stubs now read back as live chain references through the extractor */
-  OOS_REF_VECTOR refs;
+  OOS_REF_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
   ASSERT_EQ (heap_recdes_get_oos_refs (&heap_recdes, refs), NO_ERROR);
   ASSERT_EQ (refs.size (), 2U);
   EXPECT_TRUE (OID_EQ (&refs[0].head_oid, &slave_oid1));
@@ -1008,7 +1008,7 @@ TEST (OosServerTest, ReplicaFixupHandlesFourByteVariableOffsetTable)
   EXPECT_EQ (read_replicated_heap_oos_length (recdes, n_variables, 1, OR_INT_SIZE), 1001);
 
   /* the rewritten stubs read back as chain references through the extractor */
-  OOS_REF_VECTOR refs;
+  OOS_REF_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
   ASSERT_EQ (heap_recdes_get_oos_refs (&recdes, refs), NO_ERROR);
   ASSERT_EQ (refs.size (), 2U);
   EXPECT_TRUE (OID_EQ (&refs[0].head_oid, &slave_oid1));

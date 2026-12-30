@@ -347,7 +347,7 @@ TEST (OosBoundaries, ExpandRejectsCorruptedFourByteOffsetsInsideTheRecord)
 
   auto bytes = record_with (OR_SET_VAR_OOS (12), OR_SET_VAR_LAST_ELEMENT (40));
   RECDES record = { (int) bytes.size (), length, REC_HOME, bytes.data () };
-  std::vector<char> expanded;
+  heap_oos_byte_vec expanded (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
   ASSERT_EQ (heap_oos_expand_record_with (&record, fetch, expanded), NO_ERROR);
   EXPECT_EQ (fetches, 1);
   ASSERT_EQ (expanded.size (), (std::size_t) (OR_NON_MVCC_HEADER_SIZE + 12 + value_length + 4));
