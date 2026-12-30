@@ -3431,7 +3431,8 @@ gen_hashjoin (QO_ENV * env, QO_PLAN * plan, BITSET * pred_set, BITSET * subqueri
     }
   qo_hjoin_unmemoize_filter_target (xasl, probe_scan);
 
-  ASSERT_NO_ERROR_OR_INTERRUPTED ();
+  /* a constant that found no memory: the parser has the error */
+  assert (er_errid () == NO_ERROR || er_errid () == ER_INTERRUPTED || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
 
 cleanup:
   if (build_val_pos != NULL)
@@ -4094,6 +4095,31 @@ qo_is_index_iss_scan (QO_PLAN * plan)
     }
 
   return false;
+}
+
+/*
+ * qo_iss_hint_direction () - the scan direction an INDEX_SS_ASC or INDEX_SS_DESC hint gives an index skip scan
+ *   return: PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC or PT_HINT_NONE
+ *   plan(in): QO_PLAN
+ */
+PT_HINT_ENUM
+qo_iss_hint_direction (QO_PLAN * plan)
+{
+  PT_HINT_ENUM direction;
+
+  if (plan == NULL || plan->plan_type != QO_PLANTYPE_SCAN || !qo_is_index_iss_scan (plan))
+    {
+      return PT_HINT_NONE;
+    }
+
+  direction = QO_NODE_HINT (plan->plan_un.scan.node) & (PT_HINT_INDEX_SS_ASC | PT_HINT_INDEX_SS_DESC);
+  if (direction != PT_HINT_INDEX_SS_ASC && direction != PT_HINT_INDEX_SS_DESC)
+    {
+      /* both or neither */
+      return PT_HINT_NONE;
+    }
+
+  return direction;
 }
 
 /*
@@ -5041,6 +5067,32 @@ qo_get_key_limit_from_ordbynum (PARSER_CONTEXT * parser, QO_PLAN * plan, xasl_no
   regu_ptr_list_free (lower);
 
   return limit_infop;
+}
+
+/*
+ * qo_is_instnum_upper_bound () - check if the instnum predicate gives no lower limit
+ *   return: true if there is no instnum predicate or it is only upper limits; false if it has a lower limit or a term
+ *	     that cannot be read as a limit
+ *   parser(in): the parser context
+ *   xasl(in): the full XASL node
+ */
+bool
+qo_is_instnum_upper_bound (PARSER_CONTEXT * parser, xasl_node * xasl)
+{
+  REGU_PTR_LIST lower = NULL, upper = NULL;
+  bool is_upper_bound;
+
+  if (xasl == NULL || xasl->instnum_pred == NULL)
+    {
+      return true;
+    }
+
+  is_upper_bound = (qo_get_limit_from_instnum_pred (parser, xasl->instnum_pred, &lower, &upper) && lower == NULL);
+
+  regu_ptr_list_free (lower);
+  regu_ptr_list_free (upper);
+
+  return is_upper_bound;
 }
 
 /*

@@ -179,6 +179,7 @@ extern QO_NODE *lookup_node (PT_NODE * attr, QO_ENV * env, PT_NODE ** entity);
 extern QO_SEGMENT *lookup_seg (QO_NODE * head, PT_NODE * name, QO_ENV * env);
 
 extern void qo_expr_segs (QO_ENV * env, PT_NODE * pt_expr, BITSET * result);
+extern void qo_seg_load_histogram (QO_ENV * env, QO_SEGMENT * seg);
 
 extern void qo_get_optimization_param (void *, int, ...);
 extern bool qo_need_skip_execution (void);
@@ -200,6 +201,7 @@ extern bool qo_plan_skip_groupby (QO_PLAN * plan);
 extern double qo_groupby_skip_rows_per_group (QO_PLAN * plan, PT_NODE * select);
 extern bool qo_is_index_covering_scan (QO_PLAN * plan);
 extern bool qo_is_index_iss_scan (QO_PLAN * plan);
+extern PT_HINT_ENUM qo_iss_hint_direction (QO_PLAN * plan);
 extern bool qo_is_index_loose_scan (QO_PLAN * plan);
 extern bool qo_is_index_mro_scan (QO_PLAN * plan);
 extern bool qo_plan_multi_range_opt (QO_PLAN * plan);
@@ -231,6 +233,8 @@ extern QO_LIMIT_INFO *qo_get_key_limit_from_instnum (PARSER_CONTEXT * parser, QO
 
 extern QO_LIMIT_INFO *qo_get_key_limit_from_ordbynum (PARSER_CONTEXT * parser, QO_PLAN * plan, xasl_node * xasl,
 						      bool ignore_lower);
+
+extern bool qo_is_instnum_upper_bound (PARSER_CONTEXT * parser, xasl_node * xasl);
 
 extern bool qo_check_iscan_for_multi_range_opt (QO_PLAN * plan);
 extern bool qo_check_join_for_multi_range_opt (QO_PLAN * plan);

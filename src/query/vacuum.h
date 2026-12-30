@@ -227,12 +227,17 @@ extern int xvacuum (THREAD_ENTRY * thread_p);
 extern void xvacuum_dump (THREAD_ENTRY * thread_p, FILE * outfp);
 #if defined (CUBRID_UNIT_TEST_ENABLED)
 extern int vacuum_wakeup_master_daemon (void);
+extern void vacuum_test_set_block_data_buffer_capacity (int capacity);
+extern void vacuum_test_set_handoff_stopped_alert_interval (int msec);
+extern void vacuum_test_hold_master (bool hold);
+extern void vacuum_test_fail_overflow_allocation (bool fail);
 #endif /* CUBRID_UNIT_TEST_ENABLED */
 
 extern int vacuum_create_file_for_vacuum_data (THREAD_ENTRY * thread_p, VFID * vacuum_data_vfid);
 extern int vacuum_data_load_and_recover (THREAD_ENTRY * thread_p);
 extern VACUUM_LOG_BLOCKID vacuum_get_log_blockid (LOG_PAGEID pageid);
 extern void vacuum_produce_log_block_data (THREAD_ENTRY * thread_p);
+extern bool vacuum_is_block_handoff_stopped (void);
 extern int vacuum_consume_buffer_log_blocks (THREAD_ENTRY * thread_p);
 extern LOG_PAGEID vacuum_min_log_pageid_to_keep (THREAD_ENTRY * thread_p);
 extern bool vacuum_is_safe_to_remove_archives (void);

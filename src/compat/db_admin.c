@@ -74,6 +74,7 @@
 #include "sp_context_rules.hpp"
 #include "filesys_temp.hpp"
 #include "transaction_cl.h"
+#include "work_space.h"
 #include "xa_xid.h"
 
 #if !defined(WINDOWS)
@@ -1182,7 +1183,7 @@ db_restart_sub (int sub_index)
     }
 
   /*
-   * A sub-client does not create its own workspace heap (ws_init (true)) and the lea heap of the main client is
+   * A sub-client does not create its own workspace heap (ws_init (true)) and that of the main client is
    * not thread-safe. Let the threads other than the heap owner use malloc/free instead (see db_ws_alloc ()).
    * It must be set before any workspace allocation in this thread.
    */
@@ -1536,6 +1537,21 @@ db_get_variable (DB_VALUE * name, DB_VALUE * value)
  */
 
 /*
+ * db_free_rolled_back_objects() - free the classes and instances that rollbacks took out of the workspace
+ * return : none
+ *
+ * note : a procedure can end the transaction while a statement of this client waits for it and holds them
+ */
+static void
+db_free_rolled_back_objects (void)
+{
+  if (!tran_is_in_libcas ())
+    {
+      ws_free_deferred_objects ();
+    }
+}
+
+/*
  * db_commit_transaction() - Commits the current transaction.
  *    You must call this function if you want changes to be made permanent.
  * return : error code.
@@ -1561,6 +1577,7 @@ db_commit_transaction (void)
   retval = tran_commit (false);
 
   cubmethod::get_callback_handler ()->free_query_handle_all (true);
+  db_free_rolled_back_objects ();
 
   return (retval);
 }
@@ -1591,6 +1608,7 @@ db_abort_transaction (void)
   error = tran_abort ();
 
   cubmethod::get_callback_handler ()->free_query_handle_all (true);
+  db_free_rolled_back_objects ();
 
   return (error);
 }
@@ -2344,14 +2362,14 @@ db_set_user_comment (DB_OBJECT * user, const char *comment)
 }
 
 /*
- * db_get_object_type() - This returns database object type of given MOP
- * return    : DB_OBJECT_TYPE
+ * db_get_grantable_object_type() - This returns the type of an object that GRANT can be given on
+ * return    : DB_OBJECT_CLASS, DB_OBJECT_PROCEDURE or DB_OBJECT_PACKAGE, or DB_OBJECT_UNKNOWN for any other object
  * obj_(in) : an object
  *
  */
 // TODO: find better solution
 DB_OBJECT_TYPE
-db_get_object_type (MOP obj_)
+db_get_grantable_object_type (MOP obj_)
 {
   DB_OBJECT_TYPE ret_val = DB_OBJECT_UNKNOWN;
 
@@ -2370,6 +2388,14 @@ db_get_object_type (MOP obj_)
       if (sp_class_mop && OID_EQ (mop, WS_OID (sp_class_mop)))
 	{
 	  ret_val = DB_OBJECT_PROCEDURE;
+	}
+      else
+	{
+	  MOP pkg_class_mop = sm_find_class (CT_PACKAGE_NAME);
+	  if (pkg_class_mop && OID_EQ (mop, WS_OID (pkg_class_mop)))
+	    {
+	      ret_val = DB_OBJECT_PACKAGE;
+	    }
 	}
     }
 
@@ -2401,7 +2427,7 @@ db_grant (MOP user, MOP obj_, AU_TYPE auth, int grant_option)
   CHECK_2ARGS_ERROR (user, obj_);
   CHECK_MODIFICATION_ERROR ();
 
-  object_type = db_get_object_type (obj_);
+  object_type = db_get_grantable_object_type (obj_);
   if (object_type == DB_OBJECT_CLASS)
     {
       retval = do_check_partitioned_class (obj_, CHECK_PARTITION_SUBS, NULL);
@@ -2472,7 +2498,7 @@ db_revoke (MOP user, MOP obj_, AU_TYPE auth)
   CHECK_2ARGS_ERROR (user, obj_);
   CHECK_MODIFICATION_ERROR ();
 
-  object_type = db_get_object_type (obj_);
+  object_type = db_get_grantable_object_type (obj_);
   if (object_type == DB_OBJECT_CLASS)
     {
       retval = do_check_partitioned_class (obj_, CHECK_PARTITION_SUBS, NULL);

@@ -1119,6 +1119,7 @@ xml_parse (void *data, FILE * fp, bool * is_finished)
   len = (int) fread (pd->buf, 1, XML_READ_BUFFSIZE, fp);
   if (ferror (fp))
     {
+      pd->xml_error = XML_CUB_ERR_FILE_READ;
       return XML_CUB_ERR_FILE_READ;
     }
 
