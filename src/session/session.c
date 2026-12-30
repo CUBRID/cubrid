@@ -2877,22 +2877,23 @@ session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
  * session_end_pl_cursor_scans_before_abort () - close the scans of the PL cursors that read a query of the client
  *						 transaction about to be aborted
  * thread_p (in) : active thread
+ * tran_index (in) : the transaction about to be aborted
  *
- * Note: The abort ends the queries of the transaction and frees their lists (qmgr_clear_trans_wakeup ()), also those a
- *	 cursor of a running SP reads (EXECUTE IMMEDIATE 'ROLLBACK' in a function that fetched from it). A scan left
- *	 open would be closed later on a list file the abort already gave back, so it is closed while the list is
- *	 still there.
+ * Note: The abort ends the queries of the transaction and frees their lists (qmgr_clear_trans_wakeup () of
+ *	 log_abort_local ()), also those a cursor of a running SP reads (EXECUTE IMMEDIATE 'ROLLBACK' in a function that
+ *	 fetched from it, or a COMMIT that DBLink turns into an abort). A scan left open would be closed later on a list
+ *	 file the abort already gave back, so it is closed while the list is still there.
  */
 void
-session_end_pl_cursor_scans_before_abort (THREAD_ENTRY * thread_p)
+session_end_pl_cursor_scans_before_abort (THREAD_ENTRY * thread_p, int tran_index)
 {
 #if defined (SERVER_MODE)
   SESSION_STATE *state_p = NULL;
 
   state_p = session_get_client_tran_state (&thread_p);
-  if (state_p != NULL && state_p->pl_session_p != NULL)
+  if (state_p != NULL && state_p->pl_session_p != NULL && tran_index == thread_p->tran_index)
     {
-      state_p->pl_session_p->end_cursor_scans_before_abort (thread_p, thread_p->tran_index);
+      state_p->pl_session_p->end_cursor_scans_before_abort (thread_p, tran_index);
     }
 #endif /* SERVER_MODE */
 }
