@@ -1163,7 +1163,7 @@ dblink_2pc_daemon_init (void)
   if (dblink_2pc_Cleanup_daemon == NULL || dblink_2pc_Retry_daemon == NULL || dblink_2pc_Worker_pool == NULL)
     {
 #if defined(NDEBUG)
-      exit (EXIT_FAILURE);
+      er_exit_on_fatal_error ();
 #else
       abort ();
 #endif
