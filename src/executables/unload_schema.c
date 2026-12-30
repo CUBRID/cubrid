@@ -7210,6 +7210,7 @@ emit_internal_lob_mark (print_output & output_ctx, const char *output_filename)
   FILE *file = NULL;
   struct stat file_stat;
   int c, prev = 0, matched = 0, password_matched = 0;
+  long position;
 
   /* only a regular file can be read again: a FIFO would wait for its own output */
   if (stat (output_filename, &file_stat) == 0 && S_ISREG (file_stat.st_mode))
@@ -7230,12 +7231,18 @@ emit_internal_lob_mark (print_output & output_ctx, const char *output_filename)
 	  password_matched++;
 	  if (password_prefix[password_matched] == '\0')
 	    {
-	      /* skip only the characters of a cipher text: the prefix can also be the end of a string literal */
+	      /* skip the cipher text; go back if no quote closes it: the prefix was the end of a string literal */
+	      position = ftell (file);
 	      do
 		{
 		  c = fgetc (file);
 		}
 	      while (c != EOF && (char_isalnum (c) || c == '+' || c == '/' || c == '='));
+	      if (c != '\'')
+		{
+		  (void) fseek (file, position, SEEK_SET);
+		  c = '\'';
+		}
 	      password_matched = 0;
 	    }
 	}
