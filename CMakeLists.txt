@@ -634,12 +634,6 @@ else(CUBRID_VERSION_AT_BUILD)
   configure_file(cmake/build_version.h.cmake build_version.h)
 endif(CUBRID_VERSION_AT_BUILD)
 
-# LZ4 is linked statically except on Windows. lz4.h declares the functions that only the static library has, such
-# as LZ4_compress_fast_extState_fastReset (), when this is defined at its first inclusion (src/base/compressor.hpp).
-if(NOT WIN32)
-  add_definitions(-DLZ4_STATIC_LINKING_ONLY)
-endif(NOT WIN32)
-
 # platform specifie configurations
 if(CMAKE_SYSTEM_NAME MATCHES "Linux")
   # Definitions for system

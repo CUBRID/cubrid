@@ -22,9 +22,12 @@
 #ifndef _COMPRESSOR_HPP_
 #define _COMPRESSOR_HPP_
 
-/* The build defines LZ4_STATIC_LINKING_ONLY where LZ4 is linked statically (CMakeLists.txt), for
- * LZ4_compress_fast_extState_fastReset (). It is not defined here: lz4.h declares that function only when the macro
- * is defined at its first inclusion, and other files include lz4.h too. */
+#if !defined (WINDOWS)
+/* LZ4_compress_fast_extState_fastReset (), which the static library has and the DLL of Windows does not export.
+ * lz4.h declares it also when another file included lz4.h before this one: that part of the header has an include
+ * guard of its own. */
+#define LZ4_STATIC_LINKING_ONLY
+#endif
 #include "lz4.h"
 #include "error_manager.h"
 
