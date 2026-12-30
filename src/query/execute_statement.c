@@ -5627,6 +5627,7 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  struct timeval trace_start, trace_end;
 	  SM_CLASS *sm_class = NULL;
 	  int att_count;
+	  bool is_updated = false;
 
 	  class_mop = cls->info.name.db_object;
 	  /* do not read class_mop->object directly: the MOP can be DECACHED (object == NULL) by the
@@ -5752,10 +5753,7 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 		{
 		  n_tables++;
 		  n_cols += att_count;
-		  if (statement->info.update_stats.commit_each_class)
-		    {
-		      error = do_end_updated_class (parser, statement, class_mop, cls->next == NULL);
-		    }
+		  is_updated = true;
 		}
 	    }
 
@@ -5766,6 +5764,12 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 		       (trace_end.tv_sec - trace_start.tv_sec) * 1000.0
 		       + (trace_end.tv_usec - trace_start.tv_usec) / 1000.0);
 	      fflush (stdout);
+	    }
+
+	  if (is_updated && statement->info.update_stats.commit_each_class)
+	    {
+	      /* the last use of the class: to read its name again would lock it again */
+	      error = do_end_updated_class (parser, statement, class_mop, cls->next == NULL);
 	    }
 	}
 

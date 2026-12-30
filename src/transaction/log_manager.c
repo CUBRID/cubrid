@@ -5415,7 +5415,19 @@ static void
 log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted, LOG_LSA * lsa,
 			      bool holds_locks)
 {
-  if (iscommitted == LOG_COMMIT && tdes->is_statement_going_on)
+  bool is_flush_deferred = (iscommitted == LOG_COMMIT && tdes->is_statement_going_on);
+
+#if defined (SERVER_MODE)
+  /* A checkpoint that is running may have listed the transaction as active, and removes the archives that no active
+   * transaction needs: recovery would look there for the log to undo it (see the abort below) */
+  if (is_flush_deferred && BO_IS_SERVER_RESTARTED ()
+      && VOLATILE_ACCESS (log_Gl.run_nxchkpt_atpageid, INT64) == NULL_PAGEID)
+    {
+      is_flush_deferred = false;
+    }
+#endif /* SERVER_MODE */
+
+  if (is_flush_deferred)
     {
       /* the commit that ends the statement waits for the log of every commit inside it, too */
       LSA_COPY (&tdes->unflushed_commit_lsa, lsa);

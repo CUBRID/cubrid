@@ -251,6 +251,8 @@ xtran_server_commit_within_statement (THREAD_ENTRY * thread_p, bool * is_interru
   tdes->is_statement_going_on = true;
   state = xtran_server_commit (thread_p, false);
   tdes->is_statement_going_on = false;
+  /* the time of a transaction is set with the text of its statement, which came before the first of them */
+  tdes->tran_start_time = log_get_clock_msec ();
 
   if ((state == TRAN_UNACTIVE_COMMITTED || state == TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS)
       && logtb_is_interrupted (thread_p, true, &continue_checking))
