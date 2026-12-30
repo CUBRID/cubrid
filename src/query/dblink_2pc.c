@@ -31,6 +31,7 @@
 #include <cas_cci.h>
 #include <cci_xa.h>
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -65,7 +66,7 @@ dblink_2pc_get_participants (THREAD_ENTRY * thread_p, int *partid_len, void **bl
     {
       int nth = 0;
 
-      ids = (char *) calloc (num_ids, id_size);
+      ids = (char *) shmem_calloc (SHMEM_ID_TRAN_2PC, num_ids, id_size);
       if (ids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_ids * id_size);

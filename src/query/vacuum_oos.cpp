@@ -150,7 +150,7 @@ int
 vacuum_heap_oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID *oos_vfid, const RECDES *record,
 				    const OID *owner_oid, const VFID *internal_lob_vfid)
 {
-  HEAP_OOS_REFERENCE_VECTOR references;
+  HEAP_OOS_REFERENCE_VECTOR references (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   int error_code = heap_recdes_get_oos_references (thread_p, record, references);
   if (error_code != NO_ERROR)
     {
@@ -178,8 +178,8 @@ vacuum_heap_oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID *oos_vfid
     }
 
   /* one intent per file: internal LOB chains live in the heap's internal LOB file */
-  OOS_REF_VECTOR oos_refs;
-  OOS_REF_VECTOR lob_refs;
+  OOS_REF_VECTOR oos_refs (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
+  OOS_REF_VECTOR lob_refs (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   try
     {
       for (const HEAP_OOS_REFERENCE &reference : references)

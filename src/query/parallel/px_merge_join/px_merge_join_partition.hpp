@@ -23,6 +23,7 @@
 #define _PX_MERGE_JOIN_PARTITION_HPP_
 
 #include "dbtype_def.h"
+#include "memory_private_allocator.hpp"
 #include "query_list.h"
 #include "thread_compat.hpp"
 
@@ -39,7 +40,10 @@ namespace parallel_query
     class partition_key
     {
       public:
-	partition_key () = default;
+	explicit partition_key (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+	  : m_vals (heap_id)
+	{
+	}
 	partition_key (const partition_key &) = delete;
 	partition_key &operator= (const partition_key &) = delete;
 	partition_key (partition_key &&other) noexcept;
@@ -48,7 +52,7 @@ namespace parallel_query
 
 	void clear ();
 
-	std::vector<DB_VALUE> m_vals;
+	cubmem::vector<DB_VALUE> m_vals;
     };
 
     /* where a partition begins on one input list. jump-scan to m_pos re-reads that first tuple. */
@@ -62,16 +66,23 @@ namespace parallel_query
      * positions: a duplicate group never straddles ranges; range i + 1 starts at starts[i] */
     struct merge_partitions
     {
-      std::vector<partition_key> m_boundaries;
-      std::vector<partition_start> m_outer_starts;
-      std::vector<partition_start> m_inner_starts;
+      explicit merge_partitions (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+	: m_boundaries (heap_id)
+	, m_outer_starts (heap_id)
+	, m_inner_starts (heap_id)
+      {
+      }
+      cubmem::vector<partition_key> m_boundaries;
+      cubmem::vector<partition_start> m_outer_starts;
+      cubmem::vector<partition_start> m_inner_starts;
     };
 
     /* join-key layout of one input list: column positions (borrowed from the merge info) + domains */
     struct key_spec
     {
       const int *columns;
-      std::vector<TP_DOMAIN *> domains;
+      cubmem::vector<TP_DOMAIN *> domains =
+	      cubmem::vector<TP_DOMAIN *> (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
       int cnt;
       const QFILE_TUPLE_VALUE_TYPE_LIST *type_list;
     };

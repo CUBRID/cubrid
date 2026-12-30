@@ -26,9 +26,13 @@
 
 namespace cubbase
 {
-  identifier_store::identifier_store (const std::vector <std::string> &string_vec)
-    : m_identifiers (string_vec.begin(), string_vec.end ())
+  identifier_store::identifier_store (const cubmem::vector<cubmem::string> &string_vec)
   {
+    m_identifiers.reserve (string_vec.size ());
+    for (const cubmem::string &s : string_vec)
+      {
+	m_identifiers.emplace (s.view ());
+      }
   }
 
   bool
@@ -42,7 +46,7 @@ namespace cubbase
   {
     // check _db
     if (str.size () < SYSTEM_CLASS_PREFIX.length ()
-	|| strncasecmp (str.data(), SYSTEM_CLASS_PREFIX.c_str(), SYSTEM_CLASS_PREFIX.length()) != 0)
+	|| strncasecmp (str.data(), SYSTEM_CLASS_PREFIX.data (), SYSTEM_CLASS_PREFIX.length()) != 0)
       {
 	int size = str.size ();
 	for (int i = 0; i < size; i++)

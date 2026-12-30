@@ -34,7 +34,12 @@ namespace cubpl
 // plcsql_compile_request
 //////////////////////////////////////////////////////////////////////////
 
-  plcsql_compile_request::plcsql_compile_request () : line_offset (0) {};
+  plcsql_compile_request::plcsql_compile_request ()
+    : type (0)
+    , line_offset (0)
+  {
+    //
+  }
 
   void
   plcsql_compile_request::pack (cubpacking::packer &serializator) const
@@ -479,7 +484,7 @@ namespace cubpl
 	er_log_debug (ARG_FILE_LINE, "note: size of SQL semantics request %d\n", size);
       }
 
-    std::string s;
+    pl_str s (pl_heap_id ());
     for (int i = 0; i < size; i++)
       {
 	deserializator.unpack_string (s);
@@ -525,7 +530,7 @@ namespace cubpl
 
   pl_parameter_info::pl_parameter_info ()
     : mode (0)
-    , name ("?")
+    , name (pl_heap_id (), "?")
     , type (DB_TYPE_NULL)
     , precision (0)
     , scale (0)
@@ -697,7 +702,7 @@ namespace cubpl
   global_semantics_response_common::global_semantics_response_common ()
     : idx (-1)
     , err_id (0)
-    , err_msg {}
+    , err_msg (pl_heap_id ())
   {
     //
   }
@@ -722,7 +727,7 @@ namespace cubpl
 
   global_semantics_response_udpf::global_semantics_response_udpf ()
     : ret ()
-    , args {}
+    , args (pl_heap_id ())
   {
     //
   }
@@ -968,7 +973,7 @@ namespace cubpl
     deserializator.unpack_int (parameters_size);
     if (parameters_size > 0)
       {
-	std::string s;
+	pl_str s (pl_heap_id ());
 	for (int i = 0; i < parameters_size; i++)
 	  {
 	    deserializator.unpack_string (s);
@@ -1002,7 +1007,7 @@ namespace cubpl
     deserializator.unpack_int (fields_size);
     if (fields_size > 0)
       {
-	std::string s;
+	pl_str s (pl_heap_id ());
 	for (int i = 0; i < fields_size; i++)
 	  {
 	    deserializator.unpack_string (s);

@@ -129,7 +129,8 @@ namespace cubxasl
       JSON_DOC_STORE docp;
       TP_DOMAIN_STATUS status_cast = TP_DOMAIN_STATUS::DOMAIN_COMPATIBLE;
 
-      error_code = db_json_extract_document_from_path (&input, m_path, docp);
+      error_code = db_json_extract_document_from_path (&input, db_json_string (db_json_container_heap_id (), m_path),
+		   docp);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
@@ -177,7 +178,9 @@ namespace cubxasl
       bool result = false;
       TP_DOMAIN_STATUS status_cast = TP_DOMAIN_STATUS::DOMAIN_COMPATIBLE;
 
-      error_code = db_json_contains_path (&input, std::vector<std::string> (1, m_path), false, result);
+      cubmem::heap_id hid = db_json_container_heap_id ();
+      error_code = db_json_contains_path (&input, db_json_vec<db_json_string> (hid, 1, db_json_string (hid, m_path)),
+					  false, result);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();

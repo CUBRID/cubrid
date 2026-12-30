@@ -30,6 +30,9 @@
 #include <vector>
 #include "system.h"
 #include "xasl.h"
+#if defined (SERVER_MODE)
+#include "memory_segment.h"
+#endif
 
 struct xasl_state;
 struct xasl_node;
@@ -122,16 +125,26 @@ namespace parallel_query_execute
   class trace_context
   {
     public:
-      trace_context()
-	:m_mutex ()
+      explicit trace_context (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_PERFMON))
+	: m_mutex ()
+	, m_px_stats_heap_id (heap_id)
       {
       }
       ~trace_context()
       {
-	free (m_px_stats);
+	if (m_px_stats != nullptr)
+	  {
+#if defined (SERVER_MODE)
+	    (void) memseg_free (m_px_stats_heap_id, m_px_stats);
+#else
+	    free (m_px_stats);
+#endif
+	    m_px_stats = nullptr;
+	  }
       }
 
       std::mutex m_mutex;
+      cubmem::heap_id m_px_stats_heap_id;
       /* everything the jobs counted, summed when each job ends; run_jobs () merges it into the executor's thread.
        * guarded by m_mutex */
       UINT64 *m_px_stats = nullptr;

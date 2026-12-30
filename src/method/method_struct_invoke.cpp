@@ -77,7 +77,7 @@ namespace cubmethod
 // Common structure implementation
 //////////////////////////////////////////////////////////////////////////
   prepare_args::prepare_args (uint64_t id, int tid, METHOD_TYPE type,
-			      std::vector<std::reference_wrapper<DB_VALUE>> &vec)
+			      pl_vec<std::reference_wrapper<DB_VALUE>> &vec)
     : group_id (id), tran_id (tid), type (type), args (vec)
   {
     //

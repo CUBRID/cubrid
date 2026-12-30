@@ -59,6 +59,10 @@
 /* domain_compare_by_type_pair: the server compares two JSON scalars by the type pair comparison table */
 #include "domain_rules.h"
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
+#if defined (SERVER_MODE)
+#include "memory_alloc.h"
+#include "memory_segment.h"
+#endif
 
 #if !defined (SERVER_MODE)
 #include "dbi.h"
@@ -1915,7 +1919,9 @@ const PR_TYPE *tp_Type_resultset = &tp_ResultSet;
 int
 pr_area_init (void)
 {
-  Value_area = area_create ("Value containers", sizeof (DB_VALUE), VALUE_AREA_COUNT);
+  Value_area =
+    area_create_on_heap (shmem_heap_id (SHMEM_ID_VALUE_AREA), "Value containers", sizeof (DB_VALUE),
+			 VALUE_AREA_COUNT);
   if (Value_area == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -2159,6 +2165,7 @@ pr_clear_value (DB_VALUE * value)
  *    value(in/out): vector of values
  */
 /* *INDENT-OFF* */
+#if !defined (SERVER_MODE)
 void
 pr_clear_value_vector (std::vector<DB_VALUE> &value_vector)
 {
@@ -2167,6 +2174,7 @@ pr_clear_value_vector (std::vector<DB_VALUE> &value_vector)
       pr_clear_value (&dbval);
     }
 }
+#endif
 /* *INDENT-ON* */
 
 /*
@@ -15381,7 +15389,13 @@ pr_get_compression_length (const char *string, int str_length)
   // *INDENT-OFF*
   compress_buffer_size = cubcompress::bound<cubcompress::LZ4> (str_length);
   // *INDENT-ON*
+#if defined (SERVER_MODE)
+  HL_HEAPID tmp_heap_id = (memseg_is_request_thread () && db_get_request_heap () != 0)
+    ? db_get_request_heap () : shmem_get_heap_id (SHMEM_ID_VALUE_AREA);
+  compressed_string = (char *) memseg_alloc (tmp_heap_id, compress_buffer_size);
+#else
   compressed_string = (char *) malloc (compress_buffer_size);
+#endif
   if (compressed_string == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) compress_buffer_size);
@@ -15421,7 +15435,12 @@ cleanup:
 
   if (compressed_string != NULL)
     {
+#if defined (SERVER_MODE)
+      (void) memseg_free (tmp_heap_id, compressed_string);
+      compressed_string = NULL;
+#else
       free_and_init (compressed_string);
+#endif
     }
 
   return length;
@@ -15449,6 +15468,9 @@ pr_get_size_and_write_string_to_buffer (struct or_buf *buf, char *val_p, DB_VALU
   int rc = NO_ERROR, str_length = 0, length = 0;
   int compression_length = 0, compress_buffer_size;
   bool compressed = false;
+#if defined (SERVER_MODE)
+  HL_HEAPID tmp_heap_id = 0;
+#endif
 
   /* Checks to be sure that we have the correct input */
   assert (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (value)));
@@ -15471,7 +15493,13 @@ pr_get_size_and_write_string_to_buffer (struct or_buf *buf, char *val_p, DB_VALU
   // *INDENT-OFF*
   compress_buffer_size = cubcompress::bound<cubcompress::LZ4> (str_length);
   // *INDENT-ON*
+#if defined (SERVER_MODE)
+  tmp_heap_id = (memseg_is_request_thread () && db_get_request_heap () != 0)
+    ? db_get_request_heap () : shmem_get_heap_id (SHMEM_ID_VALUE_AREA);
+  compressed_string = (char *) memseg_alloc (tmp_heap_id, compress_buffer_size);
+#else
   compressed_string = (char *) malloc (compress_buffer_size);
+#endif
   if (compressed_string == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, compress_buffer_size);
@@ -15551,7 +15579,12 @@ cleanup:
 
   if (compressed_string != NULL)
     {
+#if defined (SERVER_MODE)
+      (void) memseg_free (tmp_heap_id, compressed_string);
+      compressed_string = NULL;
+#else
       free_and_init (compressed_string);
+#endif
     }
 
   return rc;

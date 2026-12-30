@@ -57,7 +57,7 @@
 #include "xasl.h"
 #include "query_hash_join.h"
 #include "query_hash_scan.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "work_memory.h"
 #include "statistics.h"
 #include "px_scan.hpp"
@@ -954,7 +954,7 @@ scan_alloc_oid_list (BTREE_ISCAN_OID_LIST ** oid_list_p)
   assert (oid_list_p != NULL && *oid_list_p == NULL);
 
   /* Allocate OID list entry. */
-  *oid_list_p = (BTREE_ISCAN_OID_LIST *) malloc (sizeof (BTREE_ISCAN_OID_LIST));
+  *oid_list_p = (BTREE_ISCAN_OID_LIST *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, sizeof (BTREE_ISCAN_OID_LIST));
   if (*oid_list_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (BTREE_ISCAN_OID_LIST));
@@ -963,14 +963,14 @@ scan_alloc_oid_list (BTREE_ISCAN_OID_LIST ** oid_list_p)
 
   /* Allocate OID list buffer. */
   (*oid_list_p)->capacity = ISCAN_OID_BUFFER_CAPACITY / OR_OID_SIZE;
-  (*oid_list_p)->oidp = (OID *) malloc ((*oid_list_p)->capacity * OR_OID_SIZE);
+  (*oid_list_p)->oidp = (OID *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, (*oid_list_p)->capacity * OR_OID_SIZE);
   if ((*oid_list_p)->oidp == NULL)
     {
       /* Could not allocate memory. */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (*oid_list_p)->capacity * OR_OID_SIZE);
 
       /* Free already allocated. */
-      free_and_init (*oid_list_p);
+      shmem_free_and_init (*oid_list_p);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   /* Allocation successful. */
@@ -993,9 +993,9 @@ scan_free_oid_list (BTREE_ISCAN_OID_LIST * oid_list_p)
 
   if (oid_list_p->oidp != NULL)
     {
-      free_and_init (oid_list_p->oidp);
+      shmem_free_and_init (oid_list_p->oidp);
     }
-  free_and_init (oid_list_p);
+  shmem_free_and_init (oid_list_p);
 }
 
 /*
@@ -1542,7 +1542,7 @@ check_key_vals (KEY_VAL_RANGE * key_vals, int key_cnt, QPROC_KEY_VAL_FU * key_va
   /* the comparator carries the bounds' comparisons itself, not a thread-local the sort reads at every comparison;
    * a stable sort keeps the order glibc's merge sort gave equal key values */
   /* *INDENT-OFF* */
-  std::stable_sort (key_vals, key_vals + key_cnt,
+  cubmem::stable_sort (key_vals, key_vals + key_cnt,
 		    [ranges] (const KEY_VAL_RANGE & a, const KEY_VAL_RANGE & b)
   {
     assert_release (a.num_index_term == b.num_index_term);
@@ -4149,7 +4149,16 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 	}
       else
 	{
+#if defined (SERVER_MODE)
+	  workmem_query_ctx_t *hls_qctx =
+	    (scan_id->vd != NULL && scan_id->vd->xasl_state != NULL) ? scan_id->vd->xasl_state->qctx : NULL;
+	  HL_HEAPID hls_heap_id =
+	    (hls_qctx != NULL) ? workmem_qctx_to_heap_id (hls_qctx) : shmem_get_heap_id (SHMEM_ID_QUERY_MGR);
+	  llsidp->hlsid.memory.hash_table =
+	    mht_create_hls_on_heap (hls_heap_id, "Hash List Scan", llsidp->list_id->tuple_cnt, NULL, NULL);
+#else
 	  llsidp->hlsid.memory.hash_table = mht_create_hls ("Hash List Scan", llsidp->list_id->tuple_cnt, NULL, NULL);
+#endif
 	  if (llsidp->hlsid.memory.hash_table == NULL)
 	    {
 	      workmem_area_release (&llsidp->hlsid.wm_area);
@@ -7166,7 +7175,7 @@ scan_index_nl_batch_collect (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, HL_HEAP
 	{
 	  /* the array starts small: most batches of a join whose pages are in the buffer hold a few OIDs */
 	  int new_alloc = MIN (cap, MAX (*alloc * 2, used + isidp->oids_count));
-	  OID *new_oids = (OID *) rtmem_realloc (heap_id, *oids, new_alloc * sizeof (OID));
+	  OID *new_oids = (OID *) memseg_realloc (heap_id, *oids, new_alloc * sizeof (OID));
 
 	  if (new_oids == NULL)
 	    {
@@ -7827,13 +7836,13 @@ scan_bitmap_marks::~scan_bitmap_marks ()
     {
       m_bm_workers[i].~scan_bitmap_worker ();
     }
-  (void) rtmem_free (rtmem_qctx_to_heap_id (m_bm_qctx), m_bm_workers);
+  (void) memseg_free (workmem_qctx_to_heap_id (m_bm_qctx), m_bm_workers);
   /* before the context may go */
   m_bm_sectors = scan_bitmap_vector<FILE_PARTIAL_SECTOR> ();
   m_bm_part_pages = scan_bitmap_vector<std::uint32_t> ();
   if (m_bm_qctx != nullptr)
     {
-      rtmem_qctx_detach (m_bm_qctx);
+      workmem_qctx_detach (m_bm_qctx);
       m_bm_qctx = nullptr;
     }
 }
@@ -7842,61 +7851,61 @@ scan_bitmap_table::~scan_bitmap_table ()
 {
   if (qctx != nullptr)
     {
-      HL_HEAPID hid = rtmem_qctx_to_heap_id (qctx);
+      HL_HEAPID hid = workmem_qctx_to_heap_id (qctx);
       if (e != nullptr)
 	{
-	  (void) rtmem_free (hid, e);
+	  (void) memseg_free (hid, e);
 	  e = nullptr;
 	}
       if (b != nullptr)
 	{
-	  (void) rtmem_free (hid, b);
+	  (void) memseg_free (hid, b);
 	  b = nullptr;
 	}
     }
   else
     {
-      free_and_init (e);
-      free_and_init (b);
+      shmem_free_and_init (e);
+      shmem_free_and_init (b);
     }
 }
 
 int
-scan_bitmap_table::init (int entries, int buckets, struct rtmem_query_ctx *qctx_p)
+scan_bitmap_table::init (int entries, int buckets, struct workmem_query_ctx *qctx_p)
 {
   size_t e_bytes = sizeof (scan_bitmap_entry) * entries;
   size_t b_bytes = sizeof (std::uint16_t) * buckets;
   qctx = qctx_p;
   if (qctx != nullptr)
     {
-      e = (scan_bitmap_entry *) rtmem_qctx_alloc_for (qctx, e_bytes, "entries of a bitmap scan");
-      b = (std::uint16_t *) rtmem_qctx_alloc_for (qctx, b_bytes, "slot bits of a bitmap scan");
+      e = (scan_bitmap_entry *) workmem_qctx_alloc_for (qctx, e_bytes, "entries of a bitmap scan");
+      b = (std::uint16_t *) workmem_qctx_alloc_for (qctx, b_bytes, "slot bits of a bitmap scan");
     }
   else
     {
-      e = (scan_bitmap_entry *) malloc (e_bytes);
-      b = (std::uint16_t *) malloc (b_bytes);
+      e = (scan_bitmap_entry *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, e_bytes);
+      b = (std::uint16_t *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, b_bytes);
     }
   if (e == nullptr || b == nullptr)
     {
       if (qctx != nullptr)
 	{
-	  HL_HEAPID hid = rtmem_qctx_to_heap_id (qctx);
+	  HL_HEAPID hid = workmem_qctx_to_heap_id (qctx);
 	  if (e != nullptr)
 	    {
-	      (void) rtmem_free (hid, e);
+	      (void) memseg_free (hid, e);
 	      e = nullptr;
 	    }
 	  if (b != nullptr)
 	    {
-	      (void) rtmem_free (hid, b);
+	      (void) memseg_free (hid, b);
 	      b = nullptr;
 	    }
 	}
       else
 	{
-	  free_and_init (e);
-	  free_and_init (b);
+	  shmem_free_and_init (e);
+	  shmem_free_and_init (b);
 	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, e_bytes);
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -8562,7 +8571,7 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
       m_bm_qctx = qmgr_get_query_ctx (thread_p, query_id);
       if (m_bm_qctx != nullptr)
 	{
-	  rtmem_qctx_attach (m_bm_qctx);
+	  workmem_qctx_attach (m_bm_qctx);
 	}
     }
   /* The sector list below misses every page allocated after it. With the statement's snapshot taken first, the
@@ -8577,7 +8586,7 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
   if (error_code == NO_ERROR && collector.nsects > 0)
     {
       const size_t nsects = (size_t) collector.nsects;
-      const HL_HEAPID heap_id = rtmem_qctx_to_heap_id (m_bm_qctx);
+      const HL_HEAPID heap_id = workmem_qctx_to_heap_id (m_bm_qctx);
       /* a table and its buckets take the memory of an index scan's key buffer; an entry is found by a 16-bit place */
       const size_t memory = (size_t) MAX (prm_get_integer_value (PRM_ID_INDEX_SCAN_KEY_BUFFER_PAGES), 1) * DB_PAGESIZE;
       size_t buckets;
@@ -8618,7 +8627,7 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
       m_bm_nsub = (std::uint32_t) (units / m_bm_nparts);
       m_bm_first_unit_sectors = (std::uint32_t) ((nsects + units - 1) / units);
 
-      m_bm_workers = (scan_bitmap_worker *) rtmem_alloc (heap_id, sizeof (scan_bitmap_worker) * MAX (nworkers, 1));
+      m_bm_workers = (scan_bitmap_worker *) memseg_alloc (heap_id, sizeof (scan_bitmap_worker) * MAX (nworkers, 1));
       if (m_bm_workers == nullptr)
 	{
 	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -8785,7 +8794,7 @@ scan_index_bitmap_delete (scan_index_bitmap * bm)
   const HL_HEAPID heap_id = bm->heap_id;
 
   bm->~scan_index_bitmap ();
-  (void) rtmem_free (heap_id, bm);
+  (void) memseg_free (heap_id, bm);
 }
 
 /*
@@ -8813,8 +8822,8 @@ scan_index_bitmap_start (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
   /* on the query context: the scan of a parallel subquery may be closed by another thread than opened it */
   const HL_HEAPID heap_id = ((scan_id->vd != NULL && scan_id->vd->xasl_state != NULL)
-			     ? rtmem_qctx_to_heap_id (scan_id->vd->xasl_state->qctx) : 0);
-  bm = (scan_index_bitmap *) rtmem_alloc (heap_id, sizeof (scan_index_bitmap));
+			     ? workmem_qctx_to_heap_id (scan_id->vd->xasl_state->qctx) : 0);
+  bm = (scan_index_bitmap *) memseg_alloc (heap_id, sizeof (scan_index_bitmap));
   if (bm == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -9384,12 +9393,12 @@ scan_next_index_lookup_heap (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SC
 
 	  if (class_name_p)
 	    {
-	      free_and_init (class_name_p);
+	      shmem_free_and_init (class_name_p);
 	    }
 
 	  if (indx_name_p)
 	    {
-	      free_and_init (indx_name_p);
+	      shmem_free_and_init (indx_name_p);
 	    }
 	}
 
@@ -11817,7 +11826,7 @@ scan_sort_keys_in_analytic_order (KEY_VAL_RANGE * key_vals, int key_cnt, const I
   const int desc_cols = indx_info->analytic_desc_cols;
 
   /* *INDENT-OFF* */
-  std::stable_sort (key_vals, key_vals + key_cnt,
+  cubmem::stable_sort (key_vals, key_vals + key_cnt,
 		    [ranges, sort_cols, desc_cols] (const KEY_VAL_RANGE & a, const KEY_VAL_RANGE & b)
   {
     int column;
@@ -12845,7 +12854,7 @@ check_hash_list_scan (THREAD_ENTRY * thread_p, LLIST_SCAN_ID * llsidp, int *val_
     }
 
   {
-    workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+    workmem_query_account_t *acc = (thread_p != NULL) ? workmem_heap_get_account (thread_p->private_heap_id) : NULL;
     const QFILE_LIST_ID *list_id = llsidp->list_id;
     UINT64 want_bytes = mem_limit;
     if (list_id != NULL && list_id->tuple_cnt > 0 && list_id->tuple_cnt <= INT_MAX)

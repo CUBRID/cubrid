@@ -53,6 +53,7 @@
 #include <vector>
 #endif
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1452,13 +1453,13 @@ stx_restore_list_id (THREAD_ENTRY * thread_p, char *ptr)
 static void
 stx_free_pl_sig (void *sig)
 {
-  delete (PL_SIGNATURE_TYPE *) sig;
+  shmem_delete (SHMEM_ID_PL_SERVER, (PL_SIGNATURE_TYPE *) sig);
 }
 
 static void
 stx_free_pl_sig_array (void *sig_array)
 {
-  delete (PL_SIGNATURE_ARRAY_TYPE *) sig_array;
+  shmem_delete (SHMEM_ID_PL_SERVER, (PL_SIGNATURE_ARRAY_TYPE *) sig_array);
 }
 
 static PL_SIGNATURE_TYPE *
@@ -1482,7 +1483,9 @@ stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
       return sig;
     }
 
-#if defined(MMON_DEBUG_LEVEL)
+#if defined (SERVER_MODE)
+  sig = cubmem::alloc_new < PL_SIGNATURE_TYPE > (shmem_get_heap_id (SHMEM_ID_PL_SERVER));
+#elif defined(MMON_DEBUG_LEVEL)
   sig = new PL_SIGNATURE_TYPE;
 #else
   sig = new (std::nothrow) PL_SIGNATURE_TYPE;
@@ -1529,7 +1532,9 @@ stx_restore_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr)
       return sig_array;
     }
 
-#if defined(MMON_DEBUG_LEVEL)
+#if defined (SERVER_MODE)
+  sig_array = cubmem::alloc_new < PL_SIGNATURE_ARRAY_TYPE > (shmem_get_heap_id (SHMEM_ID_PL_SERVER));
+#elif defined(MMON_DEBUG_LEVEL)
   sig_array = new PL_SIGNATURE_ARRAY_TYPE;
 #else
   sig_array = new (std::nothrow) PL_SIGNATURE_ARRAY_TYPE;
@@ -6568,7 +6573,11 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
       // also initialize scan part; it is enough to call it once here, not on each query execution
       // since we initialize the json table here, we also have to initialize s_id.type
       access_spec->s_id.type = S_JSON_TABLE_SCAN;
-      access_spec->s_id.s.jtid.init (access_spec->s.json_table_node);
+      if (access_spec->s_id.s.jtid.init (access_spec->s.json_table_node) != NO_ERROR)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
     }
   else if (access_spec->type == TARGET_HASH_PROBE)
     {

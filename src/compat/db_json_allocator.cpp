@@ -21,6 +21,9 @@
 #include "error_manager.h"
 #include "memory_alloc.h"
 #include "memory_private_allocator.hpp"
+#if defined (SERVER_MODE)
+#include "memory_segment.h"
+#endif
 #include "system_parameter.h"
 
 #include <new>
@@ -36,6 +39,26 @@ json_throw_no_memory (size_t size)
     }
   throw std::bad_alloc ();
 }
+
+#if defined (SERVER_MODE)
+void *
+json_crt_malloc (size_t size)
+{
+  return shmem_heap_alloc (SHMEM_ID_DOMAIN_CACHE, size);
+}
+
+void *
+json_crt_realloc (void *ptr, size_t new_size)
+{
+  return shmem_heap_realloc (SHMEM_ID_DOMAIN_CACHE, ptr, new_size);
+}
+
+void
+json_crt_free (void *ptr)
+{
+  shmem_heap_free (ptr);
+}
+#endif
 
 void *
 JSON_PRIVATE_ALLOCATOR::Malloc (size_t size)

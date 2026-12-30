@@ -30,7 +30,7 @@
 #include "xasl.h"
 #include "px_scan_instnum.hpp"
 #include "px_scan_result_type.hpp"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -63,7 +63,8 @@ namespace parallel_scan
       using tls = std::conditional_t<result_type == RESULT_TYPE::MERGEABLE_LIST, mergeable_list_tls, xasl_snapshot_tls>;
     public:
       result_handler (QUERY_ID query_id, interrupt *interrupt_p, err_messages_with_lock *err_messages_p, int parallelism,
-		      XASL_NODE *orig_xasl_tree_for_domain_resolve);
+		      XASL_NODE *orig_xasl_tree_for_domain_resolve,
+		      cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR));
       /* makes the room for what each worker adds, before the workers start */
       void reserve_results ();
       void read_initialize (THREAD_ENTRY *thread_p);
@@ -99,43 +100,54 @@ namespace parallel_scan
   class mergeable_list_variables
   {
     public:
-      mergeable_list_variables()
-	: orig_xasl (nullptr),
+      explicit mergeable_list_variables (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+	: writer_results (heap_id),
+	  orig_xasl (nullptr),
 	  active_results (0),
-	  trace_handler_p (nullptr) {}
+	  hgby_results (heap_id),
+	  gby_runs (heap_id),
+	  trace_handler_p (nullptr),
+	  rownum_col_indices (heap_id),
+	  build_workers (heap_id) {}
       ~mergeable_list_variables() = default;
-      std::vector<QFILE_LIST_ID *> writer_results;
+      template <typename T>
+      using sh_vec = cubmem::vector<T>;
+      sh_vec<QFILE_LIST_ID *> writer_results;
       std::mutex writer_results_mutex;
       XASL_NODE *orig_xasl;
       int active_results;
-      std::vector<QFILE_LIST_ID *> hgby_results;
+      sh_vec<QFILE_LIST_ID *> hgby_results;
       bool g_hash_eligible;
       AGGREGATE_HASH_STATE hgby_state = HS_NONE;	/* furthest hash state of the workers that hashed rows */
       /* GROUP BY skip (CBRD-27664): workers aggregate by key record and hand their runs of partial aggregates to the
        * leader, which merges them in key order; no row reaches the worker lists */
       bool gby_skip = false;
-      std::vector<QFILE_LIST_ID *> gby_runs;
+      sh_vec<QFILE_LIST_ID *> gby_runs;
       INT64 gby_rows = 0;
       trace_handler *trace_handler_p;
       VAL_DESCR *orig_vd = nullptr;	/* leader's: flushes the leader's top-N heap at the merge */
       parallel_scan::instnum_mode instnum_mode = parallel_scan::instnum_mode::NONE;
-      std::vector<int> rownum_col_indices;	/* RENUMBER: ROWNUM positions in the valptr list */
+      sh_vec<int> rownum_col_indices;	/* RENUMBER: ROWNUM positions in the valptr list */
       parallel_scan::atomic_instnum instnum_draw;	/* ATOMIC_DRAW */
       bool is_hashbuild = false;	/* HASHBUILD_PROC parallel 2-wave radix build */
       bool hashbuild_append = false;	/* is_hashbuild, and the build already holds rows */
       void *worker_manager_p = nullptr;
-      std::vector<struct hjoin_px_build_worker *> build_workers;
+      sh_vec<struct hjoin_px_build_worker *> build_workers;
   };
 
   class xasl_snapshot_variables
   {
     public:
-      xasl_snapshot_variables()
-	: list_id_header_index (0),
+      explicit xasl_snapshot_variables (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+	: m_heap_id (heap_id),
+	  list_id_headers (heap_id),
+	  read_specs (heap_id),
+	  list_id_header_index (0),
 	  current_read_spec (nullptr) {}
       ~xasl_snapshot_variables() = default;
-      std::vector<list_id_header> list_id_headers;
-      std::vector<read_spec> read_specs;
+      cubmem::heap_id m_heap_id;
+      cubmem::vector<list_id_header> list_id_headers;
+      cubmem::vector<read_spec> read_specs;
       std::atomic_int list_id_header_index;
       read_spec *current_read_spec;
   };
@@ -189,12 +201,12 @@ namespace parallel_scan
       std::atomic<bool> m_list_closed;
       std::atomic<bool> m_valid;
       QFILE_LIST_ID *m_list_id_p;
-      std::vector<std::atomic<TP_DOMAIN *>*> m_type_list;
+      cubmem::vector<std::atomic<TP_DOMAIN *> *> m_type_list;
       int m_type_cnt;
 
-      list_id_header()
+      explicit list_id_header (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
 	: m_first_vpid(), m_last_vpid(), m_list_closed (false), m_valid (false),
-	  m_list_id_p (nullptr), m_type_cnt (0) {}
+	  m_list_id_p (nullptr), m_type_list (heap_id), m_type_cnt (0) {}
       list_id_header (const list_id_header &other)
 	: m_first_vpid (other.m_first_vpid.load()),
 	  m_last_vpid (other.m_last_vpid.load()),
@@ -294,7 +306,8 @@ namespace parallel_scan
       using write_dest_type = AGGREGATE_TYPE;
     public:
       result_handler (QUERY_ID query_id, interrupt *interrupt_p, err_messages_with_lock *err_messages_p, int parallelism,
-		      AGGREGATE_TYPE *orig_agg_list);
+		      AGGREGATE_TYPE *orig_agg_list,
+		      cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR));
       void read_initialize (THREAD_ENTRY *thread_p);
       SCAN_CODE read (THREAD_ENTRY *thread_p, read_dest_type *dest);
       void read_finalize (THREAD_ENTRY *thread_p);
@@ -317,7 +330,8 @@ namespace parallel_scan
       template <FUNC_CODE F>
       bool accumulate_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *agg_node, DB_VALUE *db_value_p);
       void clear_partial_entry (THREAD_ENTRY *thread_p, buildvalue_partial_entry &entry);
-      void clear_partial_vec (THREAD_ENTRY *thread_p, std::vector<buildvalue_partial_entry> &partials);
+      using partial_vec = cubmem::vector<buildvalue_partial_entry>;
+      void clear_partial_vec (THREAD_ENTRY *thread_p, partial_vec &partials);
       void clear_worker_partials (THREAD_ENTRY *thread_p);
       bool merge_partial_node (THREAD_ENTRY *thread_p, AGGREGATE_TYPE *orig_agg_p, buildvalue_partial_entry &partial);
       int m_parallelism;
@@ -328,9 +342,10 @@ namespace parallel_scan
       interrupt *m_interrupt_p;
       err_messages_with_lock *m_err_messages_p;
       AGGREGATE_TYPE *m_orig_agg_list;
-      rtmem_query_ctx_t *m_qctx;
+      workmem_query_ctx_t *m_qctx;
+      cubmem::heap_id m_heap_id;
       std::mutex m_partials_mutex;
-      std::vector<std::vector<buildvalue_partial_entry>> m_worker_partials;
+      cubmem::vector<partial_vec> m_worker_partials;
       thread_local static AGGREGATE_TYPE *tl_agg_p;
       thread_local static OUTPTR_LIST *tl_outptr_list_p;
       thread_local static VAL_DESCR *tl_vd;

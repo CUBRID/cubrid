@@ -28,6 +28,7 @@
 #include "storage_common.h"
 
 #include <atomic>
+#include "memory_segment.h"
 #include <condition_variable>
 #include <mutex>
 #include <vector>
@@ -66,7 +67,8 @@ namespace parallel_index_scan
   {
     public:
       overflow_chain_pool ()
-	: m_overflow_slots (),
+	: m_heap_id (shmem_heap_id (SHMEM_ID_QUERY_MGR)),
+	  m_overflow_slots (m_heap_id),
 	  m_next_chain_to_help (0),
 	  m_active_workers (0),
 	  m_no_more_leaves (false)
@@ -74,7 +76,7 @@ namespace parallel_index_scan
       }
 
       /* main-thread: reset slot vector to cap. */
-      void init (int parallelism)
+      void init (int parallelism, cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
       {
 	/* Clear variable-length key storage before overwriting slots (reinit / abort-cleanup safety). */
 	for (auto &slot : m_overflow_slots)
@@ -83,6 +85,11 @@ namespace parallel_index_scan
 	      {
 		clear_key_common_heap (&slot.key);
 	      }
+	  }
+	if (m_heap_id != heap_id)
+	  {
+	    cubmem::vector<overflow_slot> (heap_id).swap (m_overflow_slots);
+	    m_heap_id = heap_id;
 	  }
 	m_overflow_slots.assign (parallelism, overflow_slot {});
 	for (auto &slot : m_overflow_slots)
@@ -129,13 +136,14 @@ namespace parallel_index_scan
       /* m_overflow_mutex held; marks chain dead, slot stays occupied (ABA guard) — last-out exit_help closes it. */
       void mark_chain_dead_locked (overflow_slot &slot);
 
-      /* slot.key cloned by producer, freed by another (last-out) thread; use common heap (id 0). */
-      static int clone_key_common_heap (DB_VALUE *dest, const DB_VALUE *src);
-      static void clear_key_common_heap (DB_VALUE *val);
+      /* slot.key cloned by producer, freed by another (last-out) thread; use owner heap (qctx). */
+      int clone_key_common_heap (DB_VALUE *dest, const DB_VALUE *src);
+      void clear_key_common_heap (DB_VALUE *val);
 
+      cubmem::heap_id             m_heap_id;
       std::mutex                  m_overflow_mutex;
       std::condition_variable     m_overflow_cv;
-      std::vector<overflow_slot>  m_overflow_slots;       /* size == parallelism; cap = helper supply. */
+      cubmem::vector<overflow_slot> m_overflow_slots;       /* size == parallelism; cap = helper supply. */
       std::atomic<int>            m_next_chain_to_help;   /* round-robin cursor; fetch_add(1) % cap. */
       /* Late-joiner termination tracking (under m_overflow_mutex) */
       int                       m_active_workers;         /* workers currently inside loop body */

@@ -111,7 +111,7 @@ namespace cubscan
       public:
 
 	// initialize scanner
-	void init (cubxasl::json_table::spec_node &spec);
+	int init (cubxasl::json_table::spec_node &spec);
 	// clear scanner
 	void clear (xasl_node *xasl_p, bool is_final, bool is_final_clear);
 

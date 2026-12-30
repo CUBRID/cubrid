@@ -37,11 +37,12 @@
 
 namespace parallel_scan
 {
-  pre_execution_info::pre_execution_info()
-    :  m_scan_infos ()
-    , m_precomp_vals ()
-    , m_precomp_lists ()
-    , m_cte_lists ()
+  pre_execution_info::pre_execution_info (cubmem::heap_id heap_id)
+    : m_heap_id (heap_id)
+    , m_scan_infos (heap_id)
+    , m_precomp_vals (heap_id)
+    , m_precomp_lists (heap_id)
+    , m_cte_lists (heap_id)
   {
   }
 
@@ -371,7 +372,7 @@ namespace parallel_scan
   }
 
   int pre_execution_info::inject_precomp_into_clone (xasl_node *clone_block,
-      std::vector<injected_precomp> &out_injected) const
+      px_sh_vec<injected_precomp> &out_injected) const
   {
     for (xasl_node *blk = clone_block; blk != nullptr; blk = blk->precomp_parent)
       {
@@ -474,7 +475,7 @@ namespace parallel_scan
     return NO_ERROR;
   }
 
-  void pre_execution_info::restore_precomp_in_clone (std::vector<injected_precomp> &injected)
+  void pre_execution_info::restore_precomp_in_clone (px_sh_vec<injected_precomp> &injected)
   {
     for (const injected_precomp &entry : injected)
       {
@@ -517,7 +518,7 @@ namespace parallel_scan
     return &it->second;
   }
 
-  void collect_run_once_ctes (xasl_node *xasl, std::vector<xasl_node *> &ctes)
+  void collect_run_once_ctes (xasl_node *xasl, px_sh_vec<xasl_node *> &ctes)
   {
     for (xasl_node *xptr = xasl; xptr != NULL; xptr = xptr->scan_ptr)
       {
@@ -544,7 +545,7 @@ namespace parallel_scan
    * until the end of the query; idempotent (emplace skips existing). */
   void pre_execution_info::capture_cte_lists (xasl_node *root)
   {
-    std::vector<xasl_node *> ctes;
+    px_sh_vec<xasl_node *> ctes (m_heap_id);
 
     collect_run_once_ctes (root, ctes);
     for (xasl_node *cte : ctes)
@@ -568,13 +569,13 @@ namespace parallel_scan
     return it->second;
   }
 
-  int pre_execution_info::bind_cte_lists (xasl_node *clone_root, std::vector<borrowed_cte> &out_borrowed) const
+  int pre_execution_info::bind_cte_lists (xasl_node *clone_root, px_sh_vec<borrowed_cte> &out_borrowed) const
   {
     if (clone_root == nullptr || m_cte_lists.empty ())
       {
 	return NO_ERROR;
       }
-    std::vector<xasl_node *> ctes;
+    px_sh_vec<xasl_node *> ctes (m_heap_id);
     try
       {
 	collect_run_once_ctes (clone_root, ctes);
@@ -604,7 +605,7 @@ namespace parallel_scan
     return NO_ERROR;
   }
 
-  void pre_execution_info::restore_cte_lists (std::vector<borrowed_cte> &borrowed)
+  void pre_execution_info::restore_cte_lists (px_sh_vec<borrowed_cte> &borrowed)
   {
     for (borrowed_cte &entry : borrowed)
       {
@@ -615,7 +616,7 @@ namespace parallel_scan
 	entry.cte->status = entry.cte_status;
       }
     /* freed on this worker's heap, which made it */
-    std::vector<borrowed_cte> ().swap (borrowed);
+    px_sh_vec<borrowed_cte> (borrowed.get_heap_id ()).swap (borrowed);
   }
 
   QFILE_LIST_ID *pre_execution_info::find_precomp_list (XASL_NODE_ID subquery_id) const

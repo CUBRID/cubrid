@@ -28,6 +28,8 @@
 #include "tsc_timer.h"
 #include "xasl_iteration.hpp"
 
+#include "memory_segment.h"
+#include "porting.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -88,7 +90,15 @@ namespace parallel_scan
 
   trace_handler::~trace_handler ()
   {
-    free (m_px_stats);
+    if (m_px_stats != nullptr)
+      {
+#if defined (SERVER_MODE)
+	(void) memseg_free (m_heap_id, m_px_stats);
+#else
+	free (m_px_stats);
+#endif
+	m_px_stats = nullptr;
+      }
   }
 
   void trace_handler::add_px_stats (const UINT64 *worker_stats)
@@ -97,12 +107,18 @@ namespace parallel_scan
 
     if (m_px_stats == nullptr)
       {
-	m_px_stats = (UINT64 *) calloc (perfmon_get_number_of_statistic_values (), sizeof (UINT64));
+	size_t bytes = (size_t) perfmon_get_number_of_statistic_values () * sizeof (UINT64);
+#if defined (SERVER_MODE)
+	m_px_stats = (UINT64 *) memseg_alloc (m_heap_id, bytes);
+#else
+	m_px_stats = (UINT64 *) malloc (bytes);
+#endif
 	if (m_px_stats == nullptr)
 	  {
 	    /* statistics only: the query goes on without this worker's counters */
 	    return;
 	  }
+	memset (m_px_stats, 0, bytes);
       }
     perfmon_merge_values (m_px_stats, worker_stats);
   }
@@ -193,7 +209,7 @@ namespace parallel_scan
     }
     /* rendered with indent 2 (a "%*c" of width 0 still prints a space, so 0 would put the summary lines one column off
      * their step lines); the plan section takes the 2 off and re-indents every line under the scan */
-    fp = open_memstream (&buf, &len);
+    fp = port_open_memstream (&buf, &len);
     if (fp == nullptr)
       {
 	return;
@@ -211,7 +227,7 @@ namespace parallel_scan
 	 * counts are on the scan's statistics line, per worker */
 	expr_batch_dump (fp, scan_id->s.hsid.batch_plan, scan_id->s.hsid.batch_why_not, 2);
       }
-    fclose (fp);
+    port_close_memstream (fp, &buf, &len);
     if (buf != nullptr)
       {
 	if (len > 0)
@@ -223,7 +239,7 @@ namespace parallel_scan
 		m_expr_compile_dump_paged = paged;
 	      }
 	  }
-	free (buf);
+	port_free_memstream (buf);
       }
   }
 

@@ -77,10 +77,10 @@ namespace cubmethod
       }
       ~oid_handler ();
 
-      oid_get_info oid_get (OID &oid, std::vector<std::string> &attr_names);
-      int oid_put (OID &oid, std::vector<std::string> &attr_names, std::vector<DB_VALUE> &attr_values);
+      oid_get_info oid_get (OID &oid, pl_vec<pl_str> &attr_names);
+      int oid_put (OID &oid, pl_vec<pl_str> &attr_names, pl_vec<DB_VALUE> &attr_values);
       int oid_cmd (OID &oid, int cmd, std::string &res_msg);
-      int collection_cmd (OID &oid, int cmd, int index, std::string &attr_name, DB_VALUE &value);
+      int collection_cmd (OID &oid, int cmd, int index, pl_str &attr_name, DB_VALUE &value);
 
     protected:
       int check_object (DB_OBJECT *obj);

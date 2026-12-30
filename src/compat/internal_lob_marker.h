@@ -28,6 +28,8 @@
 #include <vector>
 
 #include "dbtype_def.h"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 /*
  * Transient markers tagging a BLOB/CLOB/VARCHAR/VARBIT DB_VALUE as an Internal LOB transport envelope: never stored
@@ -483,13 +485,34 @@ class internal_lob_issued_locators
       return internal_lob_marker_mix_u64 (oid_key ^ internal_lob_marker_mix_u64 ((unsigned long long) stamp));
     }
 
+    using key_set_type = cubmem::unordered_set<std::uint64_t>;
+
+#if defined (SERVER_MODE)
+    explicit internal_lob_issued_locators (cubmem::heap_id heap_id)
+      : m_heap_id (heap_id)
+      , m_keys { key_set_type (heap_id), key_set_type (heap_id) }
+    {
+    }
+#else
+    explicit internal_lob_issued_locators (cubmem::heap_id heap_id = cubmem::heap_id (0))
+      : m_heap_id (heap_id)
+      , m_keys { key_set_type (heap_id), key_set_type (heap_id) }
+    {
+    }
+#endif
+
+    cubmem::heap_id get_heap_id () const noexcept
+    {
+      return m_heap_id;
+    }
+
     void add (std::uint64_t key)
     {
       std::lock_guard<std::mutex> lock (m_mutex);
       if (m_keys[0].size () >= MAX_KEYS / 2)
 	{
 	  m_keys[1].swap (m_keys[0]);
-	  std::unordered_set<std::uint64_t> ().swap (m_keys[0]);
+	  key_set_type (m_heap_id).swap (m_keys[0]);
 	}
       m_keys[0].insert (key);
     }
@@ -521,7 +544,8 @@ class internal_lob_issued_locators
     static constexpr std::size_t MAX_KEYS = 92000;	/* about 4MB a session; a dropped locator only gets checked */
 
     std::mutex m_mutex;
-    std::unordered_set<std::uint64_t> m_keys[2];	/* [0] the latest, [1] the ones before */
+    cubmem::heap_id m_heap_id;
+    key_set_type m_keys[2];	/* [0] the latest, [1] the ones before */
 };
 // *INDENT-ON*
 

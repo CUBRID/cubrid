@@ -59,8 +59,8 @@ namespace cubmethod
   struct schema_info_request : public cubpacking::packable_object
   {
     int type;
-    std::string arg1;
-    std::string arg2;
+    pl_str arg1 { pl_heap_id () };
+    pl_str arg2 { pl_heap_id () };
     int flag;
 
     schema_info_request ();
@@ -75,9 +75,13 @@ namespace cubmethod
     int schema_type;
     int handle_id;
     int num_result;
-    std::vector<column_info> column_infos;
+    pl_vec<column_info> column_infos { pl_heap_id () };
 
-    schema_info () : schema_type (-1), handle_id (-1), num_result (0)
+    schema_info ()
+      : schema_type (-1)
+      , handle_id (-1)
+      , num_result (0)
+      , column_infos (pl_heap_id ())
     {}
 
     void pack (cubpacking::packer &serializator) const override;

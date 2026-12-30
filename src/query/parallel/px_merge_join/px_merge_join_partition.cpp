@@ -161,7 +161,8 @@ namespace parallel_query
     {
       /* sorted input: a fresh sample is either == or > the last kept boundary; false when it sorts before it */
       bool
-      push_boundary (partition_key &candidate, const key_spec &spec, std::vector<partition_key> &boundaries,
+      push_boundary (partition_key &candidate, const key_spec &spec,
+		     cubmem::vector<partition_key> &boundaries,
 		     bool &incomparable)
       {
 	if (!boundaries.empty ())
@@ -255,7 +256,7 @@ namespace parallel_query
        * qfile_allocate_new_page linked them, so page last keys are non-decreasing */
       struct page_dir
       {
-	std::vector<VPID> m_vpids;
+	cubmem::vector<VPID> m_vpids = cubmem::vector<VPID> (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
 	QMGR_TEMP_FILE *m_membuf_tfile = NULL;
       };
 
@@ -440,11 +441,12 @@ namespace parallel_query
       /* page fractions, not tuple fractions: an uneven split costs balance, never correctness */
       int
       collect_boundaries_by_sector (THREAD_ENTRY *thread_p, QFILE_LIST_ID *list_id, const page_dir &dir,
-				    const key_spec &spec, int degree, std::vector<partition_key> &boundaries,
+				    const key_spec &spec, int degree,
+				    cubmem::vector<partition_key> &boundaries,
 				    bool &incomparable, bool &reversed, prepass_stats &st)
       {
 	QFILE_TUPLE_RECORD ovf_rec = QFILE_TUPLE_RECORD_INITIALIZER;
-	std::vector<DB_VALUE> key (spec.cnt);
+	cubmem::vector<DB_VALUE> key (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR), (size_t) spec.cnt);
 	size_t npages = dir.m_vpids.size ();
 	int error = NO_ERROR;
 
@@ -460,7 +462,7 @@ namespace parallel_query
 		break;
 	      }
 
-	    partition_key candidate;
+	    partition_key candidate (cubmem::heap_id_of (boundaries.get_allocator ()));
 	    candidate.m_vals.resize (spec.cnt);
 	    for (int i = 0; i < spec.cnt; i++)
 	      {
@@ -483,11 +485,13 @@ namespace parallel_query
 
       int
       scan_landing_page (THREAD_ENTRY *thread_p, QFILE_LIST_ID *list_id, const page_dir &dir, size_t idx,
-			 const key_spec &spec, const std::vector<partition_key> &boundaries,
-			 std::vector<partition_start> &starts, size_t &bi, bool &incomparable,
+			 const key_spec &spec, const
+			 cubmem::vector<partition_key> &boundaries,
+			 cubmem::vector<partition_start> &starts,
+			 size_t &bi, bool &incomparable,
 			 QFILE_TUPLE_RECORD &ovf_rec, prepass_stats &st)
       {
-	std::vector<DB_VALUE> key (spec.cnt);
+	cubmem::vector<DB_VALUE> key (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR), (size_t) spec.cnt);
 	QFILE_TUPLE_RECORD cur = QFILE_TUPLE_RECORD_INITIALIZER;
 	PAGE_PTR page = fix_dir_page (thread_p, list_id, dir, idx, st);
 	int error = NO_ERROR;
@@ -541,12 +545,14 @@ namespace parallel_query
        * handled == false asks the caller to redo this side with the page walk */
       int
       find_starts_by_sector (THREAD_ENTRY *thread_p, QFILE_LIST_ID *list_id, const page_dir &dir,
-			     const key_spec &spec, const std::vector<partition_key> &boundaries,
-			     std::vector<partition_start> &starts, bool &incomparable, bool &handled,
+			     const key_spec &spec, const
+			     cubmem::vector<partition_key> &boundaries,
+			     cubmem::vector<partition_start> &starts,
+			     bool &incomparable, bool &handled,
 			     prepass_stats &st)
       {
 	QFILE_TUPLE_RECORD ovf_rec = QFILE_TUPLE_RECORD_INITIALIZER;
-	std::vector<DB_VALUE> key (spec.cnt);
+	cubmem::vector<DB_VALUE> key (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR), (size_t) spec.cnt);
 	size_t npages = dir.m_vpids.size ();
 	size_t bi = 0;
 	size_t from = 0;
@@ -651,7 +657,8 @@ namespace parallel_query
       /* equal consecutive samples are dropped: fewer ranges under skew, still correct */
       int
       collect_boundaries_by_page (THREAD_ENTRY *thread_p, QFILE_LIST_ID *list_id, const key_spec &spec, int degree,
-				  std::vector<partition_key> &boundaries, bool &incomparable, bool &handled,
+				  cubmem::vector<partition_key> &boundaries,
+				  bool &incomparable, bool &handled,
 				  prepass_stats &st)
       {
 	QFILE_TUPLE_RECORD ovf_rec = QFILE_TUPLE_RECORD_INITIALIZER;
@@ -734,7 +741,8 @@ namespace parallel_query
 
       int
       collect_boundaries_by_scan (THREAD_ENTRY *thread_p, QFILE_LIST_ID *list_id, const key_spec &spec, int degree,
-				  std::vector<partition_key> &boundaries, bool &incomparable)
+				  cubmem::vector<partition_key> &boundaries,
+				  bool &incomparable)
       {
 	QFILE_LIST_SCAN_ID scan;
 	QFILE_TUPLE_RECORD tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
@@ -765,7 +773,7 @@ namespace parallel_query
 		continue;
 	      }
 
-	    partition_key candidate;
+	    partition_key candidate (cubmem::heap_id_of (boundaries.get_allocator ()));
 	    candidate.m_vals.resize (spec.cnt);
 	    error = read_key (&tplrec, spec, true, candidate.m_vals.data ());
 	    if (error != NO_ERROR)
@@ -790,7 +798,8 @@ namespace parallel_query
 
       int
       collect_boundaries (THREAD_ENTRY *thread_p, QFILE_LIST_ID *list_id, const page_dir *dir, const key_spec &spec,
-			  int degree, std::vector<partition_key> &boundaries, bool &incomparable, prepass_stats &st)
+			  int degree, cubmem::vector<partition_key>
+			  &boundaries, bool &incomparable, prepass_stats &st)
       {
 	bool handled = false;
 
@@ -820,12 +829,13 @@ namespace parallel_query
 
       int
       find_starts_by_page (THREAD_ENTRY *thread_p, QFILE_LIST_ID *list_id, const key_spec &spec,
-			   const std::vector<partition_key> &boundaries, std::vector<partition_start> &starts,
+			   const cubmem::vector<partition_key> &boundaries,
+			   cubmem::vector<partition_start> &starts,
 			   bool &incomparable, bool &handled, prepass_stats &st)
       {
 	QFILE_TUPLE_RECORD ovf_rec = QFILE_TUPLE_RECORD_INITIALIZER;
 	QFILE_TUPLE_RECORD cur = QFILE_TUPLE_RECORD_INITIALIZER;
-	std::vector<DB_VALUE> key (spec.cnt);
+	cubmem::vector<DB_VALUE> key (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR), (size_t) spec.cnt);
 	VPID vpid = list_id->first_vpid;
 	size_t bi = 0;
 	int error = NO_ERROR;
@@ -921,12 +931,13 @@ namespace parallel_query
 
       int
       find_starts_by_scan (THREAD_ENTRY *thread_p, QFILE_LIST_ID *list_id, const key_spec &spec,
-			   const std::vector<partition_key> &boundaries, std::vector<partition_start> &starts,
+			   const cubmem::vector<partition_key> &boundaries,
+			   cubmem::vector<partition_start> &starts,
 			   bool &incomparable)
       {
 	QFILE_LIST_SCAN_ID scan;
 	QFILE_TUPLE_RECORD tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
-	std::vector<DB_VALUE> key (spec.cnt);
+	cubmem::vector<DB_VALUE> key (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR), (size_t) spec.cnt);
 	int error = NO_ERROR;
 
 	if (qfile_open_list_scan (list_id, &scan) != NO_ERROR)
@@ -977,7 +988,8 @@ namespace parallel_query
       }
 
       void
-      reset_starts (std::vector<partition_start> &starts, size_t cnt)
+      reset_starts (cubmem::vector<partition_start>
+		    &starts, size_t cnt)
       {
 	starts.clear ();
 	starts.resize (cnt);
@@ -990,7 +1002,8 @@ namespace parallel_query
       /* the scan is only the fallback for an overflow continuation page the walk cannot step over */
       int
       find_starts (THREAD_ENTRY *thread_p, QFILE_LIST_ID *list_id, const page_dir *dir, const key_spec &spec,
-		   const std::vector<partition_key> &boundaries, std::vector<partition_start> &starts,
+		   const cubmem::vector<partition_key> &boundaries,
+		   cubmem::vector<partition_start> &starts,
 		   bool &incomparable, prepass_stats &st, const char *&path)
       {
 	int error = NO_ERROR;

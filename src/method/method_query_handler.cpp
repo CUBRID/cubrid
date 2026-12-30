@@ -351,7 +351,7 @@ namespace cubmethod
 	return ER_FAILED;
       }
 
-    std::vector<column_info> column_infos = m_prepare_info.column_infos;
+    pl_vec<column_info> column_infos = m_prepare_info.column_infos;
     std::vector<char> null_type_column = m_query_result.null_type_column;
     UINT64 column_signature = m_column_signature;
     int error = prepare_in_new_session (m_prepare_flag);
@@ -616,7 +616,7 @@ namespace cubmethod
     OID ins_oid = OID_INITIALIZER;
     set_dbobj_to_oid (obj, &ins_oid);
 
-    std::vector<DB_VALUE> attribute_values;
+    pl_vec<DB_VALUE> attribute_values (pl_heap_id ());
     for (DB_ATTRIBUTE *attr = attributes; attr; attr = db_attribute_next (attr))
       {
 	DB_VALUE value;
@@ -1080,7 +1080,7 @@ namespace cubmethod
   int
   query_handler::prepare_call ()
   {
-    std::string sql_stmt_copy = m_sql_stmt;
+    pl_str sql_stmt_copy (pl_heap_id (), m_sql_stmt);
     int error = m_prepare_call_info.set_is_first_out (sql_stmt_copy);
     if (error != NO_ERROR)
       {
@@ -1308,7 +1308,7 @@ namespace cubmethod
     std::string attr_name_string (attr_name? attr_name : "");
     std::string class_name_string (class_name? class_name : "");
 
-    std::string default_value_string = get_column_default_as_string (attr);
+    std::string default_value_string (get_column_default_as_string (attr).c_str ());
 
     column_info info (dbType, setType, scale, prec, charset,
 		      col_name_string, written_col_name_string, default_value_string,

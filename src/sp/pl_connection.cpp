@@ -28,6 +28,8 @@
 #include "pl_sr.h" /* pl_server_port(), pl_connect_server() */
 #include "pl_comm.h" /* pl_disconnect_server (), pl_ping () */
 #include "object_representation.h" /* OR_ */
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -47,9 +49,10 @@ namespace cubpl
   constexpr float INCREMENT_FACTOR = 1.5;
 
   connection_pool::connection_pool (int pool_size)
-    : m_pool (pool_size, nullptr)
+    : m_pool (pl_heap_id (), pool_size, nullptr)
     , m_epoch (INITIAL_REVISION)
-    , m_queue ()
+    , m_db_name (pl_heap_id ())
+    , m_queue (pl_heap_id ())
     , m_mutex ()
   {
     assert (pool_size > 0);
@@ -57,10 +60,10 @@ namespace cubpl
     initialize_pool ();
   }
 
-  connection_pool::connection_pool (int pool_size, const std::string &db_name, int pl_port, bool is_for_sys)
+  connection_pool::connection_pool (int pool_size, std::string_view db_name, int pl_port, bool is_for_sys)
     : connection_pool (pool_size)
   {
-    m_db_name = db_name;
+    m_db_name.assign (db_name);
     m_db_port = pl_port;
     if (is_for_sys)
       {
@@ -91,7 +94,8 @@ namespace cubpl
     std::lock_guard<std::mutex> lock (m_mutex);
 
     // Check if a connection is available in the queue
-    auto get_connection_from_queue = [this]() -> connection_view
+    bool alloc_failed = false;
+    auto get_connection_from_queue = [this, &alloc_failed]() -> connection_view
     {
       if (!m_queue.empty())
 	{
@@ -100,7 +104,12 @@ namespace cubpl
 
 	  if (m_pool[index] == nullptr)
 	    {
-	      create_new_connection (index);
+	      if (!create_new_connection (index))
+		{
+		  m_queue.push (index);
+		  alloc_failed = true;
+		  return nullptr;
+		}
 	    }
 
 	  return get_connection_view (index);
@@ -109,7 +118,7 @@ namespace cubpl
     };
 
     connection_view conn_view = get_connection_from_queue();
-    if (conn_view != nullptr)
+    if (conn_view != nullptr || alloc_failed)
       {
 	return conn_view;
       }
@@ -205,7 +214,7 @@ namespace cubpl
       {
 	if (m_pool[i])
 	  {
-	    delete m_pool[i];
+	    shmem_delete (SHMEM_ID_PL_SERVER, m_pool[i]);
 	    m_pool[i] = nullptr;
 	  }
       }
@@ -217,11 +226,17 @@ namespace cubpl
       }
   }
 
-  void
+  bool
   connection_pool::create_new_connection (int index)
   {
-    connection *conn = new connection (this, index);
+    connection *conn = shmem_new (SHMEM_ID_PL_SERVER, connection, this, index);
+    if (conn == nullptr)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (connection));
+	return false;
+      }
     m_pool[index] = conn;
+    return true;
   }
 
   connection_view
@@ -389,7 +404,7 @@ namespace cubpl
       }
 
     // Step 3: Extend block to fit the incoming data
-    cubmem::extensible_block ext_blk;
+    cubmem::extensible_block ext_blk (cubmem::PL_SERVER_BLOCK_ALLOCATOR);
     ext_blk.extend_to (res_size);
 
     // Step 4: Read the actual data with optional interrupt handling

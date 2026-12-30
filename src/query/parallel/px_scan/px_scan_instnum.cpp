@@ -218,7 +218,7 @@ namespace parallel_scan
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
   instnum_mode
-  detect_instnum_mode (XASL_NODE *x, std::vector<int> &rownum_col_indices, atomic_instnum &draw)
+  detect_instnum_mode (XASL_NODE *x, cubmem::vector<int> &rownum_col_indices, atomic_instnum &draw)
   {
     instnum_mode mode = instnum_mode::NONE;
 
@@ -317,8 +317,8 @@ namespace parallel_scan
   }
 
   int
-  renumber_instnum_lists (THREAD_ENTRY *thread_p, std::vector<QFILE_LIST_ID *> &lists,
-			  const std::vector<int> &col_indices, INT64 start_at)
+  renumber_instnum_lists (THREAD_ENTRY *thread_p, cubmem::vector<QFILE_LIST_ID *> &lists,
+			  const cubmem::vector<int> &col_indices, INT64 start_at)
   {
     DB_VALUE rownum_val;
     INT64 counter = start_at;

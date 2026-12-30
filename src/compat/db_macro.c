@@ -58,6 +58,10 @@
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
 
 #include "dbtype.h"
+#if defined (SERVER_MODE)
+#include "memory_alloc.h"
+#include "memory_segment.h"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -78,7 +82,35 @@ struct valcnv_buffer
 {
   size_t length;
   unsigned char *bytes;
+#if defined (SERVER_MODE)
+  HL_HEAPID heap_id;
+#endif
 };
+
+#if defined (SERVER_MODE)
+static inline HL_HEAPID
+valcnv_choose_heap (void)
+{
+  if (memseg_is_request_thread ())
+    {
+      HL_HEAPID hid = db_get_request_heap ();
+      if (hid != 0)
+	{
+	  return hid;
+	}
+    }
+  return shmem_get_heap_id (SHMEM_ID_VALUE_AREA);
+}
+
+static inline void
+valcnv_free_ptr (HL_HEAPID heap_id, void *ptr)
+{
+  if (ptr != NULL)
+    {
+      (void) memseg_free (heap_id, ptr);
+    }
+}
+#endif
 
 
 static const int valcnv_Max_set_elements = 10;
@@ -2314,7 +2346,12 @@ valcnv_append_bytes (VALCNV_BUFFER * buffer_p, const char *new_tail_p, const siz
     }
   else if (buffer_p == NULL)
     {
+#if defined (SERVER_MODE)
+      HL_HEAPID hid = valcnv_choose_heap ();
+      buffer_p = (VALCNV_BUFFER *) memseg_alloc (hid, sizeof (VALCNV_BUFFER));
+#else
       buffer_p = (VALCNV_BUFFER *) malloc (sizeof (VALCNV_BUFFER));
+#endif
       if (buffer_p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (VALCNV_BUFFER));
@@ -2323,19 +2360,38 @@ valcnv_append_bytes (VALCNV_BUFFER * buffer_p, const char *new_tail_p, const siz
 
       buffer_p->length = 0;
       buffer_p->bytes = NULL;
+#if defined (SERVER_MODE)
+      buffer_p->heap_id = hid;
+#endif
+    }
+
+  if (new_tail_length == 0 && buffer_p->bytes != NULL)
+    {
+      return buffer_p;
     }
 
   old_length = buffer_p->length;
   buffer_p->length += new_tail_length;
 
+#if defined (SERVER_MODE)
+  if (buffer_p->heap_id == 0)
+    {
+      buffer_p->heap_id = valcnv_choose_heap ();
+    }
+  buffer_p->bytes = (unsigned char *) memseg_realloc (buffer_p->heap_id, buffer_p->bytes, buffer_p->length);
+#else
   buffer_p->bytes = (unsigned char *) realloc (buffer_p->bytes, buffer_p->length);
+#endif
   if (buffer_p->bytes == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, buffer_p->length);
       return NULL;
     }
 
-  memcpy (&buffer_p->bytes[old_length], new_tail_p, new_tail_length);
+  if (new_tail_length > 0)
+    {
+      memcpy (&buffer_p->bytes[old_length], new_tail_p, new_tail_length);
+    }
   return buffer_p;
 }
 
@@ -2866,8 +2922,15 @@ valcnv_convert_data_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * value_
 	  strncpy (line + strlen (currency_symbol_p), (char *) money_string_p->bytes, money_string_p->length);
 	  line[strlen (currency_symbol_p) + money_string_p->length] = '\0';
 
+#if defined (SERVER_MODE)
+	  valcnv_free_ptr (money_string_p->heap_id, money_string_p->bytes);
+	  money_string_p->bytes = NULL;
+	  valcnv_free_ptr (money_string_p->heap_id, money_string_p);
+	  money_string_p = NULL;
+#else
 	  free_and_init (money_string_p->bytes);
 	  free_and_init (money_string_p);
+#endif
 	  buffer_p = valcnv_append_string (buffer_p, line);
 	  break;
 
@@ -3019,7 +3082,11 @@ valcnv_convert_db_value_to_string (VALCNV_BUFFER * buffer_p, const DB_VALUE * va
 int
 valcnv_convert_value_to_string (DB_VALUE * value_p, bool is_collection_value_to_string)
 {
+#if defined (SERVER_MODE)
+  VALCNV_BUFFER buffer = { 0, NULL, 0 };
+#else
   VALCNV_BUFFER buffer = { 0, NULL };
+#endif
   VALCNV_BUFFER *buf_p;
   DB_VALUE src_value;
 
@@ -3029,7 +3096,12 @@ valcnv_convert_value_to_string (DB_VALUE * value_p, bool is_collection_value_to_
       buf_p = valcnv_convert_db_value_to_string (buf_p, value_p, is_collection_value_to_string);
       if (buf_p == NULL)
 	{
+#if defined (SERVER_MODE)
+	  valcnv_free_ptr (buffer.heap_id, buffer.bytes);
+	  buffer.bytes = NULL;
+#else
 	  free_and_init (buffer.bytes);
+#endif
 	  return ER_FAILED;
 	}
 
@@ -3040,7 +3112,12 @@ valcnv_convert_value_to_string (DB_VALUE * value_p, bool is_collection_value_to_
       int error = tp_String.setval (value_p, &src_value, true);
 
       pr_clear_value (&src_value);
+#if defined (SERVER_MODE)
+      valcnv_free_ptr (buf_p->heap_id, buf_p->bytes);
+      buf_p->bytes = NULL;
+#else
       free_and_init (buf_p->bytes);
+#endif
       return error;
     }
 

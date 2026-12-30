@@ -64,26 +64,8 @@ namespace cubpl
 
   class execution_stack
   {
-    public:
-      /* on the private heap: the frame that opened the stack closes it, on the same thread */
-      static void *operator new (std::size_t size) noexcept
-      {
-	return db_private_alloc (NULL, size);
-      }
-      static void *operator new (std::size_t size, const char *, int) noexcept
-      {
-	return db_private_alloc (NULL, size);
-      }
-      static void operator delete (void *ptr) noexcept
-      {
-	db_private_free (NULL, ptr);
-      }
-      static void operator delete (void *ptr, const char *, int) noexcept
-      {
-	db_private_free (NULL, ptr);
-      }
-
     protected:
+      cubmem::heap_id m_heap_id;
       PL_STACK_ID m_id;
       TRANID m_tid;
 
@@ -93,13 +75,13 @@ namespace cubpl
       /* resources */
       connection_view m_connection;
 
-      std::unordered_set <int> m_stack_handler_id;
-      std::unordered_set <std::uint64_t> m_stack_cursor_id;
-      std::map <std::uint64_t, int> m_stack_cursor_map;
-      std::unordered_map <int, std::vector<std::uint64_t>> m_handler_cursors; // <handler ID -> query IDs>
+      pl_uset <int> m_stack_handler_id;
+      pl_uset <std::uint64_t> m_stack_cursor_id;
+      pl_map <std::uint64_t, int> m_stack_cursor_map;
+      pl_umap <int, pl_vec<std::uint64_t>> m_handler_cursors; // <handler ID -> query IDs>
 
       /* error */
-      std::string m_error_message;
+      pl_str m_error_message;
 
       bool m_is_running;
 
@@ -125,7 +107,7 @@ namespace cubpl
       /* ends the statement whose CALL deadline or query deadline passed or whose session is interrupted,
        * before serving a request of the PL server */
       int check_interrupt ();
-      /* ends the call when a statement inside it was ended for the runtime memory limit, before the routine hears of it */
+      /* ends the call when a statement inside it was ended for the work memory limit, before the routine hears of it */
       int check_memory_limit ();
 
       execution_stack &operator= (execution_stack &&other) = delete; // Not MoveAssignable
@@ -134,6 +116,10 @@ namespace cubpl
       ~execution_stack ();
 
       /* getters */
+      cubmem::heap_id get_heap_id () const noexcept
+      {
+	return m_heap_id;
+      }
       PL_STACK_ID get_id () const;
       TRANID get_tran_id ();
 
@@ -142,7 +128,7 @@ namespace cubpl
 
       /* connection */
       connection_view &get_connection ();
-      std::queue<cubmem::block> &get_data_queue ();
+      pl_queue<cubmem::block> &get_data_queue ();
 
       /* resource management */
       int add_cursor (int handler_id, QUERY_ID query_id, bool oid_included);
@@ -155,19 +141,19 @@ namespace cubpl
       void add_query_handler (int handler_id);
       void remove_query_handler (int handler_id);
       int reset_query_handlers ();
-      int release_query_handlers (const std::vector<int> &handler_ids);
+      int release_query_handlers (const pl_vec<int> &handler_ids);
 
-      const std::unordered_set <int> *get_stack_query_handler () const;
-      const std::unordered_set <std::uint64_t> *get_stack_cursor () const;
+      const pl_uset <int> *get_stack_query_handler () const;
+      const pl_uset <std::uint64_t> *get_stack_cursor () const;
 
       // runtime (temporary)
-      std::queue<cubmem::block> m_data_queue;
+      pl_queue<cubmem::block> m_data_queue;
 
       cubmethod::header m_client_header; // header sending to cubridcs
       cubmethod::header m_java_header; // header sending to cub_javasp
 
       /* the user whose rights CAS runs this stack's callbacks with; empty runs them as the user of its request */
-      std::string m_client_auth;
+      pl_str m_client_auth;
       bool m_transaction_control;
 
       bool is_px_worker_stack () const
@@ -199,7 +185,7 @@ namespace cubpl
       /* METHOD_REQUEST_END is the only message sent without waiting for CAS. A callback always waits for an answer
        * and carries the rights the routine runs with (m_client_auth): one sent one-way on every call would fill the
        * connection's send queue, which xs_callback_note_one_way () asserts against. */
-      int send_request_end (std::vector<int> &handlers)
+      int send_request_end (pl_vec<int> &handlers)
       {
 	assert (m_client_header.command == METHOD_REQUEST_END);
 	if (is_server_side_sql_forbidden ())
@@ -231,6 +217,10 @@ namespace cubpl
 	connection_view &conn = get_connection();
 	if (!conn)
 	  {
+	    if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+		return ER_OUT_OF_VIRTUAL_MEMORY;
+	      }
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_CANNOT_CONNECT_PL_SERVER, 1, "connection pool");
 	    return ER_SP_CANNOT_CONNECT_PL_SERVER; // Handle the case where connection is unavailable
 	  }
@@ -250,6 +240,10 @@ namespace cubpl
 	connection_view &conn = get_connection();
 	if (!conn)
 	  {
+	    if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+		return ER_OUT_OF_VIRTUAL_MEMORY;
+	      }
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_CANNOT_CONNECT_PL_SERVER, 1, "connection pool");
 	    return ER_SP_CANNOT_CONNECT_PL_SERVER; // Handle the case where connection is unavailable
 	  }
@@ -285,13 +279,13 @@ namespace cubpl
 	m_java_header.command = command;
       }
 
-      std::string m_error_msg;
-      void set_error_message (std::string error_msg)
+      pl_str m_error_msg { pl_heap_id () };
+      void set_error_message (pl_str error_msg)
       {
 	m_error_message = error_msg;
       }
 
-      std::string get_error_message ()
+      pl_str get_error_message ()
       {
 	if (m_error_message.empty () && er_errid () != NO_ERROR)
 	  {

@@ -62,7 +62,7 @@ namespace cubmethod
   struct prepare_args : public cubpacking::packable_object
   {
     prepare_args () = delete;
-    prepare_args (uint64_t id, int tran_id, METHOD_TYPE type, std::vector<std::reference_wrapper<DB_VALUE>> &args);
+    prepare_args (uint64_t id, int tran_id, METHOD_TYPE type, pl_vec<std::reference_wrapper<DB_VALUE>> &args);
     ~prepare_args () = default;
 
     void pack (cubpacking::packer &serializator) const override;
@@ -72,7 +72,7 @@ namespace cubmethod
     uint64_t group_id;
     int tran_id;
     METHOD_TYPE type;
-    std::vector<std::reference_wrapper<DB_VALUE>> &args;
+    pl_vec<std::reference_wrapper<DB_VALUE>> &args;
   };
 } // namespace cubmethod
 

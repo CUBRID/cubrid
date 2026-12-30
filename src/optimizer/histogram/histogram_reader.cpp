@@ -291,6 +291,7 @@ namespace hist
     return std::string_view{str_blob_.data() + off32, static_cast<std::size_t> (len32)};
   }
 
+#if !defined (SERVER_MODE)
   template<>
   std::string HistogramReader::value_from_ptr<std::string> (const char *p) const
   {
@@ -303,6 +304,7 @@ namespace hist
     assert (off32 + len32 <= str_size_);
     return std::string{str_blob_.data() + off32, static_cast<std::size_t> (len32)};
   }
+#endif
 
 // ---------- bucket_hi template specialization ----------
   template<>
@@ -345,6 +347,7 @@ namespace hist
     return value_from_ptr<std::string_view> (bucket_hi_value_ptr (i));
   }
 
+#if !defined (SERVER_MODE)
   template<>
   std::string HistogramReader::bucket_hi<std::string> (std::int32_t i) const
   {
@@ -354,6 +357,7 @@ namespace hist
       }
     return value_from_ptr<std::string> (bucket_hi_value_ptr (static_cast<std::uint32_t> (i)));
   }
+#endif
 
   template<>
   std::uint64_t HistogramReader::bucket_hi<std::uint64_t> (std::int32_t i) const
@@ -396,6 +400,7 @@ namespace hist
     return value_from_ptr<std::string_view> (mcv_rec (i));
   }
 
+#if !defined (SERVER_MODE)
   template<>
   std::string HistogramReader::mcv_hi<std::string> (std::uint32_t i) const
   {
@@ -526,5 +531,6 @@ namespace hist
 	return "";
       }
   }
+#endif
   // ---------- get_equal_selectivity ----------
 } // namespace hist

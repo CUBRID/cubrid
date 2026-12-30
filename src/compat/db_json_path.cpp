@@ -41,18 +41,19 @@ enum class JSON_PATH_TYPE
   JSON_PATH_POINTER
 };
 
-static void db_json_trim_leading_spaces (std::string &path_string);
-static JSON_PATH_TYPE db_json_get_path_type (std::string &path_string);
+static void db_json_trim_leading_spaces (db_json_string &path_string);
+static JSON_PATH_TYPE db_json_get_path_type (db_json_string &path_string);
 static bool db_json_isspace (const unsigned char &ch);
-static std::size_t skip_whitespaces (const std::string &path, std::size_t token_begin);
-static int db_json_path_is_token_valid_array_index (const std::string &str, bool allow_wildcards, unsigned long &index,
+static std::size_t skip_whitespaces (const db_json_string &path, std::size_t token_begin);
+static int db_json_path_is_token_valid_array_index (const db_json_string &str, bool allow_wildcards,
+    unsigned long &index,
     std::size_t start = 0, std::size_t end = 0);
-static bool db_json_path_is_token_valid_quoted_object_key (const std::string &path, std::size_t &token_begin);
-static bool db_json_path_quote_and_validate_unquoted_object_key (std::string &path, std::size_t &token_begin);
-static bool db_json_path_is_token_valid_unquoted_object_key (const std::string &path, std::size_t &token_begin);
+static bool db_json_path_is_token_valid_quoted_object_key (const db_json_string &path, std::size_t &token_begin);
+static bool db_json_path_quote_and_validate_unquoted_object_key (db_json_string &path, std::size_t &token_begin);
+static bool db_json_path_is_token_valid_unquoted_object_key (const db_json_string &path, std::size_t &token_begin);
 static bool db_json_path_is_valid_identifier_start_char (unsigned char ch);
 static bool db_json_path_is_valid_identifier_char (unsigned char ch);
-static void db_json_remove_leading_zeros_index (std::string &index);
+static void db_json_remove_leading_zeros_index (db_json_string &index);
 static bool db_json_iszero (const unsigned char &ch);
 
 static bool
@@ -69,7 +70,7 @@ db_json_iszero (const unsigned char &ch)
  * token_begin (in/out) : beginning offset of the token, is replaced with beginning of the next token or path.length ()
  */
 static bool
-db_json_path_is_token_valid_quoted_object_key (const std::string &path, std::size_t &token_begin)
+db_json_path_is_token_valid_quoted_object_key (const db_json_string &path, std::size_t &token_begin)
 {
   std::size_t i = token_begin + 1;
   bool unescaped_backslash = false;
@@ -103,7 +104,7 @@ db_json_path_is_token_valid_quoted_object_key (const std::string &path, std::siz
  * token_begin (in/out) : is replaced with beginning of the next token or path.length ()
  */
 static bool
-db_json_path_quote_and_validate_unquoted_object_key (std::string &path, std::size_t &token_begin)
+db_json_path_quote_and_validate_unquoted_object_key (db_json_string &path, std::size_t &token_begin)
 {
   std::size_t i = token_begin;
   bool validation_result = db_json_path_is_token_valid_unquoted_object_key (path, i);
@@ -149,7 +150,7 @@ db_json_path_is_valid_identifier_char (unsigned char ch)
  *                           outside of the current valid token
  */
 static bool
-db_json_path_is_token_valid_unquoted_object_key (const std::string &path, std::size_t &token_begin)
+db_json_path_is_token_valid_unquoted_object_key (const db_json_string &path, std::size_t &token_begin)
 {
   if (path == "")
     {
@@ -194,7 +195,7 @@ db_json_path_is_token_valid_unquoted_object_key (const std::string &path, std::s
  * end (in)        : end of token; default is end of string; 0 is considered default value
  */
 static int
-db_json_path_is_token_valid_array_index (const std::string &str, bool allow_wildcards,
+db_json_path_is_token_valid_array_index (const db_json_string &str, bool allow_wildcards,
     unsigned long &index, std::size_t start, std::size_t end)
 {
   // json pointer will corespond the symbol '-' to JSON_ARRAY length
@@ -265,7 +266,7 @@ db_json_path_is_token_valid_array_index (const std::string &str, bool allow_wild
  * pos (in)            : starting position offset
  */
 static std::size_t
-skip_whitespaces (const std::string &path, std::size_t pos)
+skip_whitespaces (const db_json_string &path, std::size_t pos)
 {
   for (; pos < path.length () && path[pos] == ' '; ++pos);
   return pos;
@@ -278,7 +279,7 @@ db_json_isspace (const unsigned char &ch)
 }
 
 static void
-db_json_trim_leading_spaces (std::string &path_string)
+db_json_trim_leading_spaces (db_json_string &path_string)
 {
   // trim leading spaces
   auto first_non_space = std::find_if_not (path_string.begin (), path_string.end (), db_json_isspace);
@@ -286,7 +287,7 @@ db_json_trim_leading_spaces (std::string &path_string)
 }
 
 static JSON_PATH_TYPE
-db_json_get_path_type (std::string &path_string)
+db_json_get_path_type (db_json_string &path_string)
 {
   db_json_trim_leading_spaces (path_string);
 
@@ -307,7 +308,7 @@ db_json_get_path_type (std::string &path_string)
  * sql_path (in/out)       : path to be checked
  */
 int
-JSON_PATH::validate_and_create_from_json_path (std::string &sql_path)
+JSON_PATH::validate_and_create_from_json_path (db_json_string &sql_path)
 {
   // skip leading white spaces
   db_json_trim_leading_spaces (sql_path);
@@ -341,7 +342,7 @@ JSON_PATH::validate_and_create_from_json_path (std::string &sql_path)
 	  i = skip_whitespaces (sql_path, i + 1);
 
 	  end_bracket_offset = sql_path.find_first_of (']', i);
-	  if (end_bracket_offset == std::string::npos)
+	  if (end_bracket_offset == db_json_string::npos)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_JSON_INVALID_PATH, 0);
 	      return ER_JSON_INVALID_PATH;
@@ -433,18 +434,18 @@ JSON_PATH::validate_and_create_from_json_path (std::string &sql_path)
 }
 
 int
-db_json_split_path_by_delimiters (const std::string &path, const std::string &delim, bool allow_empty,
-				  std::vector<std::string> &split_path)
+db_json_split_path_by_delimiters (const db_json_string &path, const db_json_string &delim, bool allow_empty,
+				  db_json_vec<db_json_string> &split_path)
 {
   std::size_t start = 0;
   std::size_t end = path.find_first_of (delim, start);
 
-  while (end != std::string::npos)
+  while (end != db_json_string::npos)
     {
       if (path[end] == '"')
 	{
 	  std::size_t index_of_closing_quote = path.find_first_of ('"', end + 1);
-	  if (index_of_closing_quote == std::string::npos)
+	  if (index_of_closing_quote == db_json_string::npos)
 	    {
 	      assert (false);
 	      split_path.clear ();
@@ -462,7 +463,7 @@ db_json_split_path_by_delimiters (const std::string &path, const std::string &de
       // do not tokenize on escaped quotes
       else if (path[end] != '"' || ((end >= 1) && path[end - 1] != '\\'))
 	{
-	  const std::string &substring = path.substr (start, end - start);
+	  const db_json_string &substring = path.substr (start, end - start);
 	  if (!substring.empty () || allow_empty)
 	    {
 	      split_path.push_back (substring);
@@ -473,7 +474,7 @@ db_json_split_path_by_delimiters (const std::string &path, const std::string &de
       end = path.find_first_of (delim, end + 1);
     }
 
-  const std::string &substring = path.substr (start, end);
+  const db_json_string &substring = path.substr (start, end);
   if (!substring.empty () || allow_empty)
     {
       split_path.push_back (substring);
@@ -553,17 +554,18 @@ JSON_PATH::match_pattern (const JSON_PATH &pattern, const JSON_PATH &path)
  * sql_path (in/out)       : path
  */
 int
-db_json_path_unquote_object_keys (std::string &sql_path)
+db_json_path_unquote_object_keys (db_json_string &sql_path)
 {
   // todo: rewrite as json_path.dump () + unquoting the object_keys
-  std::vector<std::string> tokens;
-  int error_code = db_json_split_path_by_delimiters (sql_path, ".[", false, tokens);
+  db_json_vec<db_json_string> tokens (db_json_container_heap_id ());
+  int error_code = db_json_split_path_by_delimiters (sql_path, db_json_string (db_json_container_heap_id (), ".["), false,
+		   tokens);
   if (error_code != NO_ERROR)
     {
       ASSERT_ERROR ();
       return error_code;
     }
-  std::string res = "$";
+  db_json_string res (db_json_container_heap_id (), "$");
 
   assert (!tokens.empty () && tokens[0] == "$");
   for (std::size_t i = 1; i < tokens.size(); ++i)
@@ -571,7 +573,7 @@ db_json_path_unquote_object_keys (std::string &sql_path)
       if (tokens[i][0] == '"')
 	{
 	  res += ".";
-	  std::string unquoted = tokens[i].substr (1, tokens[i].length () - 2);
+	  db_json_string unquoted = tokens[i].substr (1, tokens[i].length () - 2);
 	  std::size_t start = 0;
 
 	  if (db_json_path_is_token_valid_unquoted_object_key (unquoted, start) && start >= unquoted.length ())
@@ -601,7 +603,7 @@ db_json_path_unquote_object_keys (std::string &sql_path)
  * example: $[000123] -> $[123]
  */
 static void
-db_json_remove_leading_zeros_index (std::string &index)
+db_json_remove_leading_zeros_index (db_json_string &index)
 {
   // trim leading zeros
   auto first_non_zero = std::find_if_not (index.begin (), index.end (), db_json_iszero);
@@ -615,25 +617,27 @@ db_json_remove_leading_zeros_index (std::string &index)
 
 PATH_TOKEN::PATH_TOKEN ()
   : m_type (array_index)
+  , m_object_key (db_json_container_heap_id ())
 {
 
 }
 
 PATH_TOKEN::PATH_TOKEN (token_type type, unsigned long array_idx)
   : m_type (type)
+  , m_object_key (db_json_container_heap_id ())
   , m_array_idx (array_idx)
 {
 
 }
 
-PATH_TOKEN::PATH_TOKEN (token_type type, std::string &&s)
+PATH_TOKEN::PATH_TOKEN (token_type type, db_json_string &&s)
   : m_type (type)
   , m_object_key (std::move (s))
 {
 
 }
 
-const std::string &
+const db_json_string &
 PATH_TOKEN::get_object_key () const
 {
   assert (m_type == object_key);
@@ -686,11 +690,12 @@ JSON_PATH::push_array_index (unsigned long idx)
 void
 JSON_PATH::push_array_index_wildcard ()
 {
-  m_path_tokens.emplace_back (PATH_TOKEN::token_type::array_index_wildcard, std::string ("*"));
+  m_path_tokens.emplace_back (PATH_TOKEN::token_type::array_index_wildcard,
+			      db_json_string (db_json_container_heap_id (), "*"));
 }
 
 void
-JSON_PATH::push_object_key (std::string &&object_key)
+JSON_PATH::push_object_key (db_json_string &&object_key)
 {
   m_path_tokens.emplace_back (PATH_TOKEN::token_type::object_key, std::move (object_key));
 }
@@ -698,13 +703,15 @@ JSON_PATH::push_object_key (std::string &&object_key)
 void
 JSON_PATH::push_object_key_wildcard ()
 {
-  m_path_tokens.emplace_back (PATH_TOKEN::token_type::object_key_wildcard, std::string ("*"));
+  m_path_tokens.emplace_back (PATH_TOKEN::token_type::object_key_wildcard,
+			      db_json_string (db_json_container_heap_id (), "*"));
 }
 
 void
 JSON_PATH::push_double_wildcard ()
 {
-  m_path_tokens.emplace_back (PATH_TOKEN::token_type::double_wildcard, std::string ("**"));
+  m_path_tokens.emplace_back (PATH_TOKEN::token_type::double_wildcard,
+			      db_json_string (db_json_container_heap_id (), "**"));
 }
 
 void
@@ -726,20 +733,24 @@ JSON_PATH::contains_wildcard () const
   return false;
 }
 
-std::string
+db_json_string
 JSON_PATH::dump_json_path () const
 {
-  std::string res = "$";
+  db_json_string res (db_json_container_heap_id (), "$");
 
   for (const auto &tkn : m_path_tokens)
     {
       switch (tkn.m_type)
 	{
 	case PATH_TOKEN::array_index:
+	{
+	  char buf[32];
+	  std::snprintf (buf, sizeof (buf), "%lu", tkn.get_array_index ());
 	  res += '[';
-	  res += std::to_string (tkn.get_array_index ());
+	  res += buf;
 	  res += ']';
-	  break;
+	}
+	break;
 	case PATH_TOKEN::array_index_wildcard:
 	  res += "[*]";
 	  break;
@@ -837,7 +848,7 @@ JSON_PATH::set (JSON_VALUE &jd, const JSON_VALUE &jv, JSON_PRIVATE_MEMPOOL &allo
 	}
       else if (val->IsObject ())
 	{
-	  std::string encoded_key = db_json_json_string_as_utf8 (tkn.get_object_key ());
+	  db_json_string encoded_key = db_json_json_string_as_utf8 (tkn.get_object_key ());
 	  JSON_VALUE::MemberIterator m = val->FindMember (encoded_key.c_str ());
 	  if (m == val->MemberEnd ())
 	    {
@@ -896,7 +907,7 @@ JSON_PATH::get (const JSON_DOC &jd) const
 	    {
 	      return NULL;
 	    }
-	  std::string encoded_key = db_json_json_string_as_utf8 (tkn.get_object_key ());
+	  db_json_string encoded_key = db_json_json_string_as_utf8 (tkn.get_object_key ());
 	  JSON_VALUE::ConstMemberIterator m = val->FindMember (encoded_key.c_str ());
 	  if (m == val->MemberEnd ())
 	    {
@@ -914,8 +925,8 @@ JSON_PATH::get (const JSON_DOC &jd) const
 
 void
 JSON_PATH::extract_from_subtree (const JSON_PATH &path, size_t tkn_array_offset, const JSON_VALUE &jv,
-				 std::unordered_set<const JSON_VALUE *> &vals_hash_set,
-				 std::vector<const JSON_VALUE *> &vals)
+				 db_json_set<const JSON_VALUE *> &vals_hash_set,
+				 db_json_vec<const JSON_VALUE *> &vals)
 {
   if (tkn_array_offset == path.get_token_count ())
     {
@@ -970,7 +981,7 @@ JSON_PATH::extract_from_subtree (const JSON_PATH &path, size_t tkn_array_offset,
 	{
 	case PATH_TOKEN::token_type::object_key:
 	{
-	  std::string encoded_key = db_json_json_string_as_utf8 (crt_tkn.get_object_key ());
+	  db_json_string encoded_key = db_json_json_string_as_utf8 (crt_tkn.get_object_key ());
 	  JSON_VALUE::ConstMemberIterator m = jv.FindMember (encoded_key.c_str ());
 	  if (m == jv.MemberEnd ())
 	    {
@@ -1001,11 +1012,11 @@ JSON_PATH::extract_from_subtree (const JSON_PATH &path, size_t tkn_array_offset,
   // Json scalars are ignored if there is a remaining suffix
 }
 
-std::vector<const JSON_VALUE *>
+db_json_vec<const JSON_VALUE *>
 JSON_PATH::extract (const JSON_DOC &jd) const
 {
-  std::unordered_set<const JSON_VALUE *> vals_hash_set;
-  std::vector<const JSON_VALUE *> res;
+  db_json_set<const JSON_VALUE *> vals_hash_set (db_json_container_heap_id ());
+  db_json_vec<const JSON_VALUE *> res (db_json_container_heap_id ());
 
   extract_from_subtree (*this, 0, db_json_doc_to_value (jd), vals_hash_set, res);
 
@@ -1043,7 +1054,7 @@ JSON_PATH::erase (JSON_DOC &jd) const
 	{
 	  return false;
 	}
-      std::string encoded_key = db_json_json_string_as_utf8 (tkn.get_object_key ());
+      db_json_string encoded_key = db_json_json_string_as_utf8 (tkn.get_object_key ());
       return value->EraseMember (encoded_key.c_str ());
     }
 
@@ -1136,7 +1147,7 @@ JSON_PATH::parent_exists (JSON_DOC &jd) const
 int
 JSON_PATH::parse (const char *path)
 {
-  std::string sql_path_string (path);
+  db_json_string sql_path_string (db_json_container_heap_id (), path);
   JSON_PATH_TYPE json_path_type = db_json_get_path_type (sql_path_string);
 
   if (json_path_type == JSON_PATH_TYPE::JSON_PATH_POINTER)
@@ -1159,7 +1170,7 @@ JSON_PATH::parse (const char *path)
 }
 
 int
-JSON_PATH::from_json_pointer (const std::string &pointer_path)
+JSON_PATH::from_json_pointer (const db_json_string &pointer_path)
 {
   typedef rapidjson::GenericPointer<JSON_VALUE>::Token TOKEN;
   static const rapidjson::SizeType kPointerInvalidIndex = rapidjson::kPointerInvalidIndex;
@@ -1189,7 +1200,8 @@ JSON_PATH::from_json_pointer (const std::string &pointer_path)
       else if (rapid_token.length == 1 && rapid_token.name[0] == '-' )
 	{
 	  // '-' special idx token
-	  m_path_tokens.emplace_back (PATH_TOKEN::token_type::array_end_index, "-");
+	  m_path_tokens.emplace_back (PATH_TOKEN::token_type::array_end_index,
+				      db_json_string (db_json_container_heap_id (), "-"));
 	}
       else
 	{
@@ -1202,7 +1214,7 @@ JSON_PATH::from_json_pointer (const std::string &pointer_path)
 	      return error_code;
 	    }
 
-	  push_object_key (escaped);
+	  push_object_key (db_json_string (db_json_container_heap_id (), escaped, escaped_size));
 	  db_private_free (NULL, escaped);
 	}
     }

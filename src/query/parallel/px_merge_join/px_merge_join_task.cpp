@@ -32,6 +32,8 @@
 #include "query_executor.h"
 #include "storage_common.h"
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -256,7 +258,7 @@ exit_on_stop:
     merge_task::retire ()
     {
       m_task_manager.end_task ();
-      delete this;
+      shmem_delete (SHMEM_ID_THREAD_MGR, this);
     }
 
     void

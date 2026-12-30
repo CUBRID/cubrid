@@ -78,34 +78,34 @@ namespace cubmethod
       ~method_invoke_group ();
 
       void begin ();
-      int prepare (std::vector<std::reference_wrapper<DB_VALUE>> &arg_base);
-      int execute (std::vector<std::reference_wrapper<DB_VALUE>> &arg_base);
+      int prepare (pl_vec<std::reference_wrapper<DB_VALUE>> &arg_base);
+      int execute (pl_vec<std::reference_wrapper<DB_VALUE>> &arg_base);
       void end ();
 
       int get_num_methods ();
       DB_VALUE &get_return_value (int index);
 
       METHOD_GROUP_ID get_id () const;
-      std::queue<cubmem::block> &get_data_queue ();
+      pl_queue<cubmem::block> &get_data_queue ();
 
       bool is_running () const;
 
       // error
-      std::string get_error_msg ();
-      void set_error_msg (const std::string &msg);
+      pl_str get_error_msg ();
+      void set_error_msg (const pl_str &msg);
 
       void destroy_resources ();
 
     private:
       bool m_is_running;
 
-      std::string m_err_msg;
+      pl_str m_err_msg { pl_heap_id () };
 
       METHOD_GROUP_ID m_id;
       cubpl::execution_stack *m_stack;
       cubpl::pl_signature_array *m_sig_array;
 
-      std::vector <DB_VALUE> m_result_vector;	/* placeholder for result value */
+      pl_vec <DB_VALUE> m_result_vector { pl_heap_id () };	/* placeholder for result value */
   };
 
 } // namespace cubmethod

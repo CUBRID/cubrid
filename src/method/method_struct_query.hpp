@@ -27,6 +27,7 @@
 #include "system.h" /* QUERY_ID */
 #include "dbtype_def.h"
 #include "packable_object.hpp"
+#include "sp_constants.hpp"
 
 namespace cubmethod
 {
@@ -56,15 +57,15 @@ namespace cubmethod
   {
     column_info ();
     column_info (int db_type, int set_type, short scale, int prec, char charset,
-		 std::string col_name);
+		 std::string_view col_name);
     column_info (int db_type, int set_type, short scale, int prec, char charset,
-		 std::string col_name, std::string written_col_name, std::string default_value, char auto_increment,
-		 char unique_key, char primary_key, char reverse_index, char reverse_unique,
-		 char foreign_key, char shared, std::string attr_name, std::string class_name,
+		 std::string_view col_name, std::string_view written_col_name, std::string_view default_value,
+		 char auto_increment, char unique_key, char primary_key, char reverse_index, char reverse_unique,
+		 char foreign_key, char shared, std::string_view attr_name, std::string_view class_name,
 		 char nullable);
 
-    std::string class_name;
-    std::string attr_name;
+    pl_str class_name { pl_heap_id () };
+    pl_str attr_name { pl_heap_id () };
 
     int db_type;
     int set_type;
@@ -72,8 +73,8 @@ namespace cubmethod
     short scale;
     int prec;
     char charset;
-    std::string col_name;
-    std::string written_col_name; /* column name as written by the user in the SELECT list (e.g. "T.col") */
+    pl_str col_name { pl_heap_id () };
+    pl_str written_col_name { pl_heap_id () }; /* column name as written by the user in the SELECT list (e.g. "T.col") */
     char is_non_null;
 
     char auto_increment;
@@ -83,7 +84,7 @@ namespace cubmethod
     char reverse_unique;
     char foreign_key;
     char shared;
-    std::string default_value_string;
+    pl_str default_value_string { pl_heap_id () };
 
     void pack (cubpacking::packer &serializator) const override;
     void unpack (cubpacking::unpacker &deserializator) override;
@@ -104,7 +105,7 @@ namespace cubmethod
     int handle_id;
     int stmt_type; /* CUBRID_STMT_TYPE */
     int num_markers;
-    std::vector<column_info> column_infos; // num_columns = column_infos.size()
+    pl_vec<column_info> column_infos { pl_heap_id () }; // num_columns = column_infos.size()
 
     void pack (cubpacking::packer &serializator) const override;
     void unpack (cubpacking::unpacker &deserializator) override;
@@ -121,10 +122,10 @@ namespace cubmethod
     // DB_VALUE dbval_ret;
     int num_args;
     bool is_first_out; /* ? = call xxx (?) */
-    std::vector<DB_VALUE> dbval_args; /* # of num_args + 1 */
-    std::vector<int> param_modes; /* # of num_args */
+    pl_vec<DB_VALUE> dbval_args { pl_heap_id () }; /* # of num_args + 1 */
+    pl_vec<int> param_modes { pl_heap_id () }; /* # of num_args */
 
-    int set_is_first_out (std::string &sql_stmt);
+    int set_is_first_out (pl_str &sql_stmt);
     int set_prepare_call_info (int num_args);
     void clear ();
 
@@ -160,8 +161,8 @@ namespace cubmethod
     int max_field;
     int is_forward_only;
     int has_parameter; // 2: params are for Java, 1: params are for cubrid, 0: no params
-    std::vector<DB_VALUE> param_values;
-    std::vector<int> param_modes;
+    pl_vec<DB_VALUE> param_values { pl_heap_id () };
+    pl_vec<int> param_modes { pl_heap_id () };
 
     void pack (cubpacking::packer &serializator) const override;
     void unpack (cubpacking::unpacker &deserializator) override;
@@ -180,7 +181,7 @@ namespace cubmethod
     query_result_info qresult_info;
 
     /* If column info is included, the following three variables are packed */
-    std::vector<column_info> column_infos;
+    pl_vec<column_info> column_infos { pl_heap_id () };
     int stmt_type; /* CUBRID_STMT_TYPE */
     int num_markers;
 
@@ -197,14 +198,14 @@ namespace cubmethod
   struct result_tuple_info : public cubpacking::packable_object
   {
     result_tuple_info ();
-    result_tuple_info (int index, std::vector<DB_VALUE> &attributes);
-    result_tuple_info (int idx, std::vector<DB_VALUE> &attr, OID &oid_val);
+    result_tuple_info (int index, pl_vec<DB_VALUE> &attributes);
+    result_tuple_info (int idx, pl_vec<DB_VALUE> &attr, OID &oid_val);
     result_tuple_info (result_tuple_info &&other);
 
     ~result_tuple_info ();
 
     int index;
-    std::vector<DB_VALUE> attributes;
+    pl_vec<DB_VALUE> attributes { pl_heap_id () };
     OID oid;
 
     void pack (cubpacking::packer &serializator) const override;
@@ -216,7 +217,7 @@ namespace cubmethod
   {
     fetch_info () = default;
 
-    std::vector<result_tuple_info> tuples;
+    pl_vec<result_tuple_info> tuples { pl_heap_id () };
 
     void pack (cubpacking::packer &serializator) const override;
     void unpack (cubpacking::unpacker &deserializator) override;
@@ -226,7 +227,7 @@ namespace cubmethod
   struct make_outresult_info : public cubpacking::packable_object
   {
     query_result_info qresult_info;
-    std::vector<column_info> column_infos;
+    pl_vec<column_info> column_infos { pl_heap_id () };
 
     void pack (cubpacking::packer &serializator) const override;
     void unpack (cubpacking::unpacker &deserializator) override;
@@ -236,7 +237,7 @@ namespace cubmethod
   struct get_generated_keys_info : public cubpacking::packable_object
   {
     query_result_info qresult_info;
-    std::vector<column_info> column_infos;
+    pl_vec<column_info> column_infos { pl_heap_id () };
     fetch_info generated_keys;
 
     void pack (cubpacking::packer &serializator) const override;

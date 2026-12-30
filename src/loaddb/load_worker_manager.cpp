@@ -32,6 +32,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <set>
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -62,13 +64,13 @@ namespace cubload
 
   static std::mutex g_wp_mutex;
   static std::condition_variable g_wp_condvar;
-  std::set<session *> g_active_sessions;
+  load_set<session *> g_active_sessions (shmem_heap_id (SHMEM_ID_LOADDB));
   static worker_pool_type<cubthread::stats_t::on> *g_worker_pool;
   static worker_entry_manager *g_wp_entry_manager;
   static cubthread::worker_pool_task_capper *g_wp_task_capper;
 
   worker_entry_manager::worker_entry_manager (unsigned int pool_size)
-    : m_driver_pool (pool_size)
+    : m_driver_pool (shmem_heap_id (SHMEM_ID_LOADDB), pool_size)
   {
     //
   }
@@ -111,7 +113,7 @@ namespace cubload
   void
   worker_manager_register_session (session &load_session)
   {
-    g_wp_mutex.lock ();
+    std::lock_guard<std::mutex> lock (g_wp_mutex);
 
     if (g_active_sessions.empty ())
       {
@@ -120,11 +122,40 @@ namespace cubload
 
 	unsigned int pool_size = prm_get_integer_value (PRM_ID_LOADDB_WORKER_COUNT);
 
-	g_wp_entry_manager = new worker_entry_manager (pool_size);
-	g_worker_pool = thread_create_worker_pool<cubthread::stats_t::on> (pool_size, 1, "loaddb", *g_wp_entry_manager, true);
-	// m_log = false
+	try
+	  {
+	    g_wp_entry_manager = shmem_new (SHMEM_ID_LOADDB, worker_entry_manager, pool_size);
+	    if (g_wp_entry_manager == NULL)
+	      {
+		throw std::bad_alloc ();
+	      }
+	    g_worker_pool = thread_create_worker_pool<cubthread::stats_t::on> (pool_size, 1, "loaddb",
+			    *g_wp_entry_manager, true);
+	    if (g_worker_pool == NULL)
+	      {
+		throw std::bad_alloc ();
+	      }
+	    // m_log = false
 
-	g_wp_task_capper = new cubthread::worker_pool_task_capper (g_worker_pool);
+	    g_wp_task_capper = shmem_new (SHMEM_ID_LOADDB, cubthread::worker_pool_task_capper, g_worker_pool);
+	    if (g_wp_task_capper == NULL)
+	      {
+		throw std::bad_alloc ();
+	      }
+	  }
+	catch (...)
+	  {
+	    if (g_worker_pool != NULL)
+	      {
+		cubthread::get_manager ()->destroy_worker_pool (g_worker_pool);
+		g_worker_pool = NULL;
+	      }
+	    shmem_delete (SHMEM_ID_LOADDB, g_wp_task_capper);
+	    g_wp_task_capper = NULL;
+	    shmem_delete (SHMEM_ID_LOADDB, g_wp_entry_manager);
+	    g_wp_entry_manager = NULL;
+	    throw;
+	  }
       }
     else
       {
@@ -133,8 +164,6 @@ namespace cubload
       }
 
     g_active_sessions.insert (&load_session);
-
-    g_wp_mutex.unlock ();
   }
 
   void
@@ -152,9 +181,8 @@ namespace cubload
       {
 	// We are the last session so we can safely destroy the worker pool and the manager.
 	cubthread::get_manager ()->destroy_worker_pool (g_worker_pool);
-	delete g_wp_entry_manager;
-
-	delete g_wp_task_capper;
+	shmem_delete (SHMEM_ID_LOADDB, g_wp_entry_manager);
+	shmem_delete (SHMEM_ID_LOADDB, g_wp_task_capper);
 
 	g_worker_pool = NULL;
 	g_wp_entry_manager = NULL;

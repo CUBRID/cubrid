@@ -39,6 +39,13 @@
 #include "network_interface_cl.h"
 #include "internal_lob_stream_kind.h"
 #endif
+#if defined (SERVER_MODE)
+#include "load_driver.hpp"
+#include "session.h"
+#include "thread_manager.hpp"
+#endif
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 #include <climits>
 #include <cstdarg>
@@ -65,10 +72,55 @@
 namespace cubload
 {
 
+  static std::istream &
+  load_getline (std::istream &is, load_str &str)
+  {
+    str.clear ();
+    char buf[8192];
+    bool got_any = false;
+    for (;;)
+      {
+	is.getline (buf, sizeof (buf));
+	std::streamsize n = is.gcount ();
+	if (is.good ())
+	  {
+	    if (n > 1)
+	      {
+		str.append (buf, static_cast<size_t> (n - 1));
+	      }
+	    return is;
+	  }
+	if (is.eof ())
+	  {
+	    if (n > 0)
+	      {
+		str.append (buf, static_cast<size_t> (n));
+		is.clear (std::ios::eofbit);
+	      }
+	    else if (got_any)
+	      {
+		is.clear (std::ios::eofbit);
+	      }
+	    return is;
+	  }
+	if (is.fail () && !is.bad ())
+	  {
+	    if (n > 0)
+	      {
+		str.append (buf, static_cast<size_t> (n));
+		got_any = true;
+	      }
+	    is.clear ();
+	    continue;
+	  }
+	return is;
+      }
+  }
+
   /*
    * A wrapper function for calling batch handler. Used by split function and does some extra checks
    */
-  int handle_batch (batch_handler &handler, class_id clsid, std::string &batch_content, batch_id &batch_id,
+  int handle_batch (batch_handler &handler, class_id clsid, load_str &batch_content, batch_id &batch_id,
 		    int64_t line_offset, int64_t &rows);
 
   /*
@@ -79,19 +131,19 @@ namespace cubload
   /*
    * Check if a given string starts with a given prefix, ignoring the case of ASCII letters
    */
-  bool starts_with_ignore_case (const std::string &str, const char *prefix);
+  bool starts_with_ignore_case (const load_str &str, const char *prefix);
 
   /*
    * Check if a given string ends with a given suffix
    */
-  bool ends_with (const std::string &str, const std::string &suffix);
+  bool ends_with (const load_str &str, const load_str &suffix);
 
   /*
    * Trim whitespaces on the right of the string. String is passed as reference and it will be modified
    */
-  void rtrim (std::string &str);
+  void rtrim (load_str &str);
 
-  int expand_internal_lob_refs (std::string &row, const internal_lob_sidecar_map &sidecar, bool sidecar_available,
+  int expand_internal_lob_refs (load_str &row, const internal_lob_sidecar_map &sidecar, bool sidecar_available,
 				class_id clsid, batch_id id, bool check_only);
 }
 
@@ -99,17 +151,38 @@ namespace cubload
 namespace cubload
 {
 
+#if defined (SERVER_MODE)
+  cubmem::heap_id
+  load_current_session_heap_id () noexcept
+  {
+    THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+    if (thread_p == NULL)
+      {
+	return cubmem::heap_id (0);
+      }
+    if (thread_p->m_loaddb_driver != NULL && thread_p->m_loaddb_driver->get_heap_id ().value != 0)
+      {
+	return thread_p->m_loaddb_driver->get_heap_id ();
+      }
+    if (thread_p->conn_entry != NULL && thread_p->conn_entry->session_p != NULL)
+      {
+	return cubmem::heap_id (session_get_workmem_heap_id (thread_p));
+      }
+    return cubmem::heap_id (0);
+  }
+#endif
+
   batch::batch ()
     : m_id (NULL_BATCH_ID)
     , m_clsid (NULL_CLASS_ID)
-    , m_content ()
+    , m_content (load_heap_id ())
     , m_line_offset (0)
     , m_rows (0)
   {
     //
   }
 
-  batch::batch (batch_id id, class_id clsid, std::string &content, int64_t line_offset, int64_t rows)
+  batch::batch (batch_id id, class_id clsid, load_str &content, int64_t line_offset, int64_t rows)
     : m_id (id)
     , m_clsid (clsid)
     , m_content (std::move (content))
@@ -159,7 +232,7 @@ namespace cubload
     return m_line_offset;
   }
 
-  const std::string &
+  const load_str &
   batch::get_content () const
   {
     return m_content;
@@ -204,10 +277,10 @@ namespace cubload
   }
 
   load_args::load_args ()
-    : volume ()
-    , input_file ()
-    , user_name ()
-    , password ()
+    : volume (load_heap_id ())
+    , input_file (load_heap_id ())
+    , user_name (load_heap_id ())
+    , password (load_heap_id ())
     , syntax_check (false)
     , load_only (false)
     , estimated_size (0)
@@ -216,22 +289,23 @@ namespace cubload
     , periodic_commit (0)
     , verbose_commit (false)
     , no_oid_hint (false)
-    , schema_file ()
-    , index_file ()
-    , object_file ()
-    , error_file ()
+    , schema_file (load_heap_id ())
+    , index_file (load_heap_id ())
+    , trigger_file (load_heap_id ())
+    , object_file (load_heap_id ())
+    , error_file (load_heap_id ())
     , ignore_logging (false)
     , compare_storage_order (false)
-    , table_name ()
-    , ignore_class_file ()
-    , ignore_classes ()
-    , m_ignored_errors ()
+    , table_name (load_heap_id ())
+    , ignore_class_file (load_heap_id ())
+    , ignore_classes (load_heap_id ())
+    , m_ignored_errors (load_heap_id ())
     , no_user_specified_name (false)
-    , schema_file_list ()
+    , schema_file_list (load_heap_id ())
     , cs_mode (false)
     , repartitioning (false)
-    , repartition_tables ()
-    , repartition_partitions ()
+    , repartition_tables (load_heap_id ())
+    , repartition_partitions (load_heap_id ())
   {
     //
   }
@@ -261,7 +335,7 @@ namespace cubload
     serializator.pack_string (ignore_class_file);
 
     serializator.pack_bigint (ignore_classes.size ());
-    for (const std::string &ignore_class : ignore_classes)
+    for (const load_str &ignore_class : ignore_classes)
       {
 	serializator.pack_string (ignore_class);
       }
@@ -275,12 +349,12 @@ namespace cubload
 
     serializator.pack_bool (repartitioning);
     serializator.pack_bigint (repartition_tables.size ());
-    for (const std::string &table : repartition_tables)
+    for (const load_str &table : repartition_tables)
       {
 	serializator.pack_string (table);
       }
     serializator.pack_bigint (repartition_partitions.size ());
-    for (const std::string &partition : repartition_partitions)
+    for (const load_str &partition : repartition_partitions)
       {
 	serializator.pack_string (partition);
       }
@@ -316,7 +390,7 @@ namespace cubload
 
     for (size_t i = 0; i < ignore_classes_size; ++i)
       {
-	std::string ignore_class;
+	load_str ignore_class (load_heap_id ());
 	deserializator.unpack_string (ignore_class);
 	ignore_classes.push_back (ignore_class);
       }
@@ -334,14 +408,14 @@ namespace cubload
     deserializator.unpack_bool (repartitioning);
     size_t repartition_tables_size = 0;
     deserializator.unpack_bigint (repartition_tables_size);
-    repartition_tables.resize (repartition_tables_size);
+    repartition_tables.resize (repartition_tables_size, load_str (load_heap_id ()));
     for (size_t i = 0; i < repartition_tables_size; i++)
       {
 	deserializator.unpack_string (repartition_tables[i]);
       }
     size_t repartition_partitions_size = 0;
     deserializator.unpack_bigint (repartition_partitions_size);
-    repartition_partitions.resize (repartition_partitions_size);
+    repartition_partitions.resize (repartition_partitions_size, load_str (load_heap_id ()));
     for (size_t i = 0; i < repartition_partitions_size; i++)
       {
 	deserializator.unpack_string (repartition_partitions[i]);
@@ -373,7 +447,7 @@ namespace cubload
     size += serializator.get_packed_string_size (ignore_class_file, size);
 
     size += serializator.get_packed_bigint_size (size); // ignore_classes size
-    for (const std::string &ignore_class : ignore_classes)
+    for (const load_str &ignore_class : ignore_classes)
       {
 	size += serializator.get_packed_string_size (ignore_class, size);
       }
@@ -388,12 +462,12 @@ namespace cubload
 
     size += serializator.get_packed_bool_size (size); // repartitioning
     size += serializator.get_packed_bigint_size (size); // repartition_tables size
-    for (const std::string &table : repartition_tables)
+    for (const load_str &table : repartition_tables)
       {
 	size += serializator.get_packed_string_size (table, size);
       }
     size += serializator.get_packed_bigint_size (size); // repartition_partitions size
-    for (const std::string &partition : repartition_partitions)
+    for (const load_str &partition : repartition_partitions)
       {
 	size += serializator.get_packed_string_size (partition, size);
       }
@@ -410,13 +484,13 @@ namespace cubload
 	return NO_ERROR;
       }
 
-    std::ifstream file (ignore_class_file, std::fstream::in);
+    std::ifstream file (ignore_class_file.c_str (), std::fstream::in);
     if (!file)
       {
 	return ER_FILE_UNKNOWN_FILE;
       }
 
-    for (std::string line; std::getline (file, line);)
+    for (load_str line (load_heap_id ()); load_getline (file, line);)
       {
 	rtrim (line);
 	if (line.size () > DB_MAX_IDENTIFIER_LENGTH)
@@ -427,7 +501,7 @@ namespace cubload
 	  }
 
 	const char *fmt= "%s";
-	std::string class_name (line.size (), '\0');
+	load_str class_name (load_heap_id (), line.size (), '\0');
 
 	// scan first string, and ignore rest of the line
 	sscanf (line.c_str (), fmt, class_name.c_str ());
@@ -445,7 +519,7 @@ namespace cubload
 	// Make the string to be lower case and take into consideration all types of characters.
 	intl_identifier_lower (class_name.c_str (), lower_case_string);
 
-	ignore_classes.emplace_back (lower_case_string);
+	ignore_classes.emplace_back (load_heap_id (), lower_case_string);
       }
 
     file.close ();
@@ -480,9 +554,15 @@ namespace cubload
   void
   string_type::destroy ()
   {
+    destroy (load_heap_id ());
+  }
+
+  void
+  string_type::destroy (cubmem::heap_id heap_id)
+  {
     if (need_free_val)
       {
-	delete [] val;
+	load_delete_array (heap_id, val);
 
 	val = NULL;
 	size = 0;
@@ -542,6 +622,7 @@ namespace cubload
   text_token::text_token (const constant_type *cons)
     : m_text (NULL)
     , m_size (0)
+    , m_heap_id (load_heap_id ())
     , m_heap (NULL)
   {
     if (cons == NULL)
@@ -572,7 +653,7 @@ namespace cubload
 	     * nothrow form cannot be spelled here. malloc behaves the same way
 	     * in every build and needs no exception to reach the C error model.
 	     */
-	    m_heap = (char *) malloc (total + 1);
+	    m_heap = (char *) load_alloc (m_heap_id, total + 1);
 	    if (m_heap == NULL)
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_MEMORY_ERROR, 0);
@@ -614,7 +695,7 @@ namespace cubload
   {
     if (m_heap != NULL)
       {
-	free (m_heap);
+	load_free (m_heap_id, m_heap);
       }
   }
 
@@ -624,8 +705,8 @@ namespace cubload
     , current_line {0}
     , last_committed_line (0)
     , rows_failed (0)
-    , error_message ()
-    , log_message ()
+    , error_message (load_heap_id ())
+    , log_message (load_heap_id ())
   {
     //
   }
@@ -709,11 +790,11 @@ namespace cubload
     : m_load_client_type (DB_CLIENT_TYPE_LOADDB_UTILITY)
     , m_load_completed (false)
     , m_load_failed (false)
-    , m_load_stats ()
+    , m_load_stats (load_heap_id ())
   {
   }
 
-  load_status::load_status (int load_client_type, bool load_completed, bool load_failed, std::vector<stats> &load_stats)
+  load_status::load_status (int load_client_type, bool load_completed, bool load_failed, load_vec<stats> &load_stats)
     : m_load_client_type (load_client_type)
     , m_load_completed (load_completed)
     , m_load_failed (load_failed)
@@ -758,7 +839,7 @@ namespace cubload
     return m_load_failed;
   }
 
-  std::vector<stats> &
+  load_vec<stats> &
   load_status::get_load_stats ()
   {
     return m_load_stats;
@@ -812,13 +893,14 @@ namespace cubload
 
 
 #define LOADDB_BUFFER_SIZE_LIMIT ((size_t)(((1024 * 1024 * 2) - 1) * 1024LL)) /* (2GB - 1K) */
-  static std::string
-  internal_lob_sidecar_path (const std::string &object_file)
+  static load_str
+  internal_lob_sidecar_path (const load_str &object_file)
   {
-    const std::string object_suffix = "_objects";
+    const load_str object_suffix (load_heap_id (), "_objects");
 
     if (object_file.size () >= object_suffix.size ()
-	&& object_file.compare (object_file.size () - object_suffix.size (), object_suffix.size (), object_suffix) == 0)
+	&& object_file.view ().compare (object_file.size () - object_suffix.size (), object_suffix.size (),
+					object_suffix.view ()) == 0)
       {
 	return object_file.substr (0, object_file.size () - object_suffix.size ()) + INTERNAL_LOB_SIDECAR_SUFFIX;
       }
@@ -836,18 +918,18 @@ namespace cubload
   /* Format 2 records the unload-time charset and collation.  CLOB / BLOB keep no per-value charset, so a charset
    * mismatch is refused when the unload holds a LOB value (its bytes would read as other characters). */
   static int
-  internal_lob_sidecar_read_charset (std::ifstream &sidecar_file, std::string &file_charset, const char *&db_charset)
+  internal_lob_sidecar_read_charset (std::ifstream &sidecar_file, load_str &file_charset, const char *&db_charset)
   {
-    std::string line;
+    load_str line (load_heap_id ());
     std::size_t tab;
 
-    if (!std::getline (sidecar_file, line))
+    if (!load_getline (sidecar_file, line))
       {
 	return internal_lob_sidecar_set_error ();
       }
 
     tab = line.find ('\t');
-    file_charset = (tab == std::string::npos) ? line : line.substr (0, tab);
+    file_charset = (tab == load_str::npos) ? line : line.substr (0, tab);
     db_charset = lang_charset_name (LANG_SYS_CODESET);
     if (file_charset.empty () || db_charset == NULL)
       {
@@ -876,7 +958,7 @@ namespace cubload
   }
 
   static bool
-  internal_lob_sidecar_read_field (std::ifstream &sidecar_file, std::string &field, char delimiter)
+  internal_lob_sidecar_read_field (std::ifstream &sidecar_file, load_str &field, char delimiter)
   {
     char ch;
 
@@ -894,11 +976,12 @@ namespace cubload
   }
 
   static int
-  internal_lob_sidecar_parse_entry (std::ifstream &sidecar_file, const std::shared_ptr<const std::string> &path,
+  internal_lob_sidecar_parse_entry (std::ifstream &sidecar_file, const std::shared_ptr<const load_str> &path,
 				    int format_version,
 				    internal_lob_sidecar_map &sidecar)
   {
-    std::string type_field, key_len_field, key, data_len_field, bit_len_field;
+    load_str type_field (load_heap_id ()), key_len_field (load_heap_id ()), key (load_heap_id ()),
+	     data_len_field (load_heap_id ()), bit_len_field (load_heap_id ());
     char *endptr = NULL;
     unsigned long key_len;
     long long data_len;
@@ -950,7 +1033,7 @@ namespace cubload
 
     if (format_version >= 2)
       {
-	std::string comp_field, stored_len_field;
+	load_str comp_field (load_heap_id ()), stored_len_field (load_heap_id ());
 	long long stored_len;
 
 	if (!internal_lob_sidecar_read_field (sidecar_file, comp_field, '\t')
@@ -1009,13 +1092,13 @@ namespace cubload
   }
 
   int
-  load_internal_lob_sidecar (const std::string &object_file_name, internal_lob_sidecar_map &sidecar,
+  load_internal_lob_sidecar (const load_str &object_file_name, internal_lob_sidecar_map &sidecar,
 			     bool &sidecar_available)
   {
-    std::string path;
+    load_str path (load_heap_id ());
     std::ifstream sidecar_file;
-    std::string line;
-    std::string file_charset;
+    load_str line (load_heap_id ());
+    load_str file_charset (load_heap_id ());
     const char *db_charset = NULL;
     int format_version = 1;
 
@@ -1028,13 +1111,13 @@ namespace cubload
       }
 
     path = internal_lob_sidecar_path (object_file_name);
-    sidecar_file.open (path, std::ios::in | std::ios::binary);
+    sidecar_file.open (path.c_str (), std::ios::in | std::ios::binary);
     if (!sidecar_file.is_open ())
       {
 	return NO_ERROR;
       }
 
-    if (!std::getline (sidecar_file, line))
+    if (!load_getline (sidecar_file, line))
       {
 	return internal_lob_sidecar_set_error ();
       }
@@ -1061,7 +1144,8 @@ namespace cubload
 	  }
       }
 
-    std::shared_ptr<const std::string> shared_path = std::make_shared<const std::string> (path);
+    std::shared_ptr<const load_str> shared_path = std::allocate_shared<const load_str> (
+		cubmem::alloc_of<load_str> (load_heap_id ()), path);
 
     while (!sidecar_file.eof ())
       {
@@ -1090,11 +1174,11 @@ namespace cubload
    * cached.  Thread-local: one loader thread reads one entry at a time. */
   struct internal_lob_sidecar_block_index
   {
-    std::string path;
+    load_str path { load_heap_id () };
     std::streamoff body_offset = -1;
-    std::vector<std::pair<DB_BIGINT, std::streamoff>> blocks;	/* plain start -> header position */
+    load_vec<std::pair<DB_BIGINT, std::streamoff>> blocks { load_heap_id () };	/* plain start -> header position */
     DB_BIGINT cached_block_start = -1;
-    std::vector<char> cached_plain;
+    load_vec<char> cached_plain { load_heap_id () };
   };
 
   static int
@@ -1159,12 +1243,12 @@ namespace cubload
    * pieces, and opening the file again for each piece dominated the cost; only a path change reopens. */
   struct internal_lob_sidecar_open_file
   {
-    std::string path;
+    load_str path { load_heap_id () };
     std::ifstream file;
   };
 
   static std::ifstream &
-  internal_lob_sidecar_open (const std::string &path, bool &opened)
+  internal_lob_sidecar_open (const load_str &path, bool &opened)
   {
     static thread_local internal_lob_sidecar_open_file cache;
 
@@ -1172,7 +1256,7 @@ namespace cubload
       {
 	cache.file.close ();
 	cache.file.clear ();
-	cache.file.open (path, std::ios::in | std::ios::binary);
+	cache.file.open (path.c_str (), std::ios::in | std::ios::binary);
 	cache.path = path;
       }
     else
@@ -1191,7 +1275,7 @@ namespace cubload
 
     bool opened = false;
     std::ifstream &sidecar_file = internal_lob_sidecar_open (*entry.path, opened);
-    std::vector<char> compressed;
+    load_vec<char> compressed (load_heap_id ());
     int copied = 0;
 
     if (!opened)
@@ -1283,7 +1367,7 @@ namespace cubload
   internal_lob_sidecar_read_raw_chunk (const internal_lob_sidecar_entry &entry, DB_BIGINT byte_offset, char *buf,
 				       int buf_size, int *nread)
   {
-    std::vector<char> hex_data;
+    load_vec<char> hex_data (load_heap_id ());
     DB_BIGINT remaining;
     int read_size;
 
@@ -1358,7 +1442,7 @@ namespace cubload
    */
   static int
   internal_lob_make_ref_from_sidecar_entry (class_id clsid, batch_id id, const internal_lob_sidecar_entry &entry,
-      std::string &ref)
+      load_str &ref)
   {
 #if defined (CS_MODE)
     const int frame_payload_size = 64 * 1024;
@@ -1425,10 +1509,12 @@ namespace cubload
       }
     abort_stream = false;
 
+    char slot_buf[32];
+    snprintf (slot_buf, sizeof (slot_buf), "%lld", (long long) slot);
     ref = "^L'";
     ref.push_back (entry.type);
     ref.push_back ('|');
-    ref.append (std::to_string ((long long) slot));
+    ref.append (slot_buf);
     ref.push_back ('\'');
     return NO_ERROR;
 
@@ -1452,10 +1538,16 @@ cleanup:
   }
 
   int
-  expand_internal_lob_refs (std::string &row, const internal_lob_sidecar_map &sidecar, bool sidecar_available,
+  expand_internal_lob_refs (load_str &row, const internal_lob_sidecar_map &sidecar, bool sidecar_available,
 			    class_id clsid, batch_id id, bool check_only)
   {
-    std::string expanded;
+    if (std::memchr (row.data (), '^', row.size ()) == NULL)
+      {
+	return NO_ERROR;
+      }
+
+    load_str expanded (load_heap_id ());
+    expanded.reserve (row.size ());
     bool in_quote = false;
     bool in_dquote = false;
     bool changed = false;
@@ -1496,19 +1588,19 @@ cleanup:
 	  {
 	    size_t token_start = pos + 3;
 	    size_t token_end = row.find ('\'', token_start);
-	    if (token_end == std::string::npos)
+	    if (token_end == load_str::npos)
 	      {
 		return internal_lob_sidecar_set_error ();
 	      }
 
-	    std::string token = row.substr (token_start, token_end - token_start);
+	    load_str token = row.substr (token_start, token_end - token_start);
 	    if (token.size () < 3 || token[1] != '|' || !sidecar_available)
 	      {
 		return internal_lob_sidecar_set_error ();
 	      }
 
 	    char type = token[0];
-	    std::string key = token.substr (2);
+	    load_str key = token.substr (2);
 	    auto found = sidecar.find (key);
 	    if (found == sidecar.end () || found->second.type != type)
 	      {
@@ -1518,12 +1610,12 @@ cleanup:
 	    /* check-only stores no row: the reference keeps its sidecar key and no payload is sent */
 	    if (check_only)
 	      {
-		expanded.append (row, pos, token_end + 1 - pos);
+		expanded.append (row.data () + pos, token_end + 1 - pos);
 		pos = token_end;
 		continue;
 	      }
 
-	    std::string replacement;
+	    load_str replacement (load_heap_id ());
 	    int error = internal_lob_make_ref_from_sidecar_entry (clsid, id, found->second, replacement);
 	    if (error != NO_ERROR)
 	      {
@@ -1548,7 +1640,7 @@ cleanup:
   }
 
   static int
-  append_incomplete_row (std::string &batch_buffer, std::string &one_row_buffer, batch_handler &b_handler,
+  append_incomplete_row (load_str &batch_buffer, load_str &one_row_buffer, batch_handler &b_handler,
 			 class_id &clsid, batch_id &batch_id, int lineno,
 			 int &one_row_lineno, int &batch_start_offset, int64_t &batch_rows,
 			 const internal_lob_sidecar_map &internal_lob_sidecar, bool internal_lob_sidecar_available,
@@ -1619,7 +1711,7 @@ cleanup:
   static int
   gathering_binary_record (std::ifstream &object_file, std::streampos file_end, int lineno, bool class_is_ignored,
 			   bool compressed, std::size_t format_line_size, bool &binary_mode, int64_t &rows,
-			   std::string &one_row_buffer)
+			   load_str &one_row_buffer)
   {
     BIN_REC_SIZE_TYPE binary_length = 0;
     BIN_BLOCK_SIZE_TYPE block_header[3] = { 0, 0, 0 };	/* raw size, row count and checksum of a block */
@@ -1757,7 +1849,7 @@ cleanup:
    *       of the text format may go on, as text rows do, so what follows is told apart rather than rejected here.
    */
   static bool
-  read_format_command (const std::string &line, int (&args)[LOADDB_FORMAT_ARG_COUNT], bool &rest_is_blank)
+  read_format_command (const load_str &line, int (&args)[LOADDB_FORMAT_ARG_COUNT], bool &rest_is_blank)
   {
     const char *p = line.c_str () + strlen ("%format");
 
@@ -1852,7 +1944,7 @@ cleanup:
    *       rows of the batch by one line and the offset has to be pulled back to compensate.
    */
   static void
-  prepend_format_command (std::string &batch_buffer, const std::string &format_string, bool &first_binary_batch,
+  prepend_format_command (load_str &batch_buffer, const load_str &format_string, bool &first_binary_batch,
 			  int &batch_start_offset)
   {
     assert (batch_buffer.empty ());
@@ -1870,7 +1962,7 @@ cleanup:
   }
 
   int
-  split (int batch_size, const std::string &object_file_name, class_handler &c_handler,
+  split (int batch_size, const load_str &object_file_name, class_handler &c_handler,
 	 batch_handler &b_handler, bool check_only)
   {
     int error_code;
@@ -1880,9 +1972,9 @@ cleanup:
     int batch_start_offset = 0;
     class_id clsid = FIRST_CLASS_ID;
     batch_id batch_id = NULL_BATCH_ID;
-    std::string batch_buffer;
-    std::string one_row_buffer;
-    internal_lob_sidecar_map internal_lob_sidecar;
+    load_str batch_buffer (load_heap_id ());
+    load_str one_row_buffer (load_heap_id ());
+    internal_lob_sidecar_map internal_lob_sidecar (load_heap_id ());
     bool internal_lob_sidecar_available = false;
     bool class_is_ignored = false;
     short single_quote_checker = 0;
@@ -1891,7 +1983,7 @@ cleanup:
      * The command line is kept whole, as the scanner reads it: its arguments may be padded with blanks or leading
      * zeros, and a line the scanner rejects has to reach the server as it is to be reported as in SA mode.
      */
-    std::string format_string;
+    load_str format_string (load_heap_id ());
     bool binary_mode = false;
     bool compressed_mode = false;
     bool first_binary_batch = true;
@@ -1906,7 +1998,7 @@ cleanup:
 	return ER_FILE_UNKNOWN_FILE;
       }
 
-    std::ifstream object_file (object_file_name, std::fstream::in | std::fstream::binary);
+    std::ifstream object_file (object_file_name.c_str (), std::fstream::in | std::fstream::binary);
     if (!object_file)
       {
 	// file does not exists
@@ -1937,7 +2029,7 @@ cleanup:
 	return error_code;
       }
 
-    for (std::string line; true; ++lineno, ++one_row_lineno)
+    for (load_str line (load_heap_id ()); true; ++lineno, ++one_row_lineno)
       {
 	/* a line of text, or a record of a binary section, is one row; a block of a compressed section is more */
 	unit_rows = 1;
@@ -1945,7 +2037,7 @@ cleanup:
 
 	if (binary_mode == false)
 	  {
-	    if (!std::getline (object_file, line))
+	    if (!load_getline (object_file, line))
 	      {
 		break;
 	      }
@@ -2108,7 +2200,7 @@ cleanup:
 
 	    // it could be that a row is wrapped on the next line,
 	    // this means that the row ends on the last line that does not end with '+' (plus) character
-	    if (ends_with (line, "+"))
+	    if (ends_with (line, load_str (load_heap_id (), "+")))
 	      {
 		continue;
 	      }
@@ -2235,7 +2327,7 @@ cleanup:
   }
 
   int
-  handle_batch (batch_handler &handler, class_id clsid, std::string &batch_content, batch_id &batch_id,
+  handle_batch (batch_handler &handler, class_id clsid, load_str &batch_content, batch_id &batch_id,
 		int64_t line_offset, int64_t &rows)
   {
     if (batch_content.empty ())
@@ -2255,7 +2347,7 @@ cleanup:
   }
 
   inline bool
-  starts_with_ignore_case (const std::string &str, const char *prefix)
+  starts_with_ignore_case (const load_str &str, const char *prefix)
   {
     size_t len = strlen (prefix);
 
@@ -2263,13 +2355,14 @@ cleanup:
   }
 
   inline bool
-  ends_with (const std::string &str, const std::string &suffix)
+  ends_with (const load_str &str, const load_str &suffix)
   {
-    return str.size () >= suffix.size () && 0 == str.compare (str.size () - suffix.size (), suffix.size (), suffix);
+    return str.size () >= suffix.size ()
+	   && 0 == str.view ().compare (str.size () - suffix.size (), suffix.size (), suffix.view ());
   }
 
   inline void
-  rtrim (std::string &str)
+  rtrim (load_str &str)
   {
     str.erase (str.find_last_not_of (" \t\f\v\n\r") + 1);
   }

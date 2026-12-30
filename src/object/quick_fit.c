@@ -28,7 +28,7 @@
 
 #include "memory_alloc.h"
 #include "quick_fit.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #if defined(WINDOWS)
 #include "porting.h"
 #endif
@@ -74,7 +74,7 @@ db_create_workspace_heap (void)
 {
   if (ws_Heap_id == 0)
     {
-      ws_Heap_id = rtmem_heap_create_long_lived ();
+      ws_Heap_id = workmem_heap_create_long_lived ();
       ws_Heap_Owner_id = pthread_self ();
     }
   return ws_Heap_id;
@@ -89,7 +89,7 @@ db_trim_workspace_heap (void)
 {
   if (ws_Heap_id != 0 && pthread_equal (pthread_self (), ws_Heap_Owner_id))
     {
-      rtmem_heap_trim_long_lived (ws_Heap_id);
+      workmem_heap_trim_long_lived (ws_Heap_id);
     }
 }
 
@@ -102,7 +102,7 @@ db_destroy_workspace_heap (void)
 {
   if (ws_Heap_id != 0)
     {
-      rtmem_heap_destroy (ws_Heap_id);
+      workmem_heap_destroy (ws_Heap_id);
       ws_Heap_id = 0;
       ws_Heap_Owner_id = (pthread_t) (-1);
     }
@@ -130,13 +130,13 @@ db_ws_alloc (size_t size)
       db_create_workspace_heap ();
     }
 
-  if (ws_Heap_id && size > 0)
+  if (ws_Heap_id)
     {
       PRIVATE_MALLOC_HEADER *h;
       size_t req_sz;
 
-      req_sz = private_request_size (size);
-      h = (PRIVATE_MALLOC_HEADER *) rtmem_alloc (ws_Heap_id, req_sz);
+      req_sz = private_request_size (size > 0 ? size : 1);
+      h = (PRIVATE_MALLOC_HEADER *) memseg_alloc (ws_Heap_id, req_sz);
 
       if (h != NULL)
 	{
@@ -155,9 +155,9 @@ db_ws_alloc (size_t size)
       db_create_workspace_heap ();
     }
 
-  if (ws_Heap_id && (size > 0))
+  if (ws_Heap_id)
     {
-      ptr = rtmem_alloc (ws_Heap_id, size);
+      ptr = memseg_alloc (ws_Heap_id, size);
     }
   return ptr;
 #endif
@@ -171,6 +171,11 @@ db_ws_alloc (size_t size)
 void *
 db_ws_realloc (void *ptr, size_t size)
 {
+  if (size == 0)
+    {
+      size = 1;
+    }
+
   if (DB_IS_UTILITY_THREAD ())
     {
       return (ptr) ? realloc (ptr, size) : malloc (size);
@@ -188,7 +193,7 @@ db_ws_realloc (void *ptr, size_t size)
       db_create_workspace_heap ();
     }
 
-  if (ws_Heap_id && size > 0)
+  if (ws_Heap_id)
     {
       PRIVATE_MALLOC_HEADER *h;
 
@@ -204,7 +209,7 @@ db_ws_realloc (void *ptr, size_t size)
 	  size_t req_sz;
 
 	  req_sz = private_request_size (size);
-	  new_h = (PRIVATE_MALLOC_HEADER *) rtmem_realloc (ws_Heap_id, h, req_sz);
+	  new_h = (PRIVATE_MALLOC_HEADER *) memseg_realloc (ws_Heap_id, h, req_sz);
 	  if (new_h == NULL)
 	    {
 	      return NULL;
@@ -231,9 +236,9 @@ db_ws_realloc (void *ptr, size_t size)
       db_create_workspace_heap ();
     }
 
-  if (ws_Heap_id && (size > 0))
+  if (ws_Heap_id)
     {
-      ptr = rtmem_realloc (ws_Heap_id, ptr, size);
+      ptr = memseg_realloc (ws_Heap_id, ptr, size);
     }
   return ptr;
 #endif
@@ -273,7 +278,7 @@ db_ws_free (void *ptr)
 
       if (h->alloc_type == PRIVATE_ALLOC_TYPE_WS)
 	{
-	  (void) rtmem_free (ws_Heap_id, h);
+	  (void) memseg_free (ws_Heap_id, h);
 	}
       else if (h->alloc_type == PRIVATE_ALLOC_TYPE_HEAP)
 	{
@@ -289,7 +294,7 @@ db_ws_free (void *ptr)
 
   if (ws_Heap_id && ptr)
     {
-      (void) rtmem_free (ws_Heap_id, ptr);
+      (void) memseg_free (ws_Heap_id, ptr);
     }
 #endif
 }

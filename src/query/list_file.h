@@ -252,6 +252,7 @@ extern QFILE_LIST_ID *qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALU
 extern int qfile_reopen_list_as_append_mode (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id_p);
 extern QFILE_TUPLE_COL_SRC *qfile_tpl_descr_col_src (QFILE_TUPLE_DESCRIPTOR * tuple_descr_p, int n);
 extern int qfile_tpl_descr_alloc_values (QFILE_TUPLE_DESCRIPTOR * tuple_descr_p, int n);
+extern void qfile_tpl_descr_free (QFILE_TUPLE_DESCRIPTOR * tuple_descr_p);
 extern int qfile_save_tuple (const QFILE_TUPLE_VALUE_TYPE_LIST * type_list, QFILE_TUPLE_DESCRIPTOR * tuple_descr_p,
 			     QFILE_TUPLE_TYPE tuple_type, char *out, int size);
 extern int qfile_generate_tuple_into_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, QFILE_TUPLE_TYPE tpl_type);
@@ -300,6 +301,9 @@ extern int qfile_overwrite_tuple (THREAD_ENTRY * thread_p, PAGE_PTR first_page, 
 				  QFILE_TUPLE_RECORD * tplrec, QFILE_LIST_ID * list_idp);
 extern void qfile_update_qlist_count (THREAD_ENTRY * thread_p, const QFILE_LIST_ID * list_p, int inc);
 extern int qfile_get_list_cache_number_of_entries (int ht_no);
+#if defined (SERVER_MODE)
+extern size_t qfile_evict_list_cache_trylock (THREAD_ENTRY * thread_p, size_t target_bytes);
+#endif
 extern bool qfile_has_no_cache_entries ();
 
 /* Sector-based page distribution */

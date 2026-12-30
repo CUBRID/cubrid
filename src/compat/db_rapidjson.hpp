@@ -46,8 +46,45 @@ json_check_memory (void *ptr, size_t size)
   return ptr;
 }
 
+#if defined (SERVER_MODE)
+void *json_crt_malloc (size_t size);
+void *json_crt_realloc (void *ptr, size_t new_size);
+void json_crt_free (void *ptr);
+
+struct json_crt_new_tag_t {};
+
+inline void *
+operator new (size_t size, json_crt_new_tag_t)
+{
+  return json_check_memory (json_crt_malloc (size), size);
+}
+
+inline void
+operator delete (void *ptr, json_crt_new_tag_t) noexcept
+{
+  json_crt_free (ptr);
+}
+
+template <typename T>
+inline void
+json_crt_delete (T *ptr)
+{
+  if (ptr != nullptr)
+    {
+      ptr->~T ();
+      json_crt_free (ptr);
+    }
+}
+
+#define RAPIDJSON_MALLOC(size) json_check_memory (json_crt_malloc (size), size)
+#define RAPIDJSON_REALLOC(ptr, new_size) json_check_memory (json_crt_realloc (ptr, new_size), new_size)
+#define RAPIDJSON_FREE(ptr) json_crt_free (ptr)
+#define RAPIDJSON_NEW(TypeName) new (json_crt_new_tag_t {}) TypeName
+#define RAPIDJSON_DELETE(x) json_crt_delete (x)
+#else
 #define RAPIDJSON_MALLOC(size) json_check_memory (malloc (size), size)
 #define RAPIDJSON_REALLOC(ptr, new_size) json_check_memory (realloc (ptr, new_size), new_size)
+#endif
 
 #include "rapidjson/allocators.h"
 #include "rapidjson/document.h"

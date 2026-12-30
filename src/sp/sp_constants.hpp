@@ -19,6 +19,57 @@
 #ifndef _SP_CONSTANTS_HPP_
 #define _SP_CONSTANTS_HPP_
 
+#if defined (__cplusplus)
+#include <deque>
+#include <functional>
+#include <map>
+#include <queue>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include "memory_private_allocator.hpp"
+
+namespace cubpl
+{
+  inline cubmem::heap_id
+  pl_heap_id () noexcept
+  {
+    return shmem_heap_id (SHMEM_ID_PL_SERVER);
+  }
+
+  using pl_str = cubmem::string;
+  template <typename T>
+  using pl_vec = cubmem::vector<T>;
+  template <typename T>
+  using pl_deque = cubmem::deque<T>;
+  template <typename T>
+  using pl_queue = cubmem::queue<T>;
+  template <typename K, typename V, typename Cmp = std::less<K>>
+  using pl_map = cubmem::map<K, V, Cmp>;
+  template <typename K, typename V, typename Hash = std::hash<K>, typename Eq = std::equal_to<K>>
+  using pl_umap = cubmem::unordered_map<K, V, Hash, Eq>;
+  template <typename K, typename Hash = std::hash<K>, typename Eq = std::equal_to<K>>
+  using pl_uset = cubmem::unordered_set<K, Hash, Eq>;
+} // namespace cubpl
+
+namespace cubmethod
+{
+  using cubpl::pl_heap_id;
+  using cubpl::pl_str;
+  using cubpl::pl_vec;
+  using cubpl::pl_deque;
+  using cubpl::pl_queue;
+  using cubpl::pl_map;
+  using cubpl::pl_umap;
+  using cubpl::pl_uset;
+} // namespace cubmethod
+#endif /* __cplusplus */
+
+#define SP_CLASS_NAME           "_db_stored_procedure"
+#define SP_ARG_CLASS_NAME       "_db_stored_procedure_args"
+#define SP_CODE_CLASS_NAME      "_db_stored_procedure_code"
 #define PLCSQL_COMPILE_ID_LEN           (39)    // 19 (max long len) * 2 + 1 (delimiter)
 // A generated class name is <kind>_<owner-len>_<owner>_<name>, and <owner>.<name> must fit in
 // SP_ATTR_UNIQUE_NAME_LEN, so its upper bound is about 264. This leaves room to spare.

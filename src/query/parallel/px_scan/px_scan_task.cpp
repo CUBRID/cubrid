@@ -40,7 +40,7 @@
 #include "query_opfunc.h"
 #include "scope_exit.hpp"
 #include "page_buffer.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -59,9 +59,9 @@ namespace parallel_scan
 	}
     });
     bool is_worker = (&thread_ref != m_parent_thread_p);
-    rtmem_query_ctx_t *qctx = (m_query_entry != nullptr) ? m_query_entry->qctx : nullptr;
-    rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				  is_worker ? m_rtmem_account : nullptr,
+    workmem_query_ctx_t *qctx = (m_query_entry != nullptr) ? m_query_entry->qctx : nullptr;
+    workmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				  is_worker ? m_workmem_account : nullptr,
 				  is_worker ? qctx : nullptr,
 				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
 #if !defined (NDEBUG)
@@ -96,11 +96,11 @@ namespace parallel_scan
   void task<result_type, ST>::retire()
   {
     parallel_query::worker_manager *wm = m_worker_manager;
-    rtmem_query_ctx_t *qctx = m_query_entry->qctx;
+    workmem_query_ctx_t *qctx = m_query_entry->qctx;
     assert (qctx != nullptr);
-    /* Destroy & free BEFORE pop_task () so wait_workers () cannot destroy qctx while rtmem_free runs. */
+    /* Destroy & free BEFORE pop_task () so wait_workers () cannot destroy qctx while memseg_free runs. */
     this->~task ();
-    rtmem_free (rtmem_qctx_to_heap_id (qctx), this);
+    memseg_free (workmem_qctx_to_heap_id (qctx), this);
     wm->pop_task ();
   }
 

@@ -24,12 +24,13 @@
 #include <string>
 
 #include "dbtype_def.h"
+#include "sp_constants.hpp"
 
 namespace cubmethod
 {
-  void str_trim (std::string &sql);
-  int str_like (std::string src, std::string pattern, char esc_char);
-  std::string convert_db_value_to_string (DB_VALUE *value, DB_VALUE *value_string);
+  void str_trim (pl_str &sql);
+  int str_like (pl_str src, pl_str pattern, char esc_char);
+  pl_str convert_db_value_to_string (DB_VALUE *value, DB_VALUE *value_string);
   char *get_backslash_escape_string (void);
 
   typedef enum
@@ -40,14 +41,14 @@ namespace cubmethod
     CPP_STYLE_COMMENT
   } STATEMENT_STATUS;
 
-  int consume_tokens (const std::string &sql, int index, STATEMENT_STATUS stmt_status);
-  std::size_t skip_leading_whitespace_and_comment (const std::string &sql, std::size_t index);
+  int consume_tokens (const pl_str &sql, int index, STATEMENT_STATUS stmt_status);
+  std::size_t skip_leading_whitespace_and_comment (const pl_str &sql, std::size_t index);
 
 #if !defined(SERVER_MODE)
-  int get_stmt_type (std::string sql);
+  int get_stmt_type (pl_str sql);
 
-  std::string get_column_default_as_string (DB_ATTRIBUTE *attr);
-  void serialize_collection_as_string (DB_VALUE *col, std::string &out);
+  pl_str get_column_default_as_string (DB_ATTRIBUTE *attr);
+  void serialize_collection_as_string (DB_VALUE *col, pl_str &out);
   char get_set_domain (DB_DOMAIN *set_domain, int &precision, short &scale, char &charset);
 #endif
 }

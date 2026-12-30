@@ -31,10 +31,11 @@
 
 namespace cubpl
 {
-  query_cursor::query_cursor (cubthread::entry *thread_p, QUERY_ID qid, bool oid_included)
+  query_cursor::query_cursor (cubthread::entry *thread_p, QUERY_ID qid, cubmem::heap_id heap_id, bool oid_included)
     : m_thread (thread_p)
     , m_query_id (qid)
     , m_query_entry (nullptr)
+    , m_current_tuple (heap_id)
     , m_current_row_index (0)
     , m_is_oid_included (oid_included)
     , m_is_opened (false)
@@ -222,7 +223,7 @@ namespace cubpl
     return m_thread;
   }
 
-  std::vector<DB_VALUE>
+  pl_vec<DB_VALUE>
   query_cursor::get_current_tuple ()
   {
     return m_current_tuple;

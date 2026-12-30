@@ -70,9 +70,9 @@ struct t_schema_file_list_info
 };
 
 static int ldr_validate_object_file (const char *argv0, load_args * args);
-static int ldr_get_start_line_no (std::string & file_name);
+static int ldr_get_start_line_no (cubload::load_str & file_name);
 static void ldr_compat_call_target (DB_SESSION * session);
-static FILE *ldr_check_file (std::string & file_name, int &error_code);
+static FILE *ldr_check_file (const cubload::load_str & file_name, int &error_code);
 static int loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode);
 static void ldr_exec_query_interrupt_handler (void);
 static bool ldr_skip_failed_trigger (int *skipped_trigger_cnt, int stmt_type, int error, bool had_changes);
@@ -91,12 +91,12 @@ static void print_stats (std::vector<cubload::stats> &stats, cubload::load_args 
 static void ldr_server_load (load_args * args, int *exit_status, bool * interrupted);
 static void register_signal_handlers ();
 /* *INDENT-OFF* */
-static int load_has_authorization (const std::string & class_name, DB_AUTH au_type);
+static int load_has_authorization (const cubload::load_str & class_name, DB_AUTH au_type);
 /* *INDENT-ON* */
 static int load_object_file (load_args * args, int *exit_status);
 static void print_er_msg ();
 
-static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (std::string & file_name, int &num_files, int &error_code);
+static T_SCHEMA_FILE_LIST_INFO **ldr_check_file_list (cubload::load_str & file_name, int &num_files, int &error_code);
 static void ldr_free_and_fclose (T_SCHEMA_FILE_LIST_INFO ** file_list, int num);
 static int ldr_load_schema_file (FILE * schema_fp, int schema_file_start_line, load_args args, bool * trigger_skipped);
 static void ldr_print_error_msg (int line, int base_line, const char *file_name);
@@ -254,7 +254,7 @@ ldr_validate_object_file (const char *argv0, load_args * args)
 }
 
 static FILE *
-ldr_check_file (std::string & file_name, int &error_code)
+ldr_check_file (const cubload::load_str & file_name, int &error_code)
 {
   FILE *file_p = NULL;
   error_code = NO_ERROR;
@@ -279,7 +279,7 @@ ldr_check_file (std::string & file_name, int &error_code)
 }
 
 static int
-ldr_get_start_line_no (std::string & file_name)
+ldr_get_start_line_no (cubload::load_str & file_name)
 {
   // default start from line no 1
   int line_no = 1;
@@ -302,7 +302,7 @@ ldr_get_start_line_no (std::string & file_name)
 	      /* *INDENT-OFF* */
 	      try
 		{
-		  line_no = std::stoi (file_name.substr (p + 1));
+		  line_no = std::stoi (std::string (file_name.data () + p + 1, file_name.size () - (p + 1)));
 		}
 	      catch (...)
 		{
@@ -1565,7 +1565,7 @@ get_loaddb_args (UTIL_ARG_MAP * arg_map, load_args * args)
 	      last--;
 	    }
 	  /* an empty name is kept so that ldr_resolve_repartition_tables () reports it */
-	  args->repartition_tables.emplace_back (start, last - start);
+	  args->repartition_tables.emplace_back (cubload::load_heap_id (), start, last - start);
 	  if (end == NULL)
 	    {
 	      break;
@@ -1601,7 +1601,7 @@ ldr_resolve_repartition_tables (load_args & args)
   /* the tables are kept in front of repartition_tables, the partition names are moved out of it */
   for (std::size_t i = 0; i < args.repartition_tables.size (); i++)
     {
-      const std::string name = args.repartition_tables[i];
+      const std::string name (args.repartition_tables[i].data (), args.repartition_tables[i].size ());
       DB_OBJECT *class_mop = NULL;
       int partition_type = DB_NOT_PARTITIONED_CLASS;
       const char *class_name = NULL;
@@ -1620,7 +1620,7 @@ ldr_resolve_repartition_tables (load_args & args)
 	    {
 	      if (partition_type == DB_PARTITION_CLASS)
 		{
-		  args.repartition_partitions.emplace_back (class_name);
+		  args.repartition_partitions.emplace_back (cubload::load_heap_id (), class_name);
 		}
 	      else
 		{
@@ -1653,7 +1653,8 @@ ldr_resolve_repartition_tables (load_args & args)
 	      if (class_name != NULL && sm_partitioned_class_type (class_mop, &partition_type, NULL, NULL) == NO_ERROR
 		  && partition_type != DB_NOT_PARTITIONED_CLASS)
 		{
-		  args.repartition_partitions.emplace_back (std::string (class_name) + lower_name.substr (pos));
+		  args.repartition_partitions.emplace_back (cubload::load_heap_id (),
+							    std::string (class_name) + lower_name.substr (pos));
 		  is_resolved = true;
 		}
 	      break;
@@ -1673,7 +1674,7 @@ ldr_resolve_repartition_tables (load_args & args)
 	  return ER_FAILED;
 	}
     }
-  args.repartition_tables.resize (table_count);
+  args.repartition_tables.resize (table_count, cubload::load_str (cubload::load_heap_id ()));
 
   return NO_ERROR;
 }
@@ -1784,6 +1785,11 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
 	}
     }
 
+  if (status.is_load_failed () && !args->syntax_check && *exit_status == 0)
+    {
+      *exit_status = 3;
+    }
+
   if (!load_interrupted && !status.is_load_failed () && !args->syntax_check && error_code == NO_ERROR
       && !args->disable_statistics)
     {
@@ -1847,7 +1853,7 @@ register_signal_handlers ()
 }
 
 static int
-load_has_authorization (const std::string & class_name, DB_AUTH au_type)
+load_has_authorization (const cubload::load_str & class_name, DB_AUTH au_type)
 {
   // au_fetch_class
   DB_OBJECT *usr = db_get_user ();
@@ -1932,7 +1938,7 @@ load_object_file (load_args * args, int *exit_status)
 
     if (!is_ignored && !class_name.empty ())
       {
-	error_code = load_has_authorization (class_name, AU_INSERT);
+	error_code = load_has_authorization (cubload::load_str (cubload::load_heap_id (), class_name), AU_INSERT);
       }
 
     return error_code;
@@ -1944,7 +1950,7 @@ load_object_file (load_args * args, int *exit_status)
 }
 
 static T_SCHEMA_FILE_LIST_INFO **
-ldr_check_file_list (std::string & file_name, int &num_files, int &error_code)
+ldr_check_file_list (cubload::load_str & file_name, int &num_files, int &error_code)
 {
   FILE *schema_fp;
   T_SCHEMA_FILE_LIST_INFO *schema_object_file = NULL;
@@ -2048,7 +2054,8 @@ ldr_check_file_list (std::string & file_name, int &num_files, int &error_code)
 	  read_file_name = buffer;
 	}
 
-      schema_object_file->schema_fp = ldr_check_file (read_file_name, error_code);
+      schema_object_file->schema_fp =
+	ldr_check_file (cubload::load_str (cubload::load_heap_id (), read_file_name), error_code);
       if (error_code != NO_ERROR && schema_object_file->schema_fp == NULL)
 	{
 	  goto error_return;

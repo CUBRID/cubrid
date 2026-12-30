@@ -69,8 +69,8 @@ namespace cubload
       LC_FIND_CLASSNAME locate_class_by_name (const char *class_name, OID &class_oid, LOCK lock);
       LC_FIND_CLASSNAME locate_class_for_all_users (const char *class_name, OID &class_oid, LOCK lock);
       int find_partition_root (const OID &class_oid, OID &root_oid);
-      int locate_table_of_partition_name (const char *class_name, OID &target_oid, std::string &partition_name);
-      int is_repartition_target (const OID &class_oid, const std::string &partition_name, bool &is_listed);
+      int locate_table_of_partition_name (const char *class_name, OID &target_oid, load_str &partition_name);
+      int is_repartition_target (const OID &class_oid, const load_str &partition_name, bool &is_listed);
       void register_class_with_attributes (const char *class_name, class_command_spec_type *cmd_spec);
       void get_class_attributes (heap_cache_attrinfo &attrinfo, attribute_type attr_type, or_attribute *&or_attributes,
 				 int *n_attributes);
@@ -123,7 +123,7 @@ namespace cubload
 
       void start_buckets ();
       void stop_buckets ();
-      void insert_records (heap_scancache &scancache, std::vector<heap_pending_record> &records);
+      void insert_records (heap_scancache &scancache, load_vec<heap_pending_record> &records);
 
       void start_attrinfo (const OID &class_oid);
       void stop_attrinfo ();
@@ -137,8 +137,8 @@ namespace cubload
       const class_entry *m_class_entry;
       bool m_attrinfo_started;
       heap_cache_attrinfo m_attrinfo;
-      std::vector<db_value> m_db_values;
-      std::vector<heap_pending_record> m_recdes_collected;
+      load_vec<db_value> m_db_values;
+      load_vec<heap_pending_record> m_recdes_collected;
       std::size_t m_retained_bytes;
 
       bool m_scancache_started;
@@ -166,11 +166,11 @@ namespace cubload
 	HFID hfid;
 	bool scancache_started;
 	heap_scancache scancache;
-	std::vector<heap_pending_record> records;
+	load_vec<heap_pending_record> records { load_heap_id () };
       };
       // one bucket for each partition, in the order of m_pcontext.partitions; sized once for each batch, so that a
       // started scan cache never moves
-      std::vector<partition_bucket> m_buckets;
+      load_vec<partition_bucket> m_buckets;
       // record slots that the arrays of m_buckets hold, used or not; flush_records () frees the arrays
       std::size_t m_bucket_slots;
 

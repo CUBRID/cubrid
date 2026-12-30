@@ -25,14 +25,19 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
-#include <vector>
 #include <limits>
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 #include "histogram_reader.hpp"
 #include "object_representation.h"
 
 namespace hist
 {
+#if defined (SERVER_MODE)
+  using HistogramTypes = std::variant<std::int64_t, double, std::uint64_t, std::string_view>;
+#else
   using HistogramTypes = std::variant<std::int64_t, double, std::uint64_t, std::string_view, std::string>;
+#endif
   struct Bucket
   {
     HistogramTypes   data_hi;  /* std::variant: int64_t, uint64_t, double, string_view, string */
@@ -50,6 +55,13 @@ namespace hist
   class HistogramBuilder
   {
     public:
+      HistogramBuilder () = delete;
+      explicit HistogramBuilder (cubmem::heap_id hid)
+	: mcvs_ (hid)
+	, buckets_ (hid)
+      {
+      }
+
       /* add a non-MCV equi-depth bucket (cumulative over non-MCV non-null rows) */
       void add (HistogramTypes data_hi, std::int64_t cumulative,
 		std::int64_t approx_ndv);
@@ -69,8 +81,8 @@ namespace hist
 		   int column_precision, int *histogram_total_length);
 
     private:
-      std::vector<Mcv> mcvs_;
-      std::vector<Bucket> buckets_;
+      cubmem::vector<Mcv> mcvs_;
+      cubmem::vector<Bucket> buckets_;
       std::int32_t cur_str_off_ = 0;
       std::int64_t nonmcv_ndv_raw_ = -1;
 

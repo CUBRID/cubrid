@@ -26,10 +26,23 @@
 #include "db_json_allocator.hpp"
 #include "db_json_types_internal.hpp"
 #include "db_rapidjson.hpp"
+#include "memory_private_allocator.hpp"
 
 #include <string>
 #include <unordered_set>
 #include <vector>
+
+using db_json_string = cubmem::string;
+template <typename T>
+using db_json_vec = cubmem::vector<T>;
+template <typename T>
+using db_json_set = cubmem::unordered_set<T>;
+
+inline cubmem::heap_id
+db_json_container_heap_id () noexcept
+{
+  return cubmem::req_heap_id (SHMEM_ID_QUERY_MGR);
+}
 
 struct PATH_TOKEN
 {
@@ -45,14 +58,14 @@ struct PATH_TOKEN
   };
 
   token_type m_type;
-  std::string m_object_key;
+  db_json_string m_object_key;
   unsigned long m_array_idx;
 
   PATH_TOKEN ();
   PATH_TOKEN (token_type type, unsigned long array_idx);
-  PATH_TOKEN (token_type type, std::string &&s);
+  PATH_TOKEN (token_type type, db_json_string &&s);
 
-  const std::string &get_object_key () const;
+  const db_json_string &get_object_key () const;
   unsigned long get_array_index () const;
 
   bool is_wildcard () const;
@@ -69,13 +82,18 @@ class JSON_PATH
       FULL_MATCH
     };
 
-    std::string dump_json_path () const;
+    JSON_PATH ()
+      : m_path_tokens (db_json_container_heap_id ())
+    {
+    }
+
+    db_json_string dump_json_path () const;
     int parse (const char *path);
     JSON_PATH get_parent () const;
 
     JSON_VALUE *get (JSON_DOC &jd) const;
     const JSON_VALUE *get (const JSON_DOC &jd) const;
-    std::vector<const JSON_VALUE *> extract (const JSON_DOC &) const;
+    db_json_vec<const JSON_VALUE *> extract (const JSON_DOC &) const;
 
     void set (JSON_DOC &jd, const JSON_VALUE &jv) const;
     void set (JSON_VALUE &jd, const JSON_VALUE &jv, JSON_PRIVATE_MEMPOOL &allocator) const;
@@ -92,7 +110,7 @@ class JSON_PATH
 
     void push_array_index (unsigned long idx);
     void push_array_index_wildcard ();
-    void push_object_key (std::string &&object_key);
+    void push_object_key (db_json_string &&object_key);
     void push_object_key_wildcard ();
     void push_double_wildcard ();
     void pop ();
@@ -100,21 +118,21 @@ class JSON_PATH
     static MATCH_RESULT match_pattern (const JSON_PATH &pattern, const JSON_PATH &path);
 
   private:
-    using token_containter_type = std::vector<PATH_TOKEN>;
+    using token_containter_type = db_json_vec<PATH_TOKEN>;
 
-    int from_json_pointer (const std::string &pointer_path);
+    int from_json_pointer (const db_json_string &pointer_path);
 
-    int validate_and_create_from_json_path (std::string &sql_path);
+    int validate_and_create_from_json_path (db_json_string &sql_path);
 
     static MATCH_RESULT match_pattern (const JSON_PATH &pattern, const token_containter_type::const_iterator &it1,
 				       const JSON_PATH &path, const token_containter_type::const_iterator &it2);
 
     static void extract_from_subtree (const JSON_PATH &path, size_t tkn_array_offset,
-				      const JSON_VALUE &jv, std::unordered_set<const JSON_VALUE *> &unique_elements,
-				      std::vector<const JSON_VALUE *> &vals);
+				      const JSON_VALUE &jv, db_json_set<const JSON_VALUE *> &unique_elements,
+				      db_json_vec<const JSON_VALUE *> &vals);
 
     token_containter_type m_path_tokens;
 };
 
-int db_json_path_unquote_object_keys (std::string &sql_path);
+int db_json_path_unquote_object_keys (db_json_string &sql_path);
 #endif /* _DB_JSON_HPP_ */

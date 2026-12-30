@@ -33,8 +33,12 @@ namespace parallel_scan
       using interrupt = parallel_query::interrupt;
       using err_messages_with_lock = parallel_query::err_messages_with_lock;
     public:
-      input_handler_heap (interrupt *interrupt_p, err_messages_with_lock *err_messages_p)
-	: m_splited_ftab_set_idx (0),
+      input_handler_heap (interrupt *interrupt_p, err_messages_with_lock *err_messages_p,
+			  HL_HEAPID heap_id = ftab_set::default_heap_id ())
+	: m_heap_id (heap_id),
+	  m_splited_ftab_set (cubmem::heap_id (heap_id)),
+	  m_splited_ftab_set_idx (0),
+	  m_granules (cubmem::heap_id (heap_id)),
 	  m_granule_idx (0),
 	  m_use_granules (false),
 	  m_interrupt_p (interrupt_p),
@@ -53,9 +57,10 @@ namespace parallel_scan
       thread_local static ftab_set *m_tl_ftab_set;
       thread_local static size_t m_tl_pgoffset;
       thread_local static FILE_PARTIAL_SECTOR m_tl_ftab;
-      std::vector<ftab_set> m_splited_ftab_set;
+      HL_HEAPID m_heap_id;
+      ftab_set::ftab_vector m_splited_ftab_set;
       std::atomic_int m_splited_ftab_set_idx;
-      std::vector<FILE_PARTIAL_SECTOR> m_granules;
+      ftab_set::sector_vector m_granules;
       std::atomic<size_t> m_granule_idx;
       bool m_use_granules;
       HFID m_hfid;

@@ -77,6 +77,8 @@
 #include <vector>
 
 #include <cstring>
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -506,12 +508,20 @@ struct vacuum_test_overflow_allocator
       {
 	throw std::bad_alloc ();
       }
+#if defined (SERVER_MODE)
+    return cubmem::heap_allocator<T> (shmem_heap_id (SHMEM_ID_VACUUM)).allocate (n);
+#else
     return std::allocator<T> ().allocate (n);
+#endif
   }
 
   void deallocate (T *ptr, std::size_t n)
   {
+#if defined (SERVER_MODE)
+    cubmem::heap_allocator<T> (shmem_heap_id (SHMEM_ID_VACUUM)).deallocate (ptr, n);
+#else
     std::allocator<T> ().deallocate (ptr, n);
+#endif
   }
 
   template <typename U>
@@ -529,7 +539,10 @@ struct vacuum_test_overflow_allocator
 
 using vacuum_block_data_buffer = vacuum_block_data_queue<vacuum_data_entry,
       vacuum_test_overflow_allocator<vacuum_data_entry>>;
-#else /* !CUBRID_UNIT_TEST_ENABLED */
+#elif defined (SERVER_MODE)
+using vacuum_block_data_buffer = vacuum_block_data_queue<vacuum_data_entry,
+      cubmem::heap_allocator<vacuum_data_entry>>;
+#else /* !CUBRID_UNIT_TEST_ENABLED && !SERVER_MODE */
 using vacuum_block_data_buffer = vacuum_block_data_queue<vacuum_data_entry>;
 #endif /* !CUBRID_UNIT_TEST_ENABLED */
 
@@ -668,7 +681,7 @@ struct vacuum_dropped_file
 /* Files dropped while vacuum was disabled, found in the log by vacuum_recover_lost_block_data (). They are added to
  * the dropped files list (vacuum_add_recovered_dropped_files) before the recovered blocks are produced. */
 // *INDENT-OFF*
-static std::vector<VACUUM_DROPPED_FILE> vacuum_Recovered_dropped_files;
+static cubmem::vector<VACUUM_DROPPED_FILE> vacuum_Recovered_dropped_files (shmem_heap_id (SHMEM_ID_VACUUM));
 // *INDENT-ON*
 
 /* A page of dropped files entries */
@@ -885,7 +898,7 @@ vacuum_init_thread_context (cubthread::entry &context, thread_type type, VACUUM_
   assert (worker != NULL);
 
   context.type = type;
-  context.vacuum_worker = worker;
+  __atomic_store_n (&context.vacuum_worker, worker, __ATOMIC_RELEASE);
   context.check_interrupt = false;
 }
 
@@ -917,7 +930,7 @@ class vacuum_master_entry_manager : public cubthread::daemon_entry_manager
       if (context.vacuum_worker != NULL)
 	{
 	  assert (context.vacuum_worker == &vacuum_Master);
-	  context.vacuum_worker = NULL;
+	  __atomic_store_n (&context.vacuum_worker, (VACUUM_WORKER *) NULL, __ATOMIC_RELEASE);
 	}
       else
 	{
@@ -965,12 +978,17 @@ class vacuum_worker_entry_manager : public cubthread::entry_manager
   public:
     vacuum_worker_entry_manager () : cubthread::entry_manager ()
     {
-      m_pool = new resource_shared_pool<VACUUM_WORKER> (vacuum_Workers, VACUUM_MAX_WORKER_COUNT);
+      m_pool = shmem_new (SHMEM_ID_VACUUM, resource_shared_pool<VACUUM_WORKER>,
+			     shmem_heap_id (SHMEM_ID_VACUUM), vacuum_Workers, VACUUM_MAX_WORKER_COUNT);
+      if (m_pool == nullptr)
+	{
+	  throw std::bad_alloc ();
+	}
     }
 
     ~vacuum_worker_entry_manager ()
     {
-      delete m_pool;
+      shmem_delete (SHMEM_ID_VACUUM, m_pool);
     }
 
     VACUUM_WORKER *claim_worker ()
@@ -1001,9 +1019,10 @@ class vacuum_worker_entry_manager : public cubthread::entry_manager
 
       if (context.vacuum_worker != NULL)
 	{
+	  vacuum_finalize_worker (&context, context.vacuum_worker);
 	  context.vacuum_worker->state = VACUUM_WORKER_STATE::VACUUM_WORKER_STATE_INACTIVE;
 	  m_pool->retire (*context.vacuum_worker);
-	  context.vacuum_worker = NULL;
+	  __atomic_store_n (&context.vacuum_worker, (VACUUM_WORKER *) NULL, __ATOMIC_RELEASE);
 	}
       else
 	{
@@ -1462,8 +1481,21 @@ vacuum_initialize (THREAD_ENTRY * thread_p, int vacuum_log_block_npages, VFID * 
   /* Initialize the log block data buffer */
   /* *INDENT-OFF* */
 #if defined (CUBRID_UNIT_TEST_ENABLED)
+#if defined (SERVER_MODE)
+  vacuum_Block_data_buffer =
+    cubmem::alloc_new<vacuum_block_data_buffer> (shmem_get_heap_id (SHMEM_ID_VACUUM),
+						 vacuum_Test_block_data_buffer_capacity,
+						 shmem_get_heap_id (SHMEM_ID_VACUUM));
+#else
   vacuum_Block_data_buffer = new vacuum_block_data_buffer (vacuum_Test_block_data_buffer_capacity);
-#else /* !CUBRID_UNIT_TEST_ENABLED */
+#endif
+#elif defined (SERVER_MODE)
+  vacuum_Block_data_buffer =
+    cubmem::alloc_new<vacuum_block_data_buffer> (shmem_get_heap_id (SHMEM_ID_VACUUM),
+						 VACUUM_BLOCK_DATA_BUFFER_CAPACITY,
+						 shmem_get_heap_id (SHMEM_ID_VACUUM),
+						 cubmem::heap_allocator<vacuum_data_entry> (shmem_heap_id (SHMEM_ID_VACUUM)));
+#else /* !CUBRID_UNIT_TEST_ENABLED && !SERVER_MODE */
   vacuum_Block_data_buffer = new vacuum_block_data_buffer (VACUUM_BLOCK_DATA_BUFFER_CAPACITY);
 #endif /* !CUBRID_UNIT_TEST_ENABLED */
   vacuum_Handoff_stopped_blockid = VACUUM_NULL_LOG_BLOCKID;
@@ -1475,7 +1507,11 @@ vacuum_initialize (THREAD_ENTRY * thread_p, int vacuum_log_block_npages, VFID * 
 
   /* Initialize finished job queue. */
   /* *INDENT-OFF* */
+#if defined (SERVER_MODE)
+  vacuum_Finished_job_queue = cubmem::alloc_new<lockfree::circular_queue<VACUUM_LOG_BLOCKID>> (shmem_get_heap_id (SHMEM_ID_VACUUM), VACUUM_FINISHED_JOB_QUEUE_CAPACITY, shmem_get_heap_id (SHMEM_ID_VACUUM));
+#else
   vacuum_Finished_job_queue = new lockfree::circular_queue<VACUUM_LOG_BLOCKID> (VACUUM_FINISHED_JOB_QUEUE_CAPACITY);
+#endif
   /* *INDENT-ON* */
   if (vacuum_Finished_job_queue == NULL)
     {
@@ -1495,6 +1531,7 @@ vacuum_initialize (THREAD_ENTRY * thread_p, int vacuum_log_block_npages, VFID * 
   vacuum_Master.prefetch_first_pageid = NULL_PAGEID;
   vacuum_Master.prefetch_last_pageid = NULL_PAGEID;
   vacuum_Master.allocated_resources = false;
+  vacuum_Master.scratch_heap_id = 0;
   vacuum_Master.idx = -1;
 #if defined (SERVER_MODE)
   g_ovfp_threshold_mgr.init ();
@@ -1515,6 +1552,7 @@ vacuum_initialize (THREAD_ENTRY * thread_p, int vacuum_log_block_npages, VFID * 
       vacuum_Workers[i].prefetch_first_pageid = NULL_PAGEID;
       vacuum_Workers[i].prefetch_last_pageid = NULL_PAGEID;
       vacuum_Workers[i].allocated_resources = false;
+      vacuum_Workers[i].scratch_heap_id = 0;
       vacuum_Workers[i].idx = i;
     }
 
@@ -1569,8 +1607,24 @@ vacuum_boot (THREAD_ENTRY * thread_p)
     }
 
   // create context managers
-  vacuum_Master_entry_manager = new vacuum_master_entry_manager ();
-  vacuum_Worker_entry_manager = new vacuum_worker_entry_manager ();
+  try
+    {
+      vacuum_Master_entry_manager = shmem_new (SHMEM_ID_VACUUM, vacuum_master_entry_manager);
+      vacuum_Worker_entry_manager = shmem_new (SHMEM_ID_VACUUM, vacuum_worker_entry_manager);
+      if (vacuum_Master_entry_manager == NULL || vacuum_Worker_entry_manager == NULL)
+	{
+	  throw std::bad_alloc ();
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      shmem_delete (SHMEM_ID_VACUUM, vacuum_Worker_entry_manager);
+      vacuum_Worker_entry_manager = NULL;
+      shmem_delete (SHMEM_ID_VACUUM, vacuum_Master_entry_manager);
+      vacuum_Master_entry_manager = NULL;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (vacuum_worker_entry_manager));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
 #if defined (SERVER_MODE)
 
@@ -1584,17 +1638,56 @@ vacuum_boot (THREAD_ENTRY * thread_p)
     || flag<int>::is_flag_set (prm_get_integer_value (PRM_ID_ER_LOG_VACUUM), VACUUM_ER_LOG_WORKER);
 
   // create thread pool
-  vacuum_Worker_threads = thread_create_worker_pool<cubthread::stats_t::on> (prm_get_integer_value (PRM_ID_VACUUM_WORKER_COUNT), 1, "vacuum", *vacuum_Worker_entry_manager);
+  try
+    {
+      vacuum_Worker_threads = thread_create_worker_pool<cubthread::stats_t::on> (prm_get_integer_value (PRM_ID_VACUUM_WORKER_COUNT), 1, "vacuum", *vacuum_Worker_entry_manager);
+    }
+  catch (const std::bad_alloc &)
+    {
+      vacuum_Worker_threads = NULL;
+    }
   // m_log = log_vacuum_worker_pool
 
-  assert (vacuum_Worker_threads != NULL);
+  if (vacuum_Worker_threads == NULL)
+    {
+      shmem_delete (SHMEM_ID_VACUUM, vacuum_Worker_entry_manager);
+      vacuum_Worker_entry_manager = NULL;
+      shmem_delete (SHMEM_ID_VACUUM, vacuum_Master_entry_manager);
+      vacuum_Master_entry_manager = NULL;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   int vacuum_master_wakeup_interval_msec = prm_get_integer_value (PRM_ID_VACUUM_MASTER_WAKEUP_INTERVAL);
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (vacuum_master_wakeup_interval_msec));
 
   // create vacuum master thread
+  vacuum_master_task *master_task = cubmem::alloc_new<vacuum_master_task> (shmem_get_heap_id (SHMEM_ID_VACUUM));
+  if (master_task == NULL)
+    {
+      vacuum_Worker_threads->stop_execution ();
+      thread_manager->destroy_worker_pool (vacuum_Worker_threads);
+      shmem_delete (SHMEM_ID_VACUUM, vacuum_Worker_entry_manager);
+      vacuum_Worker_entry_manager = NULL;
+      shmem_delete (SHMEM_ID_VACUUM, vacuum_Master_entry_manager);
+      vacuum_Master_entry_manager = NULL;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (vacuum_master_task));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   vacuum_Master_daemon =
-    thread_manager->create_daemon (looper, new vacuum_master_task (), "vacuum-master", vacuum_Master_entry_manager);
+    thread_manager->create_daemon (looper, master_task, "vacuum-master", vacuum_Master_entry_manager);
+  if (vacuum_Master_daemon == NULL)
+    {
+      cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_VACUUM), master_task);
+      vacuum_Worker_threads->stop_execution ();
+      thread_manager->destroy_worker_pool (vacuum_Worker_threads);
+      shmem_delete (SHMEM_ID_VACUUM, vacuum_Worker_entry_manager);
+      vacuum_Worker_entry_manager = NULL;
+      shmem_delete (SHMEM_ID_VACUUM, vacuum_Master_entry_manager);
+      vacuum_Master_entry_manager = NULL;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   /* *INDENT-ON* */
 #endif /* SERVER_MODE */
@@ -1665,7 +1758,7 @@ vacuum_stop_workers (THREAD_ENTRY * thread_p)
       cubthread::get_manager ()->destroy_worker_pool (vacuum_Worker_threads);
     }
 
-  delete vacuum_Worker_entry_manager;
+  shmem_delete (SHMEM_ID_VACUUM, vacuum_Worker_entry_manager);
   vacuum_Worker_entry_manager = NULL;
 }
 
@@ -1683,7 +1776,7 @@ vacuum_stop_master (THREAD_ENTRY * thread_p)
     {
       cubthread::get_manager ()->destroy_daemon (vacuum_Master_daemon);
     }
-  delete vacuum_Master_entry_manager;
+  shmem_delete (SHMEM_ID_VACUUM, vacuum_Master_entry_manager);
   vacuum_Master_entry_manager = NULL;
 
 #if !defined (NDEBUG)
@@ -1693,7 +1786,7 @@ vacuum_stop_master (THREAD_ENTRY * thread_p)
     {
       VACUUM_TRACK_DROPPED_FILES *t = vacuum_Track_dropped_files;
       vacuum_Track_dropped_files = t->next_tracked_page;
-      free (t);
+      shmem_free (t);
     }
 #endif
 
@@ -1730,7 +1823,7 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 	  assert (0);
 	}
-      delete vacuum_Finished_job_queue;
+      shmem_delete (SHMEM_ID_VACUUM, vacuum_Finished_job_queue);
       vacuum_Finished_job_queue = NULL;
     }
 
@@ -1760,7 +1853,7 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
 	      assert (0);
 	    }
 	}
-      delete vacuum_Block_data_buffer;
+      shmem_delete (SHMEM_ID_VACUUM, vacuum_Block_data_buffer);
       vacuum_Block_data_buffer = NULL;
     }
 
@@ -1785,6 +1878,23 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
       vacuum_finalize_worker (thread_p, &vacuum_Workers[i]);
     }
   vacuum_finalize_worker (thread_p, &vacuum_Master);
+#if defined (SERVER_MODE)
+  for (i = 0; i < VACUUM_MAX_WORKER_COUNT; i++)
+    {
+      UINTPTR hid = __atomic_exchange_n (&vacuum_Workers[i].scratch_heap_id, (UINTPTR) 0, __ATOMIC_ACQ_REL);
+      if (hid != 0)
+	{
+	  workmem_heap_destroy (hid);
+	}
+    }
+  {
+    UINTPTR hid = __atomic_exchange_n (&vacuum_Master.scratch_heap_id, (UINTPTR) 0, __ATOMIC_ACQ_REL);
+    if (hid != 0)
+      {
+	workmem_heap_destroy (hid);
+      }
+  }
+#endif
 
   /* Unlock data */
   pthread_mutex_destroy (&vacuum_Dropped_files_mutex);
@@ -3935,9 +4045,15 @@ vacuum_master_task::is_cursor_entry_available () const
 void
 vacuum_master_task::start_job_on_cursor_entry ()
 {
+  vacuum_worker_task *task = shmem_new (SHMEM_ID_VACUUM, vacuum_worker_task, m_cursor.get_current_entry ());
+  if (task == nullptr)
+    {
+      /* retry on the next master cycle */
+      return;
+    }
+
   m_cursor.start_job_on_current_entry ();
-  cubthread::get_manager ()->push_task (vacuum_Worker_threads,
-                                        new vacuum_worker_task (m_cursor.get_current_entry ()));
+  cubthread::get_manager ()->push_task (vacuum_Worker_threads, task);
 
   increase_outstanding_job ();
 }
@@ -4084,10 +4200,10 @@ vacuum_process_log_block (THREAD_ENTRY * thread_p, VACUUM_DATA_ENTRY * data, boo
   bool can_narrow = true;
   bool oos_deferred = false;
   int oos_deferral_code = NO_ERROR;	/* the first OOS deferral of the block */
-  VACUUM_OOS_DEFERRED_HEAPS oos_deferred_heaps;
-  VACUUM_OOS_DEFERRED_HEAPS retry_heaps;
+  VACUUM_OOS_DEFERRED_HEAPS oos_deferred_heaps (shmem_heap_id (SHMEM_ID_VACUUM));
+  VACUUM_OOS_DEFERRED_HEAPS retry_heaps (shmem_heap_id (SHMEM_ID_VACUUM));
   const VACUUM_OOS_DEFERRED_HEAPS *active_retry_heaps = NULL;
-  VACUUM_OOS_DEFERRED_HEAPS run_deferred_heaps;
+  VACUUM_OOS_DEFERRED_HEAPS run_deferred_heaps (shmem_heap_id (SHMEM_ID_VACUUM));
 
   PERF_UTIME_TRACKER perf_tracker;
   PERF_UTIME_TRACKER job_time_tracker;
@@ -4535,10 +4651,27 @@ vacuum_worker_allocate_resources (THREAD_ENTRY * thread_p, VACUUM_WORKER * worke
       return NO_ERROR;
     }
 
+#if defined (SERVER_MODE)
+  if (__atomic_load_n (&worker->scratch_heap_id, __ATOMIC_RELAXED) == 0)
+    {
+      UINTPTR hid = workmem_heap_create ();
+      if (hid == 0)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, prefetch_size);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      __atomic_store_n (&worker->scratch_heap_id, hid, __ATOMIC_RELEASE);
+    }
+  worker->log_zip_p = log_zip_alloc_on (worker->scratch_heap_id, IO_PAGESIZE);
+  worker->heap_objects = (VACUUM_HEAP_OBJECT *) memseg_alloc (worker->scratch_heap_id, heap_objects_size);
+  worker->undo_data_buffer = (char *) memseg_alloc (worker->scratch_heap_id, IO_PAGESIZE);
+  worker->prefetch_log_buffer = (char *) memseg_alloc (worker->scratch_heap_id, prefetch_size);
+#else
   worker->log_zip_p = log_zip_alloc (IO_PAGESIZE);
-  worker->heap_objects = (VACUUM_HEAP_OBJECT *) malloc (heap_objects_size);
-  worker->undo_data_buffer = (char *) malloc (IO_PAGESIZE);
-  worker->prefetch_log_buffer = (char *) malloc (prefetch_size);
+  worker->heap_objects = (VACUUM_HEAP_OBJECT *) shmem_alloc (SHMEM_ID_VACUUM, heap_objects_size);
+  worker->undo_data_buffer = (char *) shmem_alloc (SHMEM_ID_VACUUM, IO_PAGESIZE);
+  worker->prefetch_log_buffer = (char *) shmem_alloc (SHMEM_ID_VACUUM, prefetch_size);
+#endif
   if (worker->log_zip_p == NULL || worker->heap_objects == NULL || worker->undo_data_buffer == NULL
       || worker->prefetch_log_buffer == NULL)
     {
@@ -4562,6 +4695,42 @@ vacuum_worker_allocate_resources (THREAD_ENTRY * thread_p, VACUUM_WORKER * worke
 static void
 vacuum_finalize_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker_info)
 {
+#if defined (SERVER_MODE)
+  const UINTPTR heap_id = worker_info->scratch_heap_id;
+  const bool has_buf = (worker_info->log_zip_p != NULL || worker_info->heap_objects != NULL
+			|| worker_info->undo_data_buffer != NULL || worker_info->prefetch_log_buffer != NULL);
+  if (heap_id != 0 || has_buf)
+    {
+#if !defined (NDEBUG)
+      assert (heap_id != 0 && workmem_thread_heap_owned_by_self (heap_id));
+#endif
+      if (worker_info->log_zip_p != NULL)
+	{
+	  log_zip_free (worker_info->log_zip_p);
+	  worker_info->log_zip_p = NULL;
+	}
+      if (worker_info->heap_objects != NULL)
+	{
+	  memseg_free (heap_id, worker_info->heap_objects);
+	  worker_info->heap_objects = NULL;
+	}
+      if (worker_info->undo_data_buffer != NULL)
+	{
+	  memseg_free (heap_id, worker_info->undo_data_buffer);
+	  worker_info->undo_data_buffer = NULL;
+	}
+      if (worker_info->prefetch_log_buffer != NULL)
+	{
+	  memseg_free (heap_id, worker_info->prefetch_log_buffer);
+	  worker_info->prefetch_log_buffer = NULL;
+	}
+      if (heap_id != 0)
+	{
+	  /* Keep the empty descriptor valid for concurrent memmon snapshots until vacuum_finalize (). */
+	  workmem_heap_release_all (heap_id);
+	}
+    }
+#else
   if (worker_info->log_zip_p != NULL)
     {
       log_zip_free (worker_info->log_zip_p);
@@ -4569,16 +4738,20 @@ vacuum_finalize_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker_info)
     }
   if (worker_info->heap_objects != NULL)
     {
-      free_and_init (worker_info->heap_objects);
+      shmem_free_and_init (worker_info->heap_objects);
     }
   if (worker_info->undo_data_buffer != NULL)
     {
-      free_and_init (worker_info->undo_data_buffer);
+      shmem_free_and_init (worker_info->undo_data_buffer);
     }
   if (worker_info->prefetch_log_buffer != NULL)
     {
-      free_and_init (worker_info->prefetch_log_buffer);
+      shmem_free_and_init (worker_info->prefetch_log_buffer);
     }
+#endif
+  worker_info->heap_objects_capacity = 0;
+  worker_info->undo_data_buffer_capacity = 0;
+  worker_info->allocated_resources = false;
 }
 
 /*
@@ -4990,7 +5163,12 @@ vacuum_process_log_record (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, LOG_
       if (worker->undo_data_buffer_capacity < *undo_data_size)
 	{
 	  /* Not enough space to save all undo data. Expand worker's undo data buffer. */
-	  new_undo_data_buffer = (char *) realloc (worker->undo_data_buffer, *undo_data_size);
+#if defined (SERVER_MODE)
+	  new_undo_data_buffer = (char *) memseg_realloc (worker->scratch_heap_id, worker->undo_data_buffer, *undo_data_size);
+#else
+	  new_undo_data_buffer =
+	    (char *) shmem_realloc (SHMEM_ID_VACUUM, worker->undo_data_buffer, *undo_data_size);
+#endif
 	  if (new_undo_data_buffer == NULL)
 	    {
 	      /* the block stays unfinished */
@@ -5314,14 +5492,15 @@ vacuum_load_dropped_files_from_disk (THREAD_ENTRY * thread_p)
       vacuum_Dropped_files_count += (INT32) page_count;
 
 #if !defined (NDEBUG)
-      track_new = (VACUUM_TRACK_DROPPED_FILES *) malloc (VACUUM_TRACK_DROPPED_FILES_SIZE);
+      track_new =
+	(VACUUM_TRACK_DROPPED_FILES *) shmem_alloc (SHMEM_ID_VACUUM, VACUUM_TRACK_DROPPED_FILES_SIZE);
       if (track_new == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, VACUUM_TRACK_DROPPED_FILES_SIZE);
 	  for (track_new = track_head; track_new != NULL; track_new = save_next)
 	    {
 	      save_next = track_new->next_tracked_page;
-	      free_and_init (track_new);
+	      shmem_free_and_init (track_new);
 	    }
 	  vacuum_unfix_dropped_entries_page (thread_p, page);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -6520,7 +6699,7 @@ vacuum_collect_dropped_files_in_log (THREAD_ENTRY * thread_p, VACUUM_LOG_BLOCKID
     VFID vfid;
   };
   // *INDENT-OFF*
-  std::vector<created_file> created_files;
+  cubmem::vector<created_file> created_files (shmem_heap_id (SHMEM_ID_VACUUM));
   // *INDENT-ON*
 
   newest_mvccid = vacuum_data_newest_mvccid (thread_p);
@@ -6865,7 +7044,7 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
 
   // stack used to produce in reverse order data for vacuum_Block_data_buffer circular queue
   /* *INDENT-OFF* */
-  std::stack<VACUUM_DATA_ENTRY> vacuum_block_data_buffer_stack;
+  cubmem::stack<VACUUM_DATA_ENTRY> vacuum_block_data_buffer_stack (shmem_heap_id (SHMEM_ID_VACUUM));
   /* *INDENT-ON* */
 
   /* we don't reset data.oldest_visible_mvccid between blocks. we need to maintain ordered oldest_visible_mvccid's, and
@@ -7393,13 +7572,19 @@ vacuum_add_dropped_file (THREAD_ENTRY * thread_p, VFID * vfid, MVCCID mvccid)
     {
       if (track_page->next_tracked_page == NULL)
 	{
-	  new_track_page = (VACUUM_TRACK_DROPPED_FILES *) malloc (VACUUM_TRACK_DROPPED_FILES_SIZE);
+	  er_stack_push ();
+	  new_track_page =
+	    (VACUUM_TRACK_DROPPED_FILES *) shmem_alloc (SHMEM_ID_VACUUM, VACUUM_TRACK_DROPPED_FILES_SIZE);
 	  if (new_track_page == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, VACUUM_TRACK_DROPPED_FILES_SIZE);
-	      vacuum_unfix_dropped_entries_page (thread_p, page);
-	      vacuum_unfix_dropped_entries_page (thread_p, new_page);
-	      return ER_FAILED;
+	      er_log_debug (ARG_FILE_LINE,
+			    "vacuum_add_dropped_file: skipping debug track page allocation (%zu bytes)\n",
+			    (size_t) VACUUM_TRACK_DROPPED_FILES_SIZE);
+	      er_stack_pop ();
+	    }
+	  else
+	    {
+	      er_stack_pop ();
 	    }
 	}
       else
@@ -7407,9 +7592,12 @@ vacuum_add_dropped_file (THREAD_ENTRY * thread_p, VFID * vfid, MVCCID mvccid)
 	  new_track_page = track_page->next_tracked_page;
 	}
 
-      memcpy (&new_track_page->dropped_data_page, new_page, DB_PAGESIZE);
-      new_track_page->next_tracked_page = NULL;
-      track_page->next_tracked_page = new_track_page;
+      if (new_track_page != NULL)
+	{
+	  memcpy (&new_track_page->dropped_data_page, new_page, DB_PAGESIZE);
+	  new_track_page->next_tracked_page = NULL;
+	  track_page->next_tracked_page = new_track_page;
+	}
     }
 #endif
 
@@ -8297,7 +8485,15 @@ vacuum_collect_heap_objects (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, OI
       VACUUM_HEAP_OBJECT *new_buffer = NULL;
       int new_capacity = worker->heap_objects_capacity * 2;
 
-      new_buffer = (VACUUM_HEAP_OBJECT *) realloc (worker->heap_objects, new_capacity * sizeof (VACUUM_HEAP_OBJECT));
+#if defined (SERVER_MODE)
+      new_buffer =
+	(VACUUM_HEAP_OBJECT *) memseg_realloc (worker->scratch_heap_id, worker->heap_objects,
+					      new_capacity * sizeof (VACUUM_HEAP_OBJECT));
+#else
+      new_buffer =
+	(VACUUM_HEAP_OBJECT *) shmem_realloc (SHMEM_ID_VACUUM, worker->heap_objects,
+						 new_capacity * sizeof (VACUUM_HEAP_OBJECT));
+#endif
       if (new_buffer == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -9309,7 +9505,7 @@ vacuum_convert_thread_to_master (THREAD_ENTRY * thread_p, thread_type & save_typ
     }
   save_type = thread_p->type;
   thread_p->type = TT_VACUUM_MASTER;
-  thread_p->vacuum_worker = &vacuum_Master;
+  __atomic_store_n (&thread_p->vacuum_worker, &vacuum_Master, __ATOMIC_RELEASE);
   if (thread_p->get_system_tdes () == NULL)
     {
       thread_p->claim_system_worker ();
@@ -9332,7 +9528,7 @@ vacuum_convert_thread_to_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker
     }
   save_type = thread_p->type;
   thread_p->type = TT_VACUUM_WORKER;
-  thread_p->vacuum_worker = worker;
+  __atomic_store_n (&thread_p->vacuum_worker, worker, __ATOMIC_RELEASE);
   if (thread_p->get_system_tdes () == NULL)
     {
       thread_p->claim_system_worker ();
@@ -9353,7 +9549,7 @@ vacuum_restore_thread (THREAD_ENTRY * thread_p, thread_type save_type)
       thread_p = thread_get_thread_entry_info ();
     }
   thread_p->type = save_type;
-  thread_p->vacuum_worker = NULL;
+  __atomic_store_n (&thread_p->vacuum_worker, (VACUUM_WORKER *) NULL, __ATOMIC_RELEASE);
   thread_p->retire_system_worker ();
   thread_p->tran_index = LOG_SYSTEM_TRAN_INDEX;	// restore tran_index
 }

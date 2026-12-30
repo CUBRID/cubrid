@@ -34,12 +34,12 @@
 
 namespace parallel_index_scan
 {
-  /* clone slot.key on common heap (id 0) so any worker thread can free it. */
+  /* clone slot.key on owner heap (qctx) so any worker thread can free it. */
   int
   overflow_chain_pool::clone_key_common_heap (DB_VALUE *dest, const DB_VALUE *src)
   {
 #if defined (SERVER_MODE)
-    HL_HEAPID old_heap = db_private_set_heapid_to_thread (NULL, 0);
+    HL_HEAPID old_heap = db_private_set_heapid_to_thread (NULL, m_heap_id);
 #endif
     int rc = pr_clone_value (src, dest);
 #if defined (SERVER_MODE)
@@ -48,12 +48,12 @@ namespace parallel_index_scan
     return rc;
   }
 
-  /* free slot.key on common heap; cross-thread private-heap free (last-out helper != producer) aborts. */
+  /* free slot.key on owner heap (qctx); cross-thread private-heap free (last-out helper != producer) aborts. */
   void
   overflow_chain_pool::clear_key_common_heap (DB_VALUE *val)
   {
 #if defined (SERVER_MODE)
-    HL_HEAPID old_heap = db_private_set_heapid_to_thread (NULL, 0);
+    HL_HEAPID old_heap = db_private_set_heapid_to_thread (NULL, m_heap_id);
 #endif
     pr_clear_value (val);
 #if defined (SERVER_MODE)

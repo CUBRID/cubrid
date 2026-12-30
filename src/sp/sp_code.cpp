@@ -37,43 +37,38 @@ ATTR_ID spcode_Attrs_id[NUM_SP_CODE_ATTR];
 int spcode_Num_attrs = -1;
 
 static int sp_load_sp_code_attribute_info (THREAD_ENTRY *thread_p);
-static void sp_code_attr_init ();
 static int sp_get_attrid (THREAD_ENTRY *thread_p, int attr_index, ATTR_ID &attrid);
-static int sp_get_attr_idx (const std::string &attr_name);
-static int sp_get_pkg_code_attrid (THREAD_ENTRY *thread_p, const std::string &attr_name, ATTR_ID &attrid);
+static int sp_get_attr_idx (const cubpl::pl_str &attr_name);
+static int sp_get_pkg_code_attrid (THREAD_ENTRY *thread_p, const cubpl::pl_str &attr_name, ATTR_ID &attrid);
 
-using sp_code_attr_map_type = std::unordered_map <std::string, int>;
-static sp_code_attr_map_type attr_idx_map;
-
-static void
-sp_code_attr_init ()
+struct sp_code_attr_entry
 {
-#define MAP_LIST_ITEM(item)     attr_idx_map [SP_CODE_ATTR_##item] = INDEX_SP_CODE_ATTR_##item;
+  const char *name;
+  int idx;
+};
+
+static const sp_code_attr_entry attr_idx_entries[] =
+{
+#define MAP_LIST_ITEM(item)     { SP_CODE_ATTR_##item, INDEX_SP_CODE_ATTR_##item },
   SP_CODE_ATTR_LIST
 #undef MAP_LIST_ITEM
-}
+};
 
 static int
-sp_get_attr_idx (const std::string &attr_name)
+sp_get_attr_idx (const cubpl::pl_str &attr_name)
 {
-  if (attr_idx_map.size () == 0)
+  for (const sp_code_attr_entry &entry : attr_idx_entries)
     {
-      sp_code_attr_init ();
+      if (attr_name == entry.name)
+	{
+	  return entry.idx;
+	}
     }
-
-  auto idx_it = attr_idx_map.find (attr_name);
-  if (idx_it == attr_idx_map.end ())
-    {
-      return -1;
-    }
-  else
-    {
-      return idx_it->second;
-    }
+  return -1;
 }
 
 int
-sp_get_code_attr (THREAD_ENTRY *thread_p, const std::string &attr_name, const OID *sp_oidp, bool is_pkg_code,
+sp_get_code_attr (THREAD_ENTRY *thread_p, const cubpl::pl_str &attr_name, const OID *sp_oidp, bool is_pkg_code,
 		  DB_VALUE *result)
 {
   int ret = NO_ERROR;
@@ -203,7 +198,7 @@ sp_get_attrid (THREAD_ENTRY *thread_p, int attr_index, ATTR_ID &attrid)
  *       directly from SQL, which loads it once for a session, so the id is not cached.
  */
 static int
-sp_get_pkg_code_attrid (THREAD_ENTRY *thread_p, const std::string &attr_name, ATTR_ID &attrid)
+sp_get_pkg_code_attrid (THREAD_ENTRY *thread_p, const cubpl::pl_str &attr_name, ATTR_ID &attrid)
 {
   HEAP_SCANCACHE scan;
   RECDES class_record;

@@ -126,6 +126,7 @@ struct vacuum_worker
   LOG_PAGEID prefetch_last_pageid;	/* last prefetch log pageid */
 
   bool allocated_resources;
+  UINTPTR scratch_heap_id;	/* work-memory heap owned by the worker thread (SERVER_MODE) */
   int idx;			// -1 for vacuum_master;  Otherwise, the sequence number of vacuum_worker
 };
 

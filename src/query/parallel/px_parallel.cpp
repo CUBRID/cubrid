@@ -74,7 +74,7 @@ namespace parallel_query
 	return true;
       }
 
-    cubpl::session *session = cubpl::get_session ();
+    cubpl::session *session = cubpl::get_session_if_exists ();
 
     return session != NULL && session->is_thread_involved (owner);
   }

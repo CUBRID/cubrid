@@ -20,7 +20,7 @@
 
 #include "memory_alloc.h"
 #include "thread_compat.hpp"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "xasl.h"
 #include "xasl_predicate.hpp"
 #include "tsc_timer.h"
@@ -54,7 +54,7 @@ namespace memoize
       }
       T *allocate (size_t n)
       {
-	T *p = (T *) rtmem_alloc (m_heap_id, n * sizeof (T));
+	T *p = (T *) memseg_alloc (m_heap_id, n * sizeof (T));
 	if (p == nullptr)
 	  {
 	    throw std::bad_alloc ();
@@ -63,7 +63,7 @@ namespace memoize
       }
       void deallocate (T *p, size_t)
       {
-	(void) rtmem_free (m_heap_id, p);
+	(void) memseg_free (m_heap_id, p);
       }
       template <typename U>
       bool operator== (const heap_allocator<U> &other) const
@@ -102,7 +102,7 @@ namespace memoize
       }
       T *allocate (size_t n)
       {
-	T *p = (T *) (n == 1 ? db_ostk_alloc (m_entry_heap_id, sizeof (T)) : rtmem_alloc (m_heap_id, n * sizeof (T)));
+	T *p = (T *) (n == 1 ? db_ostk_alloc (m_entry_heap_id, sizeof (T)) : memseg_alloc (m_heap_id, n * sizeof (T)));
 	if (p == nullptr)
 	  {
 	    throw std::bad_alloc ();
@@ -113,7 +113,7 @@ namespace memoize
       {
 	if (n != 1)
 	  {
-	    (void) rtmem_free (m_heap_id, p);
+	    (void) memseg_free (m_heap_id, p);
 	  }
       }
       template <typename U>
@@ -172,7 +172,7 @@ namespace memoize
   class storage
   {
     public:
-      storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, rtmem_query_ctx_t *qctx, HL_HEAPID entry_heap_id,
+      storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, workmem_query_ctx_t *qctx, HL_HEAPID entry_heap_id,
 	       size_t max_storage_size, int key_cnt, int value_cnt, VAL_LIST *val_list, bool match_only);
       ~storage();
       static storage *new_storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, size_t max_storage_size, xasl_node *xasl,
@@ -183,7 +183,7 @@ namespace memoize
 	return m_query_id;
       }
       /* throws std::bad_alloc */
-      void init (std::vector<DB_VALUE *> &key_ptr_src);
+      void init (cubmem::vector<DB_VALUE *> &key_ptr_src);
       result_code get ();
       /* is the key of the current outer row stored? Nothing is replayed and no hit or miss is counted */
       bool has_key ();
@@ -207,16 +207,18 @@ namespace memoize
       }
       size_t get_current_size () const;
 
-      void add_size_for_merge_stats (const std::vector<size_t> &size_list)
+      void add_size_for_merge_stats (const cubmem::vector<size_t> &size_list)
       {
 	m_key_sz += size_list[0];
 	m_value_sz += size_list[1];
 	m_hash_sz += size_list[2];
       }
 
-      std::vector<size_t> get_size_for_merge_stats () const
+      cubmem::vector<size_t> get_size_for_merge_stats () const
       {
-	return {m_key_sz, m_value_sz, m_hash_sz};
+	cubmem::vector<size_t> res (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+	res.assign ({m_key_sz, m_value_sz, m_hash_sz});
+	return res;
       }
 
       bool is_disabled () const
@@ -233,7 +235,7 @@ namespace memoize
     private:
       /* the context of the query, held until the storage goes: the storage and all it stores live there, and a worker
        * or the main thread may free what another thread stored. nullptr: malloc */
-      rtmem_query_ctx_t *m_qctx;
+      workmem_query_ctx_t *m_qctx;
       const HL_HEAPID m_heap_id;
       const QUERY_ID m_query_id;
 

@@ -29,18 +29,22 @@
 
 #include <cassert>
 #include <cstring>
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 namespace cubload
 {
 
-  internal_lob_load_ring::internal_lob_load_ring (std::size_t slot_count, std::size_t slot_size)
-    : m_mutex ()
+  internal_lob_load_ring::internal_lob_load_ring (std::size_t slot_count, std::size_t slot_size,
+						  cubmem::heap_id heap_id)
+    : m_heap_id (heap_id)
+    , m_mutex ()
     , m_not_full ()
     , m_not_empty ()
-    , m_items (slot_count)
-    , m_data (slot_count * slot_size)
+    , m_items (heap_id, slot_count)
+    , m_data (heap_id, slot_count * slot_size)
     , m_slot_size (slot_size)
     , m_head (0)
     , m_count (0)
@@ -59,7 +63,7 @@ namespace cubload
 
 	if (it.kind == ITEM_BATCH)
 	  {
-	    delete it.batch_p;
+	    load_delete (m_heap_id, it.batch_p);
 	    it.batch_p = NULL;
 	  }
       }

@@ -26,13 +26,14 @@
 #ifndef _VACUUM_OOS_HPP_
 #define _VACUUM_OOS_HPP_
 
+#include "oos_file.hpp"
 #include "storage_common.h"
 #include "thread_compat.hpp"
 
 #include <vector>
 
 /* Heaps whose OOS file lookup failed in one run of a log block; the rest of the run skips their notifications. */
-typedef std::vector<VFID> VACUUM_OOS_DEFERRED_HEAPS;
+typedef oos_vfid_vec VACUUM_OOS_DEFERRED_HEAPS;
 
 extern int vacuum_oos_find_vfid_for_heap_record (THREAD_ENTRY *thread_p, const HFID *hfid, const RECDES *record,
     VFID *oos_vfid, VFID *internal_lob_vfid);

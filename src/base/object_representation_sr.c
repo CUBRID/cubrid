@@ -40,6 +40,38 @@
 #include <new>
 #include <stdio.h>
 #include <string.h>
+#include "memory_segment.h"
+
+static inline void *
+or_rt_malloc (size_t sz)
+{
+  return shmem_alloc (SHMEM_ID_CATALOG_REPR, sz);
+}
+
+static inline void *
+or_rt_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc (SHMEM_ID_CATALOG_REPR, n, sz);
+}
+
+static inline void *
+or_rt_realloc (void *p, size_t sz)
+{
+  return shmem_realloc (SHMEM_ID_CATALOG_REPR, p, sz);
+}
+
+static inline char *
+or_rt_strdup (const char *s)
+{
+  return shmem_strdup (SHMEM_ID_CATALOG_REPR, s);
+}
+
+static inline void
+or_rt_free (const void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -140,7 +172,12 @@ or_free_auto_increment (OR_ATTRIBUTE * att)
 
   if (serial_name != NULL)
     {
-      free_and_init (serial_name);
+      do
+	{
+	  or_rt_free (serial_name);
+	  (serial_name) = NULL;
+	}
+      while (0);
     }
 }
 
@@ -215,7 +252,7 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
       goto error;
     }
 
-  rep = (DISK_REPR *) malloc (sizeof (DISK_REPR));
+  rep = (DISK_REPR *) or_rt_malloc (sizeof (DISK_REPR));
   if (rep == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DISK_REPR));
@@ -248,7 +285,7 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 
   if (rep->n_fixed)
     {
-      rep->fixed = (DISK_ATTR *) malloc (sizeof (DISK_ATTR) * rep->n_fixed);
+      rep->fixed = (DISK_ATTR *) or_rt_malloc (sizeof (DISK_ATTR) * rep->n_fixed);
       if (rep->fixed == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DISK_ATTR) * rep->n_fixed);
@@ -259,7 +296,7 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 
   if (rep->n_variable)
     {
-      rep->variable = (DISK_ATTR *) malloc (sizeof (DISK_ATTR) * rep->n_variable);
+      rep->variable = (DISK_ATTR *) or_rt_malloc (sizeof (DISK_ATTR) * rep->n_variable);
       if (rep->variable == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DISK_ATTR) * rep->n_variable);
@@ -305,7 +342,7 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
       n_btstats = att->n_btstats = or_att->n_btids;
       if (n_btstats > 0)
 	{
-	  att->bt_stats = (BTREE_STATS *) malloc (sizeof (BTREE_STATS) * n_btstats);
+	  att->bt_stats = (BTREE_STATS *) or_rt_malloc (sizeof (BTREE_STATS) * n_btstats);
 	  if (att->bt_stats == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (BTREE_STATS) * n_btstats);
@@ -398,7 +435,7 @@ orc_diskrep_from_record (THREAD_ENTRY * thread_p, RECDES * record)
 		  bt_statsp->pkeys_size = BTREE_STATS_PKEYS_NUM;
 		}
 
-	      bt_statsp->pkeys = (INT64 *) malloc (bt_statsp->pkeys_size * sizeof (INT64));
+	      bt_statsp->pkeys = (INT64 *) or_rt_malloc (bt_statsp->pkeys_size * sizeof (INT64));
 	      if (bt_statsp->pkeys == NULL)
 		{
 		  /* report the size asked for, before it is reset */
@@ -457,7 +494,12 @@ orc_free_diskrep (DISK_REPR * rep)
 	    {
 	      if (rep->fixed[i].value != NULL)
 		{
-		  free_and_init (rep->fixed[i].value);
+		  do
+		    {
+		      or_rt_free (rep->fixed[i].value);
+		      (rep->fixed[i].value) = NULL;
+		    }
+		  while (0);
 		}
 
 	      if (rep->fixed[i].bt_stats != NULL)
@@ -466,16 +508,31 @@ orc_free_diskrep (DISK_REPR * rep)
 		    {
 		      if (rep->fixed[i].bt_stats[j].pkeys)
 			{
-			  free_and_init (rep->fixed[i].bt_stats[j].pkeys);
+			  do
+			    {
+			      or_rt_free (rep->fixed[i].bt_stats[j].pkeys);
+			      (rep->fixed[i].bt_stats[j].pkeys) = NULL;
+			    }
+			  while (0);
 			}
 		    }
 
-		  free_and_init (rep->fixed[i].bt_stats);
+		  do
+		    {
+		      or_rt_free (rep->fixed[i].bt_stats);
+		      (rep->fixed[i].bt_stats) = NULL;
+		    }
+		  while (0);
 		  rep->fixed[i].bt_stats = NULL;
 		}
 	    }
 
-	  free_and_init (rep->fixed);
+	  do
+	    {
+	      or_rt_free (rep->fixed);
+	      (rep->fixed) = NULL;
+	    }
+	  while (0);
 	}
 
       if (rep->variable != NULL)
@@ -484,7 +541,12 @@ orc_free_diskrep (DISK_REPR * rep)
 	    {
 	      if (rep->variable[i].value != NULL)
 		{
-		  free_and_init (rep->variable[i].value);
+		  do
+		    {
+		      or_rt_free (rep->variable[i].value);
+		      (rep->variable[i].value) = NULL;
+		    }
+		  while (0);
 		}
 
 	      if (rep->variable[i].bt_stats != NULL)
@@ -493,19 +555,39 @@ orc_free_diskrep (DISK_REPR * rep)
 		    {
 		      if (rep->variable[i].bt_stats[j].pkeys)
 			{
-			  free_and_init (rep->variable[i].bt_stats[j].pkeys);
+			  do
+			    {
+			      or_rt_free (rep->variable[i].bt_stats[j].pkeys);
+			      (rep->variable[i].bt_stats[j].pkeys) = NULL;
+			    }
+			  while (0);
 			}
 		    }
 
-		  free_and_init (rep->variable[i].bt_stats);
+		  do
+		    {
+		      or_rt_free (rep->variable[i].bt_stats);
+		      (rep->variable[i].bt_stats) = NULL;
+		    }
+		  while (0);
 		  rep->variable[i].bt_stats = NULL;
 		}
 	    }
 
-	  free_and_init (rep->variable);
+	  do
+	    {
+	      or_rt_free (rep->variable);
+	      (rep->variable) = NULL;
+	    }
+	  while (0);
 	}
 
-      free_and_init (rep);
+      do
+	{
+	  or_rt_free (rep);
+	  (rep) = NULL;
+	}
+      while (0);
     }
 }
 
@@ -520,7 +602,7 @@ orc_class_info_from_record (RECDES * record)
 {
   CLS_INFO *class_info_p;
 
-  class_info_p = (CLS_INFO *) malloc (sizeof (CLS_INFO));
+  class_info_p = (CLS_INFO *) or_rt_malloc (sizeof (CLS_INFO));
   if (class_info_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (CLS_INFO));
@@ -548,7 +630,12 @@ orc_class_info_from_record (RECDES * record)
 void
 orc_free_class_info (CLS_INFO * info)
 {
-  free_and_init (info);
+  do
+    {
+      or_rt_free (info);
+      (info) = NULL;
+    }
+  while (0);
 }
 
 /*
@@ -609,11 +696,11 @@ orc_subclasses_from_record (RECDES * record, int *array_size, OID ** array_ptr)
 	  newsize = insert + nsubs + 10;
 	  if (array == NULL)
 	    {
-	      array = (OID *) malloc (newsize * sizeof (OID));
+	      array = (OID *) or_rt_malloc (newsize * sizeof (OID));
 	    }
 	  else
 	    {
-	      array = (OID *) realloc (array, newsize * sizeof (OID));
+	      array = (OID *) or_rt_realloc (array, newsize * sizeof (OID));
 	    }
 
 	  if (array == NULL)
@@ -697,7 +784,7 @@ orc_superclasses_from_record (RECDES * record, int *array_size, OID ** array_ptr
       return NO_ERROR;
     }
 
-  oid_array = (OID *) malloc (nsupers * sizeof (OID));
+  oid_array = (OID *) or_rt_malloc (nsupers * sizeof (OID));
 
   if (oid_array == NULL)
     {
@@ -888,11 +975,11 @@ or_class_subclasses (RECDES * record, int *array_size, OID ** array_ptr)
 	  buf_size = newsize * sizeof (OID);
 	  if (array == NULL)
 	    {
-	      array = (OID *) malloc (buf_size);
+	      array = (OID *) or_rt_malloc (buf_size);
 	    }
 	  else
 	    {
-	      array = (OID *) realloc (array, buf_size);
+	      array = (OID *) or_rt_realloc (array, buf_size);
 	    }
 
 	  if (array == NULL)
@@ -1062,11 +1149,11 @@ or_get_hierarchy_helper (THREAD_ENTRY * thread_p, OID * source_class, OID * clas
 
       if (*class_oids == NULL)
 	{
-	  *class_oids = (OID *) malloc (newsize * sizeof (OID));
+	  *class_oids = (OID *) or_rt_malloc (newsize * sizeof (OID));
 	}
       else
 	{
-	  *class_oids = (OID *) realloc (*class_oids, newsize * sizeof (OID));
+	  *class_oids = (OID *) or_rt_realloc (*class_oids, newsize * sizeof (OID));
 	}
 
       if (*class_oids == NULL)
@@ -1077,11 +1164,11 @@ or_get_hierarchy_helper (THREAD_ENTRY * thread_p, OID * source_class, OID * clas
 
       if (*hfids == NULL)
 	{
-	  *hfids = (HFID *) malloc (newsize * sizeof (HFID));
+	  *hfids = (HFID *) or_rt_malloc (newsize * sizeof (HFID));
 	}
       else
 	{
-	  *hfids = (HFID *) realloc (*hfids, newsize * sizeof (HFID));
+	  *hfids = (HFID *) or_rt_realloc (*hfids, newsize * sizeof (HFID));
 	}
 
       if (*hfids == NULL)
@@ -1220,12 +1307,22 @@ or_get_unique_hierarchy (THREAD_ENTRY * thread_p, RECDES * record, int attrid, B
 error:
   if (*class_oids)
     {
-      free_and_init (*class_oids);
+      do
+	{
+	  or_rt_free (*class_oids);
+	  (*class_oids) = NULL;
+	}
+      while (0);
     }
 
   if (*hfids)
     {
-      free_and_init (*hfids);
+      do
+	{
+	  or_rt_free (*hfids);
+	  (*hfids) = NULL;
+	}
+      while (0);
     }
 
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -1438,7 +1535,7 @@ or_get_default_value (OR_ATTRIBUTE * attr, char *ptr, int length)
   else
     {
       attr->default_value.val_length = length;
-      attr->default_value.value = malloc (length);
+      attr->default_value.value = or_rt_malloc (length);
       if (attr->default_value.value != NULL)
 	{
 	  memcpy (attr->default_value.value, vptr, length);
@@ -1488,7 +1585,7 @@ or_get_current_default_value (OR_ATTRIBUTE * attr, char *ptr, int length)
   else
     {
       attr->current_default_value.val_length = length;
-      attr->current_default_value.value = malloc (length);
+      attr->current_default_value.value = or_rt_malloc (length);
       if (attr->current_default_value.value != NULL)
 	{
 	  memcpy (attr->current_default_value.value, vptr, length);
@@ -1568,7 +1665,7 @@ or_cl_get_prop_nocopy (DB_SEQ * properties, const char *name, DB_VALUE * pvalue)
 static char *
 or_install_btids_name (const char *name)
 {
-  char *copy = strdup (name);
+  char *copy = or_rt_strdup (name);
 
   if (copy == NULL)
     {
@@ -1591,7 +1688,7 @@ or_install_btids_foreign_key (const char *fkname, DB_SEQ * fk_seq, OR_INDEX * in
   int args;
   int pageid, slotid, volid, fileid;
 
-  index->fk = (OR_FOREIGN_KEY *) malloc (sizeof (OR_FOREIGN_KEY));
+  index->fk = (OR_FOREIGN_KEY *) or_rt_malloc (sizeof (OR_FOREIGN_KEY));
   if (index->fk == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_FOREIGN_KEY));
@@ -1667,7 +1764,7 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
 
       fk_seq = db_get_set (&fkval);
 
-      fk = (OR_FOREIGN_KEY *) malloc (sizeof (OR_FOREIGN_KEY));
+      fk = (OR_FOREIGN_KEY *) or_rt_malloc (sizeof (OR_FOREIGN_KEY));
       if (fk == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_FOREIGN_KEY));
@@ -1678,7 +1775,12 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
 
       if (set_get_element_nocopy (fk_seq, 0, &val) != NO_ERROR)
 	{
-	  free_and_init (fk);
+	  do
+	    {
+	      or_rt_free (fk);
+	      (fk) = NULL;
+	    }
+	  while (0);
 	  return;
 	}
 
@@ -1686,7 +1788,12 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
 
       if (args != 3)
 	{
-	  free_and_init (fk);
+	  do
+	    {
+	      or_rt_free (fk);
+	      (fk) = NULL;
+	    }
+	  while (0);
 	  return;
 	}
 
@@ -1696,7 +1803,12 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
 
       if (set_get_element_nocopy (fk_seq, 1, &val) != NO_ERROR)
 	{
-	  free_and_init (fk);
+	  do
+	    {
+	      or_rt_free (fk);
+	      (fk) = NULL;
+	    }
+	  while (0);
 	  return;
 	}
 
@@ -1704,7 +1816,12 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
 
       if (args != 3)
 	{
-	  free_and_init (fk);
+	  do
+	    {
+	      or_rt_free (fk);
+	      (fk) = NULL;
+	    }
+	  while (0);
 	  return;
 	}
 
@@ -1714,21 +1831,36 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
 
       if (set_get_element_nocopy (fk_seq, 2, &val) != NO_ERROR)
 	{
-	  free_and_init (fk);
+	  do
+	    {
+	      or_rt_free (fk);
+	      (fk) = NULL;
+	    }
+	  while (0);
 	  return;
 	}
       fk->del_action = db_get_int (&val);
 
       if (set_get_element_nocopy (fk_seq, 3, &val) != NO_ERROR)
 	{
-	  free_and_init (fk);
+	  do
+	    {
+	      or_rt_free (fk);
+	      (fk) = NULL;
+	    }
+	  while (0);
 	  return;
 	}
       fk->upd_action = db_get_int (&val);
 
       if (set_get_element_nocopy (fk_seq, 4, &val) != NO_ERROR)
 	{
-	  free_and_init (fk);
+	  do
+	    {
+	      or_rt_free (fk);
+	      (fk) = NULL;
+	    }
+	  while (0);
 	  return;
 	}
       fkname = db_get_string (&val);
@@ -1748,8 +1880,18 @@ or_install_btids_foreign_key_ref (DB_SEQ * fk_container, OR_INDEX * index)
 	    }
 	  else
 	    {
-	      free_and_init (fk->fkname);
-	      free_and_init (fk);
+	      do
+		{
+		  or_rt_free (fk->fkname);
+		  (fk->fkname) = NULL;
+		}
+	      while (0);
+	      do
+		{
+		  or_rt_free (fk);
+		  (fk) = NULL;
+		}
+	      while (0);
 	    }
 	}
     }
@@ -1769,7 +1911,7 @@ or_install_btids_prefix_length (DB_SEQ * prefix_seq, OR_INDEX * index, int num_a
   int i;
 
   assert (prefix_seq != NULL && set_size (prefix_seq) == num_attrs);
-  index->attrs_prefix_length = (int *) malloc (sizeof (int) * num_attrs);
+  index->attrs_prefix_length = (int *) or_rt_malloc (sizeof (int) * num_attrs);
   if (index->attrs_prefix_length == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (int) * num_attrs);
@@ -1780,7 +1922,12 @@ or_install_btids_prefix_length (DB_SEQ * prefix_seq, OR_INDEX * index, int num_a
     {
       if (set_get_element_nocopy (prefix_seq, i, &val) != NO_ERROR)
 	{
-	  free_and_init (index->attrs_prefix_length);
+	  do
+	    {
+	      or_rt_free (index->attrs_prefix_length);
+	      (index->attrs_prefix_length) = NULL;
+	    }
+	  while (0);
 	  return;
 	}
 
@@ -1850,7 +1997,7 @@ or_install_btids_filter_pred (DB_SEQ * pred_seq, OR_INDEX * index)
 
   /* currently, element 2 from pred_seq is used only on client side */
 
-  filter_predicate = (OR_PREDICATE *) calloc (1, sizeof (OR_PREDICATE));
+  filter_predicate = (OR_PREDICATE *) or_rt_calloc (1, sizeof (OR_PREDICATE));
   if (filter_predicate == NULL)
     {
       error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1858,7 +2005,7 @@ or_install_btids_filter_pred (DB_SEQ * pred_seq, OR_INDEX * index)
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
-  filter_predicate->pred_string = strdup (db_get_string (&val1));
+  filter_predicate->pred_string = or_rt_strdup (db_get_string (&val1));
   if (filter_predicate->pred_string == NULL)
     {
       error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1869,7 +2016,7 @@ or_install_btids_filter_pred (DB_SEQ * pred_seq, OR_INDEX * index)
 
   buffer = db_get_string (&val2);
   buffer_len = db_get_string_size (&val2);
-  filter_predicate->pred_stream = (char *) malloc (buffer_len * sizeof (char));
+  filter_predicate->pred_stream = (char *) or_rt_malloc (buffer_len * sizeof (char));
   if (filter_predicate->pred_stream == NULL)
     {
       error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1887,15 +2034,30 @@ err:
     {
       if (filter_predicate->pred_string)
 	{
-	  free_and_init (filter_predicate->pred_string);
+	  do
+	    {
+	      or_rt_free (filter_predicate->pred_string);
+	      (filter_predicate->pred_string) = NULL;
+	    }
+	  while (0);
 	}
 
       if (filter_predicate->pred_stream)
 	{
-	  free_and_init (filter_predicate->pred_stream);
+	  do
+	    {
+	      or_rt_free (filter_predicate->pred_stream);
+	      (filter_predicate->pred_stream) = NULL;
+	    }
+	  while (0);
 	}
 
-      free_and_init (filter_predicate);
+      do
+	{
+	  or_rt_free (filter_predicate);
+	  (filter_predicate) = NULL;
+	}
+      while (0);
     }
   return error;
 }
@@ -1948,18 +2110,23 @@ or_install_btids_class (OR_CLASSREP * rep, BTID * id, DB_SEQ * constraint_seq, i
 
   att_cnt = get_class_constraint_att_count (seq_size);
 
-  index->atts = (OR_ATTRIBUTE **) malloc (sizeof (OR_ATTRIBUTE *) * att_cnt);
+  index->atts = (OR_ATTRIBUTE **) or_rt_malloc (sizeof (OR_ATTRIBUTE *) * att_cnt);
   if (index->atts == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_ATTRIBUTE *) * att_cnt);
       return;
     }
 
-  index->asc_desc = (int *) malloc (sizeof (int) * att_cnt);
+  index->asc_desc = (int *) or_rt_malloc (sizeof (int) * att_cnt);
   if (index->asc_desc == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (int) * att_cnt);
-      free_and_init (index->atts);
+      do
+	{
+	  or_rt_free (index->atts);
+	  (index->atts) = NULL;
+	}
+      while (0);
       return;
     }
 
@@ -2142,7 +2309,7 @@ or_install_btids_class (OR_CLASSREP * rep, BTID * id, DB_SEQ * constraint_seq, i
 		      if (index->func_index_info)
 			{
 			  /* function index and prefix length not allowed, yet */
-			  index->attrs_prefix_length = (int *) malloc (sizeof (int) * att_cnt);
+			  index->attrs_prefix_length = (int *) or_rt_malloc (sizeof (int) * att_cnt);
 			  if (index->attrs_prefix_length == NULL)
 			    {
 			      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2215,7 +2382,7 @@ or_install_btids_attribute (OR_CLASSREP * rep, int att_id, BTID * id)
 		{
 		  /* allocate a bigger array and copy over our local pack */
 		  size = ptr->n_btids + OR_ATT_BTID_PREALLOC;
-		  ptr->btids = (BTID *) malloc (sizeof (BTID) * size);
+		  ptr->btids = (BTID *) or_rt_malloc (sizeof (BTID) * size);
 		  if (ptr->btids != NULL)
 		    {
 		      memcpy (ptr->btids, ptr->btid_pack, (sizeof (BTID) * ptr->n_btids));
@@ -2226,7 +2393,7 @@ or_install_btids_attribute (OR_CLASSREP * rep, int att_id, BTID * id)
 		{
 		  /* we already have an externally allocated array, make it bigger */
 		  size = ptr->n_btids + OR_ATT_BTID_PREALLOC;
-		  ptr->btids = (BTID *) realloc (ptr->btids, size * sizeof (BTID));
+		  ptr->btids = (BTID *) or_rt_realloc (ptr->btids, size * sizeof (BTID));
 		  ptr->max_btids = size;
 		}
 	    }
@@ -2365,7 +2532,7 @@ or_install_btids (OR_CLASSREP * rep, DB_SEQ * props)
   er_stack_push ();
   if (n_btids > 0)
     {
-      rep->indexes = (OR_INDEX *) malloc (sizeof (OR_INDEX) * n_btids);
+      rep->indexes = (OR_INDEX *) or_rt_malloc (sizeof (OR_INDEX) * n_btids);
       if (rep->indexes == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_INDEX) * n_btids);
@@ -2447,7 +2614,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
   DB_VALUE properties_val, def_expr;
   DB_SEQ *att_props = NULL;
 
-  rep = (OR_CLASSREP *) malloc (sizeof (OR_CLASSREP));
+  rep = (OR_CLASSREP *) or_rt_malloc (sizeof (OR_CLASSREP));
   if (rep == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_CLASSREP));
@@ -2482,7 +2649,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 
   if (rep->n_attributes > 0)
     {
-      rep->attributes = (OR_ATTRIBUTE *) calloc (rep->n_attributes, sizeof (OR_ATTRIBUTE));
+      rep->attributes = (OR_ATTRIBUTE *) or_rt_calloc (rep->n_attributes, sizeof (OR_ATTRIBUTE));
       if (rep->attributes == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2493,7 +2660,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 
   if (rep->n_shared_attrs > 0)
     {
-      rep->shared_attrs = (OR_ATTRIBUTE *) calloc (rep->n_shared_attrs, sizeof (OR_ATTRIBUTE));
+      rep->shared_attrs = (OR_ATTRIBUTE *) or_rt_calloc (rep->n_shared_attrs, sizeof (OR_ATTRIBUTE));
       if (rep->shared_attrs == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2504,7 +2671,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 
   if (rep->n_class_attrs > 0)
     {
-      rep->class_attrs = (OR_ATTRIBUTE *) calloc (rep->n_class_attrs, sizeof (OR_ATTRIBUTE));
+      rep->class_attrs = (OR_ATTRIBUTE *) or_rt_calloc (rep->n_class_attrs, sizeof (OR_ATTRIBUTE));
       if (rep->class_attrs == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2575,7 +2742,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	  goto error_cleanup;
 	}
       size_t name_length = strlen (attribute_name) + 1;
-      att->name = strdup (attribute_name);
+      att->name = or_rt_strdup (attribute_name);
       if (allocated_name)
 	{
 	  db_private_free (NULL, attribute_name);
@@ -2616,6 +2783,14 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	{
 	  dptr = (diskatt + OR_VAR_TABLE_ELEMENT_OFFSET (diskatt, ORC_ATT_DOMAIN_INDEX));
 	  att->domain = or_get_domain_and_cache (dptr);
+	}
+      if (att->domain == NULL)
+	{
+	  if (er_errid () == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (TP_DOMAIN));
+	    }
+	  goto error_cleanup;
 	}
 
       if (i < n_fixed)
@@ -2678,12 +2853,22 @@ or_get_current_representation (RECDES * record, int do_indexes)
 
 	      if (edl_text != NULL)
 		{
-		  char *dv_text = strdup (edl_text);
-		  char *cdv_text = strdup (edl_text);
+		  char *dv_text = or_rt_strdup (edl_text);
+		  char *cdv_text = or_rt_strdup (edl_text);
 		  if (dv_text == NULL || cdv_text == NULL)
 		    {
-		      free_and_init (dv_text);
-		      free_and_init (cdv_text);
+		      do
+			{
+			  or_rt_free (dv_text);
+			  (dv_text) = NULL;
+			}
+		      while (0);
+		      do
+			{
+			  or_rt_free (cdv_text);
+			  (cdv_text) = NULL;
+			}
+		      while (0);
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 			      (size_t) (strlen (edl_text) + 1));
 		      pr_clear_value (&def_expr);
@@ -2763,6 +2948,14 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	  dptr = diskatt + OR_VAR_TABLE_ELEMENT_OFFSET (diskatt, ORC_ATT_DOMAIN_INDEX);
 	  att->domain = or_get_domain_and_cache (dptr);
 	}
+      if (att->domain == NULL)
+	{
+	  if (er_errid () == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (TP_DOMAIN));
+	    }
+	  goto error_cleanup;
+	}
 
       att->is_fixed = 0;
       att->location = 0;
@@ -2777,7 +2970,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 
 	  if (att->default_value.val_length > 0)
 	    {
-	      att->current_default_value.value = malloc (att->default_value.val_length);
+	      att->current_default_value.value = or_rt_malloc (att->default_value.val_length);
 	      if (att->current_default_value.value == NULL)
 		{
 		  goto error_cleanup;
@@ -2842,6 +3035,14 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	  dptr = diskatt + OR_VAR_TABLE_ELEMENT_OFFSET (diskatt, ORC_ATT_DOMAIN_INDEX);
 	  att->domain = or_get_domain_and_cache (dptr);
 	}
+      if (att->domain == NULL)
+	{
+	  if (er_errid () == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (TP_DOMAIN));
+	    }
+	  goto error_cleanup;
+	}
 
       att->is_fixed = 0;
       att->location = 0;
@@ -2855,7 +3056,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
 	    }
 	  if (att->default_value.val_length > 0)
 	    {
-	      att->current_default_value.value = malloc (att->default_value.val_length);
+	      att->current_default_value.value = or_rt_malloc (att->default_value.val_length);
 	      if (att->current_default_value.value == NULL)
 		{
 		  goto error_cleanup;
@@ -2986,7 +3187,7 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
     }
 
   /* allocate a new memory structure for this representation */
-  rep = (OR_CLASSREP *) malloc (sizeof (OR_CLASSREP));
+  rep = (OR_CLASSREP *) or_rt_malloc (sizeof (OR_CLASSREP));
   if (rep == NULL)
     {
       return NULL;
@@ -3017,10 +3218,15 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
       return rep;
     }
 
-  rep->attributes = (OR_ATTRIBUTE *) calloc (rep->n_attributes, sizeof (OR_ATTRIBUTE));
+  rep->attributes = (OR_ATTRIBUTE *) or_rt_calloc (rep->n_attributes, sizeof (OR_ATTRIBUTE));
   if (rep->attributes == NULL)
     {
-      free_and_init (rep);
+      do
+	{
+	  or_rt_free (rep);
+	  (rep) = NULL;
+	}
+      while (0);
       return NULL;
     }
   /* Calculate the beginning of the set_of(rep_attribute) in the representation object. Assume that the start of the
@@ -3071,6 +3277,15 @@ or_get_old_representation (RECDES * record, int repid, int do_indexes)
 	{
 	  dptr = repatt + OR_VAR_TABLE_ELEMENT_OFFSET (repatt, ORC_REPATT_DOMAIN_INDEX);
 	  att->domain = or_get_domain_and_cache (dptr);
+	}
+      if (att->domain == NULL)
+	{
+	  if (er_errid () == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (TP_DOMAIN));
+	    }
+	  or_free_classrep (rep);
+	  return NULL;
 	}
 
       if (i < n_fixed)
@@ -3189,7 +3404,7 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
     }
 
   /* add one for current representation */
-  rep_arr = (OR_CLASSREP **) malloc (sizeof (OR_CLASSREP *) * (old_rep_count + 1));
+  rep_arr = (OR_CLASSREP **) or_rt_malloc (sizeof (OR_CLASSREP *) * (old_rep_count + 1));
   if (rep_arr == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -3209,7 +3424,7 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
   disk_rep = NULL;
   for (i = 0; i < old_rep_count && repset != NULL; i++)
     {
-      rep_arr[i + 1] = (OR_CLASSREP *) malloc (sizeof (OR_CLASSREP));
+      rep_arr[i + 1] = (OR_CLASSREP *) or_rt_malloc (sizeof (OR_CLASSREP));
       if (rep_arr[i + 1] == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_CLASSREP));
@@ -3249,7 +3464,7 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
 	  continue;
 	}
 
-      rep->attributes = (OR_ATTRIBUTE *) calloc (rep->n_attributes, sizeof (OR_ATTRIBUTE));
+      rep->attributes = (OR_ATTRIBUTE *) or_rt_calloc (rep->n_attributes, sizeof (OR_ATTRIBUTE));
       if (rep->attributes == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -3304,6 +3519,14 @@ or_get_all_representation (RECDES * record, bool do_indexes, int *count)
 	    {
 	      dptr = repatt + OR_VAR_TABLE_ELEMENT_OFFSET (repatt, ORC_REPATT_DOMAIN_INDEX);
 	      att->domain = or_get_domain_and_cache (dptr);
+	    }
+	  if (att->domain == NULL)
+	    {
+	      if (er_errid () == NO_ERROR)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (TP_DOMAIN));
+		}
+	      goto error;
 	    }
 
 	  if (j < n_fixed)
@@ -3384,7 +3607,12 @@ error:
     {
       or_free_classrep (rep_arr[i]);
     }
-  free_and_init (rep_arr);
+  do
+    {
+      or_rt_free (rep_arr);
+      (rep_arr) = NULL;
+    }
+  while (0);
 
   return NULL;
 }
@@ -3660,7 +3888,7 @@ or_get_constraint_comment (RECDES * record, const char *constraint_name)
 	    {
 	      /* strdup, caller shall free it */
 	      const char *cvalue_string = db_get_string (&cvalue);
-	      comment = strdup (cvalue_string);
+	      comment = or_rt_strdup (cvalue_string);
 	    }
 	  else
 	    {
@@ -3716,37 +3944,72 @@ or_free_classrep (OR_CLASSREP * rep)
 	{
 	  if (att->name != NULL)
 	    {
-	      free_and_init (att->name);
+	      do
+		{
+		  or_rt_free (att->name);
+		  (att->name) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (att->default_value.value != NULL)
 	    {
-	      free_and_init (att->default_value.value);
+	      do
+		{
+		  or_rt_free (att->default_value.value);
+		  (att->default_value.value) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (att->default_value.default_expr.default_expr_text != NULL)
 	    {
-	      free_and_init (att->default_value.default_expr.default_expr_text);
+	      do
+		{
+		  or_rt_free (att->default_value.default_expr.default_expr_text);
+		  (att->default_value.default_expr.default_expr_text) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (att->current_default_value.value != NULL)
 	    {
-	      free_and_init (att->current_default_value.value);
+	      do
+		{
+		  or_rt_free (att->current_default_value.value);
+		  (att->current_default_value.value) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (att->current_default_value.default_expr.default_expr_text != NULL)
 	    {
-	      free_and_init (att->current_default_value.default_expr.default_expr_text);
+	      do
+		{
+		  or_rt_free (att->current_default_value.default_expr.default_expr_text);
+		  (att->current_default_value.default_expr.default_expr_text) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (att->btids != NULL && att->btids != att->btid_pack)
 	    {
-	      free_and_init (att->btids);
+	      do
+		{
+		  or_rt_free (att->btids);
+		  (att->btids) = NULL;
+		}
+	      while (0);
 	    }
 
 	  or_free_auto_increment (att);
 	}
-      free_and_init (rep->attributes);
+      do
+	{
+	  or_rt_free (rep->attributes);
+	  (rep->attributes) = NULL;
+	}
+      while (0);
     }
 
   if (rep->shared_attrs != NULL)
@@ -3755,20 +4018,40 @@ or_free_classrep (OR_CLASSREP * rep)
 	{
 	  if (att->default_value.value != NULL)
 	    {
-	      free_and_init (att->default_value.value);
+	      do
+		{
+		  or_rt_free (att->default_value.value);
+		  (att->default_value.value) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (att->current_default_value.value != NULL)
 	    {
-	      free_and_init (att->current_default_value.value);
+	      do
+		{
+		  or_rt_free (att->current_default_value.value);
+		  (att->current_default_value.value) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (att->btids != NULL && att->btids != att->btid_pack)
 	    {
-	      free_and_init (att->btids);
+	      do
+		{
+		  or_rt_free (att->btids);
+		  (att->btids) = NULL;
+		}
+	      while (0);
 	    }
 	}
-      free_and_init (rep->shared_attrs);
+      do
+	{
+	  or_rt_free (rep->shared_attrs);
+	  (rep->shared_attrs) = NULL;
+	}
+      while (0);
     }
 
   if (rep->class_attrs != NULL)
@@ -3777,20 +4060,40 @@ or_free_classrep (OR_CLASSREP * rep)
 	{
 	  if (att->default_value.value != NULL)
 	    {
-	      free_and_init (att->default_value.value);
+	      do
+		{
+		  or_rt_free (att->default_value.value);
+		  (att->default_value.value) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (att->current_default_value.value != NULL)
 	    {
-	      free_and_init (att->current_default_value.value);
+	      do
+		{
+		  or_rt_free (att->current_default_value.value);
+		  (att->current_default_value.value) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (att->btids != NULL && att->btids != att->btid_pack)
 	    {
-	      free_and_init (att->btids);
+	      do
+		{
+		  or_rt_free (att->btids);
+		  (att->btids) = NULL;
+		}
+	      while (0);
 	    }
 	}
-      free_and_init (rep->class_attrs);
+      do
+	{
+	  or_rt_free (rep->class_attrs);
+	  (rep->class_attrs) = NULL;
+	}
+      while (0);
     }
 
   if (rep->indexes != NULL)
@@ -3799,37 +4102,72 @@ or_free_classrep (OR_CLASSREP * rep)
 	{
 	  if (index->atts != NULL)
 	    {
-	      free_and_init (index->atts);
+	      do
+		{
+		  or_rt_free (index->atts);
+		  (index->atts) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (index->btname != NULL)
 	    {
-	      free_and_init (index->btname);
+	      do
+		{
+		  or_rt_free (index->btname);
+		  (index->btname) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (index->filter_predicate)
 	    {
 	      if (index->filter_predicate->pred_string)
 		{
-		  free_and_init (index->filter_predicate->pred_string);
+		  do
+		    {
+		      or_rt_free (index->filter_predicate->pred_string);
+		      (index->filter_predicate->pred_string) = NULL;
+		    }
+		  while (0);
 		}
 
 	      if (index->filter_predicate->pred_stream)
 		{
-		  free_and_init (index->filter_predicate->pred_stream);
+		  do
+		    {
+		      or_rt_free (index->filter_predicate->pred_stream);
+		      (index->filter_predicate->pred_stream) = NULL;
+		    }
+		  while (0);
 		}
 
-	      free_and_init (index->filter_predicate);
+	      do
+		{
+		  or_rt_free (index->filter_predicate);
+		  (index->filter_predicate) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (index->asc_desc != NULL)
 	    {
-	      free_and_init (index->asc_desc);
+	      do
+		{
+		  or_rt_free (index->asc_desc);
+		  (index->asc_desc) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (index->attrs_prefix_length != NULL)
 	    {
-	      free_and_init (index->attrs_prefix_length);
+	      do
+		{
+		  or_rt_free (index->attrs_prefix_length);
+		  (index->attrs_prefix_length) = NULL;
+		}
+	      while (0);
 	    }
 
 	  if (index->fk)
@@ -3839,29 +4177,64 @@ or_free_classrep (OR_CLASSREP * rep)
 		  fk_next = fk->next;
 		  if (fk->fkname)
 		    {
-		      free_and_init (fk->fkname);
+		      do
+			{
+			  or_rt_free (fk->fkname);
+			  (fk->fkname) = NULL;
+			}
+		      while (0);
 		    }
-		  free_and_init (fk);
+		  do
+		    {
+		      or_rt_free (fk);
+		      (fk) = NULL;
+		    }
+		  while (0);
 		}
 	    }
 	  if (index->func_index_info)
 	    {
 	      if (index->func_index_info->expr_string)
 		{
-		  free_and_init (index->func_index_info->expr_string);
+		  do
+		    {
+		      or_rt_free (index->func_index_info->expr_string);
+		      (index->func_index_info->expr_string) = NULL;
+		    }
+		  while (0);
 		}
 	      if (index->func_index_info->expr_stream)
 		{
-		  free_and_init (index->func_index_info->expr_stream);
+		  do
+		    {
+		      or_rt_free (index->func_index_info->expr_stream);
+		      (index->func_index_info->expr_stream) = NULL;
+		    }
+		  while (0);
 		}
-	      free_and_init (index->func_index_info);
+	      do
+		{
+		  or_rt_free (index->func_index_info);
+		  (index->func_index_info) = NULL;
+		}
+	      while (0);
 	    }
 	}
 
-      free_and_init (rep->indexes);
+      do
+	{
+	  or_rt_free (rep->indexes);
+	  (rep->indexes) = NULL;
+	}
+      while (0);
     }
 
-  free_and_init (rep);
+  do
+    {
+      or_rt_free (rep);
+      (rep) = NULL;
+    }
+  while (0);
 }
 
 /*
@@ -4258,14 +4631,14 @@ or_install_btids_function_info (DB_SEQ * fi_seq, OR_INDEX * index)
     }
 
 
-  fi_info = (OR_FUNCTION_INDEX *) calloc (1, sizeof (OR_FUNCTION_INDEX));
+  fi_info = (OR_FUNCTION_INDEX *) or_rt_calloc (1, sizeof (OR_FUNCTION_INDEX));
   if (fi_info == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OR_FUNCTION_INDEX));
       goto error;
     }
 
-  fi_info->expr_string = strdup (db_get_string (&val1));
+  fi_info->expr_string = or_rt_strdup (db_get_string (&val1));
   if (fi_info->expr_string == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -4275,7 +4648,7 @@ or_install_btids_function_info (DB_SEQ * fi_seq, OR_INDEX * index)
 
   buffer = db_get_string (&val);
   fi_info->expr_stream_size = db_get_string_size (&val);
-  fi_info->expr_stream = (char *) malloc (fi_info->expr_stream_size);
+  fi_info->expr_stream = (char *) or_rt_malloc (fi_info->expr_stream_size);
   if (fi_info->expr_stream == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, fi_info->expr_stream_size * sizeof (char));
@@ -4305,15 +4678,30 @@ error:
     {
       if (fi_info->expr_string)
 	{
-	  free_and_init (fi_info->expr_string);
+	  do
+	    {
+	      or_rt_free (fi_info->expr_string);
+	      (fi_info->expr_string) = NULL;
+	    }
+	  while (0);
 	}
 
       if (fi_info->expr_stream)
 	{
-	  free_and_init (fi_info->expr_stream);
+	  do
+	    {
+	      or_rt_free (fi_info->expr_stream);
+	      (fi_info->expr_stream) = NULL;
+	    }
+	  while (0);
 	}
 
-      free_and_init (fi_info);
+      do
+	{
+	  or_rt_free (fi_info);
+	  (fi_info) = NULL;
+	}
+      while (0);
     }
 
   return;

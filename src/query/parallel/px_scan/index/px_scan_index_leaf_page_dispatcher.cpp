@@ -28,6 +28,7 @@
 #include "slotted_page.h"
 #include "storage_common.h"
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -441,7 +442,8 @@ retry:
     if (m_last_key_valid && m_last_key_clear)
       {
 #if defined (SERVER_MODE)
-	HL_HEAPID old_heap = db_private_set_heapid_to_thread (NULL, 0);
+	HL_HEAPID target_heap = (m_heap_id != 0) ? m_heap_id : shmem_heap_id (SHMEM_ID_QUERY_MGR);
+	HL_HEAPID old_heap = db_private_set_heapid_to_thread (NULL, target_heap);
 #endif
 	pr_clear_value (&m_last_key);
 #if defined (SERVER_MODE)
@@ -490,8 +492,9 @@ retry:
 	int offset = 0;
 	db_make_null (&key);
 #if defined (SERVER_MODE)
-	/* the key outlives this call and any worker may free it: copy to the common heap */
-	HL_HEAPID old_heap = db_private_set_heapid_to_thread (NULL, 0);
+	/* the key outlives this call and any worker may free it: copy to the owner heap (qctx) */
+	HL_HEAPID target_heap = (m_heap_id != 0) ? m_heap_id : shmem_heap_id (SHMEM_ID_QUERY_MGR);
+	HL_HEAPID old_heap = db_private_set_heapid_to_thread (NULL, target_heap);
 #endif
 	int err = btree_read_record (thread_p, m_ranges->get_btid_int (), leaf, &rec, &key, &leaf_rec_info,
 				     BTREE_LEAF_NODE, &clear_key, &offset, COPY, NULL);
@@ -661,7 +664,7 @@ retry:
 		leaf_vpid.volid, leaf_vpid.pageid);
 	if (index_name != nullptr)
 	  {
-	    free_and_init (index_name);
+	    shmem_free_and_init (index_name);
 	  }
 	return ER_BTREE_CORRUPT_PREV_LINK;
       }

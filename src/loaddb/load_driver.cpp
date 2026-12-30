@@ -22,7 +22,12 @@
 
 #include "load_driver.hpp"
 
+#include "thread_manager.hpp"
+
 #include <cassert>
+#include <new>
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -30,7 +35,8 @@ namespace cubload
 {
 
   driver::driver ()
-    : m_scanner (NULL)
+    : m_heap_id (0)
+    , m_scanner (NULL)
     , m_class_installer (NULL)
     , m_object_loader (NULL)
     , m_error_handler (NULL)
@@ -43,19 +49,32 @@ namespace cubload
 
   void driver::clear ()
   {
-    delete m_class_installer;
+    if (!m_is_initialized && m_class_installer == NULL && m_object_loader == NULL && m_scanner == NULL
+	&& m_error_handler == NULL)
+      {
+	m_semantic_helper.release_buffers ();
+	m_heap_id = cubmem::heap_id (0);
+	return;
+      }
+
+    cubthread::entry &thread_ref = cubthread::get_entry ();
+    driver *prev_driver = thread_ref.m_loaddb_driver;
+    thread_ref.m_loaddb_driver = this;
+
+    load_delete (m_heap_id, m_class_installer);
     m_class_installer = NULL;
-
-    delete m_object_loader;
+    load_delete (m_heap_id, m_object_loader);
     m_object_loader = NULL;
-
-    delete m_scanner;
+    load_delete (m_heap_id, m_scanner);
     m_scanner = NULL;
-
-    delete m_error_handler;
+    load_delete (m_heap_id, m_error_handler);
     m_error_handler = NULL;
 
+    m_semantic_helper.release_buffers ();
+
+    thread_ref.m_loaddb_driver = prev_driver;
     m_is_initialized = false;
+    m_heap_id = cubmem::heap_id (0);
   }
 
   driver::~driver ()
@@ -64,14 +83,21 @@ namespace cubload
   }
 
   void
-  driver::initialize (class_installer *cls_installer, object_loader *obj_loader, error_handler *error_handler)
+  driver::initialize (class_installer *cls_installer, object_loader *obj_loader, error_handler *error_handler,
+		      cubmem::heap_id heap_id)
   {
     assert (!m_is_initialized);
 
+    m_heap_id = heap_id;
+    m_semantic_helper.bind_heap (heap_id);
     m_object_loader = obj_loader;
     m_class_installer = cls_installer;
     m_error_handler = error_handler;
-    m_scanner = new scanner (m_semantic_helper, *m_error_handler);
+    m_scanner = load_new (m_heap_id, scanner, m_semantic_helper, *m_error_handler, m_heap_id);
+    if (m_scanner == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
     m_is_initialized = true;
   }
 

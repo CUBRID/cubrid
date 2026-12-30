@@ -46,6 +46,8 @@
 #include "px_worker_manager.hpp"
 #include "query_hash_join.h"
 #include "scope_exit.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -96,7 +98,9 @@ namespace parallel_scan
 
   template <RESULT_TYPE result_type>
   result_handler<result_type>::result_handler (QUERY_ID query_id, interrupt *interrupt_p,
-      err_messages_with_lock *err_messages_p, int parallelism, XASL_NODE *orig_xasl_tree_for_domain_resolve)
+      err_messages_with_lock *err_messages_p, int parallelism, XASL_NODE *orig_xasl_tree_for_domain_resolve,
+      cubmem::heap_id heap_id)
+    : m_ (heap_id)
   {
     m_parallelism = parallelism;
     m_query_id = query_id;
@@ -130,7 +134,11 @@ namespace parallel_scan
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
-	m_.list_id_headers.resize (parallelism);
+	m_.list_id_headers.reserve (parallelism);
+	for (int i = 0; i < parallelism; i++)
+	  {
+	    m_.list_id_headers.emplace_back (heap_id);
+	  }
 	m_.list_id_header_index.store (0);
 	m_.current_read_spec = nullptr;
 	for (list_id_header &list_id_header : m_.list_id_headers)
@@ -279,7 +287,11 @@ namespace parallel_scan
 	      }
 	    for (std::atomic<TP_DOMAIN *> *type_list_p : list_id_header.m_type_list)
 	      {
+#if defined (SERVER_MODE)
+		cubmem::alloc_delete (m_.m_heap_id, type_list_p);
+#else
 		delete type_list_p;
+#endif
 	      }
 	    list_id_header.m_type_list.clear ();
 	    list_id_header.m_type_cnt = 0;
@@ -541,10 +553,7 @@ namespace parallel_scan
 	    if (tl.writer_result_p != nullptr)
 	      {
 		qfile_close_list (thread_p, tl.writer_result_p);
-		if (tl.writer_result_p->tpl_descr.f_valp != nullptr)
-		  {
-		    free_and_init (tl.writer_result_p->tpl_descr.f_valp);
-		  }
+		qfile_tpl_descr_free (&tl.writer_result_p->tpl_descr);
 		tl.writer_result_p = nullptr;
 	      }
 	    if (tl.tpl_buf.tpl != nullptr)
@@ -606,9 +615,9 @@ namespace parallel_scan
 	qfile_close_list (thread_p, tl.writer_result_p);
 
 	assert (tl.writer_result_p->last_pgptr == nullptr);
-	if (tl.writer_result_p != nullptr && tl.writer_result_p->tpl_descr.f_valp != nullptr)
+	if (tl.writer_result_p != nullptr)
 	  {
-	    free_and_init (tl.writer_result_p->tpl_descr.f_valp);
+	    qfile_tpl_descr_free (&tl.writer_result_p->tpl_descr);
 	  }
 	tl.writer_result_p = nullptr;
 	if (tl.tpl_buf.tpl != nullptr)
@@ -785,7 +794,8 @@ namespace parallel_scan
 
   /* a dropped segment would silently truncate the result, and the ROWNUM watermark taken from
    * dest->tuple_cnt would go with it, so connect failures are propagated. */
-  int merge_list_ids (THREAD_ENTRY *thread_p, QFILE_LIST_ID *dest, std::vector<QFILE_LIST_ID *> &lists)
+  int merge_list_ids (THREAD_ENTRY *thread_p, QFILE_LIST_ID *dest,
+		      mergeable_list_variables::sh_vec<QFILE_LIST_ID *> &lists)
   {
     QFILE_LIST_ID *tmp_merged_list = nullptr;
     int error = NO_ERROR;
@@ -1351,6 +1361,17 @@ namespace parallel_scan
 					     QFILE_FLAG_ALL, NULL);
 	    if (tl_list_id_header->m_list_id_p == nullptr)
 	      {
+#if defined (SERVER_MODE)
+		if (type_list.domp != nullptr)
+		  {
+		    db_private_free (thread_p, type_list.domp);
+		  }
+#else
+		if (type_list.domp != nullptr)
+		  {
+		    free (type_list.domp);
+		  }
+#endif
 		m_err_messages_p->move_top_error_message_to_this();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 		return false;
@@ -1359,12 +1380,32 @@ namespace parallel_scan
 	    tl_list_id_header->m_type_list.resize (type_list.type_cnt);
 	    for (int i = 0; i < type_list.type_cnt; i++)
 	      {
-		tl_list_id_header->m_type_list[i] = new std::atomic<TP_DOMAIN *>();
+#if defined (SERVER_MODE)
+		tl_list_id_header->m_type_list[i] = cubmem::alloc_new<std::atomic<TP_DOMAIN *>> (m_.m_heap_id);
+		if (tl_list_id_header->m_type_list[i] == nullptr)
+		  {
+		    if (type_list.domp != nullptr)
+		      {
+			db_private_free (thread_p, type_list.domp);
+		      }
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			    sizeof (std::atomic<TP_DOMAIN *>));
+		    m_err_messages_p->move_top_error_message_to_this ();
+		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		    return false;
+		  }
+#else
+		tl_list_id_header->m_type_list[i] = new std::atomic<TP_DOMAIN *> ();
+#endif
 		tl_list_id_header->m_type_list[i]->store ((TP_DOMAIN *)type_list.domp[i], std::memory_order_release);
 	      }
 	    if (type_list.domp != nullptr)
 	      {
+#if defined (SERVER_MODE)
+		db_private_free (thread_p, type_list.domp);
+#else
 		free (type_list.domp);
+#endif
 	      }
 	  }
 	list_id_p = tl_list_id_header->m_list_id_p;
@@ -1418,7 +1459,9 @@ namespace parallel_scan
   }
 
   result_handler<RESULT_TYPE::BUILDVALUE_OPT>::result_handler (QUERY_ID query_id, interrupt *interrupt_p,
-      err_messages_with_lock *err_messages_p, int parallelism, AGGREGATE_TYPE *orig_agg_list)
+      err_messages_with_lock *err_messages_p, int parallelism, AGGREGATE_TYPE *orig_agg_list, cubmem::heap_id heap_id)
+    : m_heap_id (heap_id)
+    , m_worker_partials (heap_id)
   {
     m_parallelism = parallelism;
     m_result_completed = 0;
@@ -1445,7 +1488,8 @@ namespace parallel_scan
   void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::clear_partial_entry (THREAD_ENTRY *thread_p,
       buildvalue_partial_entry &entry)
   {
-    HL_HEAPID saved_heap = (m_qctx == nullptr) ? db_change_private_heap (thread_p, 0) : 0;
+    HL_HEAPID saved_heap = (m_qctx == nullptr)
+			   ? db_change_private_heap (thread_p, shmem_heap_id (SHMEM_ID_QUERY_MGR)) : 0;
     if (entry.has_list_id)
       {
 	qfile_destroy_list (thread_p, &entry.list_id);
@@ -1467,7 +1511,7 @@ namespace parallel_scan
   }
 
   void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::clear_partial_vec (THREAD_ENTRY *thread_p,
-      std::vector<buildvalue_partial_entry> &partials)
+      partial_vec &partials)
   {
     for (buildvalue_partial_entry &entry : partials)
       {
@@ -1492,7 +1536,7 @@ namespace parallel_scan
       {
 	if (m_qctx != nullptr)
 	  {
-	    rtmem_qctx_adopt_detached_shards (m_qctx);
+	    workmem_qctx_adopt_detached_shards (m_qctx);
 	  }
 	clear_worker_partials (thread_p);
       }
@@ -1516,7 +1560,7 @@ namespace parallel_scan
 
 	if (orig_agg_p->list_id->tuple_cnt > 0)
 	  {
-	    QFILE_LIST_ID *list_id_p = (QFILE_LIST_ID *) malloc (sizeof (QFILE_LIST_ID));
+	    QFILE_LIST_ID *list_id_p = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
 	    if (list_id_p == nullptr)
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1525,7 +1569,7 @@ namespace parallel_scan
 	      }
 	    if (qfile_copy_list_id (list_id_p, &partial.list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
 	      {
-		free_and_init (list_id_p);
+		shmem_free_and_init (list_id_p);
 		return false;
 	      }
 	    er_clear ();
@@ -1625,7 +1669,7 @@ namespace parallel_scan
      * so adopting their query_ctx shards lets the coordinator free partial values locally. */
     if (m_qctx != nullptr)
       {
-	rtmem_qctx_adopt_detached_shards (m_qctx);
+	workmem_qctx_adopt_detached_shards (m_qctx);
       }
 
     if (m_interrupt_p->get_code () != parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
@@ -1683,7 +1727,7 @@ namespace parallel_scan
       {
 	if (m_qctx != nullptr)
 	  {
-	    rtmem_qctx_adopt_detached_shards (m_qctx);
+	    workmem_qctx_adopt_detached_shards (m_qctx);
 	  }
 	clear_worker_partials (thread_p);
       }
@@ -2211,7 +2255,7 @@ namespace parallel_scan
 	      {
 		/* the scan filter whose slots it reads was recompiled: recompile */
 		expr_prog_free (operand_prog);
-		free_and_init (agg_list->operand_prog_idx);
+		shmem_free_and_init (agg_list->operand_prog_idx);
 		agg_list->operand_prog = NULL;
 		agg_list->operand_prog_state = 0;
 		qdata_agg_operand_prog_compile (thread_p, agg_list, tl_vd);
@@ -2417,11 +2461,11 @@ namespace parallel_scan
       }
     else
       {
-	std::vector<buildvalue_partial_entry> my_partials;
+	partial_vec my_partials (m_heap_id);
 	bool stash_ok = true;
 	if (m_qctx != nullptr)
 	  {
-	    rtmem_qctx_attach (m_qctx);
+	    workmem_qctx_attach (m_qctx);
 	  }
 	/* Detach on every exit (including caught bad_alloc) before write_finalize () returns
 	 * so signal_worker_done () happens-after owner_tid == 0 for every worker shard. */
@@ -2429,7 +2473,7 @@ namespace parallel_scan
 	{
 	  if (m_qctx != nullptr)
 	    {
-	      rtmem_qctx_detach (m_qctx);
+	      workmem_qctx_detach (m_qctx);
 	    }
 	});
 
@@ -2510,7 +2554,8 @@ namespace parallel_scan
 		entry.has_data = true;
 
 		HL_HEAPID prev_heap = db_change_private_heap (thread_p,
-				      (m_qctx != nullptr) ? rtmem_qctx_to_heap_id (m_qctx) : 0);
+				      (m_qctx != nullptr) ? workmem_qctx_to_heap_id (m_qctx)
+				      : shmem_heap_id (SHMEM_ID_QUERY_MGR));
 		if (cur_agg_p->accumulator.value != NULL && !DB_IS_NULL (cur_agg_p->accumulator.value))
 		  {
 		    int err = pr_clone_value (cur_agg_p->accumulator.value, &entry.value);
@@ -2544,7 +2589,9 @@ namespace parallel_scan
 		  {
 		    if (!DB_IS_NULL (&entry.value))
 		      {
-			HL_HEAPID saved = (m_qctx == nullptr) ? db_change_private_heap (thread_p, 0) : 0;
+			HL_HEAPID saved = (m_qctx == nullptr)
+					  ? db_change_private_heap (thread_p,
+					      shmem_heap_id (SHMEM_ID_QUERY_MGR)) : 0;
 			pr_clear_value (&entry.value);
 			if (m_qctx == nullptr)
 			  {
@@ -2594,7 +2641,7 @@ namespace parallel_scan
 	      {
 		clear_partial_vec (thread_p, my_partials);
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			(size_t) sizeof (std::vector<buildvalue_partial_entry>));
+			(size_t) sizeof (partial_vec));
 		m_err_messages_p->move_top_error_message_to_this ();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 	      }

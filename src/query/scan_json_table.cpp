@@ -27,6 +27,8 @@
 #include "storage_common.h"
 
 #include <algorithm>
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -172,7 +174,7 @@ namespace cubscan
       return 1 + max_child_height;
     }
 
-    void
+    int
     scanner::init (cubxasl::json_table::spec_node &spec)
     {
       m_specp = &spec;
@@ -182,7 +184,13 @@ namespace cubscan
       m_tree_height = get_tree_height (*m_specp->m_root_node);
       m_scan_cursor_depth = 0;
 
-      m_scan_cursor = new cursor[m_tree_height];
+      m_scan_cursor = shmem_new_array (SHMEM_ID_XCACHE_META, cursor, m_tree_height);
+      if (m_scan_cursor == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) m_tree_height * sizeof (cursor));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
 
       // init cursor nodes to left-most branch
       json_table_node *t = m_specp->m_root_node;
@@ -193,6 +201,7 @@ namespace cubscan
 	}
 
       init_iterators (*m_specp->m_root_node);
+      return NO_ERROR;
     }
 
     void
@@ -224,7 +233,7 @@ namespace cubscan
 
 	  if (is_final_clear)
 	    {
-	      delete [] m_scan_cursor;
+	      shmem_delete_array (SHMEM_ID_XCACHE_META, m_scan_cursor);
 	      m_scan_cursor = NULL;
 	    }
 	}
@@ -367,7 +376,8 @@ namespace cubscan
       cursor_arg.m_input_doc.clear ();
 
       // extract input document
-      error_code = db_json_extract_document_from_path (&document, node.m_path, cursor_arg.m_input_doc);
+      error_code = db_json_extract_document_from_path (&document,
+		   db_json_string (db_json_container_heap_id (), node.m_path), cursor_arg.m_input_doc);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();

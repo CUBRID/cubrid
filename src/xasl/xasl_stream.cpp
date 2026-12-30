@@ -77,10 +77,10 @@ stx_set_xasl_errcode (THREAD_ENTRY *thread_p, int errcode)
 
 #if defined (SERVER_MODE)
 /* The arena the tree is unpacked into, a clone of the plan cache; NULL when the tree goes to another heap. */
-static rtmem_arena_t *
+static shmem_arena_t *
 stx_get_arena (THREAD_ENTRY *thread_p)
 {
-  return rtmem_heap_id_to_arena (thread_p->private_heap_id);
+  return shmem_heap_id_to_arena (thread_p->private_heap_id);
 }
 #endif /* SERVER_MODE */
 
@@ -206,10 +206,10 @@ stx_grow_array (THREAD_ENTRY *thread_p, void *old_array, size_t size)
 #if defined (SERVER_MODE)
   if (size == 0)
     {
-      (void) rtmem_free (thread_p->own_heap_id, old_array);
+      (void) memseg_free (thread_p->own_heap_id, old_array);
       return NULL;
     }
-  return rtmem_realloc (thread_p->own_heap_id, old_array, size);
+  return memseg_realloc (thread_p->own_heap_id, old_array, size);
 #else /* SERVER_MODE */
   if (size == 0)
     {
@@ -408,10 +408,10 @@ stx_alloc_struct (THREAD_ENTRY *thread_p, int size)
 
   size = xasl_stream_make_align (size);	/* alignment */
 #if defined (SERVER_MODE)
-  rtmem_arena_t *arena = stx_get_arena (thread_p);
+  shmem_arena_t *arena = stx_get_arena (thread_p);
   if (arena != NULL)
     {
-      return (char *) rtmem_arena_alloc (arena, size, MAX_ALIGNMENT);
+      return (char *) shmem_arena_alloc (arena, size, MAX_ALIGNMENT);
     }
 #endif /* SERVER_MODE */
   if (size > xasl_unpack_info->alloc_size)

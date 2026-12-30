@@ -57,6 +57,8 @@
 #include "method_struct_invoke.hpp"
 #include "method_struct_value.hpp"
 #include "pl_session.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -110,13 +112,13 @@ namespace cubpl
       /*
       * get_db_name () - get the database name
       */
-      std::string get_db_name () const
+      pl_str get_db_name () const
       {
 	return m_db_name;
       }
 
     private:
-      std::string m_db_name;
+      pl_str m_db_name { pl_heap_id () };
       server_monitor_task *m_server_monitor_task;
       connection_pool *m_connection_pool;
 
@@ -148,7 +150,7 @@ namespace cubpl
 	SERVER_MONITOR_STATE_UNKNOWN
       };
 
-      server_monitor_task (server_manager *manager, std::string db_name);
+      server_monitor_task (server_manager *manager, pl_str db_name);
       ~server_monitor_task ();
 
       server_monitor_task (const server_monitor_task &copy) = delete;	// Not CopyConstructible
@@ -160,6 +162,7 @@ namespace cubpl
 #if defined (SERVER_MODE)
       // called by daemon thread
       void execute (context_type &thread_ref) override;
+      void retire () override;
 #endif
 
       // internal main routine
@@ -189,9 +192,9 @@ namespace cubpl
 
       int m_pid;
       server_monitor_state m_state;
-      std::string m_db_name;
-      std::string m_binary_name;
-      std::string m_executable_path;
+      pl_str m_db_name { pl_heap_id () };
+      pl_str m_binary_name { pl_heap_id () };
+      pl_str m_executable_path { pl_heap_id () };
       const char *m_argv[3];
       int m_failure_count;
 
@@ -207,11 +210,11 @@ namespace cubpl
   struct bootstrap_request : public cubpacking::packable_object
   {
     cubmethod::header req_header;
-    std::vector <sys_param> server_params;
+    pl_vec <sys_param> server_params { pl_heap_id () };
     // Locale of this database, e.g. "en_US" or "tr_TR". The PL server converts the case of identifiers
     // that it looks up in the catalog, and the server converts them with the identifier alphabet of
     // this locale (see intl_identifier_lower ()), so the two have to agree.
-    std::string db_locale;
+    pl_str db_locale { pl_heap_id () };
 
     bootstrap_request (SYSPRM_ASSIGN_VALUE *pl_ctx_values);
     ~bootstrap_request () = default;
@@ -231,13 +234,22 @@ namespace cubpl
    * server_manager - definition
    *********************************************************************/
   server_manager::server_manager (const char *db_name)
-    : m_db_name (db_name)
+    : m_db_name (pl_heap_id (), db_name)
   {
-    m_server_monitor_task = new server_monitor_task (this, m_db_name);
+    m_server_monitor_task = shmem_new (SHMEM_ID_PL_SERVER, server_monitor_task, this, m_db_name);
 #if defined (SERVER_MODE)
     m_monitor_helper_daemon = nullptr;
 #endif
-    m_connection_pool = new connection_pool (server_manager::CONNECTION_POOL_SIZE, db_name);
+    m_connection_pool = shmem_new (SHMEM_ID_PL_SERVER, connection_pool, server_manager::CONNECTION_POOL_SIZE,
+				      m_db_name);
+    if (m_server_monitor_task == nullptr || m_connection_pool == nullptr)
+      {
+	shmem_delete (SHMEM_ID_PL_SERVER, m_connection_pool);
+	m_connection_pool = nullptr;
+	shmem_delete (SHMEM_ID_PL_SERVER, m_server_monitor_task);
+	m_server_monitor_task = nullptr;
+	throw std::bad_alloc ();
+      }
 
     m_pl_ctx_params = nullptr;
   }
@@ -253,7 +265,7 @@ namespace cubpl
 
     if (m_connection_pool)
       {
-	delete m_connection_pool;
+	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_PL_SERVER), m_connection_pool);
 	m_connection_pool = nullptr;
       }
 #endif
@@ -311,15 +323,15 @@ namespace cubpl
   /*********************************************************************
    * server_monitor_task - definition
    *********************************************************************/
-  server_monitor_task::server_monitor_task (server_manager *manager, std::string db_name)
+  server_monitor_task::server_monitor_task (server_manager *manager, pl_str db_name)
     : m_manager (manager)
     , m_pid (-1)
     , m_state (SERVER_MONITOR_STATE_STOPPED)
-    , m_db_name (db_name)
+    , m_db_name (pl_heap_id (), db_name)
 #if defined(WINDOWS)
-    , m_binary_name ("cub_pl.exe")
+    , m_binary_name (pl_heap_id (), "cub_pl.exe")
 #else
-    , m_binary_name ("cub_pl")
+    , m_binary_name (pl_heap_id (), "cub_pl")
 #endif
     , m_argv {m_binary_name.c_str (), m_db_name.c_str (), 0}
     , m_failure_count (0)
@@ -339,13 +351,13 @@ namespace cubpl
   {
     if (m_bootstrap_request != nullptr)
       {
-	delete m_bootstrap_request;
+	shmem_delete (SHMEM_ID_PL_SERVER, m_bootstrap_request);
 	m_bootstrap_request = nullptr;
       }
 
     if (m_sys_conn_pool != nullptr)
       {
-	delete m_sys_conn_pool;
+	shmem_delete (SHMEM_ID_PL_SERVER, m_sys_conn_pool);
 	m_sys_conn_pool = nullptr;
       }
   }
@@ -355,6 +367,12 @@ namespace cubpl
   server_monitor_task::execute (context_type &thread_ref)
   {
     do_monitor ();
+  }
+
+  void
+  server_monitor_task::retire ()
+  {
+    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_PL_SERVER), this);
   }
 #endif
 
@@ -603,11 +621,20 @@ namespace cubpl
 
     if (m_sys_conn_pool == nullptr)
       {
-	m_sys_conn_pool = new connection_pool (5, m_db_name, pl_server_port_from_info (), true);
+	m_sys_conn_pool = shmem_new (SHMEM_ID_PL_SERVER, connection_pool, 5, m_db_name, pl_server_port_from_info (),
+					true);
+	if (m_sys_conn_pool == nullptr)
+	  {
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
       }
 
     cubmem::block ping_response;
     connection_view cv = m_sys_conn_pool->claim ();
+    if (cv == nullptr)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
     cubmethod::header header (DB_EMPTY_SESSION, SP_CODE_UTIL_PING);
 
     auto ping = [&] ()
@@ -628,7 +655,7 @@ namespace cubpl
       }
 
 exit:
-    ping_response.freemem ();
+    cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (ping_response);
 
     cv.reset ();
 
@@ -641,11 +668,19 @@ exit:
     int error = ER_FAILED;
     if (m_bootstrap_request == nullptr)
       {
-	m_bootstrap_request = new bootstrap_request (m_manager->get_pl_ctx_params ());
+	m_bootstrap_request = shmem_new (SHMEM_ID_PL_SERVER, bootstrap_request, m_manager->get_pl_ctx_params ());
+	if (m_bootstrap_request == nullptr)
+	  {
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
       }
 
     cubmem::block bootstrap_response;
     connection_view cv = m_sys_conn_pool->claim ();
+    if (cv == nullptr)
+      {
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
 
     error = cv->send_buffer_args (*m_bootstrap_request);
     if (error == NO_ERROR)
@@ -657,9 +692,8 @@ exit:
       {
 	packing_unpacker deserializator (bootstrap_response);
 	deserializator.unpack_int (error);
-
-	bootstrap_response.freemem ();
       }
+    cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (bootstrap_response);
 
     return error;
   }
@@ -672,8 +706,8 @@ exit:
 
   bootstrap_request::bootstrap_request (SYSPRM_ASSIGN_VALUE *pl_ctx_values)
     : req_header (DB_EMPTY_SESSION, SP_CODE_UTIL_BOOTSTRAP)
-    , server_params ()
-    , db_locale (lang_get_Lang_name () == NULL ? "" : lang_get_Lang_name ())
+    , server_params (pl_heap_id ())
+    , db_locale (pl_heap_id (), lang_get_Lang_name () == NULL ? "" : lang_get_Lang_name ())
   {
     while (pl_ctx_values != nullptr)
       {
@@ -734,7 +768,19 @@ pl_server_init (const char *db_name)
     }
 #endif /* !WINDOWS */
 
-  pl_server_manager = new cubpl::server_manager (db_name);
+  try
+    {
+      pl_server_manager = shmem_new (SHMEM_ID_PL_SERVER, cubpl::server_manager, db_name);
+    }
+  catch (const std::bad_alloc &)
+    {
+      pl_server_manager = nullptr;
+    }
+  if (pl_server_manager == nullptr)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cubpl::server_manager));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   pl_server_manager->start ();
 
   return NO_ERROR;
@@ -745,7 +791,7 @@ pl_server_destroy ()
 {
   if (pl_server_manager != nullptr)
     {
-      delete pl_server_manager;
+      shmem_delete (SHMEM_ID_PL_SERVER, pl_server_manager);
       pl_server_manager = nullptr;
     }
 }

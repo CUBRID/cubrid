@@ -42,13 +42,14 @@ namespace cubload
   class scanner : public yyFlexLexer
   {
     public:
-      scanner (semantic_helper &semantic_helper, error_handler &error_handler)
+      scanner (semantic_helper &semantic_helper, error_handler &error_handler, cubmem::heap_id heap_id)
 	: yyFlexLexer ()
 	, m_semantic_helper (semantic_helper)
 	, m_error_handler (error_handler)
 	, m_data_format (OBJECT_FORMAT_TEXT)
 	, m_format_version (BIN_FORMAT_VERSION)
 	, m_format_arg_count (0)
+	, m_heap_id (heap_id)
 	, m_block (NULL)
 	, m_block_size (0)
 	, m_block_capacity (0)
@@ -206,7 +207,7 @@ namespace cubload
        * rows. See BIN_BLOCK_HEADER_SIZE, and load_lexer.l for the method definitions.
        */
       bool read_binary_block (BIN_BLOCK_SIZE_TYPE stored_size);
-      static bool reserve_block_buffer (char *&buf, std::size_t &capacity, std::size_t size);
+      bool reserve_block_buffer (char *&buf, std::size_t &capacity, std::size_t size);
       void next_block_row (parser::semantic_type *yylval);
 
       semantic_helper &m_semantic_helper;
@@ -227,6 +228,7 @@ namespace cubload
        * the rules in load_lexer.l.
        */
       static const std::size_t BLOCK_BUFFER_KEEP_SIZE = 16 * 1024 * 1024;
+      cubmem::heap_id m_heap_id;
       char *m_block;
       std::size_t m_block_size;
       std::size_t m_block_capacity;

@@ -3477,7 +3477,9 @@ rlike_match_string (const cubregex::compiled_regex &reg, std::string_view value,
    * and treat the value as unmatched. value is a string_view into the histogram blob or, once
    * re-padded, into pad_buf: NOT NUL-terminated, so copy by length (std::string below). */
   er_stack_push ();
-  err = cubregex::search (res, reg, std::string (value));
+  err = cubregex::search (res, reg,
+			  cubregex::cubregex_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+			      value.data (), value.size ()));
   er_stack_pop ();
 
   return (err == NO_ERROR && res == V_TRUE);
@@ -3537,7 +3539,7 @@ histogram_get_rlike_selectivity (PT_NODE *lhs, DB_VALUE *rhs_db_value, bool case
     {
       return;
     }
-  const std::string pattern (pattern_p, pattern_size);
+  const cubregex::cubregex_string pattern (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR), pattern_p, pattern_size);
 
   /* Runtime matching (db_string_rlike) compiles under the COMMON collation of the column and
    * the pattern (LANG_RT_COMMON_COLL); mirror it so locale-driven case folding in the estimate
@@ -3568,7 +3570,10 @@ histogram_get_rlike_selectivity (PT_NODE *lhs, DB_VALUE *rhs_db_value, bool case
    * shield the global error state and fall back to the caller's guess on compile failure. */
   cubregex::compiled_regex *compiled = NULL;
   er_stack_push ();
-  const int comp_err = cubregex::compile (compiled, pattern, case_sensitive ? "c" : "i", collation);
+  const int comp_err = cubregex::compile (compiled, pattern,
+					  cubregex::cubregex_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+					      case_sensitive ? "c" : "i"),
+					  collation);
   er_stack_pop ();
   if (comp_err != NO_ERROR || compiled == NULL)
     {

@@ -75,7 +75,7 @@ namespace cubmethod
   }
 
   oid_get_info
-  oid_handler::oid_get (OID &oid, std::vector<std::string> &attr_names)
+  oid_handler::oid_get (OID &oid, pl_vec<pl_str> &attr_names)
   {
     int error = NO_ERROR;
     oid_get_info info;
@@ -101,12 +101,12 @@ namespace cubmethod
 	for (DB_ATTRIBUTE *att = attributes; att; att = db_attribute_next (att))
 	  {
 	    const char *name = db_attribute_name (att);
-	    attr_names.emplace_back (name);
+	    attr_names.emplace_back (pl_heap_id (), name);
 	  }
       }
 
     // set attribute column info
-    for (std::string &attr_name : attr_names)
+    for (pl_str &attr_name : attr_names)
       {
 	DB_ATTRIBUTE *attr = NULL;
 	char *p = (char *) std::strrchr (attr_name.c_str (), '.');
@@ -177,7 +177,7 @@ namespace cubmethod
 
     // set OID data
     DB_VALUE val;
-    for (std::string &attr_name : info.attr_names)
+    for (pl_str &attr_name : info.attr_names)
       {
 	if (db_get (obj, attr_name.c_str (), &val) < 0)
 	  {
@@ -190,7 +190,7 @@ namespace cubmethod
   }
 
   int
-  oid_handler::oid_put (OID &oid, std::vector<std::string> &attr_names, std::vector<DB_VALUE> &attr_values)
+  oid_handler::oid_put (OID &oid, pl_vec<pl_str> &attr_names, pl_vec<DB_VALUE> &attr_values)
   {
     int error = NO_ERROR;
 
@@ -366,7 +366,7 @@ namespace cubmethod
 //////////////////////////////////////////////////////////////////////////
 
   int
-  oid_handler::collection_cmd (OID &oid, int cmd, int seq_index, std::string &attr_name, DB_VALUE &elem_value)
+  oid_handler::collection_cmd (OID &oid, int cmd, int seq_index, pl_str &attr_name, DB_VALUE &elem_value)
   {
     int error = NO_ERROR;
 

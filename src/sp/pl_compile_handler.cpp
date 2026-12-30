@@ -45,9 +45,9 @@ namespace cubpl
   compile_handler::~compile_handler ()
   {
     // exit stack
-    if (get_session () && m_stack != nullptr)
+    if (get_session_if_exists () && m_stack != nullptr)
       {
-	delete m_stack;
+	cubmem::alloc_delete (m_stack->get_heap_id (), m_stack);
       }
   }
 
@@ -115,7 +115,7 @@ namespace cubpl
     SESSION_ID sid = pl_session->get_id ();
 
     // get changed session parameters
-    const std::vector<sys_param> &session_params = pl_session->obtain_session_parameters (m_stack->get_connection ());
+    const pl_vec<sys_param> &session_params = pl_session->obtain_session_parameters (m_stack->get_connection ());
 
     m_stack->set_java_command (SP_CODE_COMPILE);
     error_code = m_stack->send_data_to_java (session_params, req);
@@ -190,7 +190,7 @@ namespace cubpl
 	  }
 
 	// free reponse block
-	response_blk.freemem ();
+	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (response_blk);
       }
     while (error_code == NO_ERROR && code != METHOD_REQUEST_COMPILE);
 

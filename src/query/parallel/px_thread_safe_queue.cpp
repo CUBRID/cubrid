@@ -67,8 +67,8 @@ namespace parallel_query
   }
 
   template<typename T>
-  thread_safe_queue<T>::thread_safe_queue (std::size_t capacity)
-    : m_slots (round_up_pow2_capacity (capacity)),
+  thread_safe_queue<T>::thread_safe_queue (std::size_t capacity, cubmem::heap_id heap_id)
+    : m_slots (heap_id, round_up_pow2_capacity (capacity)),
       m_capacity (m_slots.size ()),
       m_mask (m_capacity - 1),
       m_enqueue_pos (0),

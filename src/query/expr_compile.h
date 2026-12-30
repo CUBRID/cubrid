@@ -79,7 +79,7 @@ typedef struct expr_prog EXPR_PROG;
 typedef struct expr_image_head EXPR_IMAGE_HEAD;
 struct expr_image_head
 {
-  struct rtmem_arena *arena;
+  struct shmem_arena *arena;
 };
 
 /* where a cell's value comes from: what a program records so its addresses can be bound apart from the compiler */

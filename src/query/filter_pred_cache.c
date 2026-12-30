@@ -23,6 +23,7 @@
 #ident "$Id$"
 
 #include "binaryheap.h"
+#include "evict_oldest_heap.hpp"
 #include "filter_pred_cache.h"
 #include "lock_free.h"
 #include "query_executor.h"
@@ -34,6 +35,7 @@
 #include "xasl_unpack_info.hpp"
 
 #include <algorithm>
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -183,7 +185,7 @@ fpcache_initialize (THREAD_ENTRY * thread_p)
 
   /* Cleanup */
   /* Use global heap to allocate binary heap. */
-  save_heapid = db_change_private_heap (thread_p, 0);
+  save_heapid = db_change_private_heap (thread_p, shmem_heap_id (SHMEM_ID_FPCACHE_META));
   fpcache_Cleanup_flag = 0;
   fpcache_Cleanup_bh =
     bh_create (thread_p, (int) (FPCACHE_CLEANUP_RATIO * fpcache_Soft_capacity), sizeof (FPCACHE_CLEANUP_CANDIDATE),
@@ -209,6 +211,9 @@ fpcache_initialize (THREAD_ENTRY * thread_p)
   fpcache_Stat_cleanup = 0;
   fpcache_Stat_cleanup_entry = 0;
 
+#if defined (SERVER_MODE)
+  shmem_set_fpcache_pool_limit ((size_t) fpcache_Soft_capacity * 4096);
+#endif
   fpcache_Enabled = true;
   return NO_ERROR;
 }
@@ -231,8 +236,8 @@ fpcache_finalize (THREAD_ENTRY * thread_p)
 
   fpcache_Hashmap.destroy ();
 
-  /* Use global heap */
-  save_heapid = db_change_private_heap (thread_p, 0);
+  /* Use fpcache meta heap */
+  save_heapid = db_change_private_heap (thread_p, shmem_heap_id (SHMEM_ID_FPCACHE_META));
   if (fpcache_Cleanup_bh != NULL)
     {
       bh_destroy (thread_p, fpcache_Cleanup_bh);
@@ -263,7 +268,8 @@ fpcache_ent::~fpcache_ent ()
 static void *
 fpcache_entry_alloc (void)
 {
-  FPCACHE_ENTRY *fpcache_entry = (FPCACHE_ENTRY *) malloc (sizeof (FPCACHE_ENTRY));
+  FPCACHE_ENTRY *fpcache_entry =
+    (FPCACHE_ENTRY *) shmem_alloc (SHMEM_ID_FPCACHE_META, sizeof (FPCACHE_ENTRY));
   if (fpcache_entry == NULL)
     {
       return NULL;
@@ -282,7 +288,7 @@ static int
 fpcache_entry_free (void *entry)
 {
   pthread_mutex_destroy (&((FPCACHE_ENTRY *) entry)->mutex);
-  free (entry);
+  shmem_free (entry);
   return NO_ERROR;
 }
 
@@ -301,7 +307,8 @@ fpcache_entry_init (void *entry)
   fpcache_entry->clone_stack_head = -1;
   /* Allocate clone stack. */
   fpcache_entry->clone_stack =
-    (PRED_EXPR_WITH_CONTEXT **) malloc (fpcache_Clone_stack_size * sizeof (PRED_EXPR_WITH_CONTEXT *));
+    (PRED_EXPR_WITH_CONTEXT **) shmem_alloc (SHMEM_ID_FPCACHE_META,
+						fpcache_Clone_stack_size * sizeof (PRED_EXPR_WITH_CONTEXT *));
   if (fpcache_entry->clone_stack == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -326,6 +333,30 @@ fpcache_entry_uninit (void *entry)
   PRED_EXPR_WITH_CONTEXT *pred_expr = NULL;
   int head;
 
+#if defined (SERVER_MODE)
+  old_private_heap = thread_p->private_heap_id;
+  for (head = fpcache_entry->clone_stack_head; head >= 0; head--)
+    {
+      shmem_arena_t *arena;
+      pred_expr = fpcache_entry->clone_stack[head];
+      assert (pred_expr != NULL);
+
+      arena = (pred_expr->unpack_info != NULL) ? pred_expr->unpack_info->clone_arena : NULL;
+      (void) db_change_private_heap (thread_p, (arena != NULL) ? shmem_arena_to_heap_id (arena) : 0);
+      qexec_clear_pred_context (thread_p, pred_expr, true);
+      free_xasl_unpack_info (thread_p, pred_expr->unpack_info);
+      if (arena != NULL)
+	{
+	  (void) db_change_private_heap (thread_p, old_private_heap);
+	  shmem_arena_destroy (arena);
+	}
+      else
+	{
+	  db_private_free_and_init (thread_p, pred_expr);
+	  (void) db_change_private_heap (thread_p, old_private_heap);
+	}
+    }
+#else
   old_private_heap = db_change_private_heap (thread_p, 0);
 
   for (head = fpcache_entry->clone_stack_head; head >= 0; head--)
@@ -339,11 +370,12 @@ fpcache_entry_uninit (void *entry)
     }
 
   (void) db_change_private_heap (thread_p, old_private_heap);
+#endif
   fpcache_entry->clone_stack_head = -1;
 
   if (fpcache_entry->clone_stack != NULL)
     {
-      free_and_init (fpcache_entry->clone_stack);
+      shmem_free_and_init (fpcache_entry->clone_stack);
     }
 
   return NO_ERROR;
@@ -419,6 +451,30 @@ fpcache_claim (THREAD_ENTRY * thread_p, BTID * btid, or_predicate * or_pred, pre
     {
       /* Allocate new filter predicate expression. */
       /* Use global heap as other threads may also use this filter predicate expression. */
+#if defined (SERVER_MODE)
+      size_t expected = (or_pred->pred_stream_size > 0) ? (size_t) or_pred->pred_stream_size * 2 : 0;
+      shmem_arena_t *arena = shmem_fpcache_arena_create (expected);
+      if (arena == NULL)
+	{
+	  ASSERT_ERROR_AND_SET (error_code);
+	  return error_code;
+	}
+      HL_HEAPID old_private_heap = db_change_private_heap (thread_p, shmem_arena_to_heap_id (arena));
+      error_code =
+	stx_map_stream_to_filter_pred (thread_p, filter_pred, or_pred->pred_stream, or_pred->pred_stream_size);
+      (void) db_change_private_heap (thread_p, old_private_heap);
+      if (error_code != NO_ERROR || *filter_pred == NULL)
+	{
+	  /* the caller gets the unpack's error, not a missing predicate */
+	  ASSERT_ERROR ();
+	  shmem_arena_destroy (arena);
+	}
+      else
+	{
+	  (*filter_pred)->unpack_info->clone_arena = arena;
+	  shmem_arena_close (arena);
+	}
+#else
       HL_HEAPID old_private_heap = db_change_private_heap (thread_p, 0);
       error_code =
 	stx_map_stream_to_filter_pred (thread_p, filter_pred, or_pred->pred_stream, or_pred->pred_stream_size);
@@ -428,6 +484,7 @@ fpcache_claim (THREAD_ENTRY * thread_p, BTID * btid, or_predicate * or_pred, pre
 	  ASSERT_ERROR ();
 	}
       (void) db_change_private_heap (thread_p, old_private_heap);
+#endif
     }
   return error_code;
 }
@@ -453,9 +510,11 @@ fpcache_retire (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid, pred_expr
     {
       /* Try to retire in cache entry. */
       ATOMIC_INC_64 (&fpcache_Stat_add, 1);
+      er_stack_push ();
       inserted = fpcache_Hashmap.find_or_insert (thread_p, *btid, fpcache_entry);
       if (fpcache_entry != NULL)
 	{
+	  er_stack_pop ();
 	  if (inserted)
 	    {
 	      /* Newly inserted. We must set class_oid. */
@@ -494,19 +553,41 @@ fpcache_retire (THREAD_ENTRY * thread_p, OID * class_oid, BTID * btid, pred_expr
 	}
       else
 	{
-	  /* Unexpected. */
-	  assert (false);
-	  error_code = ER_FAILED;
+	  bool is_oom = (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
+	  er_stack_pop ();
+	  /* Cache insert refused (e.g. shared_memory_limit); drop the uncached predicate cleanly. */
+	  if (!is_oom)
+	    {
+	      assert (false);
+	      error_code = ER_FAILED;
+	    }
 	}
     }
 
   if (filter_pred != NULL)
     {
       /* Filter predicate expression could not be cached. Free it. */
+#if defined (SERVER_MODE)
+      shmem_arena_t *arena = (filter_pred->unpack_info != NULL) ? filter_pred->unpack_info->clone_arena : NULL;
+      HL_HEAPID old_private_heap =
+	db_change_private_heap (thread_p, (arena != NULL) ? shmem_arena_to_heap_id (arena) : 0);
+      free_xasl_unpack_info (thread_p, filter_pred->unpack_info);
+      if (arena != NULL)
+	{
+	  (void) db_change_private_heap (thread_p, old_private_heap);
+	  shmem_arena_destroy (arena);
+	}
+      else
+	{
+	  db_private_free_and_init (thread_p, filter_pred);
+	  (void) db_change_private_heap (thread_p, old_private_heap);
+	}
+#else
       HL_HEAPID old_private_heap = db_change_private_heap (thread_p, 0);
       free_xasl_unpack_info (thread_p, filter_pred->unpack_info);
       db_private_free_and_init (thread_p, filter_pred);
       (void) db_change_private_heap (thread_p, old_private_heap);
+#endif
     }
   return error_code;
 }
@@ -728,6 +809,85 @@ fpcache_cleanup (THREAD_ENTRY * thread_p)
       fpcache_Cleanup_flag = 0;
     }
 }
+
+#if defined (SERVER_MODE)
+struct fpcache_evict_item
+{
+  BTID btid;
+  size_t est_bytes;
+};
+
+/* Zero-allocation bounded LRU eviction pass for shmem-evict Tier 2a. */
+size_t
+fpcache_evict_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
+{
+  constexpr int CAND_CAP = 64;
+  cubmem::oldest_candidate_heap<fpcache_evict_item, CAND_CAP> cands;
+  size_t evicted = 0;
+  size_t freed_bytes = 0;
+
+  if (target_bytes == 0 || !fpcache_Enabled)
+    {
+      return 0;
+    }
+
+  fpcache_hashmap_iterator iter = { thread_p, fpcache_Hashmap };
+  int max_scan = MAX (fpcache_Soft_capacity * 2, 4096);
+  FPCACHE_ENTRY *last_entry = NULL;
+  bool finished = false;
+  for (int scanned = 0; scanned < max_scan; scanned++)
+    {
+      FPCACHE_ENTRY *fpcache_entry = iter.iterate ();
+      if (fpcache_entry == NULL)
+	{
+	  finished = true;
+	  break;
+	}
+      last_entry = fpcache_entry;
+      size_t est_bytes = sizeof (FPCACHE_ENTRY) + (size_t) fpcache_Clone_stack_size * sizeof (PRED_EXPR_WITH_CONTEXT *);
+      for (int k = fpcache_entry->clone_stack_head; k >= 0; k--)
+	{
+	  PRED_EXPR_WITH_CONTEXT *pe = fpcache_entry->clone_stack[k];
+	  if (pe != NULL && pe->unpack_info != NULL && pe->unpack_info->clone_arena != NULL)
+	    {
+	      est_bytes += shmem_arena_get_held_bytes (pe->unpack_info->clone_arena);
+	    }
+	}
+      fpcache_evict_item val = { fpcache_entry->btid, est_bytes };
+      cands.push (val, (int64_t) fpcache_entry->time_last_used.tv_sec,
+		  (uint64_t) fpcache_entry->time_last_used.tv_usec);
+    }
+  if (!finished && last_entry != NULL)
+    {
+      pthread_mutex_unlock (&last_entry->mutex);
+      fpcache_Hashmap.end_tran (thread_p);
+    }
+  if (cands.empty ())
+    {
+      return 0;
+    }
+
+  cands.sort_oldest_first ();
+
+  for (size_t i = 0; i < cands.size () && freed_bytes < target_bytes; i++)
+    {
+      BTID del_btid = cands[i].value.btid;
+      if (fpcache_Hashmap.erase (thread_p, del_btid))
+	{
+	  ATOMIC_INC_64 (&fpcache_Stat_cleanup_entry, 1);
+	  ATOMIC_INC_64 (&fpcache_Stat_discard, 1);
+	  ATOMIC_INC_32 (&fpcache_Entry_counter, -1);
+	  evicted++;
+	  freed_bytes += cands[i].value.est_bytes;
+	}
+    }
+  if (evicted > 0)
+    {
+      fpcache_Hashmap.reclaim (thread_p);
+    }
+  return freed_bytes;
+}
+#endif /* SERVER_MODE */
 
 /*
  * fpcache_compare_cleanup_candidates () - Compare cleanup candidates by their time_last_used. Oldest candidates are

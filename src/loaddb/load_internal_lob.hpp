@@ -25,6 +25,7 @@
 #include "dbtype_def.h"
 #include "stream_session.hpp"
 #include "internal_lob_stream_kind.h"
+#include "load_common.hpp"
 
 #include <condition_variable>
 #include <cstddef>
@@ -68,7 +69,8 @@ namespace cubload
 	const batch *batch_p = NULL;
       };
 
-      internal_lob_load_ring (std::size_t slot_count, std::size_t slot_size);	/* may throw std::bad_alloc */
+      internal_lob_load_ring (std::size_t slot_count, std::size_t slot_size,
+			      cubmem::heap_id heap_id);	/* may throw std::bad_alloc */
       ~internal_lob_load_ring ();
 
       internal_lob_load_ring (const internal_lob_load_ring &) = delete;
@@ -88,11 +90,12 @@ namespace cubload
       int get_error ();
 
     private:
+      cubmem::heap_id m_heap_id;
       std::mutex m_mutex;
       std::condition_variable m_not_full;
       std::condition_variable m_not_empty;
-      std::vector<item> m_items;
-      std::vector<char> m_data;
+      load_vec<item> m_items;
+      load_vec<char> m_data;
       std::size_t m_slot_size;
       std::size_t m_head;
       std::size_t m_count;

@@ -57,10 +57,10 @@ namespace cubpl
     plcsql_compile_request ();
 
     int type;   // PLCSQL_COMPILE_TYPE_...
-    string code;
-    string body_code;
-    string owner;
-    string mode; /* for debugging : compile configs such as verbose */
+    pl_str code { pl_heap_id () };
+    pl_str body_code { pl_heap_id () };
+    pl_str owner { pl_heap_id () };
+    pl_str mode { pl_heap_id () }; /* for debugging : compile configs such as verbose */
 
     /* lines before the code of the user, which the compiler subtracts from the lines it reports */
     int line_offset;
@@ -70,7 +70,7 @@ namespace cubpl
      * the procedure. When it is not empty, the compiler only checks the code and reports
      * the fields of the names it reads.
      */
-    std::vector <std::string> correlation_names;
+    pl_vec <pl_str> correlation_names { pl_heap_id () };
 
     void pack (cubpacking::packer &serializator) const override;
     void unpack (cubpacking::unpacker &deserializator) override;
@@ -88,28 +88,28 @@ namespace cubpl
     int err_code;
     int err_line;
     int err_column;
-    string err_msg;
+    pl_str err_msg { pl_heap_id () };
 
     int type;   // PLCSQL_COMPILE_TYPE_...
 
     // common to sp and package spec
-    string class_name;
-    string compile_id;
-    string compiled_code;
-    vector <plcsql_dependency> dependencies;
+    pl_str class_name { pl_heap_id () };
+    pl_str compile_id { pl_heap_id () };
+    pl_str compiled_code { pl_heap_id () };
+    pl_vec <plcsql_dependency> dependencies { pl_heap_id () };
 
     // only for package spec
-    vector <pkg_sp> sp;
-    vector <pkg_var> var;
-    vector <pkg_exception> exception;
-    vector <pkg_cursor> cursor;
-    vector <pkg_rec_type> rec_type;
+    pl_vec <pkg_sp> sp { pl_heap_id () };
+    pl_vec <pkg_var> var { pl_heap_id () };
+    pl_vec <pkg_exception> exception { pl_heap_id () };
+    pl_vec <pkg_cursor> cursor { pl_heap_id () };
+    pl_vec <pkg_rec_type> rec_type { pl_heap_id () };
 
     // only for sp
-    string java_signature;
+    pl_str java_signature { pl_heap_id () };
     int sql_data_access;
     // filled only when the request has correlation_names
-    vector <plcsql_correlation_use> correlation_uses;
+    pl_vec <plcsql_correlation_use> correlation_uses { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT plcsql_dependency: public cubpacking::packable_object
@@ -121,7 +121,7 @@ namespace cubpl
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
     int obj_type;       // TODO: use predefined enum
-    string obj_uniq_name;
+    pl_str obj_uniq_name { pl_heap_id () };
   };
 
   /* a field of a correlation name the code reads, such as qty of :obj.qty */
@@ -133,8 +133,8 @@ namespace cubpl
     void unpack (cubpacking::unpacker &deserializator) override;
     size_t get_packed_size (cubpacking::packer &serializator, std::size_t start_offset) const override;
 
-    std::string name;
-    std::string field;
+    pl_str name { pl_heap_id () };
+    pl_str field { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT sql_semantics : public cubpacking::packable_object
@@ -148,12 +148,12 @@ namespace cubpl
     int idx;
     int sql_type;
     int has_table_access;
-    string rewritten_query;
+    pl_str rewritten_query { pl_heap_id () };
 
-    vector <cubmethod::column_info> columns;
-    vector <pl_parameter_info> hvs;
-    vector <string> into_vars;
-    vector <plcsql_dependency> dependencies;
+    pl_vec <cubmethod::column_info> columns { pl_heap_id () };
+    pl_vec <pl_parameter_info> hvs { pl_heap_id () };
+    pl_vec <pl_str> into_vars { pl_heap_id () };
+    pl_vec <plcsql_dependency> dependencies { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT sql_semantics_request : public cubpacking::packable_object
@@ -165,7 +165,7 @@ namespace cubpl
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
     int code;
-    vector <string> sqls;
+    pl_vec <pl_str> sqls { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT sql_semantics_response : public cubpacking::packable_object
@@ -176,7 +176,7 @@ namespace cubpl
     void unpack (cubpacking::unpacker &deserializator) override;
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
-    vector <sql_semantics> semantics;
+    pl_vec <sql_semantics> semantics { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT pl_parameter_info : public cubpacking::packable_object
@@ -189,7 +189,7 @@ namespace cubpl
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
     int mode; // TODO: 0 - Unknown, 1 - IN, 2 - OUT, 3 - IN/OUT
-    string name;
+    pl_str name { pl_heap_id () };
 
     int type;
     int precision;
@@ -224,7 +224,7 @@ namespace cubpl
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
     int type;
-    string name; // procedure, function, serial, column
+    pl_str name { pl_heap_id () }; // procedure, function, serial, column
   };
 
   struct EXPORT_IMPORT global_semantics_request : public cubpacking::packable_object
@@ -236,7 +236,7 @@ namespace cubpl
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
     int code;
-    vector <global_semantics_question> qsqs;
+    pl_vec <global_semantics_question> qsqs { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT global_semantics_response_common : public cubpacking::packable_object
@@ -249,7 +249,7 @@ namespace cubpl
 
     int idx;
     int err_id;
-    string err_msg;
+    pl_str err_msg { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT global_semantics_response_udpf : public global_semantics_response_common
@@ -261,9 +261,9 @@ namespace cubpl
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
     pl_parameter_info ret;
-    vector <pl_parameter_info> args;
-    string target_class; // generated Java class name of the resolved SP/package member
-    string unique_name;  // canonical unique_name of the resolved routine, used for the runtime EXECUTE check
+    pl_vec <pl_parameter_info> args { pl_heap_id () };
+    pl_str target_class { pl_heap_id () }; // generated Java class name of the resolved SP/package member
+    pl_str unique_name { pl_heap_id () };  // canonical unique_name of the resolved routine, used for the runtime EXECUTE check
   };
 
   struct EXPORT_IMPORT global_semantics_response_serial : public global_semantics_response_common
@@ -291,7 +291,7 @@ namespace cubpl
     void unpack (cubpacking::unpacker &deserializator) override;
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
-    vector <shared_ptr<global_semantics_response_common>> qs;
+    pl_vec <std::shared_ptr<global_semantics_response_common>> qs { pl_heap_id () };
   };
 
 // Package related
@@ -304,11 +304,11 @@ namespace cubpl
     void unpack (cubpacking::unpacker &deserializator) override;
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
-    string name;
+    pl_str name { pl_heap_id () };
     int data_type;  // NOTE: no prec and scale. SP parameters cannot have prec and scale
     int mode;
-    string default_value;
-    string comment;
+    pl_str default_value { pl_heap_id () };
+    pl_str comment { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT pkg_sp : public cubpacking::packable_object
@@ -319,14 +319,14 @@ namespace cubpl
     void unpack (cubpacking::unpacker &deserializator) override;
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
-    string java_signature;
-    string name;
+    pl_str java_signature { pl_heap_id () };
+    pl_str name { pl_heap_id () };
     int type;   // procedure or function
     int return_type;  // NOTE: no prec and scale. SP return types cannot have prec and scale
     int directive;
     int sql_data_access;
-    string comment;
-    vector <pkg_sp_arg> args;
+    pl_str comment { pl_heap_id () };
+    pl_vec <pkg_sp_arg> args { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT pkg_var : public cubpacking::packable_object
@@ -341,8 +341,8 @@ namespace cubpl
     int prec;
     int scale;
     int flags;
-    string name;
-    string comment;
+    pl_str name { pl_heap_id () };
+    pl_str comment { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT pkg_exception : public cubpacking::packable_object
@@ -353,8 +353,8 @@ namespace cubpl
     void unpack (cubpacking::unpacker &deserializator) override;
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
-    string name;
-    string comment;
+    pl_str name { pl_heap_id () };
+    pl_str comment { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT pkg_cursor : public cubpacking::packable_object
@@ -365,10 +365,10 @@ namespace cubpl
     void unpack (cubpacking::unpacker &deserializator) override;
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
-    string name;
-    string record_type;
-    string comment;
-    vector <string> parameters;
+    pl_str name { pl_heap_id () };
+    pl_str record_type { pl_heap_id () };
+    pl_str comment { pl_heap_id () };
+    pl_vec <pl_str> parameters { pl_heap_id () };
   };
 
   struct EXPORT_IMPORT pkg_rec_type : public cubpacking::packable_object
@@ -379,9 +379,9 @@ namespace cubpl
     void unpack (cubpacking::unpacker &deserializator) override;
     size_t get_packed_size (cubpacking::packer &serializator, size_t start_offset) const override;
 
-    string name;
-    string comment;
-    vector <string> fields;
+    pl_str name { pl_heap_id () };
+    pl_str comment { pl_heap_id () };
+    pl_vec <pl_str> fields { pl_heap_id () };
   };
 }
 

@@ -39,7 +39,7 @@
 #include "heap_file.h"				/* heap_attrinfo_end */
 #include "file_manager.h"			/* file_get_num_user_pages */
 #include "system_parameter.h"			/* prm_get_integer_value */
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "thread_manager.hpp"			/* cubthread::system_core_count */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -111,16 +111,14 @@ extern "C"
 	  {
 	    if (scan_id->s.phsid.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.phsid.trace_storage = ( accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.phsid.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
 		  }
-
-		scan_id->s.phsid.trace_storage = placement_new (( accumulative_trace_storage *) scan_id->s.phsid.trace_storage,
-						 manager_p->get_result_type(), parallel_scan::SCAN_TYPE::HEAP);
-		assert (scan_id->s.phsid.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.phsid.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -142,16 +140,14 @@ extern "C"
 	  {
 	    if (scan_id->s.phsid.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.phsid.trace_storage = ( accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.phsid.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
 		  }
-
-		scan_id->s.phsid.trace_storage = placement_new (( accumulative_trace_storage *) scan_id->s.phsid.trace_storage,
-						 manager_p->get_result_type(), parallel_scan::SCAN_TYPE::HEAP);
-		assert (scan_id->s.phsid.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.phsid.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -173,16 +169,14 @@ extern "C"
 	  {
 	    if (scan_id->s.phsid.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.phsid.trace_storage = ( accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.phsid.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
 		  }
-
-		scan_id->s.phsid.trace_storage = placement_new (( accumulative_trace_storage *) scan_id->s.phsid.trace_storage,
-						 manager_p->get_result_type(), parallel_scan::SCAN_TYPE::HEAP);
-		assert (scan_id->s.phsid.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.phsid.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -270,17 +264,15 @@ extern "C"
 	  {
 	    if (scan_id->s.phsid.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.phsid.trace_storage = (accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.phsid.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    manager_p->close();
 		    break;
 		  }
-
-		scan_id->s.phsid.trace_storage = placement_new ((accumulative_trace_storage *) scan_id->s.phsid.trace_storage,
-						 manager_p->get_result_type(), parallel_scan::SCAN_TYPE::HEAP);
-		assert (scan_id->s.phsid.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.phsid.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -305,17 +297,15 @@ extern "C"
 	  {
 	    if (scan_id->s.phsid.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.phsid.trace_storage = ( accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.phsid.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    manager_p->close();
 		    break;
 		  }
-
-		scan_id->s.phsid.trace_storage = placement_new ((accumulative_trace_storage *) scan_id->s.phsid.trace_storage,
-						 manager_p->get_result_type(), parallel_scan::SCAN_TYPE::HEAP);
-		assert (scan_id->s.phsid.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.phsid.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -340,17 +330,15 @@ extern "C"
 	  {
 	    if (scan_id->s.phsid.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.phsid.trace_storage = ( accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.phsid.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::HEAP);
 		if (scan_id->s.phsid.trace_storage == nullptr)
 		  {
 		    manager_p->close();
 		    break;
 		  }
-
-		scan_id->s.phsid.trace_storage = placement_new ((accumulative_trace_storage *) scan_id->s.phsid.trace_storage,
-						 manager_p->get_result_type(), parallel_scan::SCAN_TYPE::HEAP);
-		assert (scan_id->s.phsid.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.phsid.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -695,17 +683,14 @@ extern "C"
 	  {
 	    if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.pllsid_parallel.trace_storage = (accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.pllsid_parallel.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::LIST);
 		if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
 		  }
-
-		scan_id->s.pllsid_parallel.trace_storage = placement_new ((accumulative_trace_storage *)
-		    scan_id->s.pllsid_parallel.trace_storage,
-		    manager_p->get_result_type(), parallel_scan::SCAN_TYPE::LIST);
-		assert (scan_id->s.pllsid_parallel.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.pllsid_parallel.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -727,17 +712,14 @@ extern "C"
 	  {
 	    if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.pllsid_parallel.trace_storage = (accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.pllsid_parallel.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::LIST);
 		if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
 		  }
-
-		scan_id->s.pllsid_parallel.trace_storage = placement_new ((accumulative_trace_storage *)
-		    scan_id->s.pllsid_parallel.trace_storage,
-		    manager_p->get_result_type(), parallel_scan::SCAN_TYPE::LIST);
-		assert (scan_id->s.pllsid_parallel.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.pllsid_parallel.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -816,18 +798,15 @@ extern "C"
 	  {
 	    if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.pllsid_parallel.trace_storage = (accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.pllsid_parallel.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::LIST);
 		if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 		  {
 		    manager_p->close();
 		    break;
 		  }
-
-		scan_id->s.pllsid_parallel.trace_storage = placement_new ((accumulative_trace_storage *)
-		    scan_id->s.pllsid_parallel.trace_storage,
-		    manager_p->get_result_type(), parallel_scan::SCAN_TYPE::LIST);
-		assert (scan_id->s.pllsid_parallel.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.pllsid_parallel.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -852,18 +831,15 @@ extern "C"
 	  {
 	    if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.pllsid_parallel.trace_storage = (accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.pllsid_parallel.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::LIST);
 		if (scan_id->s.pllsid_parallel.trace_storage == nullptr)
 		  {
 		    manager_p->close();
 		    break;
 		  }
-
-		scan_id->s.pllsid_parallel.trace_storage = placement_new ((accumulative_trace_storage *)
-		    scan_id->s.pllsid_parallel.trace_storage,
-		    manager_p->get_result_type(), parallel_scan::SCAN_TYPE::LIST);
-		assert (scan_id->s.pllsid_parallel.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.pllsid_parallel.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -1154,16 +1130,14 @@ extern "C"
 	  {
 	    if (scan_id->s.pisid.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.pisid.trace_storage = (accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.pisid.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::INDEX);
 		if (scan_id->s.pisid.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
 		  }
-
-		scan_id->s.pisid.trace_storage = placement_new ((accumulative_trace_storage *) scan_id->s.pisid.trace_storage,
-						 manager_p->get_result_type(), parallel_scan::SCAN_TYPE::INDEX);
-		assert (scan_id->s.pisid.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.pisid.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -1185,16 +1159,14 @@ extern "C"
 	  {
 	    if (scan_id->s.pisid.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.pisid.trace_storage = (accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.pisid.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::INDEX);
 		if (scan_id->s.pisid.trace_storage == nullptr)
 		  {
 		    return manager_p->reset ();
 		  }
-
-		scan_id->s.pisid.trace_storage = placement_new ((accumulative_trace_storage *) scan_id->s.pisid.trace_storage,
-						 manager_p->get_result_type(), parallel_scan::SCAN_TYPE::INDEX);
-		assert (scan_id->s.pisid.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.pisid.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -1273,17 +1245,15 @@ extern "C"
 	  {
 	    if (scan_id->s.pisid.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.pisid.trace_storage = (accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.pisid.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::INDEX);
 		if (scan_id->s.pisid.trace_storage == nullptr)
 		  {
 		    manager_p->close();
 		    break;
 		  }
-
-		scan_id->s.pisid.trace_storage = placement_new ((accumulative_trace_storage *) scan_id->s.pisid.trace_storage,
-						 manager_p->get_result_type(), parallel_scan::SCAN_TYPE::INDEX);
-		assert (scan_id->s.pisid.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.pisid.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -1308,17 +1278,15 @@ extern "C"
 	  {
 	    if (scan_id->s.pisid.trace_storage == nullptr)
 	      {
-		size_t alloc_size = sizeof (accumulative_trace_storage);
-		scan_id->s.pisid.trace_storage = (accumulative_trace_storage *) malloc (alloc_size);
+		scan_id->s.pisid.trace_storage =
+			accumulative_trace_storage::create (manager_p->get_trace_handler ().m_heap_id,
+							    manager_p->get_result_type(),
+							    parallel_scan::SCAN_TYPE::INDEX);
 		if (scan_id->s.pisid.trace_storage == nullptr)
 		  {
 		    manager_p->close();
 		    break;
 		  }
-
-		scan_id->s.pisid.trace_storage = placement_new ((accumulative_trace_storage *) scan_id->s.pisid.trace_storage,
-						 manager_p->get_result_type(), parallel_scan::SCAN_TYPE::INDEX);
-		assert (scan_id->s.pisid.trace_storage != nullptr);
 	      }
 
 	    scan_id->s.pisid.trace_storage->add_stats (manager_p->get_trace_handler());
@@ -1777,7 +1745,21 @@ namespace parallel_scan
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (input_handler_t));
 	return ER_FAILED;
       }
-    m_input_handler = placement_new ((input_handler_t *) m_input_handler, &m_interrupt, &m_err_messages);
+    if constexpr (ST == SCAN_TYPE::HEAP)
+      {
+#if defined (SERVER_MODE)
+	HL_HEAPID qctx_hid = (m_vd != nullptr && m_vd->xasl_state != nullptr && m_vd->xasl_state->qctx != nullptr)
+			     ? workmem_qctx_to_heap_id (m_vd->xasl_state->qctx)
+			     : shmem_get_heap_id (SHMEM_ID_QUERY_MGR);
+#else
+	HL_HEAPID qctx_hid = 0;
+#endif
+	m_input_handler = placement_new ((input_handler_t *) m_input_handler, &m_interrupt, &m_err_messages, qctx_hid);
+      }
+    else
+      {
+	m_input_handler = placement_new ((input_handler_t *) m_input_handler, &m_interrupt, &m_err_messages);
+      }
 
     /* before init_on_main: its snapshot build must take m_px_lock_mutex like the workers' */
     if (m_thread_p->m_px_orig_thread_entry == NULL)
@@ -1831,7 +1813,8 @@ namespace parallel_scan
 	    return ER_FAILED;
 	  }
 	m_result_handler = placement_new ((result_handler<RESULT_TYPE::MERGEABLE_LIST> *) m_result_handler, m_query_id,
-					  &m_interrupt, &m_err_messages, m_parallelism, m_xasl);
+					  &m_interrupt, &m_err_messages, m_parallelism, m_xasl,
+					  m_trace_handler.m_heap_id);
 	m_result_handler->set_trace_handler (&m_trace_handler);
 	m_result_handler->set_orig_vd (m_orig_vd);
 	m_result_handler->set_worker_manager (m_worker_manager);
@@ -1847,7 +1830,8 @@ namespace parallel_scan
 	    return ER_FAILED;
 	  }
 	m_result_handler = placement_new ((result_handler<RESULT_TYPE::XASL_SNAPSHOT> *) m_result_handler, m_query_id,
-					  &m_interrupt, &m_err_messages, m_parallelism, m_xasl);
+					  &m_interrupt, &m_err_messages, m_parallelism, m_xasl,
+					  m_trace_handler.m_heap_id);
       }
     else if constexpr (result_type == RESULT_TYPE::BUILDVALUE_OPT)
       {
@@ -1860,7 +1844,8 @@ namespace parallel_scan
 	    return ER_FAILED;
 	  }
 	m_result_handler = placement_new ((result_handler<RESULT_TYPE::BUILDVALUE_OPT> *) m_result_handler, m_query_id,
-					  &m_interrupt, &m_err_messages, m_parallelism, m_xasl->proc.buildvalue.agg_list);
+					  &m_interrupt, &m_err_messages, m_parallelism, m_xasl->proc.buildvalue.agg_list,
+					  m_trace_handler.m_heap_id);
       }
     else
       {
@@ -1883,11 +1868,11 @@ namespace parallel_scan
   int manager<result_type, ST>::start_tasks()
   {
     assert (m_query_entry != nullptr && m_query_entry->qctx != nullptr);
-    rtmem_query_ctx_t *qctx = m_query_entry->qctx;
+    workmem_query_ctx_t *qctx = m_query_entry->qctx;
     for (int i = 0; i < m_parallelism; i++)
       {
 	task<result_type, ST> *task_p =
-		(task<result_type, ST> *) rtmem_qctx_alloc_for (qctx, sizeof (task<result_type, ST>), "task of a parallel scan");
+		(task<result_type, ST> *) workmem_qctx_alloc_for (qctx, sizeof (task<result_type, ST>), "task of a parallel scan");
 	if (task_p == nullptr)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (task<result_type, ST>));

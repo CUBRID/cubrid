@@ -23,10 +23,10 @@
 #ifndef _SCHEMA_INFORMATION_SCHEMA_HPP_
 #define _SCHEMA_INFORMATION_SCHEMA_HPP_
 
-#include <string>
 #include <string_view>
 #include <vector>
 
+#include "memory_private_allocator.hpp"
 #include "schema_system_catalog.hpp"
 
 int info_schema_install (void);
@@ -36,7 +36,7 @@ bool sm_is_information_schema_views (const std::string_view name);
 
 namespace cubschema
 {
-  const std::vector<std::string> &get_information_schema_view_names ();
+  const cubmem::vector<cubmem::string> &get_information_schema_view_names ();
 }
 
 #endif /* _SCHEMA_INFORMATION_SCHEMA_HPP_ */

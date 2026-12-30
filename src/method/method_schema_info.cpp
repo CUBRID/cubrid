@@ -629,7 +629,8 @@ namespace cubmethod
 
 	    if (is_pattern_match)
 	      {
-		if (str_like (std::string (name_trigger_target), class_name_only.c_str (), '\\') == 1)
+		if (str_like (pl_str (pl_heap_id (), name_trigger_target),
+			      pl_str (pl_heap_id (), class_name_only), '\\') == 1)
 		  {
 		    error = ml_ext_add (&all_trigger, tmp_obj, NULL);
 		    if (error != NO_ERROR)
@@ -739,7 +740,8 @@ namespace cubmethod
 		    continue;
 		  }
 	      }
-	    if (!class_name.empty() && str_like (std::string (q), class_name.c_str(), '\\') < 1)
+	    if (!class_name.empty() && str_like (pl_str (pl_heap_id (), q),
+						 pl_str (pl_heap_id (), class_name), '\\') < 1)
 	      {
 		continue;
 	      }
@@ -779,7 +781,8 @@ namespace cubmethod
 	    char *attr_name = (char *) db_attribute_name (attr);
 	    if (pat_flag & ATTR_NAME_PATTERN_MATCH)
 	      {
-		if (attr_name_pat.empty() == false && str_like (std::string (attr_name), attr_name_pat.c_str (), '\\') < 1)
+		if (attr_name_pat.empty() == false
+		    && str_like (pl_str (pl_heap_id (), attr_name), pl_str (pl_heap_id (), attr_name_pat), '\\') < 1)
 		  {
 		    continue;
 		  }

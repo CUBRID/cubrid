@@ -33,6 +33,8 @@
 
 #endif
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -41,17 +43,22 @@ namespace parallel_query_execute
   query_executor::query_executor (THREAD_ENTRY *root_thread_p, worker_manager *worker_manager_p, int parallelism,
 				  int estimated_jobs, bool on_trace, xasl_state *xasl_state)
     :m_root_thread_p (root_thread_p),
-     m_rtmem_account (rtmem_heap_get_account (root_thread_p->private_heap_id)),
+     m_workmem_account (workmem_heap_get_account (root_thread_p->private_heap_id)),
      m_worker_manager_p (worker_manager_p),
-     m_job_execution_queue (new queue (estimated_jobs)),
-     m_wake_event_p (new wake_event ()),
-     m_is_task_running_p (new bool (false)),
-     m_interrupt_p (new interrupt ()),
-     m_error_messages_p (new err_messages_with_lock ()),
+     m_job_execution_queue (shmem_new (SHMEM_ID_THREAD_MGR, queue, estimated_jobs,
+					 cubmem::qctx_heap_id (xasl_state != nullptr ? xasl_state->qctx : nullptr,
+							       SHMEM_ID_QUERY_MGR))),
+     m_wake_event_p (shmem_new (SHMEM_ID_THREAD_MGR, wake_event)),
+     m_is_task_running_p (shmem_new (SHMEM_ID_THREAD_MGR, bool, false)),
+     m_interrupt_p (shmem_new (SHMEM_ID_THREAD_MGR, interrupt)),
+     m_error_messages_p (shmem_new (SHMEM_ID_THREAD_MGR, err_messages_with_lock,
+				       cubmem::qctx_heap_id (xasl_state != nullptr ? xasl_state->qctx : nullptr,
+							     SHMEM_ID_ERROR_MGR))),
      m_parallelism (parallelism),
      m_xasl_state (qexec_deep_copy_xasl_state (root_thread_p, xasl_state)),
      m_join_context (),
-     m_trace_context(),
+     m_trace_context (cubmem::qctx_heap_id (m_xasl_state != nullptr ? m_xasl_state->qctx : nullptr,
+					    SHMEM_ID_PERFMON)),
      m_is_root_executor (true),
      m_job (),
      m_has_job (false),
@@ -61,12 +68,15 @@ namespace parallel_query_execute
   {
     /* m_xasl_state is NULL when it could not be copied: make_parallel_query_executor_recursively () looks at it */
     m_stats = {{0, 0}, 0, 0, 0};
-    m_join_context.set_wake_event (m_wake_event_p);
+    if (m_wake_event_p != nullptr)
+      {
+	m_join_context.set_wake_event (m_wake_event_p);
+      }
   }
 
   query_executor::query_executor (query_executor *parent_executor_p)
     :m_root_thread_p (parent_executor_p->m_root_thread_p),
-     m_rtmem_account (parent_executor_p->m_rtmem_account),
+     m_workmem_account (parent_executor_p->m_workmem_account),
      m_worker_manager_p (parent_executor_p->m_worker_manager_p),
      m_job_execution_queue (parent_executor_p->m_job_execution_queue),
      m_wake_event_p (parent_executor_p->m_wake_event_p),
@@ -76,7 +86,8 @@ namespace parallel_query_execute
      m_parallelism (parent_executor_p->m_parallelism),
      m_xasl_state (parent_executor_p->m_xasl_state),
      m_join_context (),
-     m_trace_context(),
+     m_trace_context (cubmem::qctx_heap_id (m_xasl_state != nullptr ? m_xasl_state->qctx : nullptr,
+					    SHMEM_ID_PERFMON)),
      m_is_root_executor (false),
      m_job (),
      m_has_job (false),
@@ -85,16 +96,26 @@ namespace parallel_query_execute
      m_cleared_px_error_interrupt (false)
   {
     m_stats = {{0, 0}, 0, 0, 0};
-    m_join_context.set_wake_event (m_wake_event_p);
+    if (m_wake_event_p != nullptr)
+      {
+	m_join_context.set_wake_event (m_wake_event_p);
+      }
   }
   query_executor::~query_executor()
   {
     if (m_is_root_executor)
       {
-	interrupt::interrupt_code code = m_interrupt_p->get_code ();
-	m_interrupt_p->set_code (interrupt::interrupt_code::USER_INTERRUPTED_FROM_MAIN_THREAD);
+	interrupt::interrupt_code code = interrupt::interrupt_code::NO_INTERRUPT;
+	if (m_interrupt_p != nullptr)
+	  {
+	    code = m_interrupt_p->get_code ();
+	    m_interrupt_p->set_code (interrupt::interrupt_code::USER_INTERRUPTED_FROM_MAIN_THREAD);
+	  }
 	/* the workers end before the queue and the wake event they wait on go away */
-	m_wake_event_p->stop_workers();
+	if (m_wake_event_p != nullptr)
+	  {
+	    m_wake_event_p->stop_workers();
+	  }
 	if (m_worker_manager_p != nullptr)
 	  {
 	    m_worker_manager_p->release_workers ();
@@ -109,12 +130,15 @@ namespace parallel_query_execute
 	    lock_group_clear_interrupt (m_root_thread_p, m_root_thread_p->tran_index);
 	    session_clear_pl_session_interrupt (m_root_thread_p);
 	  }
-	m_job_execution_queue->push_last();
-	delete m_job_execution_queue;
-	delete m_wake_event_p;
-	delete m_is_task_running_p;
-	delete m_interrupt_p;
-	delete m_error_messages_p;
+	if (m_job_execution_queue != nullptr)
+	  {
+	    m_job_execution_queue->push_last();
+	  }
+	shmem_delete (SHMEM_ID_THREAD_MGR, m_job_execution_queue);
+	shmem_delete (SHMEM_ID_THREAD_MGR, m_wake_event_p);
+	shmem_delete (SHMEM_ID_THREAD_MGR, m_is_task_running_p);
+	shmem_delete (SHMEM_ID_THREAD_MGR, m_interrupt_p);
+	shmem_delete (SHMEM_ID_THREAD_MGR, m_error_messages_p);
 	if (m_root_thread_p->m_uses_px_stats)
 	  {
 	    /* an error ended the query before run_jobs () drained the root's array; drain it here so later
@@ -229,8 +253,19 @@ namespace parallel_query_execute
     /* 2. if no task is running, create a new task */
     if (!*m_is_task_running_p)
       {
-	task *new_task = new task (m_root_thread_p, m_rtmem_account, m_job_execution_queue, m_wake_event_p,
-				   m_error_messages_p, m_interrupt_p, m_worker_manager_p);
+	task *new_task = shmem_new (SHMEM_ID_THREAD_MGR, task, m_root_thread_p, m_workmem_account,
+				       m_job_execution_queue, m_wake_event_p, m_error_messages_p, m_interrupt_p, m_worker_manager_p);
+	if (new_task == nullptr)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (task));
+	    if (m_is_root_executor)
+	      {
+		m_wake_event_p->stop_workers ();
+		m_worker_manager_p->release_workers ();
+		m_worker_manager_p = nullptr;
+	      }
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
 	*m_is_task_running_p = true;
 	m_worker_manager_p->push_task (new_task);
       }
@@ -242,7 +277,7 @@ namespace parallel_query_execute
 	 * queue and run this stale job concurrently on the calling thread */
 	m_has_job = false;
 	m_job = job ();
-	err_code = execute_job_internal (thread_p, m_root_thread_p, m_rtmem_account, j.m_xasl, j.m_xasl_state,
+	err_code = execute_job_internal (thread_p, m_root_thread_p, m_workmem_account, j.m_xasl, j.m_xasl_state,
 					 m_error_messages_p, m_interrupt_p, j.m_join_context, j.m_trace_context);
       }
 
@@ -253,7 +288,7 @@ namespace parallel_query_execute
       {
 	if (m_job_execution_queue->try_pop (j))
 	  {
-	    err_code = execute_job_internal (thread_p, m_root_thread_p, m_rtmem_account, j.m_xasl, j.m_xasl_state,
+	    err_code = execute_job_internal (thread_p, m_root_thread_p, m_workmem_account, j.m_xasl, j.m_xasl_state,
 					     m_error_messages_p, m_interrupt_p, j.m_join_context, j.m_trace_context);
 	    continue;
 	  }
@@ -446,8 +481,10 @@ extern "C" {
     };
     cubxasl::iterate_xasl_tree (xasl, estimated_jobs_iter, true);
 
+    bool child_oom = false;
     std::function<bool (xasl_node *)> executor_iter = [thread_p, worker_manager_p,
-						parallelism, estimated_jobs, &on_trace, &executor_p, xasl_state] (xasl_node *xasl_p) -> bool
+						parallelism, estimated_jobs, &on_trace, &executor_p, &child_oom,
+						xasl_state] (xasl_node *xasl_p) -> bool
     {
       xasl_p->is_px_job = false;
       if (xasl_p->px_executor == NULL && !XASL_IS_FLAGED (xasl_p, XASL_NO_PARALLEL_SUBQUERY) && (xasl_p->type == BUILDLIST_PROC || xasl_p->type == BUILDVALUE_PROC || xasl_p->type == UNION_PROC
@@ -474,12 +511,30 @@ extern "C" {
 	    {
 	      if (executor_p == NULL)
 		{
-		  executor_p = new query_executor (thread_p, worker_manager_p, parallelism, estimated_jobs, on_trace, xasl_state);
+		  executor_p = shmem_new (SHMEM_ID_THREAD_MGR, query_executor, thread_p, worker_manager_p, parallelism,
+					     estimated_jobs, on_trace, xasl_state);
 		  xasl_p->px_executor = executor_p;
+		  if (executor_p == NULL || !executor_p->is_valid ())
+		    {
+		      if (er_errid () == NO_ERROR)
+			{
+			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (query_executor));
+			}
+		      return false;
+		    }
 		}
 	      else
 		{
-		  xasl_p->px_executor = new query_executor (executor_p);
+		  xasl_p->px_executor = shmem_new (SHMEM_ID_THREAD_MGR, query_executor, executor_p);
+		  if (xasl_p->px_executor == NULL)
+		    {
+		      child_oom = true;
+		      if (er_errid () == NO_ERROR)
+			{
+			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (query_executor));
+			}
+		      return false;
+		    }
 		}
 	    }
 	}
@@ -499,10 +554,10 @@ extern "C" {
 	thread_p->m_px_orig_thread_entry = nullptr;
 	return false;
       }
-    if (executor_p->m_xasl_state == nullptr)
+    if (!executor_p->is_valid () || child_oom)
       {
-	/* same disarm as above - the executor is torn down later through xasl->px_executor, but its
-	 * run_jobs () never runs on this path either */
+	/* Destroy root and any allocated children and disarm px-stats routing cleanly. */
+	delete_parallel_query_executors (xasl);
 	perfmon_destroy_parallel_stats (thread_p);
 	thread_p->m_px_orig_thread_entry = nullptr;
 	return false;
@@ -523,7 +578,7 @@ extern "C" {
 	{
 	  if (xasl_p->px_executor->is_root_executor ())
 	    {
-	      delete xasl_p->px_executor;
+	      shmem_delete (SHMEM_ID_THREAD_MGR, xasl_p->px_executor);
 	      xasl_p->px_executor = NULL;
 	    }
 	  else
@@ -542,7 +597,7 @@ extern "C" {
     {
       if (xasl_p->px_executor != NULL)
 	{
-	  delete xasl_p->px_executor;
+	  shmem_delete (SHMEM_ID_THREAD_MGR, xasl_p->px_executor);
 	  xasl_p->px_executor = NULL;
 	}
       return true;

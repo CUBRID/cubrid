@@ -24,6 +24,8 @@
 
 #include "memory_alloc.h"
 #include "regu_var.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -63,7 +65,7 @@ namespace cubxasl
 	    free_regu_not_null (pe.m_eval_term.et.et_rlike.pattern);
 	    free_regu_not_null (pe.m_eval_term.et.et_rlike.case_sensitive);
 		// *INDENT-OFF*
-		delete pe.m_eval_term.et.et_rlike.compiled_regex;
+		shmem_delete (SHMEM_ID_XCACHE_META, pe.m_eval_term.et.et_rlike.compiled_regex);
 		pe.m_eval_term.et.et_rlike.compiled_regex = NULL;
 		// *INDENT-ON*
 	    break;

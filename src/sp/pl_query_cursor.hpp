@@ -30,6 +30,7 @@
 #include "dbtype_def.h"
 #include "query_list.h" /* QUERY_ID, QFILE_LIST_ID */
 #include "query_manager.h" /* QMGR_QUERY_ENTRY */
+#include "sp_constants.hpp"
 
 // thread_entry.hpp
 namespace cubthread
@@ -42,7 +43,7 @@ namespace cubpl
   class query_cursor
   {
     public:
-      query_cursor (cubthread::entry *thread_p, QUERY_ID qid, bool is_oid_included = false);
+      query_cursor (cubthread::entry *thread_p, QUERY_ID qid, cubmem::heap_id heap_id, bool is_oid_included = false);
       ~query_cursor ();
 
       int open ();
@@ -65,7 +66,7 @@ namespace cubpl
 
       QUERY_ID get_query_id ();
       int get_current_index ();
-      std::vector<DB_VALUE> get_current_tuple ();
+      pl_vec<DB_VALUE> get_current_tuple ();
       OID *get_current_oid ();
       int get_tuple_value (int index, DB_VALUE &result);
       bool get_is_oid_included ();
@@ -82,7 +83,7 @@ namespace cubpl
       QMGR_QUERY_ENTRY *m_query_entry; /* Query entry for this cursor */
       QFILE_LIST_SCAN_ID m_scan_id;	/* scan on list_id */
 
-      std::vector<DB_VALUE> m_current_tuple;
+      pl_vec<DB_VALUE> m_current_tuple;
       int m_current_row_index;
 
       // bool is_updatable;		/* Cursor updatable ? */

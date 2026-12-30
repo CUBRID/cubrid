@@ -89,9 +89,9 @@ struct xasl_unpack_info
   int track_allocated_bufers;
 
   bool use_xasl_clone;		/* true, if uses xasl clone */
-  struct rtmem_arena *clone_arena;	/* the memory of a cached clone, this block included; NULL for other trees */
+  struct shmem_arena *clone_arena;	/* the memory of a cached clone, this block included; NULL for other trees */
   /* what xcache_charge_clone () counted for the running clone, and in which account */
-  struct rtmem_query_account *charged_account;
+  struct workmem_query_account *charged_account;
   int64_t charged_bytes;
   bool index_stream;		/* a filter or function index predicate or expression: its domains need not describe its
 				 * values (stx_decide_stream_compare) */

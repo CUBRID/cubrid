@@ -57,15 +57,20 @@ namespace parallel_query_execute
       void check_arith_list (ARITH_TYPE *arith_list);
       void check_xasl_node (XASL_NODE *xasl, XASL_NODE *owner);
       void check_access_spec_type (ACCESS_SPEC_TYPE *access_spec_type);
-      std::set<XASL_NODE *> get_child_xasl_set_recursive (XASL_NODE *xasl);
-      std::multimap<XASL_NODE *, XASL_NODE *> m_xasl_map;
-      std::multimap<XASL_NODE *, XASL_NODE *> m_list_scan_map;
-      std::set<XASL_NODE *> m_aptr_head_set;
-      std::set<XASL_NODE *> m_aptr_set;
+      cubmem::set<XASL_NODE *> get_child_xasl_set_recursive (XASL_NODE *xasl);
+      cubmem::multimap<XASL_NODE *, XASL_NODE *> m_xasl_map =
+	      cubmem::multimap<XASL_NODE *, XASL_NODE *> (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+      cubmem::multimap<XASL_NODE *, XASL_NODE *> m_list_scan_map =
+	      cubmem::multimap<XASL_NODE *, XASL_NODE *> (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+      cubmem::set<XASL_NODE *> m_aptr_head_set =
+	      cubmem::set<XASL_NODE *> (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+      cubmem::set<XASL_NODE *> m_aptr_set =
+	      cubmem::set<XASL_NODE *> (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
       /* SP/method occurrences are not a statement-wide disqualifier: they are collected
        * per owning (dispatchable) xasl node and later marked locally with
        * XASL_NO_PARALLEL_SUBQUERY on that node, so sibling blocks keep parallelism. */
-      std::set<XASL_NODE *> m_sp_dirty_set;
+      cubmem::set<XASL_NODE *> m_sp_dirty_set =
+	      cubmem::set<XASL_NODE *> (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
       XASL_NODE *m_owner=nullptr;
       XASL_NODE *m_root=nullptr;
       bool m_is_parallel_executable=true;
@@ -75,9 +80,9 @@ namespace parallel_query_execute
       bool m_has_next_value=false;
   };
 
-  std::set<XASL_NODE *> xasl_checker::get_child_xasl_set_recursive (XASL_NODE *xasl)
+  cubmem::set<XASL_NODE *> xasl_checker::get_child_xasl_set_recursive (XASL_NODE *xasl)
   {
-    std::set<XASL_NODE *> child_xasl_set;
+    cubmem::set<XASL_NODE *> child_xasl_set (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
     auto child_set = m_xasl_map.equal_range (xasl);
     for (auto it = child_set.first; it != child_set.second; it++)
       {
@@ -93,9 +98,9 @@ namespace parallel_query_execute
     std::size_t i,j;
     for (XASL_NODE *aptr_head_xasl: m_aptr_head_set)
       {
-	std::vector<std::set<XASL_NODE *>> aptr_set_vector;
+	cubmem::vector<cubmem::set<XASL_NODE *>> aptr_set_vector (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
 	/* a CTE runs before any job of its block (qexec_execute_mainblock_internal ()): reading it is no conflict */
-	std::vector<bool> aptr_is_cte;
+	cubmem::vector<bool> aptr_is_cte (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
 #if WITH_PARALLEL_DETAIL_INFO
 	_er_log_debug (ARG_FILE_LINE, "parallel_detail_info : check_xasl_recursive : aptr head : %p", aptr_head_xasl);
 #endif

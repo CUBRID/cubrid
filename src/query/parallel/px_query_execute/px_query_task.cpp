@@ -24,7 +24,7 @@
 #include "log_impl.h"
 #include "perf_monitor.h"
 #include "query_executor.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "session.h"
 
 #if !defined(NDEBUG)
@@ -32,15 +32,16 @@
 #include <sys/syscall.h>
 #endif
 
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 namespace parallel_query_execute
 {
-  task::task (THREAD_ENTRY *parent_thread_p, rtmem_query_account_t *rtmem_account, queue *job_execution_queue_p,
+  task::task (THREAD_ENTRY *parent_thread_p, workmem_query_account_t *workmem_account, queue *job_execution_queue_p,
 	      wake_event *wake_event_p, err_messages_with_lock *error_messages_p, interrupt *interrupt_p,
 	      worker_manager *worker_manager_p)
-    :m_args (parent_thread_p, rtmem_account, job_execution_queue_p, wake_event_p, error_messages_p, interrupt_p,
+    :m_args (parent_thread_p, workmem_account, job_execution_queue_p, wake_event_p, error_messages_p, interrupt_p,
 	     worker_manager_p)
   {
   }
@@ -76,7 +77,7 @@ namespace parallel_query_execute
   }
   void task::retire()
   {
-    delete this;
+    shmem_delete (SHMEM_ID_THREAD_MGR, this);
   }
 
   void task::init (cubthread::entry &thread_ref)
@@ -92,7 +93,7 @@ namespace parallel_query_execute
   {
     int err_code = NO_ERROR;
     err_code = parallel_query_execute::execute_job_internal (&thread_ref, m_args.m_parent_thread_p,
-	       m_args.m_rtmem_account, job.m_xasl,
+	       m_args.m_workmem_account, job.m_xasl,
 	       job.m_xasl_state,
 	       m_args.m_error_messages_p, m_args.m_interrupt_p, job.m_join_context, job.m_trace_context);
     return err_code;
@@ -103,7 +104,7 @@ namespace parallel_query_execute
   }
 
   int execute_job_internal (THREAD_ENTRY *cur_thread_p, THREAD_ENTRY *parent_thread_p,
-			    rtmem_query_account_t *rtmem_account, XASL_NODE *xasl,
+			    workmem_query_account_t *workmem_account, XASL_NODE *xasl,
 			    XASL_STATE *xasl_state, err_messages_with_lock *error_messages_p,
 			    interrupt *interrupt_p, join_context *join_context_p, trace_context *trace_context_p)
   {
@@ -140,8 +141,8 @@ namespace parallel_query_execute
     cur_thread_p->m_px_orig_thread_entry = parent_thread_p;
     is_on_root_thread = cur_thread_p == parent_thread_p;
     is_outer_worker = !is_on_root_thread && px_orig_thread_entry == nullptr;
-    rtmem_worker_guard mem_guard ((!is_on_root_thread) ? cur_thread_p->private_heap_id : 0,
-				  (!is_on_root_thread) ? rtmem_account : nullptr,
+    workmem_worker_guard mem_guard ((!is_on_root_thread) ? cur_thread_p->private_heap_id : 0,
+				  (!is_on_root_thread) ? workmem_account : nullptr,
 				  (!is_on_root_thread) ? xasl_state->qctx : nullptr, is_outer_worker);
 #if !defined (NDEBUG)
     if (is_outer_worker)
@@ -206,10 +207,10 @@ namespace parallel_query_execute
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
 	      }
 	  }
-	if (rtmem_account_ends_statement (rtmem_account))
+	if (workmem_account_ends_statement (workmem_account))
 	  {
 	    /* before the interrupt below, which would end a PL call around the statement as a cancelled one */
-	    session_end_pl_call_for_rtmem_limit (cur_thread_p, rtmem_account_get_abort_bytes (rtmem_account));
+	    session_end_pl_call_for_workmem_limit (cur_thread_p, workmem_account_get_abort_bytes (workmem_account));
 	  }
 	err_code = error_messages_p->move_top_error_message_to_this();
 	if (interrupt_p->get_code() == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
@@ -260,7 +261,16 @@ namespace parallel_query_execute
 	  {
 	    if (trace_context_p->m_px_stats == nullptr)
 	      {
-		trace_context_p->m_px_stats = (UINT64 *) calloc (perfmon_get_number_of_statistic_values (), sizeof (UINT64));
+		size_t bytes = (size_t) perfmon_get_number_of_statistic_values () * sizeof (UINT64);
+#if defined (SERVER_MODE)
+		trace_context_p->m_px_stats = (UINT64 *) memseg_alloc (trace_context_p->m_px_stats_heap_id, bytes);
+#else
+		trace_context_p->m_px_stats = (UINT64 *) malloc (bytes);
+#endif
+		if (trace_context_p->m_px_stats != nullptr)
+		  {
+		    memset (trace_context_p->m_px_stats, 0, bytes);
+		  }
 	      }
 	    if (trace_context_p->m_px_stats != nullptr)
 	      {

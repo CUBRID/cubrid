@@ -91,7 +91,7 @@ namespace cubmethod
   }
 
   int
-  method_invoke_group::prepare (std::vector<std::reference_wrapper<DB_VALUE>> &arg_base)
+  method_invoke_group::prepare (pl_vec<std::reference_wrapper<DB_VALUE>> &arg_base)
   {
     int error = NO_ERROR;
 
@@ -112,7 +112,7 @@ namespace cubmethod
     return error;
   }
 
-  int method_invoke_group::execute (std::vector<std::reference_wrapper<DB_VALUE>> &arg_base)
+  int method_invoke_group::execute (pl_vec<std::reference_wrapper<DB_VALUE>> &arg_base)
   {
     int error = NO_ERROR;
     SESSION_ID s_id;
@@ -189,8 +189,11 @@ namespace cubmethod
 
 exit:
     /* also when prepare () fails: the session keeps a pointer to the stack until it is deleted */
-    delete m_stack;
-    m_stack = nullptr;
+    if (m_stack != nullptr)
+      {
+	cubmem::alloc_delete (m_stack->get_heap_id (), m_stack);
+	m_stack = nullptr;
+      }
 
     /* as in cubpl::executor::execute (): a method that ignored a deadlock error of its SQL */
     if (error == NO_ERROR)
@@ -237,14 +240,14 @@ exit:
     return m_sig_array->num_sigs;
   }
 
-  std::string
+  pl_str
   method_invoke_group::get_error_msg ()
   {
     return m_err_msg;
   }
 
   void
-  method_invoke_group::set_error_msg (const std::string &msg)
+  method_invoke_group::set_error_msg (const pl_str &msg)
   {
     m_err_msg = msg;
   }

@@ -2466,7 +2466,7 @@ jsp_eval_pkg_sp_arg_defaults (const PLCSQL_COMPILE_RESPONSE &pkg_compile_respons
 	      // Parse the DEFAULT as an expression of a select list. In the parameter list of CREATE PROCEDURE, the
 	      // grammar of a standalone routine takes AS and END for the start and the end of the body, and cannot
 	      // parse CAST (... AS ...) or CASE ... END in a DEFAULT.
-	      std::string sql = "SELECT " + a.default_value + "\n";
+	      std::string sql = std::string ("SELECT ") + a.default_value.c_str () + "\n";
 	      PT_NODE **statements = parser_parse_string (parser, sql.c_str ());
 	      PT_NODE *default_node = NULL;
 
@@ -2496,8 +2496,8 @@ jsp_eval_pkg_sp_arg_defaults (const PLCSQL_COMPILE_RESPONSE &pkg_compile_respons
 		      ? jsp_encode_residual_default (parser, default_node, d.value, d.default_expr)
 		      : jsp_default_value_string (parser, default_node, d.is_null, d.value)) != NO_ERROR)
 		{
-		  std::string err_msg = "the DEFAULT of the parameter " + pl_downcase_identifier (a.name) + " of "
-					+ pl_downcase_identifier (sp.name) + ": ";
+		  std::string err_msg = "the DEFAULT of the parameter " + pl_downcase_identifier (a.name.c_str ()) + " of "
+					+ pl_downcase_identifier (sp.name.c_str ()) + ": ";
 
 		  if (!is_expr)
 		    {
@@ -2514,7 +2514,7 @@ jsp_eval_pkg_sp_arg_defaults (const PLCSQL_COMPILE_RESPONSE &pkg_compile_respons
 			{
 			  (void) pt_get_next_error (pt_get_errors (parser), &stmt_no, &line_no, &col_no, &msg);
 			}
-		      err_msg += (msg ? msg : a.default_value);
+		      err_msg += (msg ? msg : a.default_value.c_str ());
 		    }
 		  err = ER_PKG_COMPILE_ERROR;
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, err, 1, err_msg.c_str ());
@@ -2547,7 +2547,7 @@ sp_add_pkg_sp (MOP *mop_out, MOP pkg_mop, MOP owner, DB_VALUE &current_datetime,
   SP_INFO info;
   int err;
 
-  info.sp_name = pl_downcase_identifier (sp.name);
+  info.sp_name = pl_downcase_identifier (sp.name.c_str ());
   info.unique_name = std::string (pkg_unique_name) + "." + info.sp_name;
   // shorter than an identifier, as required when the name is looked up (see identifier_fits () in
   // method_callback.cpp), although the attribute could hold one more byte
@@ -2576,7 +2576,7 @@ sp_add_pkg_sp (MOP *mop_out, MOP pkg_mop, MOP owner, DB_VALUE &current_datetime,
       SP_ARG_INFO arg;
 
       arg.index_of = (int) info.args.size ();
-      arg.arg_name = pl_downcase_identifier (a.name);
+      arg.arg_name = pl_downcase_identifier (a.name.c_str ());
       arg.data_type = (DB_TYPE) a.data_type;
       arg.mode = (SP_MODE_ENUM) a.mode;
       arg.is_optional = !a.default_value.empty ();
@@ -2631,7 +2631,7 @@ sp_add_pkg_var (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_var &var)
     }
 
   // attribute name
-  var_name = pl_downcase_identifier (var.name);
+  var_name = pl_downcase_identifier (var.name.c_str ());
   db_make_string (&value, var_name.data());
   err = dbt_put_internal (obt, PKG_VAR_ATTR_NAME, &value);
   pr_clear_value (&value);
@@ -2745,7 +2745,7 @@ sp_add_pkg_exception (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_exception &exc
     }
 
   // attribute name
-  exception_name = pl_downcase_identifier (exception.name);
+  exception_name = pl_downcase_identifier (exception.name.c_str ());
   db_make_string (&value, exception_name.data());
   err = dbt_put_internal (obt, PKG_EXCEPTION_ATTR_NAME, &value);
   pr_clear_value (&value);
@@ -2828,7 +2828,7 @@ sp_add_pkg_cursor (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_cursor &cursor)
     }
 
   // attribute name
-  cursor_name = pl_downcase_identifier (cursor.name);
+  cursor_name = pl_downcase_identifier (cursor.name.c_str ());
   db_make_string (&value, cursor_name.data());
   err = dbt_put_internal (obt, PKG_CURSOR_ATTR_NAME, &value);
   pr_clear_value (&value);
@@ -2838,7 +2838,7 @@ sp_add_pkg_cursor (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_cursor &cursor)
     }
 
   // attribute record_type
-  cursor_rec_type = pl_downcase_identifier (cursor.record_type);
+  cursor_rec_type = pl_downcase_identifier (cursor.record_type.c_str ());
   db_make_string (&value, cursor_rec_type.data());
   err = dbt_put_internal (obt, PKG_CURSOR_ATTR_RECORD_TYPE, &value);
   pr_clear_value (&value);
@@ -2861,9 +2861,9 @@ sp_add_pkg_cursor (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_cursor &cursor)
       }
 
     i = 0;
-    for (const std::string &p: cursor.parameters)
+    for (const cubpl::pl_str &p: cursor.parameters)
       {
-	std::string param = pl_downcase_leading_identifier (p);
+	std::string param = pl_downcase_leading_identifier (p.c_str ());
 	db_make_string (&v, param.data());
 	err = set_put_element (seq, i, &v);
 	pr_clear_value (&v);
@@ -2957,7 +2957,7 @@ sp_add_pkg_rec_type (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_rec_type &rec_t
     }
 
   // attribute name
-  rec_type_name = pl_downcase_identifier (rec_type.name);
+  rec_type_name = pl_downcase_identifier (rec_type.name.c_str ());
   db_make_string (&value, rec_type_name.data());
   err = dbt_put_internal (obt, PKG_RECORD_TYPE_ATTR_NAME, &value);
   pr_clear_value (&value);
@@ -2980,9 +2980,9 @@ sp_add_pkg_rec_type (MOP *mop_out, MOP pkg_mop, const cubpl::pkg_rec_type &rec_t
       }
 
     i = 0;
-    for (const std::string &f: rec_type.fields)
+    for (const cubpl::pl_str &f: rec_type.fields)
       {
-	std::string field = pl_downcase_leading_identifier (f);
+	std::string field = pl_downcase_leading_identifier (f.c_str ());
 	db_make_string (&v, field.data());
 	err = set_put_element (seq, i, &v);
 	pr_clear_value (&v);
@@ -4514,7 +4514,7 @@ jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_nam
   compile_request.owner.assign (owner_name);
   for (i = 0; i < n_names; i++)
     {
-      compile_request.correlation_names.push_back (names[i]);
+      compile_request.correlation_names.emplace_back (cubpl::pl_heap_id (), names[i]);
     }
   compile_request.line_offset = JSP_TRIGGER_BLOCK_LINE_OFFSET;
 

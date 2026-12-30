@@ -23,17 +23,17 @@
 #ifndef _IDENTIFIER_STORE_HPP_
 #define _IDENTIFIER_STORE_HPP_
 
-#include <string>
 #include <string_view>
-#include <vector>
 
+#include "memory_private_allocator.hpp"
 #include "porting.h"
+#include "memory_segment.h"
 #include "string_utility.hpp"
 
 namespace cubbase
 {
   // an exceptional case out of identifier rule for system classes
-  const std::string SYSTEM_CLASS_PREFIX = "_db";
+  inline constexpr std::string_view SYSTEM_CLASS_PREFIX = "_db";
 
   /*
   * Table name, index name, view name, column name, user name etc. are included in identifier.
@@ -47,7 +47,7 @@ namespace cubbase
   class EXPORT_IMPORT identifier_store
   {
     public:
-      explicit identifier_store (const std::vector <std::string> &string_vec);
+      explicit identifier_store (const cubmem::vector<cubmem::string> &string_vec);
 
       bool is_exists (const std::string_view str) const;
 
@@ -55,7 +55,9 @@ namespace cubbase
 
     private:
       /* see string_utility.hpp */
-      cubbase::string_set_ci_lower m_identifiers;
+      cubmem::unordered_set<std::string_view, lowercase_hash, lowercase_compare> m_identifiers { shmem_heap_id (
+		SHMEM_ID_BOOT_CONFIG)
+      };
   };
 }
 

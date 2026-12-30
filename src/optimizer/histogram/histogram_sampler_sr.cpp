@@ -43,6 +43,9 @@
 #include "error_manager.h"
 #include "heap_file.h"
 #include "histogram_bucketizer.hpp"
+#if defined (SERVER_MODE)
+#include "session.h"
+#endif
 #include "histogram_builder.hpp"
 #include "log_impl.h"
 #include "numeric_opfunc.h"
@@ -60,6 +63,8 @@
 #include "system_parameter.h"
 #include "thread_entry.hpp"
 #include "work_memory.h"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 #include <atomic>
 #if defined (SERVER_MODE)
 #include "px_parallel.hpp"
@@ -99,8 +104,23 @@ struct stats_ndv_sketch_set
     ATTR_ID id;
     INT64 non_null_rows;	/* exact non-null row count behind the sketch */
     cubsampling::hyperloglog hll;
+
+    column (cubmem::heap_id hid, ATTR_ID i, INT64 nn, const cubsampling::hyperloglog &src)
+      : id (i)
+      , non_null_rows (nn)
+      , hll (hid, src)
+    {
+    }
   };
-  std::vector<column> cols;
+
+  HL_HEAPID m_heap_id;
+  cubmem::vector<column> cols;
+
+  explicit stats_ndv_sketch_set (HL_HEAPID hid)
+    : m_heap_id (hid)
+    , cols (cubmem::heap_id (hid))
+  {
+  }
 };
 
 namespace
@@ -187,15 +207,94 @@ namespace
       }
   }
 
+#if defined (SERVER_MODE)
+  template <typename T>
+  using hist_vec = cubmem::vector<T>;
+  using hist_blob_buf = hist_vec<char>;
+
+  /* Scoped query context for histogram build/grouping buffers so sample-sized vectors never hit
+   * cpp_runtime (>= 1 MiB abort) and stay exempt from work_memory_limit (matching sample_memory). */
+  class hist_qctx_scope
+  {
+    public:
+      explicit hist_qctx_scope (THREAD_ENTRY *thread_p)
+	: m_qctx (create_qctx (thread_p))
+      {
+	if (m_qctx != NULL)
+	  {
+	    workmem_heap_set_no_abort (workmem_qctx_to_heap_id (m_qctx));
+	    workmem_qctx_attach (m_qctx);
+	  }
+      }
+
+      static workmem_query_ctx_t *create_qctx (THREAD_ENTRY *thread_p)
+      {
+	SESSION_ID sid = DB_EMPTY_SESSION;
+	(void) session_get_session_id (thread_p, &sid);
+	return (sid != DB_EMPTY_SESSION)
+	       ? workmem_qctx_create_with_session_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p), sid)
+	       : workmem_qctx_create_with_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+      }
+
+      ~hist_qctx_scope ()
+      {
+	if (m_qctx != NULL)
+	  {
+	    workmem_qctx_detach (m_qctx);
+	    workmem_qctx_destroy (m_qctx, false);
+	  }
+      }
+
+      hist_qctx_scope (const hist_qctx_scope &) = delete;
+      hist_qctx_scope &operator= (const hist_qctx_scope &) = delete;
+
+      workmem_query_ctx_t *qctx () const noexcept
+      {
+	return m_qctx;
+      }
+
+      cubmem::heap_id heap_id () const noexcept
+      {
+	return (m_qctx != NULL) ? cubmem::heap_id (workmem_qctx_to_heap_id (m_qctx))
+	       : shmem_heap_id (SHMEM_ID_QUERY_MGR);
+      }
+
+    private:
+      workmem_query_ctx_t *m_qctx;
+  };
+#else
+  template <typename T>
+  using hist_vec = cubmem::vector<T>;
+  using hist_blob_buf = hist_vec<char>;
+
+  class hist_qctx_scope
+  {
+    public:
+      explicit hist_qctx_scope (THREAD_ENTRY *)
+      {
+      }
+
+      workmem_query_ctx_t *qctx () const noexcept
+      {
+	return NULL;
+      }
+
+      cubmem::heap_id heap_id () const noexcept
+      {
+	return cubmem::heap_id ((UINTPTR) 0);
+      }
+  };
+#endif
+
   /* group a sorted-able sample into distinct (value, count) pairs.
    * The sample is consumed: the first value of each group is moved into the result and `samples` is left empty.
    * A sampled string keeps its full length, so a copy of the values would double the memory of a wide string
    * column (CBRD-29129). */
   template <typename T>
-  std::vector<std::pair<T, std::int64_t>>
-				       group_counts (cubsampling::sample_vector<T> &samples)
+  hist_vec<std::pair<T, std::int64_t>>
+				    group_counts (cubsampling::sample_vector<T> &samples, cubmem::heap_id qctx_hid)
   {
-    std::vector<std::pair<T, std::int64_t>> vc;
+    hist_vec<std::pair<T, std::int64_t>> vc (qctx_hid);
     if (samples.empty ())
       {
 	return vc;
@@ -212,7 +311,7 @@ namespace
 	  }
 	vc.emplace_back (std::move (samples[first]), (std::int64_t) (next - first));
       }
-    cubsampling::sample_vector<T> ().swap (samples);
+    cubsampling::sample_vector<T> (samples.get_allocator ()).swap (samples);
     return vc;
   }
 
@@ -270,9 +369,10 @@ namespace
    * non-null rows. Used by the NDV-only collection path. Consumes the sample (see group_counts ()). */
   template <typename T>
   static INT64
-  estimate_ndv_from_samples (cubsampling::sample_vector<T> &samples, std::int64_t n_nn, double wide_frac)
+  estimate_ndv_from_samples (cubsampling::sample_vector<T> &samples, std::int64_t n_nn, double wide_frac,
+			     cubmem::heap_id qctx_hid)
   {
-    std::vector<std::pair<T, std::int64_t>> vc = group_counts (samples);
+    hist_vec<std::pair<T, std::int64_t>> vc = group_counts (samples, qctx_hid);
     std::int64_t total_sample = 0, f1_total = 0;
     for (const auto &p : vc)
       {
@@ -300,9 +400,9 @@ namespace
   char *
   build_blob (THREAD_ENTRY *thread_p, cubsampling::sample_vector<T> &samples, DB_TYPE attr_type, int attr_precision,
 	      int max_buckets, std::int64_t n_total, std::int64_t n_nn, double wide_frac, int *blob_length,
-	      INT64 *out_ndv = NULL, INT64 ndv_hint = -1)
+	      cubmem::heap_id qctx_hid, INT64 *out_ndv = NULL, INT64 ndv_hint = -1)
   {
-    std::vector<std::pair<T, std::int64_t>> vc = group_counts (samples);
+    hist_vec<std::pair<T, std::int64_t>> vc = group_counts (samples, qctx_hid);
     std::int64_t total_sample = 0;
     std::int64_t f1_total = 0;
     for (const auto &p : vc)
@@ -348,7 +448,7 @@ namespace
      * candidates = top-`mcv_cap` distinct values by sample count (ties: smaller value).
      * analyze_mcv_list decides how many of those leading candidates genuinely qualify. */
     const std::size_t ncand = vc.size ();
-    std::vector<std::size_t> order (ncand);
+    hist_vec<std::size_t> order (qctx_hid, ncand);
     for (std::size_t i = 0; i < ncand; i++)
       {
 	order[i] = i;
@@ -375,7 +475,7 @@ namespace
     int num_mcv = 0;
     if (mcv_cap > 0)
       {
-	std::vector<INT64> cand_counts (mcv_cap);
+	hist_vec<INT64> cand_counts (qctx_hid, mcv_cap);
 	for (int i = 0; i < mcv_cap; i++)
 	  {
 	    cand_counts[i] = vc[order[i]].second;
@@ -384,14 +484,14 @@ namespace
 					  (double) n_nn);
       }
 
-    std::vector<bool> is_mcv (ncand, false);
+    hist_vec<bool> is_mcv (qctx_hid, ncand, false);
     for (int i = 0; i < num_mcv; i++)
       {
 	is_mcv[order[i]] = true;
       }
 
     /* MCVs sorted ascending by value (builder requires ascending for binary search) */
-    std::vector<std::pair<T, std::int64_t>> mcvs;
+    hist_vec<std::pair<T, std::int64_t>> mcvs (qctx_hid);
     mcvs.reserve (num_mcv);
     for (int i = 0; i < num_mcv; i++)
       {
@@ -404,7 +504,7 @@ namespace
     });
 
     /* non-MCV values -> equi-depth histogram */
-    std::vector<std::pair<T, std::int64_t>> nonmcv;
+    hist_vec<std::pair<T, std::int64_t>> nonmcv (qctx_hid);
     nonmcv.reserve (ncand - num_mcv);
     for (std::size_t i = 0; i < ncand; i++)
       {
@@ -413,7 +513,7 @@ namespace
 	    nonmcv.push_back (std::move (vc[i]));
 	  }
       }
-    std::vector<hist::sample_bucket<T>> buckets = hist::bucketize_sample<T> (std::move (nonmcv), max_buckets);
+    auto buckets = hist::bucketize_sample (std::move (nonmcv), max_buckets);
 
     /* scaling sample -> population. The buckets also carry the values left out of the sample: what the MCVs
      * leave of n_nn is shared over the non-MCV sample rows */
@@ -432,7 +532,7 @@ namespace
 	  }
       }
 
-    hist::HistogramBuilder builder;
+    hist::HistogramBuilder builder (qctx_hid);
 
     /* MCV freq = (within-non-null sample fraction) * (population non-null fraction) */
     for (const auto &m : mcvs)
@@ -457,8 +557,8 @@ namespace
      * so the bucket estimates only share it out: each is scaled by the ratio of the distinct values left to the
      * buckets (d_pop less the MCVs) to their sum. */
     const std::size_t n_buckets = buckets.size ();
-    std::vector<std::int64_t> bucket_ndv (n_buckets);
-    std::vector<double> bucket_lo (n_buckets), bucket_hi (n_buckets);
+    hist_vec<std::int64_t> bucket_ndv (qctx_hid, n_buckets);
+    hist_vec<double> bucket_lo (qctx_hid, n_buckets), bucket_hi (qctx_hid, n_buckets);
     double bucket_ndv_sum = 0.0;
     /* the bucket NDVs as estimated, each no more than its rows: an equality join divides by this sum when it is
      * smaller than the scaled one (HistogramReader::nonmcv_distinct_for_join ()) */
@@ -500,14 +600,14 @@ namespace
     /* share the target out: a bucket whose scaled estimate falls below its floor or above its rows takes that bound,
      * and what is left of the target goes to the other buckets in proportion to their estimates. Raising a bucket
      * to its floor after one common scale would bring the sum over the target again */
-    std::vector<double> bucket_share (n_buckets);
+    hist_vec<double> bucket_share (qctx_hid, n_buckets);
     for (std::size_t i = 0; i < n_buckets; i++)
       {
 	bucket_share[i] = (double) bucket_ndv[i];
       }
     if (bucket_ndv_scale != 1.0)
       {
-	std::vector<char> bound (n_buckets, 0);
+	hist_vec<char> bound (qctx_hid, n_buckets, 0);
 
 	for (std::size_t pass = 0; pass <= n_buckets; pass++)
 	  {
@@ -613,10 +713,10 @@ namespace
 	return false;
       }
     const int nscale = db_get_numeric_scale (v, NULL);
-    std::string key;
-    key.assign (reinterpret_cast<const char *> (nbuf), DB_NUMERIC_BUF_SIZE);
-    key.append (reinterpret_cast<const char *> (&nscale), sizeof (nscale));
-    h = cubsampling::hll_hash_bytes (key.data (), key.size ());
+    char key[DB_NUMERIC_BUF_SIZE + sizeof (nscale)];
+    std::memcpy (key, nbuf, DB_NUMERIC_BUF_SIZE);
+    std::memcpy (key + DB_NUMERIC_BUF_SIZE, &nscale, sizeof (nscale));
+    h = cubsampling::hll_hash_bytes (key, sizeof (key));
     return true;
   }
 
@@ -676,7 +776,7 @@ namespace
    *
    * The scan workers keep the values and another thread frees them. Allocated one by one they would stay in the malloc
    * arenas of the workers after every collection, so the bytes come in blocks mapped from the system, which are unmapped
-   * with the sample. No block is refused for runtime_memory_limit: the sample of a wide table can be larger than the
+   * with the sample. No block is refused for work_memory_limit: the sample of a wide table can be larger than the
    * limit, and UPDATE STATISTICS must not fail for it. sample_memory reserves what a collection is expected to hold. */
   template <typename T>
   class sample_reservoir : public cubsampling::reservoir_sampler<T>
@@ -693,14 +793,20 @@ namespace
   class sample_reservoir<std::string_view> : public cubsampling::reservoir_sampler<std::string_view>
   {
     public:
-      using cubsampling::reservoir_sampler<std::string_view>::reservoir_sampler;
+      sample_reservoir (std::size_t capacity, cubmem::heap_id heap_id,
+			std::uint64_t seed = cubsampling::RESERVOIR_DEFAULT_SEED)
+	: cubsampling::reservoir_sampler<std::string_view> (capacity, heap_id, seed)
+	, m_heap_id (heap_id)
+	, m_blocks (heap_id)
+      {
+      }
 
       sample_reservoir (const sample_reservoir &) = delete;
       sample_reservoir &operator= (const sample_reservoir &) = delete;
 
       ~sample_reservoir ()
       {
-	unmap_blocks (m_blocks);
+	unmap_blocks (m_blocks, m_heap_id);
       }
 
       /* copy the value and write it to the slot returned by consider () */
@@ -731,22 +837,28 @@ namespace
     private:
       static constexpr std::size_t BLOCK_SIZE = 256 * 1024;
 
-      std::vector<std::pair<char *, std::size_t>> m_blocks;	/* address, size */
+      cubmem::heap_id m_heap_id;
+      cubmem::vector<std::pair<char *, std::size_t>> m_blocks;	/* address, size */
       char *m_free = NULL;		/* unused rest of the last block */
       std::size_t m_free_bytes = 0;
       std::size_t m_kept_bytes = 0;	/* bytes copied into the blocks */
       std::size_t m_live_bytes = 0;	/* bytes of the values still in the sample */
 
-      static void unmap_blocks (std::vector<std::pair<char *, std::size_t>> &blocks)
+      static void unmap_blocks (cubmem::vector<std::pair<char *, std::size_t>> &blocks, cubmem::heap_id heap_id)
       {
 	for (const auto &block : blocks)
 	  {
 #if !defined (WINDOWS)
 	    (void) munmap (block.first, block.second);
 #else
-	    free (block.first);
+	    (void) memseg_free (heap_id, block.first);
 #endif
 	  }
+#if defined (WINDOWS)
+	(void) heap_id;
+#else
+	(void) heap_id;
+#endif
 	blocks.clear ();
       }
 
@@ -764,7 +876,7 @@ namespace
 		throw std::bad_alloc ();
 	      }
 #else
-	    void *block = malloc (size);
+	    void *block = memseg_alloc (m_heap_id, size);
 	    if (block == NULL)
 	      {
 		m_blocks.pop_back ();
@@ -789,7 +901,7 @@ namespace
       /* copy the values still in the sample to new blocks: a value replaced in the sample leaves its bytes behind */
       void drop_replaced ()
       {
-	std::vector<std::pair<char *, std::size_t>> old_blocks;
+	cubmem::vector<std::pair<char *, std::size_t>> old_blocks (m_heap_id);
 	old_blocks.swap (m_blocks);
 	m_free_bytes = 0;
 	m_kept_bytes = 0;
@@ -802,10 +914,10 @@ namespace
 	  }
 	catch (const std::bad_alloc &)
 	  {
-	    unmap_blocks (old_blocks);	/* the caller gives the sample up */
+	    unmap_blocks (old_blocks, m_heap_id);	/* the caller gives the sample up */
 	    throw;
 	  }
-	unmap_blocks (old_blocks);
+	unmap_blocks (old_blocks, m_heap_id);
       }
   };
 
@@ -1192,7 +1304,7 @@ namespace
   static int
   reserve_and_split (THREAD_ENTRY *thread_p, const HFID *hfid, int sample_rows_target, int attr_cnt,
 		     std::int64_t per_worker_bytes, sample_memory &memory, bool with_fullscan,
-		     std::vector<ftab_set> &parts,
+		     ftab_set::ftab_vector &parts,
 		     parallel_query::worker_manager **out_wm, double *out_sample_fraction, bool *out_demote)
   {
     *out_wm = NULL;
@@ -1320,6 +1432,7 @@ namespace
   class col_collector
   {
     public:
+      cubmem::heap_id m_heap_id;
       ATTR_ID attr_id;
       DB_TYPE attr_type;
       value_category cat;
@@ -1337,9 +1450,9 @@ namespace
        * padding. Stored in the blob so the planner can re-pad CHAR values (CBRD-27251). */
       int attr_precision;
 
-      col_collector (ATTR_ID id, DB_TYPE t, value_category c)
-	: attr_id (id), attr_type (t), cat (c), null_rows (0), too_wide_rows (0), ndv (-1), unique (false), sampled (false)
-	, attr_precision (0)
+      col_collector (cubmem::heap_id hid, ATTR_ID id, DB_TYPE t, value_category c)
+	: m_heap_id (hid), attr_id (id), attr_type (t), cat (c), null_rows (0), too_wide_rows (0), ndv (-1),
+	  m_hll (hid), unique (false), sampled (false), attr_precision (0)
       {
       }
 
@@ -1361,10 +1474,11 @@ namespace
       }
       virtual ~col_collector () {}
       virtual void feed (const DB_VALUE *v) = 0;
-      virtual char *build (THREAD_ENTRY *thread_p, int max_buckets, std::int64_t total_rows, int *blob_length) = 0;
+      virtual char *build (THREAD_ENTRY *thread_p, int max_buckets, std::int64_t total_rows, int *blob_length,
+			   cubmem::heap_id qctx_hid) = 0;
       /* merge the (same-column, same dynamic type) per-worker collectors `peers` into this one's
        * final sample (population-weighted) and HLL sketch (register-wise). Used by the parallel path. */
-      virtual void merge_peers (const std::vector<col_collector *> &peers, std::size_t capacity) = 0;
+      virtual void merge_peers (const cubmem::vector<col_collector *> &peers, std::size_t capacity) = 0;
 
       /* estimated population NDV (non-null) from the HyperLogLog sketch -- frequency-blind, so it is
        * accurate on skewed/long-tail columns where a sample's distinct count collapses. Capped at the
@@ -1399,16 +1513,16 @@ namespace
       /* population NDV from the merged row sample via the Duj1 estimator; only meaningful after
        * merge_peers () on a page-sampled scan (the HLL saw the sample only). n_nn = expanded
        * population non-null rows. */
-      virtual INT64 estimate_ndv_sampled (std::int64_t n_nn) = 0;
+      virtual INT64 estimate_ndv_sampled (std::int64_t n_nn, cubmem::heap_id qctx_hid) = 0;
 
       /* same as estimate_ndv (), also storing into `ndv`. Used by the NDV-only path. On a
        * page-sampled scan the HLL cannot be extrapolated, so the Duj1 sample estimator takes
        * over (unique columns keep NDV = expanded non-null rows). */
-      INT64 compute_ndv (std::int64_t total_rows)
+      INT64 compute_ndv (std::int64_t total_rows, cubmem::heap_id qctx_hid)
       {
 	if (sampled && !unique)
 	  {
-	    ndv = estimate_ndv_sampled (total_rows - null_rows);
+	    ndv = estimate_ndv_sampled (total_rows - null_rows, qctx_hid);
 	  }
 	else
 	  {
@@ -1428,9 +1542,11 @@ namespace
       std::uint64_t m_merged_seen;	/* values the merged peers offered to their reservoirs */
       std::uint64_t m_sample_seed;
 
-      col_collector_t (ATTR_ID id, DB_TYPE t, value_category c, std::size_t cap, std::uint64_t sample_seed)
-	: col_collector (id, t, c), rs (cap, cubsampling::RESERVOIR_DEFAULT_SEED ^ sample_seed),
-	  m_has_merged (false), m_merged_seen (0), m_sample_seed (sample_seed)
+      col_collector_t (cubmem::heap_id hid, ATTR_ID id, DB_TYPE t, value_category c, std::size_t cap,
+		       std::uint64_t sample_seed)
+	: col_collector (hid, id, t, c), rs (cap, hid, cubsampling::RESERVOIR_DEFAULT_SEED ^ sample_seed),
+	  m_merged (cubsampling::mapped_allocator<T> (hid)), m_has_merged (false), m_merged_seen (0),
+	  m_sample_seed (sample_seed)
       {
       }
 
@@ -1465,10 +1581,11 @@ namespace
 	  }
       }
 
-      void merge_peers (const std::vector<col_collector *> &peers, std::size_t capacity) override
+      void merge_peers (const cubmem::vector<col_collector *> &peers, std::size_t capacity) override
       {
-	std::vector<cubsampling::sample_vector<T>> parts;
-	std::vector<std::uint64_t> seens;
+	const cubmem::heap_id hid = m_heap_id;
+	cubmem::vector<cubsampling::sample_vector<T>> parts (hid);
+	cubmem::vector<std::uint64_t> seens (hid);
 	parts.reserve (peers.size ());
 	seens.reserve (peers.size ());
 	for (col_collector *p : peers)
@@ -1481,7 +1598,7 @@ namespace
 	    too_wide_rows += pt->too_wide_rows;
 	    m_hll.merge (pt->m_hll);	/* register-wise max == one sketch over all partitions */
 	  }
-	m_merged = cubsampling::merge_partition_samples<T> (parts, seens, capacity,
+	m_merged = cubsampling::merge_partition_samples<T> (parts, seens, capacity, hid,
 		   cubsampling::RESERVOIR_DEFAULT_SEED ^ m_sample_seed);
 	m_has_merged = true;
 	if (attr_precision == 0)
@@ -1499,23 +1616,24 @@ namespace
 	  }
       }
 
-      INT64 estimate_ndv_sampled (std::int64_t n_nn) override
+      INT64 estimate_ndv_sampled (std::int64_t n_nn, cubmem::heap_id qctx_hid) override
       {
 	cubsampling::sample_vector<T> &samples = m_has_merged ? m_merged : rs.samples ();
-	return estimate_ndv_from_samples<T> (samples, n_nn, too_wide_fraction ());
+	return estimate_ndv_from_samples<T> (samples, n_nn, too_wide_fraction (), qctx_hid);
       }
 
-      char *build (THREAD_ENTRY *thread_p, int max_buckets, std::int64_t total_rows, int *blob_length) override
+      char *build (THREAD_ENTRY *thread_p, int max_buckets, std::int64_t total_rows, int *blob_length,
+		   cubmem::heap_id qctx_hid) override
       {
 	cubsampling::sample_vector<T> &s = m_has_merged ? m_merged : rs.samples ();
 	return build_blob<T> (thread_p, s, attr_type, attr_precision, max_buckets, total_rows,
-			      total_rows - null_rows, too_wide_fraction (), blob_length, &ndv,
+			      total_rows - null_rows, too_wide_fraction (), blob_length, qctx_hid, &ndv,
 			      (sampled && !unique) ? -1 : estimate_ndv (total_rows));
       }
   };
 
   static col_collector *
-  make_col_collector (ATTR_ID id, DB_TYPE t, std::size_t cap, std::uint64_t sample_seed)
+  make_col_collector (cubmem::heap_id hid, ATTR_ID id, DB_TYPE t, std::size_t cap, std::uint64_t sample_seed)
   {
     /* the engine's operator new is non-throwing, but the constructors allocate through STL
      * (the 16 KiB HLL register vector, the reservoir's reserve) whose failures arrive as
@@ -1523,24 +1641,58 @@ namespace
      * letting the exception terminate the server */
     try
       {
+#if defined (SERVER_MODE)
 	switch (category_of (t))
 	  {
 	  case value_category::integer:
-	    return new col_collector_t<std::int64_t> (id, t, value_category::integer, cap, sample_seed);
+	    return cubmem::alloc_new<col_collector_t<std::int64_t>> (hid, hid, id, t, value_category::integer, cap,
+								    sample_seed);
 	  case value_category::real:
-	    return new col_collector_t<double> (id, t, value_category::real, cap, sample_seed);
+	    return cubmem::alloc_new<col_collector_t<double>> (hid, hid, id, t, value_category::real, cap, sample_seed);
 	  case value_category::string:
-	    return new col_collector_t<std::string_view> (id, t, value_category::string, cap, sample_seed);
+	    return cubmem::alloc_new<col_collector_t<std::string_view>> (hid, hid, id, t, value_category::string, cap,
+									 sample_seed);
 	  case value_category::datetime:
-	    return new col_collector_t<std::uint64_t> (id, t, value_category::datetime, cap, sample_seed);
+	    return cubmem::alloc_new<col_collector_t<std::uint64_t>> (hid, hid, id, t, value_category::datetime, cap,
+								      sample_seed);
 	  default:
 	    return NULL;
 	  }
+#else
+	switch (category_of (t))
+	  {
+	  case value_category::integer:
+	    return new col_collector_t<std::int64_t> (hid, id, t, value_category::integer, cap, sample_seed);
+	  case value_category::real:
+	    return new col_collector_t<double> (hid, id, t, value_category::real, cap, sample_seed);
+	  case value_category::string:
+	    return new col_collector_t<std::string_view> (hid, id, t, value_category::string, cap, sample_seed);
+	  case value_category::datetime:
+	    return new col_collector_t<std::uint64_t> (hid, id, t, value_category::datetime, cap, sample_seed);
+	  default:
+	    return NULL;
+	  }
+#endif
       }
     catch (const std::bad_alloc &)
       {
 	return NULL;
       }
+  }
+
+  static void
+  delete_col_collector (col_collector *c) noexcept
+  {
+    if (c == NULL)
+      {
+	return;
+      }
+#if defined (SERVER_MODE)
+    cubmem::heap_id hid = c->m_heap_id;
+    cubmem::alloc_delete (hid, c);
+#else
+    delete c;
+#endif
   }
 
   /* Does the page hold rows that were moved to it (REC_NEWHOME)? The scan may have read such a page already, through the
@@ -1568,7 +1720,7 @@ namespace
   static int
   scan_ftab_partition_multi (THREAD_ENTRY *thread_p, const OID *class_oid, const HFID *hfid, const ATTR_ID *attr_ids,
 			     int attr_cnt, MVCC_SNAPSHOT *snapshot, ftab_page_walker &part,
-			     std::vector<col_collector *> &cols, std::int64_t *total_rows,
+			     cubmem::vector<col_collector *> &cols, std::int64_t *total_rows,
 			     const std::atomic<bool> *abort_flag)
   {
     HEAP_SCANCACHE scan_cache;
@@ -1741,14 +1893,15 @@ cleanup:
 #if defined (SERVER_MODE)
   struct multi_worker_result
   {
-    std::vector<col_collector *> collectors;	/* one per column, owned by the driver */
+    cubmem::vector<col_collector *> collectors;	/* one per column, owned by the driver */
     std::int64_t total_rows;
     std::int64_t pages_seen;	/* data pages enumerated / accepted by this worker's walker; their */
     std::int64_t pages_kept;	/* global ratio is the exact realized sampling fraction */
     int error;
     int er_area_len;		/* > 0: er_area holds the failed worker's flattened er context */
     alignas (sizeof (int)) char er_area[1024];
-    multi_worker_result () : total_rows (0), pages_seen (0), pages_kept (0), error (NO_ERROR), er_area_len (0) {}
+    explicit multi_worker_result (cubmem::heap_id hid)
+      : collectors (hid), total_rows (0), pages_seen (0), pages_kept (0), error (NO_ERROR), er_area_len (0) {}
   };
 
   class multi_scan_task : public cubthread::entry_task
@@ -1757,7 +1910,8 @@ cleanup:
       multi_scan_task (const OID *class_oid, const HFID *hfid, const ATTR_ID *attr_ids, int attr_cnt,
 		       MVCC_SNAPSHOT *snapshot, ftab_set part, double sample_fraction, std::uint64_t sample_seed,
 		       bool demote, multi_worker_result *result, THREAD_ENTRY *parent,
-		       parallel_query::worker_manager *wm, std::atomic<bool> *abort_flag)
+		       parallel_query::worker_manager *wm, workmem_query_ctx_t *qctx, cubmem::heap_id qctx_hid,
+		       std::atomic<int> *active_workers, std::atomic<bool> *abort_flag)
 	: m_class_oid (*class_oid)
 	, m_hfid (*hfid)
 	, m_attr_ids (attr_ids)
@@ -1767,6 +1921,9 @@ cleanup:
 	, m_result (result)
 	, m_parent (parent)
 	, m_wm (wm)
+	, m_qctx (qctx)
+	, m_qctx_hid (qctx_hid)
+	, m_active_workers (active_workers)
 	, m_abort (abort_flag)
       {
 	m_part.set_page_sample (sample_fraction, sample_seed, demote);
@@ -1779,6 +1936,27 @@ cleanup:
 	thread_ref.conn_entry = m_parent->conn_entry;
 	thread_ref.tran_index = m_parent->tran_index;
 	thread_ref.on_trace = false;
+	struct qctx_active_guard
+	{
+	  workmem_query_ctx_t *ctx;
+	  std::atomic<int> *active;
+	  qctx_active_guard (workmem_query_ctx_t *c, std::atomic<int> *a) : ctx (c), active (a)
+	  {
+	    active->fetch_add (1, std::memory_order_relaxed);
+	    if (ctx != NULL)
+	      {
+		workmem_qctx_attach (ctx);
+	      }
+	  }
+	  ~qctx_active_guard ()
+	  {
+	    if (ctx != NULL)
+	      {
+		workmem_qctx_detach (ctx);
+	      }
+	    active->fetch_sub (1, std::memory_order_release);
+	  }
+	} qctx_guard (m_qctx, m_active_workers);
 
 	m_result->error = scan_ftab_partition_multi (&thread_ref, &m_class_oid, &m_hfid, m_attr_ids, m_attr_cnt,
 			  m_snapshot, m_part, m_result->collectors, &m_result->total_rows, m_abort);
@@ -1806,8 +1984,10 @@ cleanup:
 
       void retire () override
       {
-	m_wm->pop_task ();
-	delete this;
+	parallel_query::worker_manager *wm = m_wm;
+	cubmem::heap_id hid = m_qctx_hid;
+	cubmem::alloc_delete (hid, this);
+	wm->pop_task ();
       }
 
     private:
@@ -1820,6 +2000,9 @@ cleanup:
       multi_worker_result *m_result;
       THREAD_ENTRY *m_parent;
       parallel_query::worker_manager *m_wm;
+      workmem_query_ctx_t *m_qctx;
+      cubmem::heap_id m_qctx_hid;
+      std::atomic<int> *m_active_workers;
       std::atomic<bool> *m_abort;
   };
 
@@ -1836,11 +2019,12 @@ cleanup:
   parallel_scan_merge_multi (THREAD_ENTRY *thread_p, const OID *class_oid, const HFID *hfid,
 			     const ATTR_ID *attr_ids, const DB_TYPE *attr_types, const int *attr_unique, int attr_cnt,
 			     int sample_size, bool with_fullscan, std::uint64_t sample_seed, sample_memory &memory,
-			     std::vector<col_collector *> &merged, std::int64_t *out_total_rows,
-			     double *out_sample_fraction, bool *did_parallel,
+			     hist_qctx_scope &qctx_scope, cubmem::vector<col_collector *> &merged,
+			     std::int64_t *out_total_rows, double *out_sample_fraction, bool *did_parallel,
 			     std::int64_t *out_pages_seen = NULL, std::int64_t *out_pages_kept = NULL)
   {
     int w, c;
+    const cubmem::heap_id qhid = qctx_scope.heap_id ();
     std::int64_t pages_seen = 0, pages_kept = 0;
     *did_parallel = false;
     *out_total_rows = 0;
@@ -1854,7 +2038,7 @@ cleanup:
 	*out_pages_kept = 0;
       }
 
-    std::vector<ftab_set> parts;
+    ftab_set::ftab_vector parts (qhid);
     parallel_query::worker_manager *wm = NULL;
     bool demote = false;
     int degree = reserve_and_split (thread_p, hfid, sample_size, attr_cnt,
@@ -1874,14 +2058,16 @@ cleanup:
 	return er_errid ();
       }
     bool oom = false;
-    std::vector<multi_worker_result> results (degree);
+    cubmem::vector<multi_worker_result> results (qhid);
+    results.reserve (degree);
     for (w = 0; w < degree; w++)
       {
+	results.emplace_back (qhid);
 	results[w].collectors.resize (attr_cnt, (col_collector *) NULL);
 	for (c = 0; c < attr_cnt; c++)
 	  {
 	    results[w].collectors[c] =
-		    make_col_collector (attr_ids[c], attr_types[c], (std::size_t) sample_size, sample_seed);
+		    make_col_collector (qhid, attr_ids[c], attr_types[c], (std::size_t) sample_size, sample_seed);
 	    if (results[w].collectors[c] != NULL && *out_sample_fraction < 1.0)
 	      {
 		results[w].collectors[c]->begin_sampled_scan ();
@@ -1907,21 +2093,23 @@ cleanup:
 	  {
 	    for (c = 0; c < attr_cnt; c++)
 	      {
-		delete results[w].collectors[c];
+		delete_col_collector (results[w].collectors[c]);
 	      }
 	  }
 	wm->release_workers ();	/* also frees wm */
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
 
+    std::atomic<int> active_workers (0);
     std::atomic<bool> abort_flag (false);
     bool push_oom = false;
     for (w = 0; w < degree; w++)
       {
 	multi_scan_task *task =
-		new multi_scan_task (class_oid, hfid, attr_ids, attr_cnt, snapshot, std::move (parts[w]),
-				     *out_sample_fraction, sample_seed, demote, &results[w], thread_p, wm,
-				     &abort_flag);
+		cubmem::alloc_new<multi_scan_task> (qhid, class_oid, hfid, attr_ids, attr_cnt, snapshot,
+						    std::move (parts[w]), *out_sample_fraction, sample_seed, demote,
+						    &results[w], thread_p, wm, qctx_scope.qctx (), qhid,
+						    &active_workers, &abort_flag);
 	if (task == NULL)
 	  {
 	    /* non-throwing operator new: OOM. The partitions of the unpushed workers would go
@@ -1934,6 +2122,7 @@ cleanup:
 	wm->push_task (task);
       }
     wm->wait_workers ();
+    assert (active_workers.load (std::memory_order_acquire) == 0);
 
     int error = NO_ERROR;
     int failed_w = -1;
@@ -1979,14 +2168,15 @@ cleanup:
 	  {
 	    for (c = 0; c < attr_cnt; c++)
 	      {
-		delete results[w].collectors[c];
+		delete_col_collector (results[w].collectors[c]);
 		results[w].collectors[c] = NULL;
 	      }
 	  }
 	wm->release_workers ();	/* the full scan reserves its own */
 	return parallel_scan_merge_multi (thread_p, class_oid, hfid, attr_ids, attr_types, attr_unique, attr_cnt,
-					  sample_size, true /* with_fullscan */, sample_seed, memory, merged, out_total_rows,
-					  out_sample_fraction, did_parallel, out_pages_seen, out_pages_kept);
+					  sample_size, true /* with_fullscan */, sample_seed, memory, qctx_scope,
+					  merged, out_total_rows, out_sample_fraction, did_parallel, out_pages_seen,
+					  out_pages_kept);
       }
     if (push_oom && error == NO_ERROR)
       {
@@ -2013,7 +2203,8 @@ cleanup:
 	merged.assign (attr_cnt, (col_collector *) NULL);
 	for (c = 0; c < attr_cnt; c++)
 	  {
-	    col_collector *fin = make_col_collector (attr_ids[c], attr_types[c], (std::size_t) sample_size, sample_seed);
+	    col_collector *fin =
+		    make_col_collector (qhid, attr_ids[c], attr_types[c], (std::size_t) sample_size, sample_seed);
 	    if (fin == NULL && category_of (attr_types[c]) != value_category::unsupported)
 	      {
 		/* OOM (non-throwing new): a supported column losing its merged collector must fail
@@ -2032,7 +2223,7 @@ cleanup:
 	      }
 	    try
 	      {
-		std::vector<col_collector *> peers;
+		cubmem::vector<col_collector *> peers (qhid);
 		std::int64_t nulls = 0;
 		peers.reserve (degree);
 		for (w = 0; w < degree; w++)
@@ -2052,7 +2243,7 @@ cleanup:
 		/* merge buffers allocate through STL; fail the request instead of terminating */
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
 		error = ER_OUT_OF_VIRTUAL_MEMORY;
-		delete fin;
+		delete_col_collector (fin);
 	      }
 	  }
       }
@@ -2061,7 +2252,7 @@ cleanup:
       {
 	for (c = 0; c < attr_cnt; c++)
 	  {
-	    delete results[w].collectors[c];
+	    delete_col_collector (results[w].collectors[c]);
 	  }
       }
 
@@ -2071,7 +2262,7 @@ cleanup:
 	 * holds attr_cnt slots -- iterate its actual size, not attr_cnt */
 	for (c = 0; c < (int) merged.size (); c++)
 	  {
-	    delete merged[c];
+	    delete_col_collector (merged[c]);
 	    merged[c] = NULL;
 	  }
 	return error;
@@ -2088,7 +2279,7 @@ cleanup:
    * (private memory is per-thread, so cross-thread alloc/free is not allowed). */
   static void
   build_column_blob (THREAD_ENTRY *thread_p, col_collector *fin, int max_buckets, std::int64_t total_rows,
-		     std::string &out_blob, INT64 &out_ndv, std::int64_t &out_null_rows)
+		     cubmem::heap_id qctx_hid, hist_blob_buf &out_blob, INT64 &out_ndv, std::int64_t &out_null_rows)
   {
     out_ndv = -1;
     out_null_rows = 0;
@@ -2098,12 +2289,12 @@ cleanup:
 	return;			/* unsupported type */
       }
     int blen = 0;
-    char *b = fin->build (thread_p, max_buckets, total_rows, &blen);
+    char *b = fin->build (thread_p, max_buckets, total_rows, &blen, qctx_hid);
     if (b != NULL)
       {
 	if (blen > 0)
 	  {
-	    out_blob.assign (b, (std::size_t) blen);
+	    out_blob.assign (b, b + (std::size_t) blen);
 	  }
 	db_private_free_and_init (thread_p, b);
       }
@@ -2113,10 +2304,10 @@ cleanup:
 
   struct build_out
   {
-    std::string blob;
+    hist_blob_buf blob;
     INT64 ndv;
     std::int64_t null_rows;
-    build_out () : ndv (-1), null_rows (0) {}
+    explicit build_out (cubmem::heap_id qctx_hid) : blob (qctx_hid), ndv (-1), null_rows (0) {}
   };
 
   /* worker side of the 2nd-level parallel build. Work is distributed per column: each worker claims
@@ -2125,11 +2316,15 @@ cleanup:
   class build_task : public cubthread::entry_task
   {
     public:
-      build_task (THREAD_ENTRY *parent, parallel_query::worker_manager *wm, std::vector<col_collector *> *merged,
-		  std::vector<build_out> *outs, std::atomic<int> *next_col, int attr_cnt, int max_buckets,
+      build_task (THREAD_ENTRY *parent, parallel_query::worker_manager *wm, workmem_query_ctx_t *qctx,
+		  cubmem::heap_id qctx_hid, std::atomic<int> *active_workers, cubmem::vector<col_collector *> *merged,
+		  cubmem::vector<build_out> *outs, std::atomic<int> *next_col, int attr_cnt, int max_buckets,
 		  std::int64_t total_rows)
 	: m_parent (parent)
 	, m_wm (wm)
+	, m_qctx (qctx)
+	, m_qctx_hid (qctx_hid)
+	, m_active_workers (active_workers)
 	, m_merged (merged)
 	, m_outs (outs)
 	, m_next_col (next_col)
@@ -2146,14 +2341,37 @@ cleanup:
 	thread_ref.conn_entry = m_parent->conn_entry;
 	thread_ref.tran_index = m_parent->tran_index;
 	thread_ref.on_trace = false;
+#if defined (SERVER_MODE)
+	struct qctx_detach_guard
+	{
+	  workmem_query_ctx_t *ctx;
+	  std::atomic<int> *active;
+	  qctx_detach_guard (workmem_query_ctx_t *c, std::atomic<int> *a) : ctx (c), active (a)
+	  {
+	    active->fetch_add (1, std::memory_order_relaxed);
+	    if (ctx != NULL)
+	      {
+		workmem_qctx_attach (ctx);
+	      }
+	  }
+	  ~qctx_detach_guard ()
+	  {
+	    if (ctx != NULL)
+	      {
+		workmem_qctx_detach (ctx);
+	      }
+	    active->fetch_sub (1, std::memory_order_release);
+	  }
+	} qctx_guard (m_qctx, m_active_workers);
+#endif
 	int c;
 	while ((c = m_next_col->fetch_add (1)) < m_attr_cnt)
 	  {
 	    build_out &o = (*m_outs)[c];
 	    try
 	      {
-		build_column_blob (&thread_ref, (*m_merged)[c], m_max_buckets, m_total_rows, o.blob, o.ndv,
-				   o.null_rows);
+		build_column_blob (&thread_ref, (*m_merged)[c], m_max_buckets, m_total_rows, m_qctx_hid, o.blob,
+				   o.ndv, o.null_rows);
 	      }
 	    catch (const std::bad_alloc &)
 	      {
@@ -2172,15 +2390,20 @@ cleanup:
 
       void retire () override
       {
-	m_wm->pop_task ();
-	delete this;
+	parallel_query::worker_manager *wm = m_wm;
+	cubmem::heap_id hid = m_qctx_hid;
+	cubmem::alloc_delete (hid, this);
+	wm->pop_task ();
       }
 
     private:
       THREAD_ENTRY *m_parent;
       parallel_query::worker_manager *m_wm;
-      std::vector<col_collector *> *m_merged;
-      std::vector<build_out> *m_outs;
+      workmem_query_ctx_t *m_qctx;
+      cubmem::heap_id m_qctx_hid;
+      std::atomic<int> *m_active_workers;
+      cubmem::vector<col_collector *> *m_merged;
+      cubmem::vector<build_out> *m_outs;
       std::atomic<int> *m_next_col;
       int m_attr_cnt;
       int m_max_buckets;
@@ -2193,17 +2416,19 @@ cleanup:
   static int
   parallel_build_multi (THREAD_ENTRY *thread_p, const OID *class_oid, const HFID *hfid, const ATTR_ID *attr_ids,
 			const DB_TYPE *attr_types, const int *attr_unique, int attr_cnt, int max_buckets,
-			int sample_size, bool with_fullscan, std::uint64_t sample_seed, double *null_frequency,
-			char **histogram_blob, int *blob_length, INT64 *out_ndv, INT64 *out_total_rows,
-			bool *did_parallel, std::int64_t *out_pages_seen = NULL, std::int64_t *out_pages_kept = NULL)
+			int sample_size, bool with_fullscan, std::uint64_t sample_seed, hist_qctx_scope &qctx_scope,
+			double *null_frequency, char **histogram_blob, int *blob_length, INT64 *out_ndv,
+			INT64 *out_total_rows, bool *did_parallel, std::int64_t *out_pages_seen = NULL,
+			std::int64_t *out_pages_kept = NULL)
   {
     sample_memory memory;
-    std::vector<col_collector *> merged;
+    const cubmem::heap_id qhid = qctx_scope.heap_id ();
+    cubmem::vector<col_collector *> merged (qhid);
     std::int64_t total_rows = 0;
     double sample_fraction = 1.0;
     int error = parallel_scan_merge_multi (thread_p, class_oid, hfid, attr_ids, attr_types, attr_unique, attr_cnt,
-					   sample_size, with_fullscan, sample_seed, memory, merged, &total_rows,
-					   &sample_fraction, did_parallel, out_pages_seen, out_pages_kept);
+					   sample_size, with_fullscan, sample_seed, memory, qctx_scope, merged,
+					   &total_rows, &sample_fraction, did_parallel, out_pages_seen, out_pages_kept);
     if (error != NO_ERROR || !*did_parallel)
       {
 	return error;
@@ -2230,9 +2455,14 @@ cleanup:
 
     /* 2nd-level parallelism: build each column's blob (group/sort + MCV + bucketize + serialize) on
      * a worker, distributed per column. The scan workers are already released, so reserve a fresh
-     * set; each worker builds into a thread-agnostic std::string that the coordinator copies into
-     * private memory below. Falls back to a serial build when workers are unavailable. */
-    std::vector<build_out> outs (attr_cnt);
+     * set; each worker builds into a query-context string that the coordinator copies into private
+     * memory below. Falls back to a serial build when workers are unavailable. */
+    cubmem::vector<build_out> outs (qhid);
+    outs.reserve (attr_cnt);
+    for (int c = 0; c < attr_cnt; c++)
+      {
+	outs.emplace_back (qhid);
+      }
     bool built_parallel = false;
 
     if (attr_cnt > 1)
@@ -2244,12 +2474,15 @@ cleanup:
 	    bdeg = bwm->get_reserved_workers ();
 	    if (bdeg >= 2)
 	      {
+		std::atomic<int> active_workers (0);
 		std::atomic<int> next_col (0);
 		int pushed = 0;
 		for (int t = 0; t < bdeg; t++)
 		  {
-		    build_task *btask = new build_task (thread_p, bwm, &merged, &outs, &next_col, attr_cnt, max_buckets,
-							total_rows);
+		    build_task *btask =
+			    cubmem::alloc_new<build_task> (qhid, thread_p, bwm, qctx_scope.qctx (), qhid,
+							   &active_workers, &merged, &outs, &next_col, attr_cnt,
+							   max_buckets, total_rows);
 		    if (btask == NULL)
 		      {
 			/* OOM under the non-throwing operator new: the tasks already pushed still
@@ -2261,6 +2494,7 @@ cleanup:
 		    pushed++;
 		  }
 		bwm->wait_workers ();
+		assert (active_workers.load (std::memory_order_acquire) == 0);
 		built_parallel = (pushed > 0);
 	      }
 	    bwm->release_workers ();
@@ -2273,8 +2507,8 @@ cleanup:
 	  {
 	    try
 	      {
-		build_column_blob (thread_p, merged[c], max_buckets, total_rows, outs[c].blob, outs[c].ndv,
-				   outs[c].null_rows);
+		build_column_blob (thread_p, merged[c], max_buckets, total_rows, qctx_scope.heap_id (), outs[c].blob,
+				   outs[c].ndv, outs[c].null_rows);
 	      }
 	    catch (const std::bad_alloc &)
 	      {
@@ -2312,7 +2546,7 @@ cleanup:
 		  }
 		else
 		  {
-		    o.blob.copy (histogram_blob[c], o.blob.size ());
+		    std::memcpy (histogram_blob[c], o.blob.data (), o.blob.size ());
 		    blob_length[c] = (int) o.blob.size ();
 		    out_ndv[c] = o.ndv;
 		    null_frequency[c] = (total_rows > 0) ? (double) o.null_rows / (double) total_rows : 0.0;
@@ -2325,7 +2559,7 @@ cleanup:
 		null_frequency[c] = (total_rows > 0) ? (double) o.null_rows / (double) total_rows : 0.0;
 	      }
 	  }
-	delete merged[c];
+	delete_col_collector (merged[c]);
       }
     return cerr;
   }
@@ -2335,11 +2569,12 @@ cleanup:
   static int
   parallel_collect_ndv_multi (THREAD_ENTRY *thread_p, const OID *class_oid, const HFID *hfid,
 			      const ATTR_ID *attr_ids, const DB_TYPE *attr_types, const int *attr_unique, int attr_cnt,
-			      int sample_size, bool with_fullscan, INT64 *out_ndv, INT64 *out_total_rows,
-			      bool *did_parallel, STATS_NDV_SKETCH_SET **out_sketches)
+			      int sample_size, bool with_fullscan, hist_qctx_scope &qctx_scope, INT64 *out_ndv,
+			      INT64 *out_total_rows, bool *did_parallel, STATS_NDV_SKETCH_SET **out_sketches)
   {
     sample_memory memory;
-    std::vector<col_collector *> merged;
+    const cubmem::heap_id qhid = qctx_scope.heap_id ();
+    cubmem::vector<col_collector *> merged (qhid);
     std::int64_t total_rows = 0;
     double sample_fraction = 1.0;
     /* when the caller wants the HLL sketches (partitioned-class NDV merging), they must cover the
@@ -2347,8 +2582,8 @@ cleanup:
      * allowed when no sketches are requested */
     bool force_full = with_fullscan || (out_sketches != NULL);
     int error = parallel_scan_merge_multi (thread_p, class_oid, hfid, attr_ids, attr_types, attr_unique, attr_cnt,
-					   sample_size, force_full, 0 /* fixed seed */, memory, merged, &total_rows,
-					   &sample_fraction, did_parallel);
+					   sample_size, force_full, 0 /* fixed seed */, memory, qctx_scope, merged,
+					   &total_rows, &sample_fraction, did_parallel);
     if (error != NO_ERROR || !*did_parallel)
       {
 	return error;
@@ -2370,13 +2605,14 @@ cleanup:
 
     if (out_sketches != NULL)
       {
-	*out_sketches = new stats_ndv_sketch_set ();
+	cubmem::heap_id skid = cubmem::req_heap_id (SHMEM_ID_CATALOG_REPR);
+	*out_sketches = cubmem::alloc_new<stats_ndv_sketch_set> (skid, skid);
 	if (*out_sketches == NULL)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (stats_ndv_sketch_set));
 	    for (int c2 = 0; c2 < attr_cnt; c2++)
 	      {
-		delete merged[c2];
+		delete_col_collector (merged[c2]);
 	      }
 	    return ER_OUT_OF_VIRTUAL_MEMORY;
 	  }
@@ -2389,7 +2625,7 @@ cleanup:
 	    out_ndv[c] = -1;    /* unsupported type */
 	    continue;
 	  }
-	out_ndv[c] = merged[c]->compute_ndv (total_rows);
+	out_ndv[c] = merged[c]->compute_ndv (total_rows, qhid);
 	if (out_sketches != NULL)
 	  {
 	    try
@@ -2397,27 +2633,25 @@ cleanup:
 		/* the column's hyperloglog and the vector growth allocate through STL, whose
 		 * failures arrive as std::bad_alloc: catch them here so OOM fails this request
 		 * with an error instead of terminating the server, and so the collectors of the
-		 * remaining columns (16 KiB sketch + row reservoir each) are still released */
-		stats_ndv_sketch_set::column col;
-		col.id = attr_ids[c];
-		col.non_null_rows = total_rows - merged[c]->null_rows;
-		col.hll = std::move (merged[c]->m_hll);
-		(*out_sketches)->cols.push_back (std::move (col));
+		 * remaining columns (16 KiB sketch + row reservoir each) are still released.
+		 * Copy the HLL onto out_sketches' heap so it outlives qctx_scope. */
+		(*out_sketches)->cols.emplace_back (cubmem::heap_id ((*out_sketches)->m_heap_id), attr_ids[c],
+						    total_rows - merged[c]->null_rows, merged[c]->m_hll);
 	      }
 	    catch (const std::bad_alloc &)
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
 		for (int c2 = c; c2 < attr_cnt; c2++)
 		  {
-		    delete merged[c2];
+		    delete_col_collector (merged[c2]);
 		    merged[c2] = NULL;
 		  }
-		delete *out_sketches;
+		stats_ndv_sketch_set_free (*out_sketches);
 		*out_sketches = NULL;
 		return ER_OUT_OF_VIRTUAL_MEMORY;
 	      }
 	  }
-	delete merged[c];
+	delete_col_collector (merged[c]);
       }
     return NO_ERROR;
   }
@@ -2430,7 +2664,7 @@ cleanup:
  * from the partition heaps back-to-back is statistically identical to sampling the union. */
 static int
 histogram_scan_targets (THREAD_ENTRY *thread_p, const OID *class_oid, const HFID *hfid,
-			std::vector<std::pair<OID, HFID>> &targets)
+			cubmem::vector<std::pair<OID, HFID>> &targets)
 {
   OID *parts = NULL;
   int cnt = 0;
@@ -2484,19 +2718,20 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
   std::int64_t serial_pages_kept = 0;
   std::int64_t total_rows = 0;
   MVCC_SNAPSHOT *snapshot = logtb_get_mvcc_snapshot (thread_p);
-  sample_memory memory;
-  std::vector<col_collector *> collectors (attr_cnt, (col_collector *) NULL);
-  std::vector<std::pair<OID, HFID>> targets;
-  bool count_partitions = false;
-  /* the sketch and the NULL count of each column over the partitions already scanned */
-  std::vector<cubsampling::hyperloglog> hll_before;
-  std::vector<std::int64_t> null_rows_before;
-
   if (snapshot == NULL)
     {
       ASSERT_ERROR ();
       return er_errid ();
     }
+  hist_qctx_scope qctx_scope (thread_p);
+  const cubmem::heap_id qhid = qctx_scope.heap_id ();
+  sample_memory memory;
+  cubmem::vector<col_collector *> collectors (qhid, attr_cnt, (col_collector *) NULL);
+  cubmem::vector<std::pair<OID, HFID>> targets (qhid);
+  bool count_partitions = false;
+  /* the sketch and the NULL count of each column over the partitions already scanned */
+  cubmem::vector<cubsampling::hyperloglog> hll_before (qhid);
+  cubmem::vector<std::int64_t> null_rows_before (qhid);
 
   *out_total_rows = 0;
   if (out_pages_seen != NULL)
@@ -2550,8 +2785,8 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
       bool did_parallel = false;
       int perr = parallel_build_multi (thread_p, class_oid, hfid, attr_ids, attr_types, attr_unique, attr_cnt,
 				       max_buckets, sample_size, with_fullscan, (std::uint64_t) sample_seed,
-				       null_frequency, histogram_blob, blob_length, out_ndv, out_total_rows,
-				       &did_parallel, out_pages_seen, out_pages_kept);
+				       qctx_scope, null_frequency, histogram_blob, blob_length, out_ndv,
+				       out_total_rows, &did_parallel, out_pages_seen, out_pages_kept);
       if (perr != NO_ERROR)
 	{
 	  return perr;
@@ -2596,7 +2831,7 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
 			       sample_set_bytes (attr_types, attr_cnt, sample_size)));
   for (i = 0; i < attr_cnt; i++)
     {
-      collectors[i] = make_col_collector (attr_ids[i], attr_types[i], (std::size_t) sample_size,
+      collectors[i] = make_col_collector (qhid, attr_ids[i], attr_types[i], (std::size_t) sample_size,
 					  (std::uint64_t) sample_seed);
       if (collectors[i] == NULL && category_of (attr_types[i]) != value_category::unsupported)
 	{
@@ -2726,7 +2961,7 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
 		    (long long) serial_pages_seen);
       for (i = 0; i < attr_cnt; i++)
 	{
-	  delete collectors[i];
+	  delete_col_collector (collectors[i]);
 	  collectors[i] = NULL;
 	}
       memory.release ();
@@ -2768,7 +3003,7 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
 	{
 	  continue;
 	}
-      histogram_blob[i] = collectors[i]->build (thread_p, max_buckets, total_rows, &blob_length[i]);
+      histogram_blob[i] = collectors[i]->build (thread_p, max_buckets, total_rows, &blob_length[i], qhid);
       if (histogram_blob[i] == NULL)
 	{
 	  /* A supported column whose histogram blob failed to build (OOM / serialization). Fail the
@@ -2799,7 +3034,7 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
 cleanup:
   for (i = 0; i < attr_cnt; i++)
     {
-      delete collectors[i];
+      delete_col_collector (collectors[i]);
     }
   if (error != NO_ERROR && out_parts != NULL)
     {
@@ -2986,6 +3221,8 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
       return er_errid ();
     }
 
+  hist_qctx_scope qctx_scope (thread_p);
+  const cubmem::heap_id qhid = qctx_scope.heap_id ();
 #if defined (SERVER_MODE)
   /* try the page-parallel scan first; falls through to the serial scan when not applicable */
   {
@@ -2995,8 +3232,8 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
      * Sketch requests force a full scan inside, so they never need one. */
     int ndv_sample_cap = (out_sketches == NULL && !with_fullscan) ? STATS_NDV_RESERVOIR_ROWS : 0;
     int perr = parallel_collect_ndv_multi (thread_p, class_oid, hfid, attr_ids, attr_types, NULL /* attr_unique */,
-					   attr_cnt, ndv_sample_cap, with_fullscan, out_ndv, out_total_rows,
-					   &did_parallel, out_sketches);
+					   attr_cnt, ndv_sample_cap, with_fullscan, qctx_scope, out_ndv,
+					   out_total_rows, &did_parallel, out_sketches);
     if (perr != NO_ERROR)
       {
 	return perr;
@@ -3008,9 +3245,9 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
   }
 #endif /* SERVER_MODE */
 
-  std::vector<value_category> cats (attr_cnt);
-  std::vector<cubsampling::hyperloglog> hlls (attr_cnt);
-  std::vector<INT64> nn (attr_cnt, 0);	/* exact non-null rows per column */
+  cubmem::vector<value_category> cats (qhid, attr_cnt);
+  cubmem::vector<cubsampling::hyperloglog> hlls (qhid, attr_cnt);
+  cubmem::vector<INT64> nn (qhid, attr_cnt, 0);	/* exact non-null rows per column */
   for (i = 0; i < attr_cnt; i++)
     {
       cats[i] = category_of (attr_types[i]);
@@ -3109,7 +3346,12 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
   /* per-column NDV from the HyperLogLog sketch (frequency-blind; matches the parallel path) */
   if (out_sketches != NULL)
     {
-      *out_sketches = new stats_ndv_sketch_set ();
+      cubmem::heap_id skid = cubmem::req_heap_id (SHMEM_ID_CATALOG_REPR);
+#if defined (SERVER_MODE)
+      *out_sketches = cubmem::alloc_new<stats_ndv_sketch_set> (skid, skid);
+#else
+      *out_sketches = new stats_ndv_sketch_set (skid);
+#endif
       if (*out_sketches == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (stats_ndv_sketch_set));
@@ -3147,16 +3389,13 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 	    {
 	      /* same STL-allocation exposure as the parallel path: fail this request with an
 	       * error instead of letting std::bad_alloc terminate the server */
-	      stats_ndv_sketch_set::column col;
-	      col.id = attr_ids[i];
-	      col.non_null_rows = n_nn;
-	      col.hll = std::move (hlls[i]);
-	      (*out_sketches)->cols.push_back (std::move (col));
+	      (*out_sketches)->cols.emplace_back (cubmem::heap_id ((*out_sketches)->m_heap_id), attr_ids[i], n_nn,
+						  hlls[i]);
 	    }
 	  catch (const std::bad_alloc &)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
-	      delete *out_sketches;
+	      stats_ndv_sketch_set_free (*out_sketches);
 	      *out_sketches = NULL;
 	      error = ER_OUT_OF_VIRTUAL_MEMORY;
 	      goto cleanup;
@@ -3194,7 +3433,12 @@ stats_ndv_sketch_set_merge (STATS_NDV_SKETCH_SET **dst_p, const STATS_NDV_SKETCH
     }
   if (*dst_p == NULL)
     {
-      *dst_p = new stats_ndv_sketch_set ();
+      cubmem::heap_id skid = cubmem::req_heap_id (SHMEM_ID_CATALOG_REPR);
+#if defined (SERVER_MODE)
+      *dst_p = cubmem::alloc_new<stats_ndv_sketch_set> (skid, skid);
+#else
+      *dst_p = new stats_ndv_sketch_set (skid);
+#endif
       if (*dst_p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (stats_ndv_sketch_set));
@@ -3214,7 +3458,7 @@ stats_ndv_sketch_set_merge (STATS_NDV_SKETCH_SET **dst_p, const STATS_NDV_SKETCH
 	}
       if (dc == NULL)
 	{
-	  (*dst_p)->cols.push_back (sc);
+	  (*dst_p)->cols.emplace_back (cubmem::heap_id ((*dst_p)->m_heap_id), sc.id, sc.non_null_rows, sc.hll);
 	}
       else
 	{
@@ -3258,5 +3502,14 @@ stats_ndv_sketch_set_estimate (const STATS_NDV_SKETCH_SET *set, ATTR_ID attr_id)
 void
 stats_ndv_sketch_set_free (STATS_NDV_SKETCH_SET *set)
 {
+  if (set == NULL)
+    {
+      return;
+    }
+#if defined (SERVER_MODE)
+  HL_HEAPID hid = set->m_heap_id;
+  cubmem::alloc_delete (hid, set);
+#else
   delete set;
+#endif
 }

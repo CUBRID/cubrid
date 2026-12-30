@@ -51,6 +51,7 @@
 
 #include <db_json.hpp>
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -698,8 +699,8 @@ dblink_bind_param (int conn_handle, int stmt_handle, VAL_DESCR * vd, DBLINK_HOST
 void
 dblink_free_conn_entry (DBLINK_CONN_ENTRY * dblink)
 {
-  free (dblink->stmt_sp);
-  free (dblink);
+  shmem_free (dblink->stmt_sp);
+  shmem_free (dblink);
 }
 
 int
@@ -756,7 +757,7 @@ dblink_end_rewind_conns (DBLINK_REWIND_CONN * rewind_conn)
       prev = rewind_conn;
       rewind_conn = rewind_conn->next;
 
-      free (prev);
+      shmem_free (prev);
     }
 }
 
@@ -1001,7 +1002,8 @@ dblink_take_stmt_savepoint (THREAD_ENTRY * thread_p, int conn_handle)
   if (dblink->stmt_sp_count == dblink->stmt_sp_capacity)
     {
       int capacity = (dblink->stmt_sp_capacity == 0) ? 16 : dblink->stmt_sp_capacity * 2;
-      DBLINK_STMT_SP *stmt_sp = (DBLINK_STMT_SP *) realloc (dblink->stmt_sp, capacity * sizeof (DBLINK_STMT_SP));
+      DBLINK_STMT_SP *stmt_sp = (DBLINK_STMT_SP *) shmem_realloc (SHMEM_ID_DBLINK_2PC, dblink->stmt_sp,
+								     capacity * sizeof (DBLINK_STMT_SP));
 
       if (stmt_sp == NULL)
 	{
@@ -1581,7 +1583,9 @@ dblink_plan_columns (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
     }
 
   /* malloc, not the private heap: the plan lives as long as the statement, which the XASL clear may close */
-  scan_info->col_plan = (DBLINK_COLUMN_PLAN *) malloc (sizeof (DBLINK_COLUMN_PLAN) * scan_info->col_cnt);
+  scan_info->col_plan =
+    (DBLINK_COLUMN_PLAN *) shmem_alloc (SHMEM_ID_DBLINK_2PC,
+					   sizeof (DBLINK_COLUMN_PLAN) * scan_info->col_cnt);
   if (scan_info->col_plan == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1655,7 +1659,7 @@ dblink_close_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, bool i
     }
 
   /* the columns' plan goes with the statement: closed below (whether that fails or not) or already gone */
-  free_and_init (scan_info->col_plan);
+  shmem_free_and_init (scan_info->col_plan);
 
   /* sentinel: already closed (set below on success) */
   if (scan_info->stmt_handle <= 0)

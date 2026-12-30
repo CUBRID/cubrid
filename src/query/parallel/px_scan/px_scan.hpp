@@ -64,10 +64,14 @@ namespace parallel_scan
 	  m_on_trace (false),
 	  m_result_handler_read_initialized (false),
 	  m_task_started (false),
-	  m_trace_handler (),
+	  m_trace_handler (cubmem::qctx_heap_id ((vd != nullptr && vd->xasl_state != nullptr) ? vd->xasl_state->qctx
+						 : nullptr, SHMEM_ID_QUERY_MGR)),
 	  m_interrupt (),
-	  m_err_messages (),
+	  m_err_messages (cubmem::qctx_heap_id ((vd != nullptr && vd->xasl_state != nullptr) ? vd->xasl_state->qctx
+						: nullptr, SHMEM_ID_ERROR_MGR)),
 	  m_worker_manager (worker_manager),
+	  m_pre_execution_info (cubmem::qctx_heap_id ((vd != nullptr && vd->xasl_state != nullptr)
+						      ? vd->xasl_state->qctx : nullptr, SHMEM_ID_QUERY_MGR)),
 	  m_is_fixed (is_fixed),
 	  m_is_grouped (is_grouped),
 	  m_is_cached_scan (is_cached_scan),

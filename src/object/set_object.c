@@ -53,6 +53,7 @@
 #include "parser.h"
 #else /* !SERVER_MODE */
 #endif
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -165,7 +166,9 @@ set_area_init (void)
 
   if (Set_Ref_Area == NULL)
     {
-      Set_Ref_Area = area_create ("Set references", sizeof (DB_COLLECTION), SET_AREA_COUNT);
+      Set_Ref_Area =
+	area_create_on_heap (shmem_heap_id (SHMEM_ID_VALUE_AREA), "Set references", sizeof (DB_COLLECTION),
+			     SET_AREA_COUNT);
       if (Set_Ref_Area == NULL)
 	{
 	  goto error;
@@ -174,7 +177,9 @@ set_area_init (void)
 
   if (Set_Obj_Area == NULL)
     {
-      Set_Obj_Area = area_create ("Set objects", sizeof (COL), SET_AREA_COUNT);
+      Set_Obj_Area =
+	area_create_on_heap (shmem_heap_id (SHMEM_ID_VALUE_AREA), "Set objects", sizeof (COL),
+			     SET_AREA_COUNT);
       if (Set_Obj_Area == NULL)
 	{
 	  goto error;

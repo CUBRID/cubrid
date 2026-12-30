@@ -94,7 +94,7 @@ const std::size_t LDR_MAX_ARGS = 32;
 
 static bool ldr_internal_lob_sidecar_loaded = false;
 static bool ldr_internal_lob_sidecar_available = false;
-static internal_lob_sidecar_map ldr_internal_lob_sidecar;
+static internal_lob_sidecar_map ldr_internal_lob_sidecar (cubload::load_heap_id ());
 
 /* filter out ignorable errid */
 #define FILTER_OUT_ERR_INTERNAL(err, expr)                              \
@@ -375,8 +375,9 @@ ldr_refresh_conv_att (LDR_ATTDESC *attdesc)
       return NO_ERROR;
     }
 
-  attdesc->conv_att = new (std::nothrow) cubload::attribute (attdesc->att->header.name, 0, attdesc->att->domain,
-      (attdesc->att->flags & SM_ATTFLAG_NON_NULL) != 0, attdesc->att->id);
+  attdesc->conv_att = new (std::nothrow) cubload::attribute (
+	  cubload::load_str (cubload::load_heap_id (), attdesc->att->header.name), 0, attdesc->att->domain,
+	  (attdesc->att->flags & SM_ATTFLAG_NON_NULL) != 0, attdesc->att->id);
   if (attdesc->conv_att == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_MEMORY_ERROR, 0);
@@ -1906,8 +1907,8 @@ ldr_find_partitioned_table (DB_OBJECT *class_)
 static bool
 ldr_is_repartition_target (DB_OBJECT *table, const std::string &partition_name)
 {
-  const std::vector<std::string> &tables = ldr_Current_context->args->repartition_tables;
-  const std::vector<std::string> &partitions = ldr_Current_context->args->repartition_partitions;
+  const load_vec<load_str> &tables = ldr_Current_context->args->repartition_tables;
+  const load_vec<load_str> &partitions = ldr_Current_context->args->repartition_partitions;
 
   if (tables.empty () && partitions.empty ())
     {
@@ -2491,7 +2492,7 @@ ldr_internal_lob_sidecar_clear ()
 }
 
 static int
-ldr_internal_lob_sidecar_load (const std::string &object_file)
+ldr_internal_lob_sidecar_load (const load_str &object_file)
 {
   int error;
 
@@ -3928,7 +3929,7 @@ ldr_internal_lob_ref_make_value (LDR_CONTEXT *context, const char *str, size_t l
   int err = NO_ERROR;
   char token_type;
   char expected_token_type;
-  std::string key;
+  load_str key (load_heap_id ());
   auto found = ldr_internal_lob_sidecar.end ();
   INTERNAL_LOB_LOCATOR locator;
   OID *class_oid = NULL;
@@ -7496,7 +7497,7 @@ ldr_init_driver ()
   class_installer *cls_installer = new sa_class_installer ();
   object_loader *obj_loader = new sa_object_loader ();
 
-  ldr_Driver->initialize (cls_installer, obj_loader, error_handler_);
+  ldr_Driver->initialize (cls_installer, obj_loader, error_handler_, cubload::load_heap_id ());
 }
 
 void
@@ -7516,7 +7517,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
    * section holds raw bytes, which a text mode stream on Windows changes ("\r\n" into "\n", and 0x1A
    * taken as the end of the file), and the scanner reads "\r\n" as a new line by itself.
    */
-  std::ifstream object_file (args->object_file, std::fstream::in | std::fstream::binary);
+  std::ifstream object_file (args->object_file.c_str (), std::fstream::in | std::fstream::binary);
 
   ldr_init_driver ();
 
@@ -7587,7 +7588,7 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
       ldr_start ();
       object_file.close ();
 
-      object_file.open (args->object_file, std::fstream::in | std::fstream::binary);
+      object_file.open (args->object_file.c_str (), std::fstream::in | std::fstream::binary);
 
       if (object_file.is_open ())
 	{
@@ -7889,7 +7890,7 @@ ldr_is_ignore_class (const char *class_name, size_t size)
       return true;
     }
 
-  for (std::string &ignore_class : ldr_Current_context->args->ignore_classes)
+  for (load_str &ignore_class : ldr_Current_context->args->ignore_classes)
     {
       if (intl_identifier_ncasecmp (ignore_class.c_str (), class_name, (int) MAX (ignore_class.size (), size)) == 0)
 	{

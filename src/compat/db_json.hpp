@@ -26,6 +26,7 @@
 #include "error_manager.h"
 #include "memory_reference_store.hpp"
 #include "db_function.hpp"
+#include "db_json_path.hpp"
 #include "storage_common.h"
 
 #include <cstdint>
@@ -72,11 +73,11 @@ const char *db_json_get_type_as_str (const JSON_DOC *document);
 unsigned int db_json_get_length (const JSON_DOC *document);
 unsigned int db_json_get_depth (const JSON_DOC *doc);
 std::uint64_t db_json_hash (const JSON_DOC &doc);
-int db_json_extract_document_from_path (const JSON_DOC *document, const std::vector<std::string> &raw_path,
+int db_json_extract_document_from_path (const JSON_DOC *document, const db_json_vec<db_json_string> &raw_path,
 					JSON_DOC_STORE &result, bool allow_wildcards = true);
-int db_json_extract_document_from_path (const JSON_DOC *document, const std::string &path,
+int db_json_extract_document_from_path (const JSON_DOC *document, const db_json_string &path,
 					JSON_DOC_STORE &result, bool allow_wildcards = true);
-int db_json_contains_path (const JSON_DOC *document, const std::vector<std::string> &paths, bool find_all,
+int db_json_contains_path (const JSON_DOC *document, const db_json_vec<db_json_string> &paths, bool find_all,
 			   bool &result);
 char *db_json_get_raw_json_body_from_document (const JSON_DOC *doc);
 
@@ -109,14 +110,14 @@ int db_json_array_append_func (const JSON_DOC *value, JSON_DOC &doc, const char 
 int db_json_array_insert_func (const JSON_DOC *value, JSON_DOC &doc, const char *raw_path);
 int db_json_remove_func (JSON_DOC &doc, const char *raw_path);
 int db_json_search_func (const JSON_DOC &doc, const DB_VALUE *pattern, const DB_VALUE *esc_char,
-			 std::vector<JSON_PATH> &paths, const std::vector<std::string> &patterns, bool find_all);
+			 db_json_vec<JSON_PATH> &paths, const db_json_vec<db_json_string> &patterns, bool find_all);
 int db_json_merge_patch_func (const JSON_DOC *source, JSON_DOC *&dest);
 int db_json_merge_preserve_func (const JSON_DOC *source, JSON_DOC *&dest);
 int db_json_object_merge_ignore_duplicates_func (const JSON_DOC *source, JSON_DOC *&dest);
 int db_json_get_all_paths_func (const JSON_DOC &doc, JSON_DOC *&result_json);
 int db_json_pretty_func (const JSON_DOC &doc, char *&result_str);
-std::string db_json_json_string_as_utf8 (std::string raw_json_string);
-int db_json_path_unquote_object_keys_external (std::string &sql_path);
+db_json_string db_json_json_string_as_utf8 (db_json_string raw_json_string);
+int db_json_path_unquote_object_keys_external (db_json_string &sql_path);
 int db_json_unquote (const JSON_DOC &doc, char *&result_str);
 
 int db_json_object_contains_key (JSON_DOC *obj, const char *key, int &result);
@@ -168,10 +169,10 @@ bool db_json_doc_is_uncomparable (const JSON_DOC *doc);
 int db_value_to_json_doc (const DB_VALUE &db_val, bool copy_json, JSON_DOC_STORE &json_doc);
 int db_value_to_json_value (const DB_VALUE &db_val, JSON_DOC_STORE &json_doc);
 void db_make_json_from_doc_store_and_release (DB_VALUE &value, JSON_DOC_STORE &doc_store);
-int db_value_to_json_path (const DB_VALUE &path_value, FUNC_CODE fcode, std::string &path_str);
-int db_value_to_json_key (const DB_VALUE &db_val, std::string &key_str);
+int db_value_to_json_path (const DB_VALUE &path_value, FUNC_CODE fcode, db_json_string &path_str);
+int db_value_to_json_key (const DB_VALUE &db_val, db_json_string &key_str);
 
-int db_json_normalize_path_string (const char *pointer_path, std::string &normalized_path);
+int db_json_normalize_path_string (const char *pointer_path, db_json_string &normalized_path);
 template <typename Fn, typename... Args>
 inline int
 db_json_convert_string_and_call (const char *json_raw, size_t json_raw_length, Fn &&func, Args &&... args)

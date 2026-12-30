@@ -53,6 +53,8 @@
 
 #include <vector>
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -3004,16 +3006,19 @@ serial_rv_locate (const SERIAL_DDL_UNDO * undo, RECDES * rec, char **cur, int *c
 static int
 serial_rv_get_cur (const SERIAL_DDL_UNDO * undo, char *cur, int cur_length, DB_VALUE * value)
 {
-  TP_DOMAIN *domain = tp_domain_resolve (DB_TYPE_NUMERIC, NULL, undo->cur_precision, undo->cur_scale, NULL, 0);
+  /* Stack domain avoids a SHMEM_ID_DOMAIN_CACHE allocation while holding the _db_serial page latch. */
+  TP_DOMAIN domain;
   OR_BUF buf;
 
-  if (domain == NULL)
-    {
-      return ER_FAILED;
-    }
+  tp_domain_init (&domain, DB_TYPE_NUMERIC);
+  domain.precision = undo->cur_precision;
+  domain.scale = undo->cur_scale;
   or_init (&buf, cur, cur_length);
-  return domain->type->data_readval (&buf, value, domain, -1, false, NULL, 0);
+  return domain.type->data_readval (&buf, value, &domain, -1, false, NULL, 0);
 }
+
+/* Room for a full-page _db_serial row plus widened numeric field and INT offset table. */
+static constexpr size_t SERIAL_RV_MERGED_BUF_SIZE = IO_MAX_PAGE_SIZE + SERIAL_DDL_UNDO_VALUE_SIZE + 128;
 
 /*
  * serial_rv_replace_var () - replace one variable column of a row, and rewrite its offset table in the narrowest
@@ -3030,10 +3035,16 @@ serial_rv_replace_var (record_descriptor & rec, int n_variable, int index, const
   int start = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (obj + header_size, index, old_offset_size);
   int end = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (obj + header_size, index + 1, old_offset_size);
   int delta = field_length - (end - start);
-  int rest = (int) rec.get_size () - header_size - old_table_size + delta;	/* what follows the offset table */
+  int old_size = (int) rec.get_size ();
+  int rest = old_size - header_size - old_table_size + delta;	/* what follows the offset table */
   int offset_size = OR_BYTE_SIZE, table_size, offset, repid_bits, i;
-  std::vector<char> table;
+  char table_buf[512];
   OR_BUF buf;
+
+  /* _db_serial has SERIAL_ATTR_MAX_INDEX (12) attributes, so its worst-case INT offset table is 52 bytes. */
+  static_assert (OR_VAR_TABLE_SIZE_INTERNAL (SERIAL_ATTR_MAX_INDEX, OR_INT_SIZE) <= sizeof (table_buf),
+		 "_db_serial var offset table fits in stack buffer");
+  assert_release (n_variable >= 0 && n_variable <= SERIAL_ATTR_MAX_INDEX);
 
   if (header_size + OR_VAR_TABLE_SIZE_INTERNAL (n_variable, offset_size) + rest > OR_MAX_BYTE)
     {
@@ -3045,8 +3056,11 @@ serial_rv_replace_var (record_descriptor & rec, int n_variable, int index, const
       offset_size = OR_INT_SIZE;
     }
   table_size = OR_VAR_TABLE_SIZE_INTERNAL (n_variable, offset_size);
-  table.assign (table_size, 0);
-  or_init (&buf, table.data (), table_size);
+  assert_release (table_size <= (int) sizeof (table_buf));
+  assert_release (old_size + delta <= (int) SERIAL_RV_MERGED_BUF_SIZE
+		  && header_size + table_size + rest <= (int) SERIAL_RV_MERGED_BUF_SIZE);
+  memset (table_buf, 0, (size_t) table_size);
+  or_init (&buf, table_buf, table_size);
   for (i = 0; i <= n_variable; i++)
     {
       offset = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (obj + header_size, i, old_offset_size) - old_table_size;
@@ -3054,7 +3068,7 @@ serial_rv_replace_var (record_descriptor & rec, int n_variable, int index, const
     }
 
   rec.modify_data (header_size + start, end - start, field_length, field);
-  rec.modify_data (header_size, old_table_size, table_size, table.data ());
+  rec.modify_data (header_size, old_table_size, table_size, table_buf);
 
   obj = rec.get_data_for_modify ();
   repid_bits = OR_GET_INT (obj + OR_REP_OFFSET) & ~OR_OFFSET_SIZE_FLAG;
@@ -3142,7 +3156,22 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
   SERIAL_DDL_UNDO undo;
   RECDES old_recdes, page_recdes;
   const RECDES *undone;
-  record_descriptor merged;
+  // *INDENT-OFF*
+  cubmem::stack_block<SERIAL_RV_MERGED_BUF_SIZE> merged_buf;
+  cubmem::block_allocator merged_alloc (
+    [&merged_buf] (cubmem::block & b, size_t size)
+    {
+      assert_release (size <= SERIAL_RV_MERGED_BUF_SIZE);
+      b.ptr = merged_buf.get_ptr ();
+      b.dim = SERIAL_RV_MERGED_BUF_SIZE;
+    },
+    [] (cubmem::block & b)
+    {
+      b.ptr = NULL;
+      b.dim = 0;
+    });
+  // *INDENT-ON*
+  record_descriptor merged (merged_alloc);
   char *old_cur, *page_cur, *fixed;
   int old_cur_length, page_cur_length, old_started, page_started = -1;
   int rule = 0;			/* 0: the replaced row */
@@ -3194,31 +3223,39 @@ serial_rv_undo_ddl_update (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 
   if (rule > 1)
     {
-      merged.set_recdes (old_recdes);
-      if (end != SERIAL_RV_END_REPLACED)
+      assert (old_recdes.length <= IO_MAX_PAGE_SIZE);
+      if (old_recdes.length > IO_MAX_PAGE_SIZE)
 	{
-	  DB_VALUE *end_val = (end == SERIAL_RV_END_PAGE) ? &page_val : (end == SERIAL_RV_END_WRITTEN) ? &written_val
-	    : &bound_val;
-	  char field[SERIAL_DDL_UNDO_VALUE_SIZE];
-	  OR_BUF buf;
-	  int field_length = pr_data_writeval_disk_size (end_val);
+	  rule = 0;
+	}
+      else
+	{
+	  merged.set_recdes (old_recdes);
+	  if (end != SERIAL_RV_END_REPLACED)
+	    {
+	      DB_VALUE *end_val = (end == SERIAL_RV_END_PAGE) ? &page_val : (end == SERIAL_RV_END_WRITTEN) ? &written_val
+		: &bound_val;
+	      char field[SERIAL_DDL_UNDO_VALUE_SIZE];
+	      OR_BUF buf;
+	      int field_length = pr_data_writeval_disk_size (end_val);
 
-	  /* the replaced row's width unless the value needs more: a row an earlier build wrote keeps the length the
-	   * rollback has room for */
-	  if (field_length < old_cur_length)
-	    {
-	      field_length = old_cur_length;
-	    }
+	      /* the replaced row's width unless the value needs more: a row an earlier build wrote keeps the length the
+	       * rollback has room for */
+	      if (field_length < old_cur_length)
+		{
+		  field_length = old_cur_length;
+		}
 
-	  assert (field_length <= SERIAL_DDL_UNDO_VALUE_SIZE);
-	  or_init (&buf, field, field_length);
-	  if (pr_numeric_writeval_sized (&buf, end_val, field_length) == NO_ERROR)
-	    {
-	      serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, field, field_length);
-	    }
-	  else
-	    {
-	      rule = 0;
+	      assert (field_length <= SERIAL_DDL_UNDO_VALUE_SIZE);
+	      or_init (&buf, field, field_length);
+	      if (pr_numeric_writeval_sized (&buf, end_val, field_length) != NO_ERROR)
+		{
+		  rule = 0;
+		}
+	      else
+		{
+		  serial_rv_replace_var (merged, undo.n_variable, undo.cur_index, field, field_length);
+		}
 	    }
 	}
     }
@@ -3607,7 +3644,8 @@ serial_entry::~serial_entry ()
 static void *
 serial_cache_entry_alloc (void)
 {
-  SERIAL_CACHE_ENTRY *entry = (SERIAL_CACHE_ENTRY *) malloc (sizeof (SERIAL_CACHE_ENTRY));
+  SERIAL_CACHE_ENTRY *entry =
+    (SERIAL_CACHE_ENTRY *) shmem_alloc (SHMEM_ID_CATALOG_REPR, sizeof (SERIAL_CACHE_ENTRY));
   if (entry == NULL)
     {
       return NULL;
@@ -3624,7 +3662,7 @@ serial_cache_entry_free (void *entry)
   // *INDENT-OFF*
   ((SERIAL_CACHE_ENTRY *) entry)->~serial_entry ();
   // *INDENT-ON*
-  free (entry);
+  shmem_free (entry);
   return NO_ERROR;
 }
 

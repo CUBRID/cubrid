@@ -41,6 +41,7 @@ namespace cubload
 #if defined (SERVER_MODE)
   error_handler::error_handler (session &session)
     : m_current_line_has_error (false)
+    , m_deferred_message (load_heap_id ())
     , m_session (session)
   {
     m_syntax_check = m_session.get_args ().syntax_check;
@@ -77,7 +78,7 @@ namespace cubload
   {
     if (!is_last_error_filtered ())
       {
-	std::string empty;
+	load_str empty (load_heap_id ());
 	log_error_message (empty, true);
       }
   }
@@ -89,7 +90,7 @@ namespace cubload
     if (m_syntax_check)
       {
 	// just log er_msg ()
-	std::string empty;
+	load_str empty (load_heap_id ());
 	log_error_message (empty, false, use_scanner_line);
 	er_clear ();
 	return;
@@ -97,7 +98,7 @@ namespace cubload
 #endif
     if (!is_last_error_filtered ())
       {
-	std::string empty;
+	load_str empty (load_heap_id ());
 	log_error_message (empty, true, use_scanner_line);
       }
   }
@@ -109,7 +110,7 @@ namespace cubload
   }
 
   void
-  error_handler::log_error_message (std::string &err_msg, bool fail, bool is_syntax_error)
+  error_handler::log_error_message (load_str &err_msg, bool fail, bool is_syntax_error)
   {
 #if defined (SERVER_MODE)
     if (!m_deferred_message.empty ())
@@ -137,7 +138,7 @@ namespace cubload
 	  }
 
 	err_msg.append (format (get_message_from_catalog (LOADDB_MSG_LINE), lineno));
-	err_msg.append (std::string (er_msg ()));
+	err_msg.append (er_msg ());
 	err_msg.append ("\n");
 
 	er_clear ();
@@ -178,7 +179,7 @@ namespace cubload
   bool
   error_handler::is_error_filtered (int err_id)
   {
-    std::vector<int> ignored_errors = m_session.get_args ().m_ignored_errors;
+    const load_vec<int> &ignored_errors = m_session.get_args ().m_ignored_errors;
     bool is_filtered = false;
 
     if (err_id == NO_ERROR)

@@ -25,6 +25,8 @@
 #include "memory_alloc.h"
 #include "object_primitive.h"
 #include "xasl_predicate.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -148,7 +150,7 @@ regu_variable_node::clear_xasl_local ()
       assert (value.arithptr != NULL);
       if (value.arithptr->rand_seed != NULL)
 	{
-	  free_and_init (value.arithptr->rand_seed);
+	  shmem_free_and_init (value.arithptr->rand_seed);
 	}
       if (value.arithptr->pred != NULL)
 	{
@@ -160,7 +162,7 @@ regu_variable_node::clear_xasl_local ()
       assert (value.sp_ptr != NULL);
       pr_clear_value (value.sp_ptr->value);
 
-      delete value.sp_ptr->sig;
+      shmem_delete (SHMEM_ID_PL_SERVER, value.sp_ptr->sig);
       value.sp_ptr->sig = nullptr;
 
       break;
@@ -179,7 +181,7 @@ regu_variable_node::clear_xasl_local ()
 	    case F_REGEXP_REPLACE:
 	    case F_REGEXP_SUBSTR:
 	    {
-	      delete value.funcp->tmp_obj->compiled_regex;
+	      shmem_delete (SHMEM_ID_XCACHE_META, value.funcp->tmp_obj->compiled_regex);
 	      value.funcp->tmp_obj->compiled_regex = NULL;
 	    }
 	    break;
@@ -189,7 +191,7 @@ regu_variable_node::clear_xasl_local ()
 	      break;
 	    }
 
-	  delete value.funcp->tmp_obj;
+	  shmem_delete (SHMEM_ID_XCACHE_META, value.funcp->tmp_obj);
 	  value.funcp->tmp_obj = NULL;
 	}
 

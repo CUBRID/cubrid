@@ -73,12 +73,18 @@ namespace cubpl
   {
     int prm_id; // if value >= PRM_ID_BEGIN: PL's parameter, otherwise: DBMS's parameter
     int prm_type;
-    std::string prm_value;
+    pl_str prm_value { pl_heap_id () };
 
-    sys_param () = default;
-    explicit sys_param (const SYSPRM_ASSIGN_VALUE *db_param);
-    explicit sys_param (const SYSPRM_PARAM *db_param);
-    sys_param (int prm_id, int prm_type, std::string prm_value);
+    sys_param () = delete;
+    explicit sys_param (cubmem::heap_id heap_id)
+      : prm_id (0)
+      , prm_type (0)
+      , prm_value (heap_id)
+    {
+    }
+    explicit sys_param (const SYSPRM_ASSIGN_VALUE *db_param, cubmem::heap_id heap_id = pl_heap_id ());
+    explicit sys_param (const SYSPRM_PARAM *db_param, cubmem::heap_id heap_id = pl_heap_id ());
+    sys_param (int prm_id, int prm_type, pl_str prm_value);
 
     void set_prm_value (const SYSPRM_PARAM *prm);
 
@@ -88,13 +94,13 @@ namespace cubpl
     }
     int get_prm_value_int ()
     {
-      return std::stoi (prm_value);
+      return static_cast<int> (std::strtol (prm_value.c_str (), nullptr, 10));
     }
     float get_prm_value_float ()
     {
-      return std::stof (prm_value);
+      return std::strtof (prm_value.c_str (), nullptr);
     }
-    std::string get_prm_value_string ()
+    pl_str get_prm_value_string ()
     {
       return prm_value;
     }
@@ -106,14 +112,19 @@ namespace cubpl
   class session
   {
     public:
-      session (SESSION_ID id);
+      session (SESSION_ID id, cubmem::heap_id heap_id);
       ~session ();
 
-      using exec_stack_map_type = std::unordered_map <PL_STACK_ID, execution_stack *>;
-      using exec_stack_id_type = std::vector <PL_STACK_ID>;
-      using exec_stack_iter = std::unordered_map <PL_STACK_ID, execution_stack *>::iterator;
-      using cursor_map_type = std::unordered_map <QUERY_ID, query_cursor *>;
-      using cursor_iter = std::unordered_map <QUERY_ID, query_cursor *>::iterator;
+      cubmem::heap_id get_heap_id () const noexcept
+      {
+	return m_heap_id;
+      }
+
+      using exec_stack_map_type = pl_umap <PL_STACK_ID, execution_stack *>;
+      using exec_stack_id_type = pl_vec <PL_STACK_ID>;
+      using exec_stack_iter = pl_umap <PL_STACK_ID, execution_stack *>::iterator;
+      using cursor_map_type = pl_umap <QUERY_ID, query_cursor *>;
+      using cursor_iter = pl_umap <QUERY_ID, query_cursor *>::iterator;
 
       /* cursor management */
       void destroy_all_cursors ();
@@ -144,10 +155,10 @@ namespace cubpl
       /* getter */
       SESSION_ID get_id ();
 
-      void set_interrupt (int reason, std::string msg = "");
+      void set_interrupt (int reason, pl_str msg = pl_str (pl_heap_id (), ""));
       bool is_interrupted ();
       int get_interrupt_id ();
-      std::string get_interrupt_msg ();
+      pl_str get_interrupt_msg ();
       void clear_interrupt ();
       /* only the interrupt, while the running CALL keeps its deadline */
       void clear_interrupt_reason ();
@@ -172,7 +183,7 @@ namespace cubpl
 
       // handling DB and PL session parameters
       bool check_reloading_pl_context_required (const connection_view &cv);
-      const std::vector <sys_param> obtain_session_parameters (const connection_view &conn);
+      const pl_vec <sys_param> obtain_session_parameters (const connection_view &conn);
       void mark_session_param_changed (int prm_id);
       void set_session_params_all_required (bool is_required);
       void set_session_param (const sys_param &param);
@@ -201,32 +212,34 @@ namespace cubpl
       std::condition_variable m_cond_target_stack_at_top;
       std::condition_variable m_cond_pl_session_done;
 
-      std::unordered_set <QUERY_ID> m_session_cursors;
-      std::map <QUERY_ID, int> m_session_handler_map;
+      cubmem::heap_id m_heap_id;
+
+      pl_uset <QUERY_ID> m_session_cursors;
+      pl_map <QUERY_ID, int> m_session_handler_map;
 
       exec_stack_map_type m_stack_map; // method executor storage
       exec_stack_id_type m_exec_stack; // runtime stack (implemented using vector)
 
       cursor_map_type m_cursor_map; // server-side cursor storage
 
-      std::deque <connection_view> m_session_connections;
+      pl_deque <connection_view> m_session_connections;
 
       std::atomic <METHOD_REQ_ID> m_req_id;
 
       cubmethod::db_parameter_info *m_param_info;
 
       /* session parameters */
-      std::unordered_map<int, sys_param> m_session_params;
+      pl_umap<int, sys_param> m_session_params;
 
       // session parameters: The following variables are used to check if the session parameters have changed and updateing to the PL server is required
-      std::unordered_set<int> m_session_param_changed_ids;
+      pl_uset<int> m_session_param_changed_ids;
       bool m_all_session_params_required;
       int m_last_conn_epoch;
       int m_stack_idx;
 
       // interrupt
       int m_interrupt_id;
-      std::string m_interrupt_msg;
+      pl_str m_interrupt_msg;
 
       /* a nested CALL sets and restores it on another worker thread */
       std::atomic <INT64> m_call_deadline;
@@ -236,6 +249,7 @@ namespace cubpl
 
   /* global interface */
   session *get_session ();
+  session *get_session_if_exists ();
 } // cubmethod
 
 // alias declaration for legacy C files

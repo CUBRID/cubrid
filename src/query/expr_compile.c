@@ -46,7 +46,7 @@
 #include "query_executor.h"
 #endif /* SERVER_MODE || SA_MODE */
 #include "memory_alloc.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "numeric_opfunc.h"
 #include "object_domain.h"
 #include "object_primitive.h"
@@ -467,9 +467,9 @@ expr_pred_free (EXPR_PRED * pred)
     }
   if (pred->kids != NULL)
     {
-      free_and_init (pred->kids);
+      shmem_free_and_init (pred->kids);
     }
-  free_and_init (pred);
+  shmem_free_and_init (pred);
 }
 
 /* The domain a host variable leaf's value is of: its compiled domain, which the XASL fixes for every execution (a
@@ -3035,7 +3035,7 @@ expr_scan_operand_type (const EXPR_BUILD_CTX * bctx, const REGU_VARIABLE * regu)
 static EXPR_PRED *
 expr_scan_pred_interp_leaf (const PRED_EXPR * pr, bool comp0)
 {
-  EXPR_PRED *pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+  EXPR_PRED *pred = (EXPR_PRED *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (EXPR_PRED));
 
   if (pred == NULL)
     {
@@ -3211,17 +3211,17 @@ expr_scan_pred_build_chain (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, int dep
     {
       return NULL;
     }
-  pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+  pred = (EXPR_PRED *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (EXPR_PRED));
   if (pred == NULL)
     {
       return NULL;
     }
   memset (pred, 0, sizeof (*pred));
   pred->kind = (op == B_AND) ? EXPR_PRED_AND_N : EXPR_PRED_OR_N;
-  pred->kids = (EXPR_PRED **) malloc (sizeof (EXPR_PRED *) * n);
+  pred->kids = (EXPR_PRED **) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (EXPR_PRED *) * n);
   if (pred->kids == NULL)
     {
-      free_and_init (pred);
+      shmem_free_and_init (pred);
       return NULL;
     }
   memset (pred->kids, 0, sizeof (EXPR_PRED *) * n);
@@ -3285,7 +3285,7 @@ expr_scan_pred_build (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, int depth, in
 	{
 	  return NULL;
 	}
-      pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+      pred = (EXPR_PRED *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (EXPR_PRED));
       if (pred == NULL)
 	{
 	  expr_pred_free (lhs);
@@ -3378,7 +3378,7 @@ expr_scan_pred_build (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, int depth, in
 	fast_type = (!exact && (t1 == DB_TYPE_INTEGER || t1 == DB_TYPE_BIGINT || t1 == DB_TYPE_DOUBLE
 				|| t1 == DB_TYPE_DATE)) ? t1 : DB_TYPE_UNKNOWN;
 
-	pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+	pred = (EXPR_PRED *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (EXPR_PRED));
 	if (pred == NULL)
 	  {
 	    pr_clear_value (&pinned);
@@ -3567,7 +3567,7 @@ expr_scan_pred_share_build (EXPR_BUILD_CTX * bctx, EXPR_PRED * root)
     {
       return;
     }
-  root->share = (struct expr_share *) malloc (sizeof (struct expr_share) * n);
+  root->share = (struct expr_share *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (struct expr_share) * n);
   if (root->share == NULL)
     {
       return;
@@ -3916,7 +3916,7 @@ expr_scan_pred_free (void *compiled)
     }
   if (root->share != NULL && !root->in_clone)
     {
-      free_and_init (root->share);
+      shmem_free_and_init (root->share);
     }
   expr_pred_free (root);
 }
@@ -5579,7 +5579,7 @@ expr_compile_pred_impl (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, bool * comp
 	  expr_pred_free (rhs);
 	  return NULL;
 	}
-      pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+      pred = (EXPR_PRED *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (EXPR_PRED));
       if (pred == NULL)
 	{
 	  expr_pred_free (lhs);
@@ -5598,7 +5598,7 @@ expr_compile_pred_impl (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, bool * comp
 	{
 	  return NULL;
 	}
-      pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+      pred = (EXPR_PRED *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (EXPR_PRED));
       if (pred == NULL)
 	{
 	  expr_pred_free (lhs);
@@ -5651,7 +5651,7 @@ expr_compile_pred_impl (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, bool * comp
 	      {
 		return NULL;
 	      }
-	    pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+	    pred = (EXPR_PRED *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (EXPR_PRED));
 	    if (pred == NULL)
 	      {
 		return NULL;
@@ -5687,7 +5687,7 @@ expr_compile_pred_impl (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, bool * comp
 	      {
 		return NULL;
 	      }
-	    pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+	    pred = (EXPR_PRED *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (EXPR_PRED));
 	    if (pred == NULL)
 	      {
 		return NULL;
@@ -5756,7 +5756,7 @@ expr_compile_pred_impl (EXPR_BUILD_CTX * bctx, const PRED_EXPR * pr, bool * comp
 	  {
 	    return NULL;
 	  }
-	pred = (EXPR_PRED *) malloc (sizeof (EXPR_PRED));
+	pred = (EXPR_PRED *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (EXPR_PRED));
 	if (pred == NULL)
 	  {
 	    return NULL;
@@ -7580,22 +7580,22 @@ expr_cell_source_addr (const EXPR_PROG * prog, int i, const EXPR_PRED * share_pr
 
 /* memory of a program or a predicate tree: the clone's when there is an arena */
 static void *
-expr_mem_alloc (struct rtmem_arena *arena, size_t size)
+expr_mem_alloc (struct shmem_arena *arena, size_t size)
 {
 #if defined (SERVER_MODE)
   if (arena != NULL)
     {
-      return rtmem_arena_extend (arena, size);
+      return shmem_arena_extend (arena, size);
     }
 #endif /* SERVER_MODE */
   assert (arena == NULL);
-  return malloc (size);
+  return shmem_alloc (SHMEM_ID_XCACHE_META, size);
 }
 
 /* A program's arrays for n_steps steps, n_cells cells, n_slots owned slots and n_roots roots: the steps zeroed, the
  * slots NULL.  NULL on allocation failure. */
 static EXPR_PROG *
-expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots, struct rtmem_arena *arena)
+expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots, struct shmem_arena *arena)
 {
   EXPR_PROG *prog;
   int i;
@@ -7634,8 +7634,13 @@ expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots, struct rtme
   if (arena == NULL)
     {
       prog->slots =
+#if defined (SERVER_MODE)
+	(DB_VALUE *) shmem_heap_alloc_aligned (SHMEM_ID_XCACHE_META, EXPR_CACHE_LINE,
+						 sizeof (DB_VALUE) * MAX (1, prog->n_slots));
+#else
 	(DB_VALUE *) cub_aligned_alloc (EXPR_CACHE_LINE, sizeof (DB_VALUE) * MAX (1, prog->n_slots), __FILE__,
 					__LINE__);
+#endif
     }
   else
     {
@@ -9175,33 +9180,33 @@ expr_prog_free (EXPR_PROG * prog)
     }
   if (prog->slots != NULL)
     {
-      free_and_init (prog->slots);
+      shmem_free_and_init (prog->slots);
     }
   if (prog->steps != NULL)
     {
-      free_and_init (prog->steps);
+      shmem_free_and_init (prog->steps);
     }
   if (prog->cells != NULL)
     {
-      free_and_init (prog->cells);
+      shmem_free_and_init (prog->cells);
     }
   if (prog->root_cells != NULL)
     {
-      free_and_init (prog->root_cells);
+      shmem_free_and_init (prog->root_cells);
     }
   if (prog->cell_src != NULL)
     {
-      free_and_init (prog->cell_src);
+      shmem_free_and_init (prog->cell_src);
     }
   if (prog->cell_regu != NULL)
     {
-      free_and_init (prog->cell_regu);
+      shmem_free_and_init (prog->cell_regu);
     }
   if (prog->cell_share != NULL)
     {
-      free_and_init (prog->cell_share);
+      shmem_free_and_init (prog->cell_share);
     }
-  free_and_init (prog);
+  shmem_free_and_init (prog);
 }
 
 /******************************************************************************
@@ -9704,7 +9709,7 @@ expr_image_write (EXPR_NODE_TABLE * nodes, void (*body) (EXPR_IMAGE_WRITER *, co
       *size_out = -1;
       return NULL;
     }
-  buf = (char *) malloc (MAX (1, w.size));
+  buf = (char *) shmem_alloc (SHMEM_ID_XCACHE_META, MAX (1, w.size));
   if (buf == NULL)
     {
       return NULL;
@@ -9715,7 +9720,7 @@ expr_image_write (EXPR_NODE_TABLE * nodes, void (*body) (EXPR_IMAGE_WRITER *, co
   if (w.failed || w.ptr != buf + w.size)
     {
       assert (w.failed);
-      free_and_init (buf);
+      shmem_free_and_init (buf);
       return NULL;
     }
   *size_out = w.size;
@@ -9801,17 +9806,17 @@ struct expr_image_reader
   const char *ptr;
   const char *end;
   EXPR_NODE_TABLE *nodes;
-  struct rtmem_arena *arena;	/* memory for what is read; NULL: malloc () */
+  struct shmem_arena *arena;	/* memory for what is read; NULL: malloc () */
   bool failed;
 };
 
 /* the arena in front of the image, for the first who asks */
-static struct rtmem_arena *
+static struct shmem_arena *
 expr_image_take_arena (const char *image)
 {
   EXPR_IMAGE_HEAD *head = (EXPR_IMAGE_HEAD *) CONST_CAST (char *, image) - 1;
 
-  return ATOMIC_TAS_ADDR (&head->arena, (struct rtmem_arena *) NULL);
+  return ATOMIC_TAS_ADDR (&head->arena, (struct shmem_arena *) NULL);
 }
 
 static int
@@ -10584,7 +10589,7 @@ expr_agg_prog_settle (cubthread::entry * thread_p, cubxasl::aggregate_list_node 
       assert (agg_list->operand_prog_image == NULL || agg_list->operand_prog_image_size == 0);
       return NULL;
     }
-  idx = (int *) malloc (sizeof (int) * n);
+  idx = (int *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (int) * n);
   if (idx == NULL)
     {
       return NULL;
@@ -10617,7 +10622,7 @@ expr_agg_prog_settle (cubthread::entry * thread_p, cubxasl::aggregate_list_node 
 #endif
   if (prog == NULL)
     {
-      free_and_init (idx);
+      shmem_free_and_init (idx);
       return NULL;
     }
   *idx_out = idx;

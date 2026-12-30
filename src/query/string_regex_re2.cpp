@@ -26,6 +26,8 @@
 #include "intl_support.h"
 
 #include <iostream>
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -36,7 +38,8 @@ namespace cubregex
   template <typename Func>
   static bool re2_on_match (const RE2 &re2, const re2::StringPiece &target, const int occurrence, Func &&lambda);
 
-  static void re2_split_string_utf8 (const std::string &src, const int position, std::string &a, std::string &b);
+  static void re2_split_string_utf8 (const cubregex_string &src, const int position, cubregex_string &a,
+				     cubregex_string &b);
   static void re2_distance_utf8 (int &length, const char *s, const char *e);
 
   RE2::Options
@@ -56,7 +59,18 @@ namespace cubregex
   re2_compile (REFPTR (compiled_regex, cr))
   {
     RE2::Options opt = re2_parse_match_type (cr->flags);
-    REFPTR (RE2, reg) = cr->compiled->re2_obj = new RE2 (cr->pattern, opt);
+    re2::StringPiece pattern_piece (cr->pattern.data (), cr->pattern.size ());
+#if defined (SERVER_MODE)
+    REFPTR (RE2, reg) = cr->compiled->re2_obj =
+				cubmem::alloc_new<RE2> (shmem_get_heap_id (SHMEM_ID_XCACHE_META), pattern_piece, opt);
+    if (reg == NULL)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (RE2));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+#else
+    REFPTR (RE2, reg) = cr->compiled->re2_obj = new RE2 (pattern_piece, opt);
+#endif
 
     if (!reg->ok())
       {
@@ -68,25 +82,25 @@ namespace cubregex
   }
 
   int
-  re2_search (int &result, const compiled_regex &reg, const std::string &src)
+  re2_search (int &result, const compiled_regex &reg, const cubregex_string &src)
   {
-    bool is_matched = RE2::PartialMatch (src, GET_RE2_OBJ (reg));
+    bool is_matched = RE2::PartialMatch (re2::StringPiece (src.data (), src.size ()), GET_RE2_OBJ (reg));
     result = is_matched ? V_TRUE : V_FALSE;
     return NO_ERROR;
   }
 
   int
-  re2_count (int &result, const compiled_regex &reg, const std::string &src, const int position)
+  re2_count (int &result, const compiled_regex &reg, const cubregex_string &src, const int position)
   {
     assert (position >= 0);
 
     /* split source string by position value */
-    std::string prefix;
-    std::string target;
+    cubregex_string prefix (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    cubregex_string target (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
     re2_split_string_utf8 (src, position, prefix, target);
 
     result = 0;
-    re2::StringPiece target_piece (target);
+    re2::StringPiece target_piece (target.data (), target.size ());
     auto lambda = [&] (re2::StringPiece &match, char *prev_end_p)
     {
       ++result;
@@ -98,19 +112,19 @@ namespace cubregex
   }
 
   int
-  re2_instr (int &result, const compiled_regex &reg, const std::string &src,
+  re2_instr (int &result, const compiled_regex &reg, const cubregex_string &src,
 	     const int position, const int occurrence, const int return_opt)
   {
     assert (position >= 0);
     assert (occurrence >= 1);
 
     /* split source string by position value */
-    std::string prefix;
-    std::string target;
+    cubregex_string prefix (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    cubregex_string target (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
     re2_split_string_utf8 (src, position, prefix, target);
 
     int match_idx = -1;
-    re2::StringPiece target_piece (target);
+    re2::StringPiece target_piece (target.data (), target.size ());
 
     auto lambda = [&] (re2::StringPiece &match, char *prev_end_p)
     {
@@ -138,22 +152,22 @@ namespace cubregex
   }
 
   int
-  re2_replace (std::string &result, const compiled_regex &reg, const std::string &src,
-	       const std::string &repl, const int position,
+  re2_replace (cubregex_string &result, const compiled_regex &reg, const cubregex_string &src,
+	       const cubregex_string &repl, const int position,
 	       const int occurrence)
   {
     assert (position >= 0);
     assert (occurrence >= 0);
 
     /* split source string by position value */
-    std::string prefix;
-    std::string target;
+    cubregex_string prefix (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    cubregex_string target (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
     re2_split_string_utf8 (src, position, prefix, target);
 
     char *last_matched_ptr = NULL;
     int last_matched_size = 0;
 
-    std::string mid;
+    cubregex_string mid (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
     auto lambda = [&] (re2::StringPiece &match, char *prev_end_p)
     {
       if (last_matched_ptr == NULL && target.data() < prev_end_p)
@@ -175,7 +189,7 @@ namespace cubregex
       mid.append (repl);
     };
 
-    re2::StringPiece target_piece (target);
+    re2::StringPiece target_piece (target.data (), target.size ());
     bool is_matched = re2_on_match (GET_RE2_OBJ (reg), target_piece, occurrence, lambda);
     if (last_matched_ptr == NULL)
       {
@@ -203,21 +217,21 @@ namespace cubregex
   }
 
   int
-  re2_substr (std::string &result, bool &is_matched, const compiled_regex &reg, const std::string &src,
+  re2_substr (cubregex_string &result, bool &is_matched, const compiled_regex &reg, const cubregex_string &src,
 	      const int position, const int occurrence)
   {
     assert (position >= 0);
     assert (occurrence >= 1);
 
     /* split source string by position value */
-    std::string prefix;
-    std::string target;
+    cubregex_string prefix (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    cubregex_string target (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
     re2_split_string_utf8 (src, position, prefix, target);
 
-    re2::StringPiece target_piece (target);
+    re2::StringPiece target_piece (target.data (), target.size ());
     auto lambda = [&] (re2::StringPiece &match, char *prev_end_p)
     {
-      result.assign (match.as_string());
+      result.assign (match.data (), match.size ());
     };
 
     is_matched = re2_on_match (GET_RE2_OBJ (reg), target_piece, occurrence, lambda);
@@ -242,7 +256,7 @@ namespace cubregex
   }
 
   static void
-  re2_split_string_utf8 (const std::string &src, const int position, std::string &a, std::string &b)
+  re2_split_string_utf8 (const cubregex_string &src, const int position, cubregex_string &a, cubregex_string &b)
   {
     int dummy;
     char *s = (char *) src.data ();

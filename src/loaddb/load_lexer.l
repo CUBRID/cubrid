@@ -28,6 +28,7 @@
 #include "error_manager.h"
 #include "error_code.h"
 #include "memory_alloc.h"
+#include "memory_segment.h"
 
 #include <cerrno>
 #include <climits>
@@ -97,6 +98,7 @@ BEGIN_SUPPRESS_WARNING_BISON_FLEX
 %option nounistd
 
 %option yyclass="cubload::scanner"
+%option noyyalloc noyyrealloc noyyfree
 
 %x BRACKET_ID DELIMITED_ID DQS SQS COMMENT FORMAT_ARG BINARY_MODE BINARY_BLOCK ABORTED TERMINATED
 
@@ -1005,8 +1007,10 @@ cubload::scanner::binary_input_has (size_t len)
  */
 cubload::scanner::~scanner ()
 {
-  free_and_init (m_block);
-  free_and_init (m_block_stored);
+  load_free (m_heap_id, m_block);
+  m_block = NULL;
+  load_free (m_heap_id, m_block_stored);
+  m_block_stored = NULL;
 }
 
 /*
@@ -1025,8 +1029,10 @@ cubload::scanner::clear_binary_block ()
   m_block_size = 0;
   if (m_block_capacity > BLOCK_BUFFER_KEEP_SIZE || m_block_stored_capacity > BLOCK_BUFFER_KEEP_SIZE)
     {
-      free_and_init (m_block);
-      free_and_init (m_block_stored);
+      load_free (m_heap_id, m_block);
+      m_block = NULL;
+      load_free (m_heap_id, m_block_stored);
+      m_block_stored = NULL;
       m_block_capacity = 0;
       m_block_stored_capacity = 0;
     }
@@ -1050,10 +1056,11 @@ cubload::scanner::reserve_block_buffer (char *&buf, std::size_t &capacity, std::
       return true;
     }
 
-  free_and_init (buf);
+  load_free (m_heap_id, buf);
+  buf = NULL;
   capacity = 0;
 
-  buf = (char *) malloc (size);
+  buf = (char *) load_alloc (m_heap_id, size);
   if (buf == NULL)
     {
       return false;
@@ -1306,4 +1313,22 @@ cubload::scanner::set_ldr_data_format (int data_format, int format_version, int 
       fail_binary_section (LOADDB_MSG_UNSUPPORTED_DATA_FORMAT, data_format);
       break;
     }
+}
+
+void *
+yyalloc (yy_size_t size)
+{
+  return cubload::load_alloc (cubload::load_heap_id (), size);
+}
+
+void *
+yyrealloc (void *ptr, yy_size_t size)
+{
+  return cubload::load_realloc (cubload::load_heap_id (), ptr, size);
+}
+
+void
+yyfree (void *ptr)
+{
+  cubload::load_free (cubload::load_heap_id (), ptr);
 }

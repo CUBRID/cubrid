@@ -48,6 +48,7 @@
 #include "qfile_tuple_layout.h"
 #include "set_object.h"
 #include "access_spec.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -803,6 +804,9 @@ or_put_varchar_internal (OR_BUF * buf, char *string, int charlen, int align)
   int rc = NO_ERROR;
   bool compressable = false;
   int compressed_length = 0;
+#if defined (SERVER_MODE)
+  HL_HEAPID tmp_heap_id = 0;
+#endif
 
   /* store the size prefix */
   if (charlen < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
@@ -835,7 +839,13 @@ or_put_varchar_internal (OR_BUF * buf, char *string, int charlen, int align)
       // *INDENT-OFF*
       compress_buffer_size = cubcompress::bound<cubcompress::LZ4> (charlen);
       // *INDENT-ON*
+#if defined (SERVER_MODE)
+      tmp_heap_id = (memseg_is_request_thread () && db_get_request_heap () != 0)
+	? db_get_request_heap () : shmem_get_heap_id (SHMEM_ID_VALUE_AREA);
+      compressed_string = (char *) memseg_alloc (tmp_heap_id, compress_buffer_size);
+#else
       compressed_string = (char *) malloc (compress_buffer_size);
+#endif
       if (compressed_string == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (compress_buffer_size));
@@ -931,7 +941,12 @@ cleanup:
 
   if (compressed_string != NULL)
     {
+#if defined (SERVER_MODE)
+      (void) memseg_free (tmp_heap_id, compressed_string);
+      compressed_string = NULL;
+#else
       free_and_init (compressed_string);
+#endif
     }
 
 
@@ -2163,7 +2178,7 @@ or_unpack_string_alloc (char *ptr, char **string)
     }
   else
     {
-      new_ = (char *) malloc (length * sizeof (char));
+      new_ = (char *) shmem_alloc (SHMEM_ID_SESSION_TABLE, length * sizeof (char));
       /* need to handle allocation errors */
       if (new_ == NULL)
 	{
@@ -5462,7 +5477,12 @@ or_unpack_recdes (char *buf, RECDES ** recdes)
     }
 
   buf = or_unpack_int (buf, &length);
+#if defined (SERVER_MODE)
+  assert (false);
+  tmp_recdes = (RECDES *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, sizeof (RECDES) + length);
+#else
   tmp_recdes = (RECDES *) malloc (sizeof (RECDES) + length);
+#endif
   if (tmp_recdes == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (RECDES) + length);
@@ -5559,7 +5579,7 @@ or_unpack_unbound_listid (char *ptr, void **listid_ptr)
    * attr_list.attr_cnt 4, attr_list.attr_id 4 * n
    */
 
-  listid = (QFILE_LIST_ID *) malloc (sizeof (QFILE_LIST_ID));
+  listid = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
   if (listid == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID));
@@ -5614,9 +5634,9 @@ error:
     {
       if (listid->type_list.domp != NULL)
 	{
-	  free_and_init (listid->type_list.domp);
+	  shmem_free_and_init (listid->type_list.domp);
 	}
-      free_and_init (listid);
+      shmem_free_and_init (listid);
     }
   return NULL;
 }
@@ -5874,7 +5894,7 @@ or_get_enumeration (OR_BUF * buf, DB_ENUMERATION * enumeration)
       return ER_FAILED;
     }
 
-  enum_vals = (DB_ENUM_ELEMENT *) malloc (sizeof (DB_ENUM_ELEMENT) * count);
+  enum_vals = (DB_ENUM_ELEMENT *) shmem_alloc (SHMEM_ID_DOMAIN_CACHE, sizeof (DB_ENUM_ELEMENT) * count);
   if (enum_vals == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_ENUM_ELEMENT) * count);
@@ -5901,7 +5921,7 @@ or_get_enumeration (OR_BUF * buf, DB_ENUMERATION * enumeration)
 
       DB_GET_ENUM_ELEM_DBCHAR (db_enum).info = value.data.ch.info;
       str_size = db_get_string_size (&value);
-      enum_str = (char *) malloc (str_size + 1);
+      enum_str = (char *) shmem_alloc (SHMEM_ID_DOMAIN_CACHE, str_size + 1);
       if (enum_str == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -5941,9 +5961,9 @@ error_return:
     {
       for (--idx; idx >= 0; idx--)
 	{
-	  free_and_init (DB_GET_ENUM_ELEM_STRING (&enum_vals[idx]));
+	  shmem_free_and_init (DB_GET_ENUM_ELEM_STRING (&enum_vals[idx]));
 	}
-      free_and_init (enum_vals);
+      shmem_free_and_init (enum_vals);
     }
   pr_clear_value (&value);
 
@@ -6395,6 +6415,7 @@ or_pack_spacedb (char *ptr, const SPACEDB_ALL * all, const SPACEDB_ONEVOL * vols
  * SPACEDB_ONEVOL * * vols (in) :
  * SPACEDB_FILES * files (in) :
  */
+#if !defined (SERVER_MODE)
 char *
 or_unpack_spacedb (char *ptr, SPACEDB_ALL * all, SPACEDB_ONEVOL ** vols, SPACEDB_FILES * files)
 {
@@ -6469,6 +6490,7 @@ or_unpack_spacedb (char *ptr, SPACEDB_ALL * all, SPACEDB_ONEVOL ** vols, SPACEDB
 
   return ptr;
 }
+#endif /* !SERVER_MODE */
 
 /*
  * classobj_initialize_default_expr() - Initializes default expression

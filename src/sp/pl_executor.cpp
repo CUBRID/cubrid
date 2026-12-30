@@ -36,6 +36,8 @@
 #include "sp_code.hpp"
 #include "xserver_interface.h"
 #include "log_impl.h"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -144,9 +146,9 @@ namespace cubpl
     pr_clear_value_vector (m_out_args);
 
     // exit stack
-    if (get_session () && m_stack != nullptr)
+    if (get_session_if_exists () && m_stack != nullptr)
       {
-	delete m_stack;
+	cubmem::alloc_delete (m_stack->get_heap_id (), m_stack);
       }
   }
 
@@ -207,7 +209,7 @@ namespace cubpl
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_NOT_SUPPORTED_ARG_TYPE, 1,
 			pr_type_name ((DB_TYPE) value->domain.general_info.type));
-		m_stack->set_error_message (std::string (er_msg ()));
+		m_stack->set_error_message (pl_str (pl_heap_id (), er_msg ()));
 		error = er_errid ();
 		break;
 	      }
@@ -222,7 +224,7 @@ namespace cubpl
   }
 
   int
-  executor::fetch_args_peek (std::vector <std::reference_wrapper <DB_VALUE>> args)
+  executor::fetch_args_peek (pl_vec <std::reference_wrapper <DB_VALUE>> args)
   {
     assert (m_args.empty ());
     m_args = args;
@@ -232,7 +234,7 @@ namespace cubpl
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_NOT_SUPPORTED_ARG_TYPE, 1,
 		    pr_type_name ((DB_TYPE) val.domain.general_info.type));
-	    m_stack->set_error_message (std::string (er_msg ()));
+	    m_stack->set_error_message (pl_str (pl_heap_id (), er_msg ()));
 	    return er_errid ();
 	  }
       }
@@ -368,7 +370,7 @@ exit:
 
     // get changed session parameters
     cubpl::session *sess = get_session ();
-    std::vector<sys_param> session_params;
+    pl_vec<sys_param> session_params (pl_heap_id ());
     if (sess)
       {
 	session_params = sess->obtain_session_parameters (m_stack->get_connection ());
@@ -454,7 +456,7 @@ exit:
 	  }
 
 	// free response block
-	response_blk.freemem ();
+	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (response_blk);
       }
     while (error_code == NO_ERROR && start_code == SP_CODE_INTERNAL_JDBC);
 
@@ -499,7 +501,7 @@ exit:
       }
     else if (code == SP_CODE_ERROR)
       {
-	std::string error_msg;
+	pl_str error_msg (pl_heap_id ());
 	unpacker.unpack_string (error_msg);
 	m_stack->set_error_message (error_msg);
 	return ER_SP_EXECUTE_ERROR;
@@ -609,7 +611,7 @@ exit:
     return error_code;
   }
 
-  std::vector <DB_VALUE> &
+  pl_vec <DB_VALUE> &
   executor::get_out_args ()
   {
     return m_out_args;
@@ -637,13 +639,15 @@ exit:
     if (parameter_info == nullptr)
       {
 	int tran_index = LOG_FIND_THREAD_TRAN_INDEX (m_stack->get_thread_entry());
-	parameter_info = new db_parameter_info ();
+	parameter_info = cubmem::alloc_new<db_parameter_info> (pl_session->get_heap_id ());
+	if (parameter_info != nullptr)
+	  {
+	    parameter_info->tran_isolation = logtb_find_isolation (tran_index);
+	    parameter_info->wait_msec = logtb_find_wait_msecs (tran_index);
+	    logtb_get_client_ids (tran_index, &parameter_info->client_ids);
 
-	parameter_info->tran_isolation = logtb_find_isolation (tran_index);
-	parameter_info->wait_msec = logtb_find_wait_msecs (tran_index);
-	logtb_get_client_ids (tran_index, &parameter_info->client_ids);
-
-	pl_session->set_db_parameter_info (parameter_info);
+	    pl_session->set_db_parameter_info (parameter_info);
+	  }
       }
 
     cubmem::block blk;
@@ -653,14 +657,14 @@ exit:
       }
     else
       {
-	blk = pack_data_block (METHOD_RESPONSE_ERROR, ER_FAILED, std::string ("unknown error"),
+	blk = pack_data_block (METHOD_RESPONSE_ERROR, ER_FAILED, pl_str (pl_session->get_heap_id (), "unknown error"),
 			       ARG_FILE_LINE);
       }
 
     if (blk.is_valid ())
       {
 	m_stack->send_data_to_java (blk);
-	blk.freemem ();
+	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
       }
 
     return error;
@@ -671,9 +675,9 @@ exit:
   {
     int error = NO_ERROR;
     int code = METHOD_CALLBACK_QUERY_PREPARE;
-    std::string sql;
+    pl_str sql (pl_heap_id ());
     int flag;
-    std::vector<int> closed_handlers; // of the statements closed since the last prepare
+    pl_vec<int> closed_handlers (pl_heap_id ()); // of the statements closed since the last prepare
 
     unpacker.unpack_all (sql, flag, closed_handlers);
 
@@ -784,8 +788,9 @@ exit:
     if (cursor == nullptr)
       {
 	cubmem::block b = pack_data_block (METHOD_RESPONSE_ERROR, ER_SP_INVALID_CURSOR,
-					   std::string ("cursor closed"), ARG_FILE_LINE);
+					   pl_str (pl_heap_id (), "cursor closed"), ARG_FILE_LINE);
 	error = m_stack->send_data_to_java (b);
+	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (b);
 	return error;
       }
 
@@ -816,13 +821,13 @@ exit:
 	  }
 
 	int tuple_index = cursor->get_current_index ();
-	std::vector<DB_VALUE> tuple_values = cursor->get_current_tuple ();
+	pl_vec<DB_VALUE> tuple_values = cursor->get_current_tuple ();
 
 	if (cursor->get_is_oid_included())
 	  {
 	    /* FIXME!!: For more optimized way, refactoring method_query_cursor is needed */
 	    OID *oid = cursor->get_current_oid ();
-	    std::vector<DB_VALUE> sub_vector = {tuple_values.begin() + 1, tuple_values.end ()};
+	    pl_vec<DB_VALUE> sub_vector (pl_heap_id (), tuple_values.begin () + 1, tuple_values.end ());
 	    info.tuples.emplace_back (tuple_index, sub_vector, *oid);
 	  }
 	else
@@ -850,11 +855,11 @@ exit:
     else
       {
 	blk = pack_data_block (METHOD_RESPONSE_ERROR, ER_SP_INVALID_CURSOR,
-			       std::string ("cursor closed"), ARG_FILE_LINE);
+			       pl_str (pl_heap_id (), "cursor closed"), ARG_FILE_LINE);
       }
 
     error = m_stack->send_data_to_java (blk);
-    blk.freemem ();
+    cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
     return error;
   }
 
@@ -1031,7 +1036,7 @@ exit:
     int error = NO_ERROR;
     int code = METHOD_CALLBACK_GET_CODE_ATTR;
 
-    std::string attr_name;
+    pl_str attr_name (pl_heap_id ());
 
     DB_VALUE res;
     db_make_null (&res);
@@ -1070,7 +1075,7 @@ exit:
     db_value_clear (&res);
 
     error = m_stack->send_data_to_java (blk);
-    blk.freemem ();
+    cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
 
     return error;
   }
@@ -1080,7 +1085,7 @@ exit:
   {
     int code = METHOD_CALLBACK_GET_CODE_BY_NAME;
 
-    std::string class_name;
+    pl_str class_name (pl_heap_id ());
     unpacker.unpack_all (class_name);
 
     auto relay_result = [&] (const cubmem::block & b)
@@ -1097,7 +1102,7 @@ exit:
     int error = NO_ERROR;
     int code = METHOD_CALLBACK_CHECK_EXECUTE_AUTH;
 
-    std::string unique_name;
+    pl_str unique_name (pl_heap_id ());
     unpacker.unpack_all (unique_name);
 
     auto relay_result = [&] (const cubmem::block & b)
@@ -1125,7 +1130,7 @@ exit:
   executor::callback_change_exec_rights (cubthread::entry &thread_ref, packing_unpacker &unpacker)
   {
     int command;
-    std::string owner_name;
+    pl_str owner_name (pl_heap_id ());
     int error = NO_ERROR;
 
     unpacker.unpack_int (command);
@@ -1149,7 +1154,7 @@ exit:
     if (blk.is_valid ())
       {
 	error = m_stack->send_data_to_java (blk);
-	blk.freemem ();
+	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
       }
     return error;
   }
@@ -1166,7 +1171,7 @@ exit:
     int error = NO_ERROR;
     int code = METHOD_CALLBACK_SET_PL_SESSION_PARAM;
 
-    std::vector<sys_param> params;
+    pl_vec<sys_param> params (pl_heap_id ());
     unpacker.unpack_all (params);
 
     for (const auto &prm : params)
@@ -1186,7 +1191,7 @@ exit:
     if (blk.is_valid ())
       {
 	m_stack->send_data_to_java (blk);
-	blk.freemem ();
+	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
       }
 
     return error;

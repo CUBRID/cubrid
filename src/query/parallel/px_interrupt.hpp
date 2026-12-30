@@ -23,6 +23,10 @@
 #include <new>
 #include <vector>
 #include "error_context.hpp"
+#if defined (SERVER_MODE)
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
+#endif
 namespace parallel_query
 {
   class interrupt
@@ -63,17 +67,23 @@ namespace parallel_query
       // er_message stores logging as `const bool&`; bind to static storage to avoid dangling temporary.
       static constexpr bool s_no_logging = false;
       std::mutex m_mutex;
-      std::vector<er_message *> m_error_messages;
+      cubmem::heap_id m_heap_id;
+      cubmem::vector<er_message *> m_error_messages;
       er_message *m_first_message;	// made here: the error of the worker may be that there is no memory
-      err_messages_with_lock()
+      explicit err_messages_with_lock (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_ERROR_MGR))
 	:m_mutex (),
-	 m_error_messages (),
+	 m_heap_id (heap_id),
+	 m_error_messages (heap_id),
 	 m_first_message (nullptr)
       {
 	try
 	  {
 	    m_error_messages.reserve (1);
+#if defined (SERVER_MODE)
+	    m_first_message = cubmem::alloc_new<er_message> (m_heap_id, s_no_logging);
+#else
 	    m_first_message = new er_message (s_no_logging);
+#endif
 	  }
 	catch (const std::bad_alloc &)
 	  {
@@ -82,11 +92,19 @@ namespace parallel_query
       }
       ~err_messages_with_lock()
       {
+#if defined (SERVER_MODE)
+	cubmem::alloc_delete (m_heap_id, m_first_message);
+	for (auto *msg : m_error_messages)
+	  {
+	    cubmem::alloc_delete (m_heap_id, msg);
+	  }
+#else
 	delete m_first_message;
 	for (auto *msg : m_error_messages)
 	  {
 	    delete msg;
 	  }
+#endif
 	m_error_messages.clear();
       }
       inline int move_top_error_message_to_this ()
@@ -108,7 +126,17 @@ namespace parallel_query
 	    try
 	      {
 		m_error_messages.reserve (m_error_messages.size () + 1);
-		m_error_messages.push_back (new er_message (s_no_logging));
+#if defined (SERVER_MODE)
+		er_message *msg = cubmem::alloc_new<er_message> (m_heap_id, s_no_logging);
+#else
+		er_message *msg = new er_message (s_no_logging);
+#endif
+		if (msg == nullptr)
+		  {
+		    err_level.clear_error ();
+		    return err_id;
+		  }
+		m_error_messages.push_back (msg);
 	      }
 	    catch (const std::bad_alloc &)
 	      {

@@ -33,7 +33,7 @@ namespace cubmethod
   struct oid_get_request : public cubpacking::packable_object
   {
     OID oid;
-    std::vector<std::string> attr_names;
+    pl_vec<pl_str> attr_names { pl_heap_id () };
 
     oid_get_request ();
 
@@ -44,10 +44,10 @@ namespace cubmethod
 
   struct oid_get_info : public cubpacking::packable_object
   {
-    std::string class_name;
-    std::vector<std::string> attr_names;
-    std::vector<DB_VALUE> db_values;
-    std::vector<column_info> column_infos;
+    pl_str class_name { pl_heap_id () };
+    pl_vec<pl_str> attr_names { pl_heap_id () };
+    pl_vec<DB_VALUE> db_values { pl_heap_id () };
+    pl_vec<column_info> column_infos { pl_heap_id () };
 
     oid_get_info () = default;
     ~oid_get_info ();
@@ -60,8 +60,8 @@ namespace cubmethod
   struct oid_put_request : public cubpacking::packable_object
   {
     OID oid;
-    std::vector<std::string> attr_names;
-    std::vector<DB_VALUE> db_values;
+    pl_vec<pl_str> attr_names { pl_heap_id () };
+    pl_vec<DB_VALUE> db_values { pl_heap_id () };
 
     bool is_compatible_java; // unused for packing
 
@@ -78,7 +78,7 @@ namespace cubmethod
     int command;
     OID oid;
     int index; // -1 for set, 0 >= for sequence
-    std::string attr_name;
+    pl_str attr_name { pl_heap_id () };
     bool is_from_java;
     DB_VALUE value;
 

@@ -26,6 +26,9 @@
 #include "load_common.hpp"
 #include "porting.h"
 #include "utility.h"
+#if defined (SERVER_MODE)
+#include "memory_segment.h"
+#endif
 
 #include <memory>
 #include <string>
@@ -41,7 +44,11 @@ namespace cubload
 #if defined (SERVER_MODE)
       explicit error_handler (session &session);
 #else
-      error_handler () = default;
+      error_handler ()
+	: m_current_line_has_error (false)
+	, m_deferred_message (load_heap_id ())
+      {
+      }
 #endif
 
       ~error_handler () = default; // Destructor
@@ -82,7 +89,7 @@ namespace cubload
       void clear_deferred_message ();
 
       template<typename... Args>
-      static std::string format_log_msg (MSGCAT_LOADDB_MSG msg_id, Args &&... args);
+      static load_str format_log_msg (MSGCAT_LOADDB_MSG msg_id, Args &&... args);
 
       bool current_line_has_error ();
       void set_error_on_current_line (bool has_error);
@@ -106,15 +113,15 @@ namespace cubload
 
       // Format string based on format string passed as input parameter. Check snprintf function for more details
       template<typename... Args>
-      static std::string format (const char *fmt, Args &&... args);
+      static load_str format (const char *fmt, Args &&... args);
 
       static char *get_message_from_catalog (MSGCAT_LOADDB_MSG msg_id);
 
-      void log_error_message (std::string &err_msg, bool fail, bool is_syntax_error = false);
+      void log_error_message (load_str &err_msg, bool fail, bool is_syntax_error = false);
       bool is_last_error_filtered ();
 
       bool m_current_line_has_error;
-      std::string m_deferred_message;	// said in front of the next failure, see defer_date_time_conversion_error ()
+      load_str m_deferred_message;	// said in front of the next failure, see defer_date_time_conversion_error ()
 
 #if defined (SERVER_MODE)
       session &m_session;
@@ -137,7 +144,7 @@ namespace cubload
   void
   error_handler::on_error (MSGCAT_LOADDB_MSG msg_id, Args &&... args)
   {
-    std::string err_msg = format (get_message_from_catalog (msg_id), std::forward<Args> (args)...);
+    load_str err_msg = format (get_message_from_catalog (msg_id), std::forward<Args> (args)...);
     log_error_message (err_msg, false);
   }
 
@@ -159,7 +166,7 @@ namespace cubload
   void
   error_handler::on_error_with_line (int lineno, MSGCAT_LOADDB_MSG msg_id, Args &&... args)
   {
-    std::string err_msg;
+    load_str err_msg (load_heap_id ());
 
     err_msg.append (format (get_message_from_catalog (LOADDB_MSG_LINE), lineno));
     err_msg.append (format (get_message_from_catalog (msg_id), std::forward<Args> (args)...));
@@ -173,7 +180,7 @@ namespace cubload
   {
     if (!is_last_error_filtered ())
       {
-	std::string err_msg = format (get_message_from_catalog (msg_id), std::forward<Args> (args)...);
+	load_str err_msg = format (get_message_from_catalog (msg_id), std::forward<Args> (args)...);
 	log_error_message (err_msg, true);
       }
   }
@@ -184,7 +191,7 @@ namespace cubload
   {
     if (!is_last_error_filtered ())
       {
-	std::string err_msg;
+	load_str err_msg (load_heap_id ());
 
 	if (get_driver_lineno () == 0)
 	  {
@@ -211,7 +218,7 @@ namespace cubload
   {
     if (!is_last_error_filtered ())
       {
-	std::string err_msg;
+	load_str err_msg (load_heap_id ());
 
 	err_msg.append (format (get_message_from_catalog (LOADDB_MSG_LINE), lineno));
 	err_msg.append (format (get_message_from_catalog (msg_id), std::forward<Args> (args)...));
@@ -221,19 +228,33 @@ namespace cubload
   }
 
   template<typename... Args>
-  std::string
+  load_str
   error_handler::format (const char *fmt, Args &&... args)
   {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-security"
     // Determine required size
     int size = snprintf (NULL, 0, fmt, std::forward<Args> (args)...) + 1; // +1 for '\0'
+#if defined (SERVER_MODE)
+    cubmem::heap_id hid = load_heap_id ();
+    char *raw = static_cast<char *> (load_alloc (hid, (size_t) size));
+    load_str out (hid);
+    if (raw != nullptr)
+      {
+	snprintf (raw, (size_t) size, fmt, std::forward<Args> (args)...);
+	out.assign (raw, static_cast<size_t> (size - 1));
+	load_free (hid, raw);
+      }
+#pragma GCC diagnostic pop
+    return out;
+#else
     std::unique_ptr<char[]> msg (new char[size]);
 
     snprintf (msg.get (), (size_t) size, fmt, std::forward<Args> (args)...);
 #pragma GCC diagnostic pop
 
-    return std::string (msg.get (), msg.get () + size - 1);
+    return load_str (load_heap_id (), msg.get (), msg.get () + size - 1);
+#endif
   }
 
   template<typename... Args>
@@ -251,10 +272,10 @@ namespace cubload
   }
 
   template<typename... Args>
-  std::string
+  load_str
   error_handler::format_log_msg (MSGCAT_LOADDB_MSG msg_id, Args &&... args)
   {
-    std::string log_msg;
+    load_str log_msg (load_heap_id ());
 
     log_msg.append (format (get_message_from_catalog (msg_id), std::forward<Args> (args)...));
     return log_msg;

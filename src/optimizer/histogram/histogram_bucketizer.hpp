@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -59,11 +60,12 @@ namespace hist
    *   max_buckets(in)  : target number of equi-depth buckets
    *   return           : buckets ordered by endpoint, with cumulative filled in
    */
-  template <typename V>
-  std::vector<sample_bucket<V>>
-			     bucketize_sample (std::vector<std::pair<V, std::int64_t>> value_counts, int max_buckets)
+  template <typename V, typename Alloc = std::allocator<std::pair<V, std::int64_t>>>
+	    std::vector<sample_bucket<V>, typename std::allocator_traits<Alloc>::template rebind_alloc<sample_bucket<V>>>
+			bucketize_sample (std::vector<std::pair<V, std::int64_t>, Alloc> value_counts, int max_buckets)
   {
-    std::vector<sample_bucket<V>> result;
+    using bucket_alloc_t = typename std::allocator_traits<Alloc>::template rebind_alloc<sample_bucket<V>>;
+    std::vector<sample_bucket<V>, bucket_alloc_t> result (bucket_alloc_t (value_counts.get_allocator ()));
     if (value_counts.empty ())
       {
 	return result;
