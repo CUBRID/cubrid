@@ -1675,7 +1675,6 @@ partition_prune_range (PRUNING_CONTEXT * pinfo, const DB_VALUE * val, const PRUN
 
       /* peeked at the partition's values: never cleared */
       error = set_get_element_nocopy (part->values, 0, &min);
-      min.need_clear = false;
       if (error != NO_ERROR)
 	{
 	  pinfo->error_code = error;
@@ -1684,7 +1683,6 @@ partition_prune_range (PRUNING_CONTEXT * pinfo, const DB_VALUE * val, const PRUN
 	}
 
       error = set_get_element_nocopy (part->values, 1, &max);
-      max.need_clear = false;
       if (error != NO_ERROR)
 	{
 	  pinfo->error_code = error;
@@ -1804,9 +1802,6 @@ partition_prune_range (PRUNING_CONTEXT * pinfo, const DB_VALUE * val, const PRUN
     }
 
 cleanup:
-  pr_clear_value (&min);
-  pr_clear_value (&max);
-
   if (status == MATCH_OK && added == 0 && op != PO_EQ && op != PO_IN)
     {
       /* no partition qualifies for the range: the term does not prune. For an equality every partition was compared
@@ -1849,9 +1844,6 @@ partition_range_lookup_order (PRUNING_CONTEXT * pinfo, const TP_DOMAIN * domain,
 	{
 	  return false;
 	}
-      /* peeked at the partition's values: never cleared */
-      bound->min.need_clear = false;
-      bound->max.need_clear = false;
       bound->pos = k;
 
       if ((!DB_IS_NULL (&bound->min)
@@ -1966,8 +1958,6 @@ partition_list_lookup_order (PRUNING_CONTEXT * pinfo, const TP_DOMAIN * domain, 
 	    {
 	      return false;
 	    }
-	  /* peeked at the partition's values: never cleared */
-	  value.need_clear = false;
 
 	  if (DB_IS_NULL (&value))
 	    {

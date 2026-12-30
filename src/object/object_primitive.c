@@ -2067,6 +2067,7 @@ pr_clear_value (DB_VALUE * value)
       value->data.op = NULL;
       break;
 
+    /* set_free () ignores need_clear, so never pass a peeked SET/VOBJ (e.g. from set_get_element_nocopy ()). */
     case DB_TYPE_SET:
     case DB_TYPE_MULTISET:
     case DB_TYPE_SEQUENCE:
