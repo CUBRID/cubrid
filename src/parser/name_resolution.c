@@ -13993,8 +13993,30 @@ pt_set_attr_list_types (PARSER_CONTEXT * parser, PT_NODE * as_attr_list, PT_MISC
 	  return;
 	}
 
-      /* select_list attributes must match derived columns in number */
+      /* select_list attributes must match derived columns in number. Derived columns match the attributes by position,
+       * so hidden attributes after the last derived column, for ORDER BY or for the sort specs of analytic functions,
+       * need no derived columns: a view read as a derived table or a derived table whose unused columns were removed
+       * has none for them when the statement is resolved again, e.g. to execute it with the values of its host
+       * variables bound (CBRD-29396) */
       attr_cnt = pt_length_of_select_list (select_list, INCLUDE_HIDDEN_COLUMNS);
+      if (col_cnt < attr_cnt)
+	{
+	  PT_NODE *att;
+	  int i;
+
+	  for (att = select_list, i = 0; att && i < col_cnt; att = att->next, i++)
+	    {
+	      ;
+	    }
+	  while (att && att->flag.is_hidden_column)
+	    {
+	      att = att->next;
+	    }
+	  if (att == NULL)
+	    {
+	      attr_cnt = col_cnt;
+	    }
+	}
       if (col_cnt != attr_cnt)
 	{
 	  PT_ERRORmf3 (parser, parent_spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_ATT_CNT_NE_DERIVED_C,
