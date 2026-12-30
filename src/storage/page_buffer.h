@@ -381,17 +381,13 @@ extern int pgbuf_invalidate_all (THREAD_ENTRY * thread_p, VOLID volid);
 extern int pgbuf_invalidate (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 #endif /* NDEBUG */
 extern PAGE_PTR pgbuf_flush_with_wal (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
+extern int pgbuf_flush_and_wait (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
 extern void pgbuf_flush_if_requested (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern int pgbuf_flush_victim_candidates (THREAD_ENTRY * thread_p, float flush_ratio,
 					  PERF_UTIME_TRACKER * time_tracker, bool * stop);
 extern int pgbuf_flush_checkpoint (THREAD_ENTRY * thread_p, const LOG_LSA * flush_upto_lsa,
 				   const LOG_LSA * prev_chkpt_redo_lsa, LOG_LSA * smallest_lsa, int *flushed_page_cnt);
 extern int pgbuf_flush_all (THREAD_ENTRY * thread_p, VOLID volid);
-extern int pgbuf_flush_all_and_wait_ongoing_writes (THREAD_ENTRY * thread_p, VOLID volid);
-#if !defined (NDEBUG)
-extern void pgbuf_fi_arm_write_hold (const VPID * vpid);
-extern bool pgbuf_fi_is_write_held (void);
-#endif /* !NDEBUG */
 extern int pgbuf_flush_all_unfixed (THREAD_ENTRY * thread_p, VOLID volid);
 extern int pgbuf_flush_all_unfixed_and_set_lsa_as_null (THREAD_ENTRY * thread_p, VOLID volid);
 
@@ -447,6 +443,7 @@ extern void pgbuf_unfix_all (THREAD_ENTRY * thread_p);
 extern int pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count);
 extern bool pgbuf_has_unbuffered_page (const VPID * vpids, int count);
 extern void pgbuf_set_lsa_as_temporary (THREAD_ENTRY * thread_p, PAGE_PTR pgptr);
+extern bool pgbuf_is_temporary_purpose_volume (VOLID volid);
 extern void pgbuf_set_page_ptype (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PAGE_TYPE ptype);
 extern bool pgbuf_is_lsa_temporary (PAGE_PTR pgptr);
 extern bool pgbuf_check_page_ptype (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PAGE_TYPE ptype);
@@ -495,6 +492,7 @@ extern int pgbuf_rv_flush_page (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 extern void pgbuf_rv_flush_page_dump (FILE * fp, int length, void *data);
 
 extern int pgbuf_get_fix_count (PAGE_PTR pgptr);
+extern bool pgbuf_has_only_own_new_pages (THREAD_ENTRY * thread_p);
 extern int pgbuf_get_hold_count (THREAD_ENTRY * thread_p);
 #if !defined (NDEBUG)
 extern bool pgbuf_holds_heap_or_btree_page (THREAD_ENTRY * thread_p);
@@ -551,6 +549,7 @@ extern bool pgbuf_assign_flushed_pages (THREAD_ENTRY * thread_p);
 
 extern void pgbuf_notify_vacuum_follows (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern void pgbuf_mark_page_for_lru_bottom (THREAD_ENTRY * thread_p, PAGE_PTR page);
+extern void pgbuf_mark_new_page_for_lru_bottom (THREAD_ENTRY * thread_p, PAGE_PTR page);
 extern bool pgbuf_is_io_stressful (void);
 
 #if defined (SERVER_MODE)
@@ -568,5 +567,11 @@ extern PGBUF_COPY_BUFFER_HANDLE pgbuf_copy_buffer_alloc (void);
 extern void pgbuf_copy_buffer_free (PGBUF_COPY_BUFFER_HANDLE handle);
 extern void pgbuf_copy_page_for_scan (PAGE_PTR src_pgptr, PGBUF_COPY_BUFFER_HANDLE handle);
 extern PAGE_PTR pgbuf_copy_buffer_get_page_ptr (PGBUF_COPY_BUFFER_HANDLE handle);
+
+#if defined (CUBRID_UNIT_TEST_ENABLED)
+/* Fail every read of a page from its volume with ER_IO_READ, as a medium error would (unit tests only). */
+extern void pgbuf_test_fail_reads_of_page (const VPID * vpid);
+extern void pgbuf_test_clear_read_failures (void);
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 #endif /* _PAGE_BUFFER_H_ */

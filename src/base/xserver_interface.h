@@ -180,7 +180,7 @@ extern BTID *xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char
 				HFID * hfids, int unique_pk, int not_null_flag, OID * fk_refcls_oid,
 				BTID * fk_refcls_pk_btid, const char *fk_name, char *pred_stream, int pred_stream_size,
 				char *expr_stream, int expr_steram_size, int func_col_id, int func_attr_index_start,
-				int parallelism, bool eligible_no_redo);
+				int parallelism);
 extern BTID *xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP_DOMAIN * key_type,
 				       OID * class_oids, int n_classes, int n_attrs, int *attr_ids,
 				       int *attrs_prefix_length, HFID * hfids, int unique_pk, int not_null_flag,
@@ -210,6 +210,7 @@ extern char *xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * c
 						int *length);
 extern int xstats_update_statistics (THREAD_ENTRY * thread_p, OID * classoid, bool with_fullscan,
 				     CLASS_ATTR_NDV * class_attr_ndv);
+extern int xstats_update_new_index_statistics (THREAD_ENTRY * thread_p, OID * class_id_p);
 
 extern DKNPAGES xdisk_get_total_numpages (THREAD_ENTRY * thread_p, VOLID volid);
 extern DKNPAGES xdisk_get_free_numpages (THREAD_ENTRY * thread_p, VOLID volid);
@@ -278,6 +279,7 @@ extern int xboot_compact_start (THREAD_ENTRY * thread_p);
 extern int xboot_compact_stop (THREAD_ENTRY * thread_p);
 
 extern int xlocator_upgrade_instances_domain (THREAD_ENTRY * thread_p, OID * class_oid, int att_id, bool check_only);
+extern int xlocator_relocate_lobs (THREAD_ENTRY * thread_p, OID * class_oid);
 
 extern int xsession_create_new (THREAD_ENTRY * thread_p, SESSION_ID * id, char *secret);
 extern int xsession_check_session (THREAD_ENTRY * thread_p, const SESSION_ID id, const char *secret);

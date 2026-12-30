@@ -169,6 +169,7 @@ static QO_SEGMENT *qo_insert_segment (QO_NODE * head, QO_NODE * tail, PT_NODE * 
 				      const char *expr_str);
 static QO_SEGMENT *qo_join_segment (QO_NODE * head, QO_NODE * tail, PT_NODE * name, QO_ENV * env);
 static PT_NODE *qo_add_final_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+static PT_NODE *qo_add_output_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static QO_TERM *qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env);
 static void qo_add_dep_term (QO_NODE * derived_node, BITSET * depend_nodes, BITSET * depend_segs, QO_ENV * env);
 static QO_TERM *qo_add_dummy_join_term (QO_ENV * env, QO_NODE * p_node, QO_NODE * on_node);
@@ -199,6 +200,7 @@ static PT_NODE *get_local_subqueries_pre (PARSER_CONTEXT * parser, PT_NODE * nod
 static void get_rank (QO_ENV * env);
 static PT_NODE *get_referenced_attrs (PT_NODE * entity);
 static bool expr_is_mergable (PT_NODE * pt_expr);
+static bool qo_is_transitive_equality (PT_NODE * pt_expr);
 static void add_hint (QO_ENV * env, PT_NODE * tree);
 static void add_using_index (QO_ENV * env, PT_NODE * using_index);
 static int get_opcode_rank (PT_OP_TYPE opcode);
@@ -748,7 +750,7 @@ qo_optimize_helper (QO_ENV * env)
 
   bitset_delset (&nodeset);
 
-  (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_add_final_segment, &local_env, pt_continue_walk,
+  (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_add_output_segment, &local_env, pt_continue_walk,
 			   NULL);
   (void) parser_walk_tree (parser, tree->info.query.q.select.group_by, qo_add_final_segment, &local_env,
 			   pt_continue_walk, NULL);
@@ -1542,28 +1544,44 @@ qo_add_node (PT_NODE * entity, QO_ENV * env)
     }
   else
     {
+      PT_NODE *query = NULL, *cte;
+
       QO_NODE_NCARD (node) = 5;	/* just guess */
       QO_NODE_TCARD (node) = 1;	/* just guess */
 
-      /* recalculate derived table size */
       if (PT_SPEC_IS_DERIVED (entity))
+	{
+	  query = entity->info.spec.derived_table;
+	}
+      else if (PT_SPEC_IS_CTE (entity))
+	{
+	  /* a CTE that has a recursive part keeps the guess */
+	  cte = entity->info.spec.cte_pointer->info.pointer.node;
+	  if (cte->info.cte.recursive_part == NULL)
+	    {
+	      query = cte->info.cte.non_recursive_part;
+	    }
+	}
+
+      /* recalculate derived table or CTE size */
+      if (query != NULL)
 	{
 	  XASL_NODE *xasl;
 	  DB_BIGINT limit_val = 0;
 
-	  switch (entity->info.spec.derived_table->node_type)
+	  switch (query->node_type)
 	    {
 	    case PT_SELECT:
 	    case PT_UNION:
 	    case PT_DIFFERENCE:
 	    case PT_INTERSECTION:
-	      xasl = (XASL_NODE *) entity->info.spec.derived_table->info.query.xasl;
+	      xasl = (XASL_NODE *) query->info.query.xasl;
 	      if (xasl)
 		{
 		  QO_NODE_NCARD (node) = (unsigned long) xasl->cardinality;
 
 		  /* check limit value */
-		  limit_val = pt_get_query_limit_from_query (env->parser, entity->info.spec.derived_table);
+		  limit_val = pt_get_query_limit_from_query (env->parser, query);
 		  if (limit_val > 0 && (unsigned long) limit_val < QO_NODE_NCARD (node))
 		    {
 		      QO_NODE_NCARD (node) = (unsigned long) limit_val;
@@ -1956,6 +1974,43 @@ qo_add_final_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
       (void) set_seg_node (tree->info.dot.arg2, env, &env->final_segs);
       *continue_walk = PT_LIST_WALK;
     }
+
+  return tree;			/* don't alter tree structure */
+}
+
+/*
+ * qo_add_output_segment () - qo_add_final_segment () for the SELECT list
+ *   return: PT_NODE *
+ *   parser(in): parser environment
+ *   tree(in): tree to walk
+ *   arg(in):
+ *   continue_walk(in):
+ *
+ * Note: Nothing estimates a selectivity with a column of the SELECT list, so its histogram is not loaded
+ *      (qo_seg_load_histogram ()): the copy of each would stay in the parser until the statement is closed.
+ */
+static PT_NODE *
+qo_add_output_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  QO_ENV *env = *(QO_ENV **) arg;
+  PT_NODE *attr, *entity;
+  QO_NODE *node;
+  QO_SEGMENT *seg;
+
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (tree->node_type != PT_NAME && tree->node_type != PT_DOT_)
+    {
+      return tree;
+    }
+
+  attr = (tree->node_type == PT_DOT_) ? tree->info.dot.arg2 : tree;
+  node = lookup_node (attr, env, &entity);
+  if (node != NULL && (seg = lookup_seg (node, attr, env)) != NULL)
+    {
+      bitset_add (&env->final_segs, QO_SEG_IDX (seg));
+    }
+  *continue_walk = PT_LIST_WALK;
 
   return tree;			/* don't alter tree structure */
 }
@@ -3177,7 +3232,7 @@ qo_analyze_term (QO_TERM * term, int term_type)
 	}
       if (lhs_indexable
 	  && (pt_is_function_index_expr (parser, lhs_expr, false)
-	      || (lhs_expr && lhs_expr->info.expr.op == PT_PRIOR
+	      || (pt_is_expr_node (lhs_expr) && lhs_expr->info.expr.op == PT_PRIOR
 		  && pt_is_function_index_expr (parser, lhs_expr->info.expr.arg1, false))))
 	{
 	  /* we should be dealing with a function indexable expression, so we must check if a segment has been
@@ -3322,7 +3377,7 @@ qo_analyze_term (QO_TERM * term, int term_type)
 	}
       if (rhs_indexable
 	  && (pt_is_function_index_expr (term->env->parser, rhs_expr, false)
-	      || (rhs_expr && rhs_expr->info.expr.op == PT_PRIOR
+	      || (pt_is_expr_node (rhs_expr) && rhs_expr->info.expr.op == PT_PRIOR
 		  && pt_is_function_index_expr (term->env->parser, rhs_expr->info.expr.arg1, false))))
 	{
 	  /* we should be dealing with a function indexable expression, so we must check if a segment has been
@@ -3511,9 +3566,10 @@ qo_analyze_term (QO_TERM * term, int term_type)
 	  QO_TERM_OID_SEG (term) = tail_seg;
 
 	  /* The term might be a merge term (i.e., it uses '=' as the operator), but the expressions might not be
-	   * simple attribute references, and we mustn't try to establish equivalence classes in that case.
+	   * simple attribute references, and we mustn't try to establish equivalence classes in that case. Nor may we
+	   * when a third column equal to one side could still differ from the other side.
 	   */
-	  if (qo_is_equi_join_term (term)
+	  if (qo_is_equi_join_term (term) && qo_is_transitive_equality (pt_expr)
 	      && !QO_NODE_IS_SEMI_ANTI_JOIN (head_node) && !QO_NODE_IS_SEMI_ANTI_JOIN (tail_node))
 	    {
 	      qo_equivalence (head_seg, tail_seg);
@@ -3871,6 +3927,7 @@ set_seg_node (PT_NODE * attr, QO_ENV * env, BITSET * bitset)
        */
       if (attr->node_type == PT_NAME)
 	{
+	  qo_seg_load_histogram (env, seg);
 	  attr->info.name.histogram = seg->pt_node->info.name.histogram;
 	  attr->info.name.null_frequency = seg->pt_node->info.name.null_frequency;
 	}
@@ -3910,6 +3967,57 @@ expr_is_mergable (PT_NODE * pt_expr)
     }
 
   return false;
+}
+
+/*
+ * qo_is_transitive_equality () - can the two columns of an equi-join term share an equivalence class?
+ *   return: bool
+ *   pt_expr(in): expression of a term that passes qo_is_equi_join_term ()
+ *
+ * Behavior:
+ *   - True only when a third column equal to one side is also equal to the other side: a = b and b = c imply a = c.
+ *
+ * Reason:
+ *   - Each pair of types converts its values its own way to compare them: with DOUBLE 0.1 = NUMERIC 0.1 and
+ *     NUMERIC 0.1 = FLOAT 0.1, DOUBLE 0.1 = FLOAT 0.1 is false.
+ *   - The accepted pairs split the types into groups that share no type, so judging each term alone keeps every
+ *     equivalence class within one value space.
+ *
+ * Steps:
+ *   Step 1: integers and NUMERIC share a class.
+ *   Step 2: other columns of different types do not.
+ *   Step 3: strings of the same type share a class only with the same collation.
+ *   Step 4: other columns of the same type share a class, except collections, JSON and PT_TYPE_MAYBE.
+ */
+static bool
+qo_is_transitive_equality (PT_NODE * pt_expr)
+{
+  PT_NODE *lhs = pt_expr->info.expr.arg1;
+  PT_NODE *rhs = pt_eq_right_part (pt_expr);
+
+  /* Step 1: an integer converts to NUMERIC without loss, and NUMERIC values compare exactly */
+  if ((PT_IS_DISCRETE_NUMBER_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_NUMERIC)
+      && (PT_IS_DISCRETE_NUMBER_TYPE (rhs->type_enum) || rhs->type_enum == PT_TYPE_NUMERIC))
+    {
+      return true;
+    }
+
+  /* Step 2: different types */
+  if (lhs->type_enum != rhs->type_enum)
+    {
+      return false;
+    }
+
+  /* Step 3: strings */
+  if (PT_IS_CHAR_STRING_TYPE (lhs->type_enum))
+    {
+      return (lhs->data_type != NULL && rhs->data_type != NULL
+	      && lhs->data_type->info.data_type.collation_id == rhs->data_type->info.data_type.collation_id);
+    }
+
+  /* Step 4: the values of these types can differ in type themselves, and each pair of them converts its own way: the
+   * JSON strings "1" and "1.0" both equal the JSON number 1 */
+  return !(PT_IS_COLLECTION_TYPE (lhs->type_enum) || lhs->type_enum == PT_TYPE_JSON || lhs->type_enum == PT_TYPE_MAYBE);
 }
 
 /*
@@ -5553,7 +5661,7 @@ add_hint (QO_ENV * env, PT_NODE * tree)
 {
   PT_HINT_ENUM hint;
   int i, j, k;
-  QO_NODE *node, *p_node;
+  QO_NODE *node, *p_node = NULL;
   PT_NODE *arg, *p_arg, *spec, *p_spec;
   int last_ordered_idx = 0;
 
@@ -5670,6 +5778,18 @@ add_hint (QO_ENV * env, PT_NODE * tree)
   if (hint & PT_HINT_INDEX_SS)
     {
       add_hint_args (env, tree->info.query.q.select.index_ss, PT_HINT_INDEX_SS);
+    }
+  /* USE_DESC_IDX and NO_DESC_IDX turn every index scan of the block (pt_gen_optimized_plan ()): with either of them
+   * the direction hints only make the tables skip scan candidates */
+  if (hint & PT_HINT_INDEX_SS_ASC)
+    {
+      add_hint_args (env, tree->info.query.q.select.index_ss_asc,
+		     (hint & (PT_HINT_USE_IDX_DESC | PT_HINT_NO_IDX_DESC)) ? PT_HINT_INDEX_SS : PT_HINT_INDEX_SS_ASC);
+    }
+  if (hint & PT_HINT_INDEX_SS_DESC)
+    {
+      add_hint_args (env, tree->info.query.q.select.index_ss_desc,
+		     (hint & (PT_HINT_USE_IDX_DESC | PT_HINT_NO_IDX_DESC)) ? PT_HINT_INDEX_SS : PT_HINT_INDEX_SS_DESC);
     }
   if (hint & PT_HINT_INDEX_LS)
     {
@@ -6156,6 +6276,10 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
       return NULL;
     }
 
+  attr_infop->hist_class = NULL;
+  attr_infop->hist_attr_id = -1;
+  attr_infop->prev_histogram = NULL;
+
   cum_statsp = &attr_infop->cum_stats;
   cum_statsp->type = pt_type_enum_to_db (QO_SEG_PT_NODE (seg)->type_enum);
   cum_statsp->valid_limits = false;
@@ -6396,6 +6520,45 @@ qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src, DB_VALUE * pre
 }
 
 /*
+ * qo_seg_load_histogram () - put the histogram of a segment's column on the segment's name
+ *   return: nothing
+ *   env(in): optimizer environment
+ *   seg(in): segment
+ *
+ * Note: Every reader of a histogram must come through here first; without it the column looks like one that has no
+ *	 histogram.  The blob is looked up again in the class cache, which may have replaced it since qo_get_attr_info ()
+ *	 found it, and copied, since the cache can free it before the term analysis consumes the annotation
+ *	 (qo_copy_histogram_value ()).
+ */
+void
+qo_seg_load_histogram (QO_ENV * env, QO_SEGMENT * seg)
+{
+  QO_ATTR_INFO *info = QO_SEG_INFO (seg);
+  HIST_STATS *hist_stats;
+  int h;
+
+  if (info == NULL || info->hist_class == NULL)
+    {
+      return;
+    }
+
+  hist_stats = QO_GET_HIST_STATS (info->hist_class);
+  if (hist_stats != NULL && hist_stats->attr_ids != NULL)
+    {
+      for (h = 0; h < hist_stats->n_attrs; h++)
+	{
+	  if (hist_stats->attr_ids[h] == info->hist_attr_id)
+	    {
+	      QO_SEG_PT_NODE (seg)->info.name.histogram =
+		qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h], info->prev_histogram);
+	      break;
+	    }
+	}
+    }
+  info->hist_class = NULL;
+}
+
+/*
  * qo_get_attr_info () - Find the ATTR_STATS information about each actual
  *			 attribute that underlies this segment
  *   return: QO_ATTR_INFO *
@@ -6411,7 +6574,6 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   int attr_id;
   QO_ATTR_CUM_STATS *cum_statsp;
   ATTR_STATS *attr_statsp;
-  int attr_hist_statsp_index = 0;
   BTREE_STATS *bt_statsp;
   int n_attrs;
   const char *name;
@@ -6421,11 +6583,7 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   SM_CLASS_CONSTRAINT *consp;
   CLASS_STATS *stats;
   HIST_STATS *hist_stats;
-  DB_VALUE *prev_histogram;
   bool is_reserved_name = false;
-
-  /* the copy an earlier optimization of this tree left: reused when the blob is unchanged */
-  prev_histogram = QO_SEG_PT_NODE (seg)->info.name.histogram;
 
   if ((QO_SEG_PT_NODE (seg))->info.name.meta_class == PT_RESERVED)
     {
@@ -6457,6 +6615,11 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QO_ATTR_INFO));
       return NULL;
     }
+
+  attr_infop->hist_class = NULL;
+  attr_infop->hist_attr_id = -1;
+  /* the copy an earlier optimization of this tree left: reused when the blob is unchanged */
+  attr_infop->prev_histogram = QO_SEG_PT_NODE (seg)->info.name.histogram;
 
   /* initialize QO_ATTR_CUM_STATS structure of QO_ATTR_INFO */
   cum_statsp = &attr_infop->cum_stats;
@@ -6521,9 +6684,8 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 
       /* search the attribute from the class information */
       attr_statsp = stats->attr_stats;
-      attr_hist_statsp_index = 0;
       n_attrs = stats->n_attrs;
-      for (j = 0; j < n_attrs; j++, attr_statsp++, attr_hist_statsp_index++)
+      for (j = 0; j < n_attrs; j++, attr_statsp++)
 	{
 	  if (attr_statsp->id == attr_id)
 	    {
@@ -6540,10 +6702,10 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
       /* set Number of Distinct Values */
       attr_infop->ndv += attr_statsp->ndv;
 
-      /* set histogram. hist_stats->histogram[] is filled in class attribute-list order, which is
+      /* find histogram. hist_stats->histogram[] is filled in class attribute-list order, which is
        * NOT the attr_stats order searched above (attr_stats loses id order on schema updates such
        * as column drops), so match the slot by attribute id instead of reusing that index. */
-      QO_SEG_PT_NODE (seg)->info.name.histogram = NULL;
+      attr_infop->hist_class = NULL;
       /* -1 until the column's slot is found: unknown, so the planner falls back to its default selectivity. 0 would
        * say the column has no NULL and make IS NULL select nothing, as with the empty histogram CREATE TABLE caches,
        * whose slots carry no attribute id (do_cache_empty_histogram (), CBRD-28310) */
@@ -6556,10 +6718,9 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 	    {
 	      if (hist_stats->attr_ids[h] == attr_id)
 		{
-		  /* own a copy: the cache-owned blob can be freed before the term analysis
-		   * consumes this annotation (see qo_copy_histogram_value ()) */
-		  QO_SEG_PT_NODE (seg)->info.name.histogram =
-		    qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h], prev_histogram);
+		  /* copied when a predicate needs it (qo_seg_load_histogram ()) */
+		  attr_infop->hist_class = class_info_entryp;
+		  attr_infop->hist_attr_id = attr_id;
 		  QO_SEG_PT_NODE (seg)->info.name.null_frequency = hist_stats->null_frequency[h];
 		  break;
 		}
@@ -9478,7 +9639,7 @@ qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
 
   /* check hint */
   if ((tree->info.query.q.select.hint & PT_HINT_NO_INDEX_SS)
-      || !(tree->info.query.q.select.hint & PT_HINT_INDEX_SS) || !(QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS))
+      || !(tree->info.query.q.select.hint & PT_HINT_INDEX_SS_ANY) || !(QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS_ANY))
     {
       return false;
     }
@@ -10912,7 +11073,8 @@ qo_build_implied_seg_roots (QO_ENV * env, int *root_arr)
       PT_NODE *tpe;
       int r1, r2;
 
-      if (!QO_INNER_JOIN_TERM (jterm) || !qo_is_equi_join_term (jterm))
+      /* only the terms that qo_analyze_term () let into an equivalence class */
+      if (!QO_INNER_JOIN_TERM (jterm) || QO_TERM_NOMINAL_SEG (jterm) == NULL)
 	{
 	  continue;
 	}
@@ -10939,11 +11101,6 @@ qo_build_implied_seg_roots (QO_ENV * env, int *root_arr)
       s1 = QO_TERM_SEG (jterm);
       s2 = QO_TERM_OID_SEG (jterm);
       if (s1 == NULL || s2 == NULL)
-	{
-	  continue;
-	}
-
-      if (QO_NODE_IS_SEMI_ANTI_JOIN (QO_SEG_HEAD (s1)) || QO_NODE_IS_SEMI_ANTI_JOIN (QO_SEG_HEAD (s2)))
 	{
 	  continue;
 	}

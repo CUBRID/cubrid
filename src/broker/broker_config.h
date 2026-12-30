@@ -158,6 +158,16 @@ enum t_keep_con_value
 };
 typedef enum t_keep_con_value T_KEEP_CON_VALUE;
 
+/* MULTI_STATEMENT_UNEXECUTED: what an execution that runs only the first statement of a text of several statements
+ * does with the text (execute without CCI_EXEC_QUERY_ALL, execute_array, execute_batch) */
+enum t_multi_stmt_unexecuted_value
+{
+  MULTI_STMT_UNEXECUTED_ERROR = 0,	/* refuse the execution (ER_IT_MULTIPLE_STATEMENT) */
+  MULTI_STMT_UNEXECUTED_IGNORE = 1,	/* run the first statement only, and note the others in the SQL log */
+  MULTI_STMT_UNEXECUTED_DEFAULT = MULTI_STMT_UNEXECUTED_ERROR
+};
+typedef enum t_multi_stmt_unexecuted_value T_MULTI_STMT_UNEXECUTED_VALUE;
+
 enum t_access_mode_value
 {
   READ_WRITE_ACCESS_MODE = 0,
@@ -274,6 +284,7 @@ struct t_broker_info
   int cas_rctime;		/* sec */
 
   char trigger_action_flag;	/* enable or disable trigger action */
+  char multi_stmt_unexecuted;	/* MULTI_STATEMENT_UNEXECUTED (T_MULTI_STMT_UNEXECUTED_VALUE) */
 
   char shard_flag;
   /* from here, these are used only in shard */
@@ -325,6 +336,7 @@ extern int conf_get_value_table_on_off (const char *value);
 extern int conf_get_value_table_allow_deny (const char *value);
 extern int conf_get_value_sql_log_mode (const char *value);
 extern int conf_get_value_keep_con (const char *value);
+extern int conf_get_value_multi_stmt_unexecuted (const char *value);
 extern int conf_get_value_access_mode (const char *value);
 extern int conf_get_value_connect_order (const char *value);
 

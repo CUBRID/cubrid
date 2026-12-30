@@ -706,12 +706,19 @@ pt_is_analytic_function (PARSER_CONTEXT * parser, const PT_NODE * node)
 bool
 pt_is_expr_wrapped_function (PARSER_CONTEXT * parser, const PT_NODE * node)
 {
-  FUNC_CODE function_type;
+  return node->node_type == PT_FUNCTION && pt_is_expr_wrapped_fcode (node->info.function.function_type);
+}
 
-  if (node->node_type == PT_FUNCTION)
-    {
-      function_type = node->info.function.function_type;
-      if (function_type == F_INSERT_SUBSTRING
+/*
+ * pt_is_expr_wrapped_fcode () - whether a function is one the grammar wraps in an expression, which the client can
+ *	evaluate
+ *   return: true if so
+ *   function_type(in): function code
+ */
+bool
+pt_is_expr_wrapped_fcode (FUNC_CODE function_type)
+{
+  return (function_type == F_INSERT_SUBSTRING
 	  || function_type == F_ELT
 	  || function_type == F_JSON_ARRAY
 	  || function_type == F_JSON_ARRAY_APPEND || function_type == F_JSON_ARRAY_INSERT
@@ -732,13 +739,7 @@ pt_is_expr_wrapped_function (PARSER_CONTEXT * parser, const PT_NODE * node)
 	  || function_type == F_JSON_SET
 	  || function_type == F_JSON_TYPE || function_type == F_JSON_UNQUOTE || function_type == F_JSON_VALID
 	  || function_type == F_REGEXP_COUNT || function_type == F_REGEXP_INSTR || function_type == F_REGEXP_LIKE
-	  || function_type == F_REGEXP_REPLACE || function_type == F_REGEXP_SUBSTR)
-	{
-	  return true;
-	}
-    }
-
-  return false;
+	  || function_type == F_REGEXP_REPLACE || function_type == F_REGEXP_SUBSTR);
 }
 
 /*
@@ -1040,6 +1041,13 @@ pt_find_aggregate_functions_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *
 	      else if (select_stack->next == NULL)
 		{
 		  info->base_count++;
+
+		  if (tree->info.function.all_or_distinct == PT_ALL && tree->info.function.function_type != PT_MIN
+		      && tree->info.function.function_type != PT_MAX)
+		    {
+		      /* SUM (1) needs each row, as COUNT (*) does */
+		      info->disable_loose_scan = true;
+		    }
 		}
 	    }
 	}
@@ -1515,18 +1523,21 @@ pt_is_ddl_node_type (PT_NODE_TYPE node_type)
     case PT_ALTER_STORED_PROCEDURE:
     case PT_ALTER_TRIGGER:
     case PT_ALTER_USER:
+    case PT_ALTER_PACKAGE:
     case PT_CREATE_ENTITY:
     case PT_CREATE_INDEX:
     case PT_CREATE_SERIAL:
     case PT_CREATE_STORED_PROCEDURE:
     case PT_CREATE_TRIGGER:
     case PT_CREATE_USER:
+    case PT_CREATE_PACKAGE:
     case PT_DROP:
     case PT_DROP_INDEX:
     case PT_DROP_SERIAL:
     case PT_DROP_STORED_PROCEDURE:
     case PT_DROP_TRIGGER:
     case PT_DROP_USER:
+    case PT_DROP_PACKAGE:
     case PT_GRANT:
     case PT_RENAME:
     case PT_REVOKE:
@@ -2281,7 +2292,7 @@ pt_check_level_expr (PARSER_CONTEXT * parser, PT_NODE * expr, bool * has_greater
     case PT_RANGE:
     case PT_EQ_SOME:
     case PT_IS_IN:
-      if (arg1->info.expr.op == PT_LEVEL)
+      if (PT_IS_EXPR_NODE (arg1) && arg1->info.expr.op == PT_LEVEL)
 	{
 	  *has_lesser = true;
 	  *has_greater = true;
@@ -5607,15 +5618,11 @@ pt_rewrite_to_auto_param (PARSER_CONTEXT * parser, PT_NODE * value)
 
       /* Copy the DB_VALUE to parser->host_variables */
       host_var_val = parser->host_variables + host_var->info.host_var.index;
+      db_make_null (host_var_val);
       val = pt_value_to_db (parser, value);
-      /* TODO Is it ok to ignore errors here? */
-      if (val != NULL)
+      if (val != NULL && pr_clone_value (val, host_var_val) != NO_ERROR)
 	{
-	  (void) pr_clone_value (val, host_var_val);
-	}
-      else
-	{
-	  db_make_null (host_var_val);
+	  PT_ERRORc (parser, value, er_msg ());
 	}
     }
   parser_free_tree (parser, value);
@@ -6382,7 +6389,7 @@ pt_assign_host_var_positions (PARSER_CONTEXT * parser, PT_NODE * statement, PT_N
 {
   PT_HOST_VAR_POSITION_WALK walk;
 
-  /* the semantic compilation of PL static SQL only prints the text again: its execution binds and derives */
+  /* the semantic compilation of PL static SQL only makes its text from the original: its execution binds and derives */
   if (statement == NULL || parser->host_var_count <= 0 || parser->host_variables == NULL
       || parser->host_var_expected_domains == NULL || pt_has_error (parser) || parser->flag.is_parsing_static_sql)
     {
@@ -9339,7 +9346,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                 "CONCAT ('GRANT ', "
                 "GROUP_CONCAT([auth_type] ORDER BY 1 SEPARATOR ', '), "
                 "' ON ',"
-                "IF ([object_type]=5, 'PROCEDURE ', ''), "
+                "CASE [object_type] WHEN 5 THEN 'PROCEDURE ' WHEN 6 THEN 'PACKAGE ' ELSE '' END, "
                 "[unique_name], "
                 "' TO ',"
                 "[grantee_name],"
@@ -9400,6 +9407,33 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                                 ") "
                         ") "
         "UNION ALL "
+                "SELECT "
+                        "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
+                        "CAST ([a].[grantee].[name] AS VARCHAR(255)) AS [grantee_name], " /* string -> varchar(255) */
+                        "[a].[object_type] AS [object_type], "
+                        "[p].[unique_name] AS [unique_name], "
+                        "[a].[auth_type] AS [auth_type], "
+                        "[a].[is_grantable] AS [is_grantable] "
+                "FROM "
+                        "[_db_auth] AS [a], [_db_package] AS [p] "
+                "WHERE "
+                        "[a].[object_of] = [p] "
+                        "AND [a].[object_type] = 6 "
+                        "AND MOD ([p].[flags], 2) = 0 " /* PKG_FLAGS_SYSTEM_GENERATED */
+                        "AND ( "
+                        "[a].[grantee].[name] = '%1$s' "
+                        "OR "
+                        "SET {[a].[grantee].[name]} SUBSETEQ ("
+                                "SELECT "
+                                        "SUM (SET {[t].[g].[name]}) "
+                                "FROM "
+                                        /* AU_USER_CLASS_NAME */
+                                        "[_db_user] AS [u], TABLE ([u].[groups]) AS [t] ([g]) "
+                                "WHERE "
+                                        "[u].[name] = '%1$s'"
+                                ") "
+                        ") "
+        "UNION ALL "
                 /* unique_name holds the name of the system object, so the outer query prints "ON <name>" */
                 "SELECT "
                         "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
@@ -9433,7 +9467,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
         "ORDER BY 1;";
   // *INDENT-ON*
 
-  const int buffer_size = 4096;	// length of query (2131) + identifier (255) * 6 + WHEN clauses (256) < 4096
+  const int buffer_size = 8192;	// length of query (2795) + identifier (255) * 8 + WHEN clauses (256) < 8192
   char buffer[buffer_size];
   memset (buffer, 0, buffer_size);
   char system_object_when_clauses[256];
@@ -9706,6 +9740,19 @@ pt_split_delete_stmt (PARSER_CONTEXT * parser, PT_NODE * delete_stmt)
 	  if (last_new_del_stmt != NULL)
 	    {
 	      last_new_del_stmt->info.delete_.hint = delete_stmt->info.delete_.hint;
+	      /* the table lists stay behind: an index skip scan hint that names tables must not reach the others */
+	      if (delete_stmt->info.delete_.index_ss_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS;
+		}
+	      if (delete_stmt->info.delete_.index_ss_asc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_ASC;
+		}
+	      if (delete_stmt->info.delete_.index_ss_desc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_DESC;
+		}
 	      last_new_del_stmt->flag.recompile = delete_stmt->flag.recompile;
 	      if ((last_new_del_stmt->info.delete_.hint & PT_HINT_LK_TIMEOUT)
 		  && delete_stmt->info.delete_.waitsecs_hint != NULL)
@@ -10709,61 +10756,6 @@ pt_check_grammar_charset_collation (PARSER_CONTEXT * parser, PT_NODE * charset_n
     }
 
   return NO_ERROR;
-}
-
-/*
- * pt_make_tuple_value_reference () - create a PT_TUPLE_VALUE node for a
- *				      SELECT list of a SELECT statement
- * return : new node or NULL
- * parser (in)	    : parser context
- * name (in)	    : name node
- * select_list (in) : select list of a query
- * cursor_p (in)    : cursor for the query
- */
-PT_NODE *
-pt_make_tuple_value_reference (PARSER_CONTEXT * parser, PT_NODE * name, PT_NODE * select_list, CURSOR_ID * cursor_p)
-{
-  int index = 0;
-  PT_NODE *node = NULL, *new_col = NULL, *last_node = NULL, *next = NULL;
-
-  assert_release (select_list != NULL);
-
-  for (node = select_list, index = 0; node != NULL; node = node->next, index++)
-    {
-      if (pt_check_path_eq (parser, node, name) == 0)
-	{
-	  /* found it, just make a tuple_value reference to it */
-	  next = name->next;
-	  name->next = NULL;
-	  name = pt_tuple_value (parser, name, cursor_p, index);
-	  name->next = next;
-	  return name;
-	}
-      last_node = node;
-    }
-
-  next = name->next;
-  name->next = NULL;
-
-  /* add it to the end of the select_list */
-  new_col = parser_copy_tree (parser, name);
-  if (new_col == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "allocate new node");
-      return NULL;
-    }
-  last_node->next = new_col;
-
-  /* change name to tuple value */
-  name = pt_tuple_value (parser, name, cursor_p, index);
-  if (name == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "allocate new node");
-      return NULL;
-    }
-  name->next = next;
-
-  return name;
 }
 
 /*
@@ -12096,6 +12088,35 @@ pt_recompile_for_limit_optimizations (PARSER_CONTEXT * parser, PT_NODE * stateme
 }
 
 /*
+ * pt_is_limit_unseen () - whether the LIMIT or ORDERBY_NUM () bound of a query is a host variable whose value this
+ *			   compilation does not have, as at the prepare of a driver
+ * return : true/false
+ * parser (in) : parser context
+ * statement (in) : statement
+ */
+bool
+pt_is_limit_unseen (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  DB_VALUE limit_val;
+  bool unseen;
+
+  if (parser->flag.set_host_var || parser->host_var_count == 0)
+    {
+      return false;
+    }
+
+  /* a host variable without a value reads as NULL (pt_get_query_limit_from_limit ()); so does LIMIT NULL, for which
+   * the check of the first execution gives the answer the prepare would */
+  if (pt_get_query_limit_value (parser, statement, &limit_val, true) != NO_ERROR)
+    {
+      return false;
+    }
+  unseen = DB_IS_NULL (&limit_val);
+  pr_clear_value (&limit_val);
+  return unseen;
+}
+
+/*
  * pt_make_query_show_trace () -
  *   return: node
  */
@@ -12193,258 +12214,1028 @@ pt_has_non_groupby_column_node (PARSER_CONTEXT * parser, PT_NODE * node, void *a
   return node;
 }
 
-static DB_DEFAULT_EXPR_TYPE
-parse_default_expr_type (const char *str, const int str_size, int *next_len)
+/* Compact DEFAULT Tree: a minimal VALUE/OP expression IR persisted for a
+ * residual DEFAULT expression, rehydratable into a PT_NODE without re-parsing:
+ * re-parsing the stored source text would re-run name resolution and semantic
+ * typing under whatever session the class happens to load in, while this
+ * stream restores the already type-checked tree (resolved result domains
+ * included) deterministically.
+ * Stream layout (all multi-byte fields via OR_BUF):
+ *   version(byte = PT_CDT_VERSION)  volatility(int)  si_requirement(int)  node
+ *   node := VALUE_TAG(int)  db_value(or_put_value, domain included)
+ *         | OP_TAG(int)     op(int)  qualifier(int)  node_flags(int)  volatility(int)  si_requirement(int)
+ *                          result domain  arity(int)  node*arity
+ *         | FUNC_TAG(int)   fcode(int)  qualifier(int = 0)  node_flags(int = 0)  volatility(int)
+ *                          si_requirement(int)  result domain  arity(int)  node*arity
+ * A PT_FUNCTION_HOLDER wrapper is transparent: its held PT_FUNCTION is stored.
+ * The volatility and si_requirement at the head are those of the whole tree, for a reader that needs only them
+ * (pt_compact_default_tree_properties).  Those of a node are the ones of the overload type checking matched for it
+ * (not combined with its operands'): a rehydrated tree is not type-checked again, and the code alone does not tell
+ * RAND () from RAND (seed).
+ * node_flags holds what type checking left on a PT_EXPR that its code does not tell (PT_CDT_NODE_*).
+ */
+#define PT_CDT_VERSION 1
+#define PT_CDT_TAG_VALUE 1	/* PT_VALUE */
+#define PT_CDT_TAG_OP 2		/* PT_EXPR (PT_OP_TYPE) */
+#define PT_CDT_TAG_FUNC 3	/* PT_FUNCTION_HOLDER (FUNC_CODE) */
+
+/* continued_case, an unparse hint of CONCAT/CONCAT_WS/FIELD and the CASE/DECODE/COALESCE/LEAST/GREATEST chains:
+ * without it a rehydrated residual prints in another form than the original expression */
+#define PT_CDT_NODE_CONTINUED_CASE 0x1
+/* a CAST that return_null_on_function_errors made non-failing where the DEFAULT was defined: it is non-failing
+ * again only in a session that has the parameter on */
+#define PT_CDT_NODE_NOFAIL_BY_PARAM 0x2
+#define PT_CDT_NODE_FLAGS (PT_CDT_NODE_CONTINUED_CASE | PT_CDT_NODE_NOFAIL_BY_PARAM)
+
+/*
+ * pt_cdt_canonical_domain () - canonicalize a result domain before packing
+ *   return: the canonical (cached) domain
+ *   domain(in): result domain of an OP/FUNC node
+ *
+ * A floating precision (-1) on a varying type and the type's maximum
+ * precision are the same domain, but or_put_domain encodes them differently
+ * (or_get_domain always restores the maximum-precision built-in).  Pack the
+ * read-back canonical form so serialize(rehydrate(stream)) is byte-identical.
+ * A BLOB or CLOB domain uses neither its codeset nor its collation and does not read back with them: pack the
+ * default domain of the type.
+ */
+static TP_DOMAIN *
+pt_cdt_canonical_domain (TP_DOMAIN * domain)
 {
-  if (str_size < 4)
+  int max_precision;
+
+  if (domain != NULL && (TP_DOMAIN_TYPE (domain) == DB_TYPE_BLOB || TP_DOMAIN_TYPE (domain) == DB_TYPE_CLOB))
     {
-      *next_len = 0;
-      return DB_DEFAULT_NONE;
+      return tp_domain_resolve_default (TP_DOMAIN_TYPE (domain));
     }
 
-  switch (str[0])
+  if (domain == NULL || domain->precision != TP_FLOATING_PRECISION_VALUE)
     {
-    case 'S':
-      if (str_size >= 13 && strncmp (str, "SYS_TIMESTAMP", 13) == 0)
-	{
-	  *next_len = 13;
-	  return DB_DEFAULT_SYSTIMESTAMP;
-	}
-      if (str_size >= 12 && strncmp (str, "SYS_DATETIME", 12) == 0)
-	{
-	  *next_len = 12;
-	  return DB_DEFAULT_SYSDATETIME;
-	}
-      if (str_size >= 10 && strncmp (str, "SYS_GUID()", 10) == 0)
-	{
-	  *next_len = 10;
-	  return DB_DEFAULT_SYSGUID;
-	}
-      if (str_size >= 8)
-	{
-	  if (strncmp (str, "SYS_DATE", 8) == 0)
-	    {
-	      *next_len = 8;
-	      return DB_DEFAULT_SYSDATE;
-	    }
-	  if (strncmp (str, "SYS_TIME", 8) == 0)
-	    {
-	      *next_len = 8;
-	      return DB_DEFAULT_SYSTIME;
-	    }
-	}
-      break;
-
-    case 'C':
-      if (str_size >= 17 && strncmp (str, "CURRENT_TIMESTAMP", 17) == 0)
-	{
-	  *next_len = 17;
-	  return DB_DEFAULT_CURRENTTIMESTAMP;
-	}
-      if (str_size >= 16 && strncmp (str, "CURRENT_DATETIME", 16) == 0)
-	{
-	  *next_len = 16;
-	  return DB_DEFAULT_CURRENTDATETIME;
-	}
-      if (str_size >= 12)
-	{
-	  if (strncmp (str, "CURRENT_DATE", 12) == 0)
-	    {
-	      *next_len = 12;
-	      return DB_DEFAULT_CURRENTDATE;
-	    }
-	  if (strncmp (str, "CURRENT_TIME", 12) == 0)
-	    {
-	      *next_len = 12;
-	      return DB_DEFAULT_CURRENTTIME;
-	    }
-	  if (strncmp (str, "CURRENT_USER", 12) == 0)
-	    {
-	      *next_len = 12;
-	      return DB_DEFAULT_CURR_USER;
-	    }
-	}
-      break;
-
-    case 'U':
-      if (str_size >= 16 && strncmp (str, "UNIX_TIMESTAMP()", 16) == 0)
-	{
-	  *next_len = 16;
-	  return DB_DEFAULT_UNIX_TIMESTAMP;
-	}
-      if (str_size >= 7 && strncmp (str, "UUID(4)", 7) == 0)
-	{
-	  *next_len = 7;
-	  return DB_DEFAULT_UUIDV4;
-	}
-      if (str_size >= 7 && strncmp (str, "UUID(7)", 7) == 0)
-	{
-	  *next_len = 7;
-	  return DB_DEFAULT_UUIDV7;
-	}
-      if (str_size >= 6 && strncmp (str, "USER()", 6) == 0)
-	{
-	  *next_len = 6;
-	  return DB_DEFAULT_USER;
-	}
-      if (str_size >= 4 && strncmp (str, "USER", 4) == 0)
-	{
-	  *next_len = 4;
-	  return DB_DEFAULT_CURR_USER;
-	}
-      break;
+      return domain;
     }
 
-  *next_len = 0;
-  return DB_DEFAULT_NONE;
+  switch (TP_DOMAIN_TYPE (domain))
+    {
+    case DB_TYPE_VARCHAR:
+      max_precision = DB_MAX_VARCHAR_PRECISION;
+      break;
+    case DB_TYPE_VARBIT:
+      max_precision = DB_MAX_VARBIT_PRECISION;
+      break;
+    default:
+      return domain;
+    }
+
+  TP_DOMAIN *canonical = tp_domain_copy (domain, false);
+
+  if (canonical == NULL)
+    {
+      return domain;
+    }
+  canonical->precision = max_precision;
+
+  return tp_domain_cache (canonical);
 }
 
 /*
- * pt_get_default_expression_from_string () - get default value from string
- * return : error code or NO_ERROR
+ * pt_cdt_put_node_header () - emit the uniform OP/FUNC node header: tag,
+ *	code, qualifier, node_flags, volatility, si_requirement, canonical result domain, 32-bit alignment
+ *   return: NO_ERROR or error code
  *
- * parser (in)		  : parser context
- * str (in) : default expression string
- * str_size (in) : default expression string size
- * default_expr (out)	  : default expression
+ * On overflow this returns ER_TF_BUFFER_OVERFLOW before anything is written 
+ * past the buffer, which lets pt_cdt_serialize retry with a larger buffer.
  */
-void
-pt_get_default_expression_from_string (PARSER_CONTEXT * parser, const char *str, const int str_size,
-				       DB_DEFAULT_EXPR * default_expr)
+static int
+pt_cdt_put_node_header (PARSER_CONTEXT * parser, OR_BUF * buf, PT_NODE * node, int tag, int code, int qualifier,
+			int node_flags, PT_VOLATILITY volatility, int si_requirement)
 {
-  assert (parser != NULL && default_expr != NULL);
-  assert (str != NULL && str_size > 0);
+  TP_DOMAIN *domain;
+  int rc;
 
-  classobj_initialize_default_expr (default_expr);
-
-  std::string expr_str (str, str_size);
-
-  int curr_idx = 0;
-  int curr_len = str_size;
-
-  const int to_char_size = sizeof ("TO_CHAR(") - 1;
-  if (str_size > to_char_size && strncmp (str, "TO_CHAR(", to_char_size) == 0)
+  domain = pt_cdt_canonical_domain (pt_xasl_node_to_domain (parser, node));
+  if (domain == NULL)
     {
-      curr_idx += to_char_size;
-      curr_len -= to_char_size;
-      default_expr->default_expr_op = T_TO_CHAR;
+      /* an admissible node is type-checked; without a result domain the tree
+       * cannot be serialized faithfully (or_put_domain cannot take NULL) */
+      return ER_FAILED;
     }
 
-  int parsed_len;
-  default_expr->default_expr_type = parse_default_expr_type (&str[curr_idx], curr_len, &parsed_len);
-  curr_idx += parsed_len;
-  curr_len -= parsed_len;
+  /* everything written below plus the arity int the caller writes right
+   * after this header */
+  int header_ints_size = 6 * OR_INT_SIZE;	/* tag, code, qualifier, node_flags, volatility, si_requirement */
+  int aligned_domain_size = DB_ALIGN (or_packed_domain_size (domain, 0), INT_ALIGNMENT);
+  int arity_size = OR_INT_SIZE;
 
-  if (default_expr->default_expr_op == T_TO_CHAR)
+  if (buf->ptr + header_ints_size + aligned_domain_size + arity_size > buf->endptr)
     {
-      // find next '\''
-      const char *formatted_string = strchr (&str[curr_idx], '\'') + 1;
+      return ER_TF_BUFFER_OVERFLOW;
+    }
 
-      // get remaining length before the last '\''
-      int remaining_len = strchr (formatted_string, '\'') - formatted_string;
+  or_put_int (buf, tag);
+  or_put_int (buf, code);
+  or_put_int (buf, qualifier);
+  or_put_int (buf, node_flags);
+  or_put_int (buf, (int) volatility);
+  or_put_int (buf, si_requirement);
+  rc = or_put_domain (buf, domain, 0, 0);
+  if (rc == NO_ERROR)
+    {
+      rc = or_put_align32 (buf);
+    }
+  return rc;
+}
 
-      default_expr->default_expr_format = strndup (formatted_string, remaining_len);
+static int
+pt_cdt_put_node (PARSER_CONTEXT * parser, OR_BUF * buf, PT_NODE * node)
+{
+  int rc = NO_ERROR;
+  int arity, i;
+  int node_flags;
+  PT_NODE *args[3] = { NULL, NULL, NULL };
+  PT_NODE *arg;
+
+  if (node == NULL)
+    {
+      return ER_FAILED;
+    }
+
+  switch (node->node_type)
+    {
+    case PT_VALUE:
+      {
+	DB_VALUE *db_value = pt_value_to_db (parser, node);
+
+	if (db_value == NULL)
+	  {
+	    return ER_FAILED;
+	  }
+
+	/* pre-check the space: see pt_cdt_put_node_header.  or_packed_value_size
+	 * is the exact pair of or_put_value and already includes the trailing
+	 * pad up to a 4-byte boundary. */
+	int tag_size = OR_INT_SIZE;
+	int packed_value_size = or_packed_value_size (db_value, 1, 1, 0);
+
+	if (buf->ptr + tag_size + packed_value_size > buf->endptr)
+	  {
+	    return ER_TF_BUFFER_OVERFLOW;
+	  }
+
+	or_put_int (buf, PT_CDT_TAG_VALUE);
+	rc = or_put_value (buf, db_value, 1, 1, 0);
+	if (rc == NO_ERROR)
+	  {
+	    or_put_align32 (buf);
+	  }
+	return rc;
+      }
+
+    case PT_EXPR:
+      if (node->info.expr.op == PT_FUNCTION_HOLDER)
+	{
+	  /* transparent wrapper of a PT_FUNCTION */
+	  return pt_cdt_put_node (parser, buf, node->info.expr.arg1);
+	}
+
+      node_flags = node->info.expr.continued_case ? PT_CDT_NODE_CONTINUED_CASE : 0;
+      /* FIELD, the only operator that makes a CAST non-failing whatever the parameter, is not admissible.  A restored
+       * CAST keeps its mark in a session that has the parameter off. */
+      if (node->info.expr.op == PT_CAST
+	  && (PT_EXPR_INFO_IS_FLAGED (node, PT_EXPR_INFO_CAST_NOFAIL) || node->flag.nofail_by_param))
+	{
+	  node_flags |= PT_CDT_NODE_NOFAIL_BY_PARAM;
+	}
+      rc = pt_cdt_put_node_header (parser, buf, node, PT_CDT_TAG_OP, (int) node->info.expr.op,
+				   (int) node->info.expr.qualifier, node_flags, node->info.expr.expr_volatility,
+				   node->info.expr.expr_si_requirement);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+
+      args[0] = node->info.expr.arg1;
+      args[1] = node->info.expr.arg2;
+      args[2] = node->info.expr.arg3;
+      arity = (args[0] != NULL) + (args[1] != NULL) + (args[2] != NULL);
+
+      /* operand positions must form a prefix so they restore positionally */
+      if ((args[1] != NULL && args[0] == NULL) || (args[2] != NULL && args[1] == NULL))
+	{
+	  return ER_FAILED;
+	}
+
+      or_put_int (buf, arity);
+      for (i = 0; i < arity && rc == NO_ERROR; i++)
+	{
+	  rc = pt_cdt_put_node (parser, buf, args[i]);
+	}
+      return rc;
+
+    case PT_FUNCTION:
+      rc = pt_cdt_put_node_header (parser, buf, node, PT_CDT_TAG_FUNC, (int) node->info.function.function_type, 0, 0,
+				   node->info.function.expr_volatility, node->info.function.expr_si_requirement);
+      if (rc != NO_ERROR)
+	{
+	  return rc;
+	}
+
+      arity = pt_length_of_list (node->info.function.arg_list);
+      or_put_int (buf, arity);
+      for (arg = node->info.function.arg_list; arg != NULL && rc == NO_ERROR; arg = arg->next)
+	{
+	  rc = pt_cdt_put_node (parser, buf, arg);
+	}
+      return rc;
+
+    default:
+      /* admissibility leaves only VALUE/OP nodes in a DEFAULT expression */
+      return ER_FAILED;
     }
 }
 
-PT_NODE *
-pt_make_default_value_tree_from_default_expr (PARSER_CONTEXT * parser, const DB_DEFAULT_EXPR * default_expr)
+static int
+pt_cdt_serialize (PARSER_CONTEXT * parser, PT_NODE * expr, char **stream, int *stream_size)
 {
-  PT_NODE *default_value = NULL;
+  size_t buf_size = 4096;
+  const size_t max_size = 1024 * 1024;
+  char *data = NULL;
+  OR_BUF buf;
+  int rc;
+  PT_VOLATILITY volatility;
+  PT_NODE *unclassified_node = NULL;
 
-  assert (default_expr != NULL);
-  assert (default_expr->default_expr_type != DB_DEFAULT_NONE);
+  assert (parser != NULL && expr != NULL && stream != NULL && stream_size != NULL);
 
-  default_value = pt_make_expression_default_expr (parser, NULL, default_expr->default_expr_type);
-  if (default_value == NULL)
+  *stream = NULL;
+  *stream_size = 0;
+
+  volatility = pt_get_expr_tree_volatility (expr, &unclassified_node);
+  if (!PT_VOLATILITY_IS_RESIDUAL (volatility))
+    {
+      /* only a residual DEFAULT is stored as a tree */
+      assert (false);
+      return ER_FAILED;
+    }
+
+  /* the stream is small by design; grow geometrically on overflow */
+  for (; buf_size <= max_size; buf_size *= 2)
+    {
+      data = (char *) malloc (buf_size);
+      if (data == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, buf_size);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+
+      or_init (&buf, data, buf_size);
+      rc = or_put_byte (&buf, PT_CDT_VERSION);
+      if (rc == NO_ERROR)
+	{
+	  rc = or_put_align32 (&buf);
+	}
+      if (rc == NO_ERROR)
+	{
+	  rc = or_put_int (&buf, (int) volatility);
+	}
+      if (rc == NO_ERROR)
+	{
+	  rc = or_put_int (&buf, pt_get_expr_tree_si_requirement (expr));
+	}
+      if (rc == NO_ERROR)
+	{
+	  rc = pt_cdt_put_node (parser, &buf, expr);
+	}
+
+      if (rc == NO_ERROR)
+	{
+	  /* the over-allocation is not worth reclaiming: the caller frees the
+	   * stream as soon as it is copied into a catalog property */
+	  *stream = data;
+	  *stream_size = CAST_BUFLEN (buf.ptr - buf.buffer);
+	  return NO_ERROR;
+	}
+
+      free_and_init (data);
+      if (rc != ER_TF_BUFFER_OVERFLOW)
+	{
+	  return rc;
+	}
+    }
+
+  return ER_TF_BUFFER_OVERFLOW;
+}
+
+/*
+ * pt_compact_default_tree_to_stream () - serializes a residual DEFAULT
+ *	expression into its Compact DEFAULT Tree stream
+ *   return: NO_ERROR or error code
+ *   parser(in): parser context
+ *   expr(in): the residual DEFAULT expression
+ *   stream(out): malloc'ed stream (caller frees)
+ *   stream_size(out): stream size in bytes
+ */
+int
+pt_compact_default_tree_to_stream (PARSER_CONTEXT * parser, PT_NODE * expr, char **stream, int *stream_size)
+{
+  int error = pt_cdt_serialize (parser, expr, stream, stream_size);
+
+#if !defined (NDEBUG)
+  if (error == NO_ERROR)
+    {
+      /* format invariant: rehydrating and re-serializing must reproduce the
+       * identical stream */
+      PT_NODE *rehydrated = pt_compact_default_tree_from_stream (parser, *stream, *stream_size);
+      char *verify_stream = NULL;
+      int verify_size = 0;
+      int rc;
+
+      assert (rehydrated != NULL);
+      if (rehydrated != NULL)
+	{
+	  rc = pt_cdt_serialize (parser, rehydrated, &verify_stream, &verify_size);
+	  assert (rc == NO_ERROR && verify_size == *stream_size && memcmp (verify_stream, *stream, verify_size) == 0);
+	  free_and_init (verify_stream);
+	  parser_free_tree (parser, rehydrated);
+	}
+    }
+#endif
+
+  return error;
+}
+
+/* A stored tree keeps these codes as numbers, so a code inserted before the last one would make an existing tree
+ * read as another operator. Add a new code at the end, and move the check here to it. */
+static_assert (PT_CFILE_TO_CLOB == 700, "PT_OP_TYPE order changed: add a new code right before PT_LAST_OPCODE");
+static_assert (PT_PERCENTILE_DISC == 976, "FUNC_CODE order changed: add a new code right before PT_LAST_FUNC_CODE");
+static_assert (PT_PLCSQL_BLOCK == 3144, "PT_MISC_TYPE order changed: add a new value at the end");
+
+/*
+ * pt_cdt_data_type_from_domain () - the data type node of a restored node's result domain
+ *   return: data type node, or NULL
+ *   domain(in): the stored result domain
+ *
+ * A BLOB or CLOB domain holds a precision, a codeset and a collation as VARBIT and VARCHAR do, but
+ * pt_domain_to_data_type keeps none of them for it: take them from the domain, so the restored node has the
+ * domain that was stored.
+ */
+static PT_NODE *
+pt_cdt_data_type_from_domain (PARSER_CONTEXT * parser, TP_DOMAIN * domain)
+{
+  PT_NODE *data_type = pt_domain_to_data_type (parser, domain);
+
+  if (data_type != NULL && (TP_DOMAIN_TYPE (domain) == DB_TYPE_BLOB || TP_DOMAIN_TYPE (domain) == DB_TYPE_CLOB))
+    {
+      data_type->info.data_type.precision = db_domain_precision (domain);
+      data_type->info.data_type.units = db_domain_codeset (domain);
+      data_type->info.data_type.collation_id = db_domain_collation_id (domain);
+      data_type->info.data_type.collation_flag = domain->collation_flag;
+    }
+
+  return data_type;
+}
+
+static PT_NODE *
+pt_cdt_get_node (PARSER_CONTEXT * parser, OR_BUF * buf)
+{
+  int rc = NO_ERROR;
+  int tag, code, qualifier, node_flags = 0, volatility = PT_VOLATILITY_UNSET, si_requirement = PT_SI_NONE;
+  int arity, i;
+  int is_null = 0;
+  TP_DOMAIN *domain = NULL;
+  PT_NODE *node = NULL;
+  PT_NODE *args[3] = { NULL, NULL, NULL };
+  PT_NODE *arg_list = NULL;
+
+  tag = or_get_int (buf, &rc);
+  if (rc != NO_ERROR)
     {
       return NULL;
     }
 
-  if (default_expr->default_expr_op == NULL_DEFAULT_EXPRESSION_OPERATOR)
+  if (tag == PT_CDT_TAG_VALUE)
     {
-      return default_value;
+      DB_VALUE db_value;
+
+      db_make_null (&db_value);
+      if (or_get_value (buf, &db_value, NULL, -1, true) != NO_ERROR)
+	{
+	  return NULL;
+	}
+      if (or_get_align32 (buf) != NO_ERROR)
+	{
+	  pr_clear_value (&db_value);
+	  return NULL;
+	}
+      node = pt_dbval_to_value (parser, &db_value);
+      pr_clear_value (&db_value);
+      return node;
     }
 
-  if (default_expr->default_expr_op == T_TO_CHAR)
+  if (tag != PT_CDT_TAG_OP && tag != PT_CDT_TAG_FUNC)
     {
-      PT_NODE *arg1, *arg2, *arg3;
-      bool has_user_format = (default_expr->default_expr_format != NULL);
-      const char *lang_str = prm_get_string_value (PRM_ID_INTL_DATE_LANG);
-      int flag = 0;
+      return NULL;
+    }
 
-      arg1 = default_value;
-      arg2 = pt_make_string_value (parser, default_expr->default_expr_format);
-      if (arg2 == NULL)
+  code = or_get_int (buf, &rc);
+  if (rc == NO_ERROR)
+    {
+      qualifier = or_get_int (buf, &rc);
+    }
+  if (rc == NO_ERROR)
+    {
+      node_flags = or_get_int (buf, &rc);
+    }
+  if (rc == NO_ERROR)
+    {
+      volatility = or_get_int (buf, &rc);
+    }
+  if (rc == NO_ERROR)
+    {
+      si_requirement = or_get_int (buf, &rc);
+    }
+  if (rc != NO_ERROR || volatility < PT_VOLATILITY_UNSET || volatility > PT_VOLATILITY_VOLATILE)
+    {
+      return NULL;
+    }
+
+  domain = or_get_domain (buf, NULL, &is_null);
+  if (!is_null && domain == NULL)
+    {
+      return NULL;
+    }
+  if (or_get_align32 (buf) != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  /* a code outside its enumeration is a damaged stream, or one written by a build whose enumeration differs */
+  if ((tag == PT_CDT_TAG_OP && (code < PT_AND || code >= PT_LAST_OPCODE))
+      || (tag == PT_CDT_TAG_FUNC && (code < PT_MIN || code >= PT_LAST_FUNC_CODE)))
+    {
+      return NULL;
+    }
+
+  /* so is a node flag this build does not know, or one on a node it does not apply to */
+  if ((node_flags & ~PT_CDT_NODE_FLAGS) != 0 || (tag == PT_CDT_TAG_FUNC && node_flags != 0)
+      || ((node_flags & PT_CDT_NODE_NOFAIL_BY_PARAM) != 0 && code != PT_CAST))
+    {
+      return NULL;
+    }
+
+  arity = or_get_int (buf, &rc);
+  if (rc != NO_ERROR || arity < 0 || (tag == PT_CDT_TAG_OP && arity > 3))
+    {
+      return NULL;
+    }
+
+  if (tag == PT_CDT_TAG_OP)
+    {
+      for (i = 0; i < arity; i++)
 	{
-	  parser_free_tree (parser, default_value);
-	  return NULL;
+	  args[i] = pt_cdt_get_node (parser, buf);
+	  if (args[i] == NULL)
+	    {
+	      goto fail;
+	    }
 	}
 
-      arg3 = parser_new_node (parser, PT_VALUE);
-      if (arg3 == NULL)
+      node = parser_new_node (parser, PT_EXPR);
+      if (node == NULL)
 	{
-	  parser_free_tree (parser, default_value);
-	  parser_free_tree (parser, arg2);
-	  return NULL;
+	  goto fail;
+	}
+      node->info.expr.op = (PT_OP_TYPE) code;
+      node->info.expr.qualifier = (PT_MISC_TYPE) qualifier;
+      node->info.expr.continued_case = (node_flags & PT_CDT_NODE_CONTINUED_CASE) ? 1 : 0;
+      if (node_flags & PT_CDT_NODE_NOFAIL_BY_PARAM)
+	{
+	  /* as for a CAST type checking makes in a statement of this session */
+	  node->flag.nofail_by_param = 1;
+	  if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+	    {
+	      PT_EXPR_INFO_SET_FLAG (node, PT_EXPR_INFO_CAST_NOFAIL);
+	    }
+	}
+      node->info.expr.expr_volatility = (PT_VOLATILITY) volatility;
+      node->info.expr.expr_si_requirement = si_requirement;
+      node->info.expr.arg1 = args[0];
+      node->info.expr.arg2 = args[1];
+      node->info.expr.arg3 = args[2];
+    }
+  else
+    {
+      PT_NODE *arg;
+
+      for (i = 0; i < arity; i++)
+	{
+	  arg = pt_cdt_get_node (parser, buf);
+	  if (arg == NULL)
+	    {
+	      goto fail;
+	    }
+	  arg_list = parser_append_node (arg, arg_list);
 	}
 
-      arg3->type_enum = PT_TYPE_INTEGER;
-      lang_set_flag_from_lang (lang_str, has_user_format, 0, &flag);
-      arg3->info.value.data_value.i = (long) flag;
-
-      default_value = parser_make_expression (parser, PT_TO_CHAR, arg1, arg2, arg3);
-      if (default_value == NULL)
+      node = parser_new_node (parser, PT_FUNCTION);
+      if (node == NULL)
 	{
-	  parser_free_tree (parser, arg1);
-	  parser_free_tree (parser, arg2);
-	  parser_free_tree (parser, arg3);
-	  return NULL;
+	  goto fail;
+	}
+      node->info.function.function_type = (FUNC_CODE) code;
+      node->info.function.expr_volatility = (PT_VOLATILITY) volatility;
+      node->info.function.expr_si_requirement = si_requirement;
+      node->info.function.arg_list = arg_list;
+    }
+
+  if (domain != NULL)
+    {
+      node->type_enum = pt_db_to_type_enum (TP_DOMAIN_TYPE (domain));
+      node->data_type = pt_cdt_data_type_from_domain (parser, domain);
+
+      /* PT_CAST keeps its target type in cast_type, which is not serialized on its own; for a cast the
+       * result domain IS the target, so restore cast_type from it (type checking rejects a cast_type-less
+       * PT_CAST: "'cast' operator is not defined on ...") */
+      if (node->node_type == PT_EXPR && node->info.expr.op == PT_CAST)
+	{
+	  node->info.expr.cast_type = pt_cdt_data_type_from_domain (parser, domain);
 	}
     }
 
-  return default_value;
+  /* a rehydrated residual is Stable by construction (the Immutable parts were folded at DDL time);
+   * generic constant folding must not freeze it when the rehydrated tree is grafted into a statement
+   * (Default Reference), so its evaluation stays at execution time */
+  node->flag.do_not_fold = 1;
+
+  if (tag == PT_CDT_TAG_FUNC)
+    {
+      /* the parser never leaves a PT_FUNCTION bare: a function call is held by a PT_FUNCTION_HOLDER expression,
+       * which evaluation and printing expect.  The stream stores the function without it, so put it back. */
+      PT_NODE *holder = pt_expression_1 (parser, PT_FUNCTION_HOLDER, node);
+
+      if (holder == NULL)
+	{
+	  goto fail;
+	}
+      holder->type_enum = node->type_enum;
+      holder->data_type = parser_copy_tree (parser, node->data_type);
+      holder->flag.do_not_fold = 1;
+      node = holder;
+    }
+
+  return node;
+
+fail:
+  /* nothing registers a tree that failed to restore, so give back the values of what it has restored */
+  if (node != NULL)
+    {
+      parser_free_tree (parser, node);
+    }
+  else
+    {
+      for (i = 0; i < 3; i++)
+	{
+	  parser_free_tree (parser, args[i]);
+	}
+      parser_free_tree (parser, arg_list);
+    }
+  return NULL;
 }
 
 /*
- * pt_get_default_value_from_attrnode () - get default value from data default node
- * return : error code or NO_ERROR
- *
- * parser (in)		  : parser context
- * data_default_node (in) : attribute node
- * default_expr (out)	  : default expression
+ * pt_cdt_get_head () - reads the head of a Compact DEFAULT Tree stream, leaving the buffer at the root node
+ *   return: NO_ERROR, or ER_FAILED for a stream this build does not read (no error is set)
+ *   buf(in/out): buffer at the start of the stream
+ *   volatility(out): volatility of the whole tree
+ *   si_requirement(out): SI requirement of the whole tree
  */
-void
-pt_get_default_expression_from_data_default_node (PARSER_CONTEXT * parser, PT_NODE * data_default_node,
-						  DB_DEFAULT_EXPR * default_expr)
+static int
+pt_cdt_get_head (OR_BUF * buf, PT_VOLATILITY * volatility, int *si_requirement)
 {
-  PT_NODE *pt_default_expr = NULL;
-  DB_VALUE *db_value_default_expr_format = NULL;
-  assert (parser != NULL && default_expr != NULL);
+  int rc = NO_ERROR;
+  int version, vol = PT_VOLATILITY_UNSET, si = PT_SI_NONE;
 
-  classobj_initialize_default_expr (default_expr);
-  if (data_default_node != NULL)
+  version = or_get_byte (buf, &rc);
+  if (rc != NO_ERROR || version != PT_CDT_VERSION || or_get_align32 (buf) != NO_ERROR)
     {
-      assert (data_default_node->node_type == PT_DATA_DEFAULT);
-      default_expr->default_expr_type = data_default_node->info.data_default.default_expr_type;
+      return ER_FAILED;
+    }
 
-      pt_default_expr = data_default_node->info.data_default.default_value;
-      if (pt_default_expr && pt_default_expr->node_type == PT_EXPR)
+  vol = or_get_int (buf, &rc);
+  if (rc == NO_ERROR)
+    {
+      si = or_get_int (buf, &rc);
+    }
+  /* only a residual DEFAULT is stored as a tree */
+  if (rc != NO_ERROR || (vol != PT_VOLATILITY_STABLE && vol != PT_VOLATILITY_VOLATILE)
+      || (si & ~PT_SI_SYS_DATETIME) != 0)
+    {
+      return ER_FAILED;
+    }
+
+  *volatility = (PT_VOLATILITY) vol;
+  *si_requirement = si;
+  return NO_ERROR;
+}
+
+/*
+ * pt_compact_default_tree_properties () - the evaluation properties of a whole residual DEFAULT, read from the
+ *	head of its Compact DEFAULT Tree stream without rehydrating the tree
+ *   return: NO_ERROR, or ER_FAILED for a stream this build does not read (no error is set)
+ *   stream(in): serialized Compact DEFAULT Tree
+ *   stream_size(in): stream size in bytes
+ *   volatility(out): STABLE or VOLATILE; may be NULL
+ *   si_requirement(out): PT_SI_REQUIREMENT bits; may be NULL
+ */
+int
+pt_compact_default_tree_properties (const char *stream, int stream_size, PT_VOLATILITY * volatility,
+				    int *si_requirement)
+{
+  OR_BUF buf;
+  PT_VOLATILITY head_volatility;
+  int head_si_requirement;
+
+  assert (stream != NULL && stream_size > 0);
+
+  or_init (&buf, CONST_CAST (char *, stream), stream_size);
+  if (pt_cdt_get_head (&buf, &head_volatility, &head_si_requirement) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
+  if (volatility != NULL)
+    {
+      *volatility = head_volatility;
+    }
+  if (si_requirement != NULL)
+    {
+      *si_requirement = head_si_requirement;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * pt_compact_default_tree_from_stream () - rehydrates a Compact DEFAULT Tree
+ *	stream into a PT_NODE expression (types set from the stored domains)
+ *   return: the rehydrated expression or NULL on failure
+ *   parser(in): parser context
+ *   stream(in): serialized Compact DEFAULT Tree
+ *   stream_size(in): stream size in bytes
+ */
+PT_NODE *
+pt_compact_default_tree_from_stream (PARSER_CONTEXT * parser, const char *stream, int stream_size)
+{
+  OR_BUF buf;
+  PT_NODE *tree;
+  PT_VOLATILITY volatility;
+  int si_requirement;
+
+  assert (parser != NULL && stream != NULL && stream_size > 0);
+
+  or_init (&buf, CONST_CAST (char *, stream), stream_size);
+
+  if (pt_cdt_get_head (&buf, &volatility, &si_requirement) != NO_ERROR)
+    {
+      return NULL;
+    }
+
+  tree = pt_cdt_get_node (parser, &buf);
+#if !defined (NDEBUG)
+  if (tree != NULL)
+    {
+      PT_NODE *unclassified_node = NULL;
+
+      /* the head is what the nodes combine to */
+      assert (volatility == pt_get_expr_tree_volatility (tree, &unclassified_node));
+      assert (si_requirement == pt_get_expr_tree_si_requirement (tree));
+    }
+#endif
+  return tree;
+}
+
+/*
+ * CDT registry: the Compact DEFAULT Trees a parser has rehydrated, one per attribute.
+ *
+ * Each attribute's stream is decoded once per parser (once per compile, once per
+ * prepare) and the same tree is handed to every reader in the statement: the Default
+ * References, the DEFAULT slots and the Local Evaluation CDT_EVAL_SET.
+ * Entries, stream copies and tree nodes are parser memory and go with the parser.
+ * Only the DB_VALUEs inside the PT_VALUE nodes need a walk, pt_cdt_registry_free.
+ *
+ * Callers treat a tree as shared and read-only: walk it, evaluate it, or take a
+ * parser_copy_tree of their own. Never mutate or free it.
+ *
+ * An entry is keyed on (class, id) and validated against a parser-owned copy of the
+ * stream bytes: the attribute's own buffer belongs to the workspace and can be freed,
+ * and its address reused, while a prepared statement's parser lives on. A re-fetched
+ * attribute with a new stream gets a new entry prepended in front of the stale one,
+ * so the lookup finds the newest tree, a pass still holding the old one stays valid,
+ * and the free walk reaches both.
+ */
+struct pt_cdt_registry_entry
+{
+  struct pt_cdt_registry_entry *next;
+  MOP class_mop;		/* att->class_mop */
+  int att_id;			/* att->id */
+  const char *stream;		/* parser-owned copy of the stream the tree was decoded from (content check) */
+  int stream_size;
+  PT_NODE *tree;		/* the shared rehydrated tree */
+  PT_VOLATILITY volatility;	/* volatility of tree, from the head of the stream */
+};
+
+/*
+ * pt_cdt_registry_tree () - the rehydrated Compact DEFAULT Tree of a residual
+ *	DEFAULT attribute, decoded once per parser and shared afterwards (see the
+ *	registry note above).  The caller must not mutate or free the returned tree.
+ *   return: shared tree, or NULL. An attribute with no residual DEFAULT leaves the error
+ *	state untouched (the probe answer); any other NULL leaves an error set.
+ *   parser(in): parser context owning the registry and the tree
+ *   att(in): attribute
+ *   volatility(out): effective volatility of the tree; may be NULL
+ */
+PT_NODE *
+pt_cdt_registry_tree (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_VOLATILITY * volatility)
+{
+  struct pt_cdt_registry_entry *entry;
+  const DB_DEFAULT_EXPR *default_expr;
+  PT_NODE *tree;
+  PT_VOLATILITY head_volatility = PT_VOLATILITY_UNSET;
+  char *stream_copy;
+
+  assert (parser != NULL && att != NULL);
+
+  default_expr = &att->default_value.default_expr;
+  if (!DB_IS_RESIDUAL_DEFAULT_EXPR (default_expr))
+    {
+      return NULL;
+    }
+
+  for (entry = parser->cdt_registry; entry != NULL; entry = entry->next)
+    {
+      if (entry->class_mop == att->class_mop && entry->att_id == att->id)
 	{
-	  if (pt_default_expr->info.expr.op == PT_TO_CHAR)
-	    {
-	      default_expr->default_expr_op = T_TO_CHAR;
-	      assert (pt_default_expr->info.expr.arg2 != NULL
-		      && pt_default_expr->info.expr.arg2->node_type == PT_VALUE);
-
-	      if (PT_IS_CHAR_STRING_TYPE (pt_default_expr->info.expr.arg2->type_enum))
-		{
-		  db_value_default_expr_format = pt_value_to_db (parser, pt_default_expr->info.expr.arg2);
-		  default_expr->default_expr_format = db_get_string (db_value_default_expr_format);
-		}
-	    }
+	  /* the newest entry of this attribute: the list is prepended to, so the lookup stops at it */
+	  break;
 	}
     }
+
+  if (entry != NULL && entry->stream_size == default_expr->default_expr_tree_stream_size
+      && memcmp (entry->stream, default_expr->default_expr_tree_stream, entry->stream_size) == 0)
+    {
+      if (volatility != NULL)
+	{
+	  *volatility = entry->volatility;
+	}
+      return entry->tree;
+    }
+
+  tree = pt_compact_default_tree_from_stream (parser, default_expr->default_expr_tree_stream,
+					      default_expr->default_expr_tree_stream_size);
+  if (tree == NULL)
+    {
+      /* a stored stream this build cannot restore, unless an allocation under the reader failed, whose own
+       * report stands. The failure is never registered: the next reader of the same attribute decodes again
+       * and diagnoses again. */
+      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_INVALID_DEFAULT_EXPR_STREAM, 1, att->header.name);
+	}
+      return NULL;
+    }
+
+  /* the copy of the stream this tree was decoded from, in parser memory (see the registry note) */
+  stream_copy = (char *) parser_alloc (parser, default_expr->default_expr_tree_stream_size);
+  if (stream_copy == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) default_expr->default_expr_tree_stream_size);
+      parser_free_tree (parser, tree);
+      return NULL;
+    }
+  memcpy (stream_copy, default_expr->default_expr_tree_stream, default_expr->default_expr_tree_stream_size);
+
+  /* a new entry even when one was found: the entry found carries a stream this attribute no longer has
+   * (an ALTER), and its tree may still be held by a pass of this statement, so it is shadowed by the entry
+   * prepended here rather than overwritten (see the registry note) */
+  entry = (struct pt_cdt_registry_entry *) parser_alloc (parser, sizeof (*entry));
+  if (entry == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*entry));
+      parser_free_tree (parser, tree);
+      return NULL;
+    }
+  entry->class_mop = att->class_mop;
+  entry->att_id = att->id;
+  entry->stream = stream_copy;
+  entry->stream_size = default_expr->default_expr_tree_stream_size;
+  entry->tree = tree;
+  (void) pt_compact_default_tree_properties (default_expr->default_expr_tree_stream,
+					     default_expr->default_expr_tree_stream_size, &head_volatility, NULL);
+  entry->volatility = head_volatility;
+  entry->next = parser->cdt_registry;
+  parser->cdt_registry = entry;
+
+  if (volatility != NULL)
+    {
+      *volatility = entry->volatility;
+    }
+  return tree;
+}
+
+/*
+ * pt_cdt_registry_tree_copy () - a private copy of the registry tree of a residual DEFAULT (pt_cdt_registry_tree)
+ *	for a caller that folds or releases it; a failure the registry reported is carried into the parser's
+ *	error channel.  The copy is marked is_restored_default, so the statement it is grafted into does not
+ *	type check it again in its own session.
+ *   return: the copy, or NULL on error
+ *   parser(in): parser context
+ *   att(in): attribute with a residual DEFAULT
+ *   err_node(in): node the error is reported on; may be NULL
+ *   volatility(out): effective volatility of the tree; may be NULL
+ */
+PT_NODE *
+pt_cdt_registry_tree_copy (PARSER_CONTEXT * parser, const SM_ATTRIBUTE * att, PT_NODE * err_node,
+			   PT_VOLATILITY * volatility)
+{
+  PT_NODE *shared, *copy;
+
+  shared = pt_cdt_registry_tree (parser, att, volatility);
+  if (shared == NULL)
+    {
+      /* the registry diagnosed the failure where it happened */
+      assert (er_errid () != NO_ERROR);
+      if (!pt_has_error (parser) && er_errid () != NO_ERROR)
+	{
+	  PT_ERRORc (parser, err_node, er_msg ());
+	}
+      return NULL;
+    }
+
+  copy = parser_copy_tree (parser, shared);
+  if (copy == NULL)
+    {
+      PT_ERRORm (parser, err_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return NULL;
+    }
+  copy->flag.is_restored_default = 1;
+  return copy;
+}
+
+/*
+ * pt_cdt_registry_free () - parser_free_tree every registry tree, giving back the DB_VALUEs
+ *	inside its PT_VALUE nodes (see the registry note).  Called by parser_free_parser before
+ *	the node and string blocks are released.
+ *   return: void
+ *   parser(in/out): parser context owning the registry
+ */
+void
+pt_cdt_registry_free (PARSER_CONTEXT * parser)
+{
+  struct pt_cdt_registry_entry *entry;
+
+  assert (parser != NULL);
+
+  for (entry = parser->cdt_registry; entry != NULL; entry = entry->next)
+    {
+      if (entry->tree != NULL)
+	{
+	  parser_free_tree (parser, entry->tree);
+	  entry->tree = NULL;
+	}
+    }
+  parser->cdt_registry = NULL;
+}
+
+/*
+ * pt_omits_client_default () - whether an INSERT into a class leaves out a column whose residual DEFAULT compiles
+ *	a client value (pt_expr_tree_reads_client_value) into its DEFAULT slot
+ *   return: true if so
+ *   parser(in): parser context
+ *   class_obj(in): the class inserted into
+ *   attrs(in): the columns the INSERT lists
+ */
+static bool
+pt_omits_client_default (PARSER_CONTEXT * parser, DB_OBJECT * class_obj, PT_NODE * attrs)
+{
+  SM_CLASS *smclass = NULL;
+  SM_ATTRIBUTE *att;
+  PT_NODE *attr, *tree;
+
+  if (class_obj == NULL || au_fetch_class_force (class_obj, &smclass, AU_FETCH_READ) != NO_ERROR)
+    {
+      /* the statement has resolved this class already; let the XASL generation report the failure */
+      return false;
+    }
+
+  for (att = smclass->attributes; att != NULL; att = (SM_ATTRIBUTE *) att->header.next)
+    {
+      if (!DB_IS_RESIDUAL_DEFAULT_EXPR (&att->default_value.default_expr))
+	{
+	  continue;
+	}
+
+      /* the columns left out are those pt_find_omitted_default_expr gives the slots */
+      for (attr = attrs; attr != NULL; attr = attr->next)
+	{
+	  if (!pt_str_compare (pt_get_name (attr), att->header.name, CASE_INSENSITIVE))
+	    {
+	      break;
+	    }
+	}
+      if (attr != NULL)
+	{
+	  continue;
+	}
+
+      tree = pt_cdt_registry_tree (parser, att, NULL);
+      if (tree == NULL)
+	{
+	  /* a failure here is reported when the XASL is generated */
+	  return true;
+	}
+      if (pt_expr_tree_reads_client_value (parser, tree))
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * pt_find_omitted_client_default () - parser_walk_tree callback of pt_omitted_defaults_read_client
+ */
+static PT_NODE *
+pt_find_omitted_client_default (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  bool *found = (bool *) arg;
+  PT_NODE *spec = NULL, *attrs = NULL;
+
+  if (node->node_type == PT_INSERT)
+    {
+      spec = node->info.insert.spec;
+      attrs = node->info.insert.attr_list;
+    }
+  else if (node->node_type == PT_MERGE && node->info.merge.insert.value_clauses != NULL)
+    {
+      spec = node->info.merge.into;
+      attrs = node->info.merge.insert.attr_list;
+    }
+
+  if (spec != NULL && spec->info.spec.flat_entity_list != NULL
+      && pt_omits_client_default (parser, spec->info.spec.flat_entity_list->info.name.db_object, attrs))
+    {
+      *found = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+
+/*
+ * pt_omitted_defaults_read_client () - whether an INSERT or MERGE of a statement, a nested one included, leaves
+ *	out a column whose residual DEFAULT compiles a client value: its DEFAULT slot holds that value, which the
+ *	statement text does not show, so the XASL cache key must carry it
+ *   return: true if so
+ *   parser(in): parser context
+ *   statement(in): the statement, after its views are translated
+ */
+bool
+pt_omitted_defaults_read_client (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  bool found = false;
+
+  (void) parser_walk_tree (parser, statement, pt_find_omitted_client_default, &found, NULL, NULL);
+  return found;
+}
+
+/*
+ * pt_own_default_tree () - the residual DEFAULT tree an INSERT value grafted as the DEFAULT of its own column
+ *	(is_own_default): the DEFAULT keyword, or DEFAULT (c) in the place of c
+ *   return: the tree, or NULL if the value is not such a DEFAULT or its DEFAULT is a constant
+ *   value(in): an INSERT value
+ *
+ * The DEFAULT reference and the coercion of the INSERT value may wrap the tree in casts for the column, and only
+ * the outermost node of the reference is marked is_own_default.  The tree itself may be a cast the DEFAULT holds.
+ */
+PT_NODE *
+pt_own_default_tree (PT_NODE * value)
+{
+  PT_NODE *tree;
+  bool is_own_default = false;
+
+  for (tree = value; tree != NULL; tree = tree->info.expr.arg1)
+    {
+      is_own_default = is_own_default || tree->flag.is_own_default;
+      if (tree->flag.is_restored_default)
+	{
+	  return is_own_default ? tree : NULL;
+	}
+      if (tree->node_type != PT_EXPR || tree->info.expr.op != PT_CAST)
+	{
+	  return NULL;
+	}
+    }
+
+  return NULL;
 }
 
 /*
@@ -16110,6 +16901,15 @@ pt_rewrite_for_dblink (PARSER_CONTEXT * parser, PT_NODE * stmt)
   return;
 }
 
+/*
+ * pt_make_data_default_expr_node () - the PT_DATA_DEFAULT node of a column DEFAULT
+ *   return: new node, or NULL on allocation failure
+ *   parser(in): parser context
+ *   expr(in): the DEFAULT value expression
+ *
+ * The legacy pseudo-column enum is not used: every expression, the legacy whitelist
+ * included, is classified by volatility and stored through the Stored DEFAULT Forms.
+ */
 extern PT_NODE *
 pt_make_data_default_expr_node (PARSER_CONTEXT * parser, PT_NODE * expr)
 {
@@ -16117,122 +16917,8 @@ pt_make_data_default_expr_node (PARSER_CONTEXT * parser, PT_NODE * expr)
 
   if (node)
     {
-      PT_NODE *def;
-
       node->info.data_default.default_value = expr;
       node->info.data_default.shared = PT_DEFAULT;
-
-      def = node->info.data_default.default_value;
-      if (def && def->node_type == PT_EXPR)
-	{
-	  if (def->info.expr.op == PT_TO_CHAR)
-	    {
-	      if (def->info.expr.arg3)
-		{
-		  bool has_user_lang = false;
-		  bool dummy;
-
-		  assert (def->info.expr.arg3->node_type == PT_VALUE);
-		  (void) lang_get_lang_id_from_flag (def->info.expr.arg3->info.value.data_value.i, &dummy,
-						     &has_user_lang);
-		  if (has_user_lang)
-		    {
-		      PT_ERROR (parser, def->info.expr.arg3, "do not allow lang format in default to_char");
-		    }
-		}
-
-	      if (def->info.expr.arg1 && def->info.expr.arg1->node_type == PT_EXPR)
-		{
-		  def = def->info.expr.arg1;
-		}
-	    }
-
-	  switch (def->info.expr.op)
-	    {
-	    case PT_SYS_TIME:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_SYSTIME;
-	      break;
-	    case PT_SYS_DATE:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_SYSDATE;
-	      break;
-	    case PT_SYS_DATETIME:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_SYSDATETIME;
-	      break;
-	    case PT_SYS_TIMESTAMP:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_SYSTIMESTAMP;
-	      break;
-	    case PT_CURRENT_TIME:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_CURRENTTIME;
-	      break;
-	    case PT_CURRENT_DATE:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_CURRENTDATE;
-	      break;
-	    case PT_CURRENT_DATETIME:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_CURRENTDATETIME;
-	      break;
-	    case PT_CURRENT_TIMESTAMP:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_CURRENTTIMESTAMP;
-	      break;
-	    case PT_USER:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_USER;
-	      break;
-	    case PT_CURRENT_USER:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_CURR_USER;
-	      break;
-	    case PT_UNIX_TIMESTAMP:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_UNIX_TIMESTAMP;
-	      break;
-	    case PT_SYS_GUID:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_SYSGUID;
-	      break;
-	    case PT_UUID:
-	      {
-		PT_NODE *uuid_arg = def->info.expr.arg1;
-
-		if (uuid_arg == NULL)
-		  {
-		    node->info.data_default.default_expr_type = DB_DEFAULT_UUIDV4;
-		  }
-		else if (uuid_arg->node_type == PT_VALUE && PT_IS_NUMERIC_TYPE (uuid_arg->type_enum))
-		  {
-		    if (pt_coerce_value (parser, uuid_arg, uuid_arg, PT_TYPE_INTEGER, NULL) == NO_ERROR)
-		      {
-			if (uuid_arg->info.value.data_value.i == 0 || uuid_arg->info.value.data_value.i == 4)
-			  {
-			    node->info.data_default.default_expr_type = DB_DEFAULT_UUIDV4;
-			  }
-			else if (uuid_arg->info.value.data_value.i == 7)
-			  {
-			    node->info.data_default.default_expr_type = DB_DEFAULT_UUIDV7;
-			  }
-			else
-			  {
-			    node->info.data_default.default_expr_type = DB_DEFAULT_NONE;
-			    PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UUID_INVALID_ARG);
-			  }
-		      }
-		    else
-		      {
-			node->info.data_default.default_expr_type = DB_DEFAULT_NONE;
-			PT_ERROR (parser, node, "UUID argument coercion error");
-		      }
-		  }
-		else
-		  {
-		    node->info.data_default.default_expr_type = DB_DEFAULT_NONE;
-		    PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_UUID_INVALID_ARG);
-		  }
-	      }
-	      break;
-	    default:
-	      node->info.data_default.default_expr_type = DB_DEFAULT_NONE;
-	      break;
-	    }
-	}
-      else
-	{
-	  node->info.data_default.default_expr_type = DB_DEFAULT_NONE;
-	}
     }
 
   return node;
@@ -16511,56 +17197,6 @@ pt_static_sql_token_ending_at (const PT_STATIC_SQL_EDIT_LIST * list, int positio
   return (low < list->token_count && list->tokens[low].end == position) ? low : -1;
 }
 
-/*
- * pt_static_sql_path_start () - start of the name or the path expression (e.g. rec.field) in the text
- *   return: start of the first token, or -1 if the tokens ending at the given position are not the label
- *   list(in): text and the tokens of it
- *   end(in): end of the last name
- *   label(in): name or path expression of the PL/CSQL variable
- *
- * Note: each name of the label is compared with an identifier token, so white spaces and comments around the dots
- *	 are skipped as the lexer does.
- */
-static int
-pt_static_sql_path_start (const PT_STATIC_SQL_EDIT_LIST * list, int end, const char *label)
-{
-  int i = pt_static_sql_token_ending_at (list, end);
-  int part_end = (int) strlen (label);
-
-  while (i >= 0)
-    {
-      const PT_STATIC_SQL_TOKEN *token = &list->tokens[i];
-      int part_start = part_end;
-
-      while (part_start > 0 && label[part_start - 1] != '.')
-	{
-	  part_start--;
-	}
-
-      if ((token->kind != PT_SS_TOKEN_IDENT && token->kind != PT_SS_TOKEN_QUOTED)
-	  || !pt_static_sql_token_equals_n (list->text, token->start, token->end, label + part_start,
-					    part_end - part_start))
-	{
-	  return -1;
-	}
-
-      if (part_start == 0)
-	{
-	  return token->start;
-	}
-
-      /* the previous name follows a dot */
-      if (!pt_static_sql_token_is (list, i - 1, '.'))
-	{
-	  return -1;
-	}
-      i -= 2;
-      part_end = part_start - 1;
-    }
-
-  return -1;
-}
-
 static void
 pt_static_sql_add_edit (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * list, int start, int end, const char *text,
 			int host_var_index)
@@ -16623,126 +17259,15 @@ pt_static_sql_tokenize (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * list)
   return true;
 }
 
-static PT_NODE *
-pt_collect_static_sql_edits_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  PT_STATIC_SQL_EDIT_LIST *list = (PT_STATIC_SQL_EDIT_LIST *) arg;
-
-  if (list->failed)
-    {
-      *continue_walk = PT_STOP_WALK;
-      return node;
-    }
-
-  switch (node->node_type)
-    {
-    case PT_HOST_VAR:
-      if (node->info.host_var.label != NULL && node->info.host_var.index >= 0
-	  && node->info.host_var.index < parser->host_var_count)
-	{
-	  /* a PL/CSQL variable replaced by pt_parameterize_for_static_sql (): the end of the name or the path
-	   * expression (e.g. rec.field) is kept in parser->static_sql_host_vars, and the start is found from the
-	   * tokens ending there */
-	  int end = (parser->static_sql_host_vars != NULL)
-	    ? parser->static_sql_host_vars[node->info.host_var.index].end : -1;
-	  int start = (end > 0) ? pt_static_sql_path_start (list, end, node->info.host_var.label) : -1;
-	  char *hv = NULL;
-
-	  if (start < 0 || (hv = (char *) parser_alloc (parser, 16)) == NULL)
-	    {
-	      list->failed = true;
-	      break;
-	    }
-	  sprintf (hv, "?:%d", node->info.host_var.index);
-	  pt_static_sql_add_edit (parser, list, start, end, hv, node->info.host_var.index);
-	}
-      break;
-
-    default:
-      break;
-    }
-
-  return node;
-}
-
-/*
- * pt_static_sql_remove_into () - remove the INTO (or TO) clause of the top query, found in the text at the top level
- */
-static void
-pt_static_sql_remove_into (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * list, int into_count)
-{
-  int i, depth = 0, into = -1, targets = 0;
-  const PT_STATIC_SQL_TOKEN *tokens = list->tokens;
-
-  for (i = 0; i < list->token_count; i++)
-    {
-      if (pt_static_sql_token_is (list, i, '('))
-	{
-	  depth++;
-	}
-      else if (pt_static_sql_token_is (list, i, ')'))
-	{
-	  depth--;
-	}
-      else if (tokens[i].kind == PT_SS_TOKEN_IDENT && depth == 0
-	       && ((tokens[i].end - tokens[i].start == 4 && strncasecmp (list->text + tokens[i].start, "into", 4) == 0)
-		   || (tokens[i].end - tokens[i].start == 2
-		       && strncasecmp (list->text + tokens[i].start, "to", 2) == 0)))
-	{
-	  into = i;
-	  break;
-	}
-    }
-
-  if (into < 0)
-    {
-      list->failed = true;
-      return;
-    }
-
-  /* targets: name [. name ...] [, name [. name ...] ...] */
-  for (i = into + 1; i < list->token_count; i += 2)
-    {
-      if (tokens[i].kind != PT_SS_TOKEN_IDENT && tokens[i].kind != PT_SS_TOKEN_QUOTED)
-	{
-	  list->failed = true;
-	  return;
-	}
-      targets++;
-
-      while (pt_static_sql_token_is (list, i + 1, '.'))
-	{
-	  i += 2;
-	  if (i >= list->token_count || (tokens[i].kind != PT_SS_TOKEN_IDENT && tokens[i].kind != PT_SS_TOKEN_QUOTED))
-	    {
-	      list->failed = true;
-	      return;
-	    }
-	}
-
-      /* the next target is past the ',' (the loop header steps over both) */
-      if (!pt_static_sql_token_is (list, i + 1, ','))
-	{
-	  break;
-	}
-    }
-
-  if (i >= list->token_count || targets != into_count)
-    {
-      list->failed = true;
-      return;
-    }
-
-  /* from INTO to the end of the last target */
-  pt_static_sql_add_edit (parser, list, tokens[into].start, tokens[i].end, " ", -1);
-}
-
 /*
  * pt_record_static_sql_star () - record a column list implied in the text, expanded by name resolution
  *   return: none
  *   parser(in):
  *   kind(in): kind of the implied list
- *   pos(in): position in the text (see PT_STATIC_SQL_STAR_KIND)
+ *   start(in): start of the text the list replaces (see PT_STATIC_SQL_STAR), -1 if unknown
+ *   end(in): end of the text the list replaces, start if the list is inserted there
+ *   qualifier_start(in): start of the qualifier of PT_SS_STAR_QUALIFIED, otherwise -1
+ *   qualifier_end(in): end of the qualifier of PT_SS_STAR_QUALIFIED, otherwise -1
  *   columns(in): expanded names
  *   qualify(in): qualify the columns with their range variables
  *
@@ -16750,8 +17275,8 @@ pt_static_sql_remove_into (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * li
  *	 are fixed at compile time as they are in the compiled statement.
  */
 void
-pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind, int pos, PT_NODE * columns,
-			   bool qualify)
+pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind, int start, int end,
+			   int qualifier_start, int qualifier_end, PT_NODE * columns, bool qualify)
 {
   PT_STATIC_SQL_STAR *star;
 
@@ -16768,7 +17293,10 @@ pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind
     }
 
   star->kind = kind;
-  star->pos = pos;
+  star->start = start;
+  star->end = end;
+  star->qualifier_start = qualifier_start;
+  star->qualifier_end = qualifier_end;
   star->columns = parser_copy_tree_list (parser, columns);
   star->qualify = qualify;
   star->next = parser->static_sql_stars;
@@ -16781,37 +17309,190 @@ pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind
 }
 
 /*
- * pt_static_sql_merge_insert () - index of the INSERT token of "WHEN NOT MATCHED THEN INSERT" in the text, or -1
+ * pt_record_static_sql_range () - record a part of the original text of a static SQL, found by the grammar
+ *   return: none
+ *   parser(in):
+ *   kind(in): what the part is
+ *   node(in): the node the part belongs to (see PT_STATIC_SQL_RANGE_KIND), or NULL
+ *   start(in): start of the part in the text
+ *   end(in): end of the part in the text, start if the part is empty
+ *   ref_end(in): end of the name that a PT_SS_RANGE_ORDER_BY_NAME is the same as, otherwise -1
+ *
+ * Note: a part that could not be recorded is not found later, and the text of the static SQL is not made.
  */
-static int
-pt_static_sql_merge_insert (const PT_STATIC_SQL_EDIT_LIST * list)
+void
+pt_record_static_sql_range (PARSER_CONTEXT * parser, PT_STATIC_SQL_RANGE_KIND kind, const PT_NODE * node, int start,
+			    int end, int ref_end)
 {
-  static const char *keywords[] = { "not", "matched", "then", "insert" };
-  int i, k, found = -1;
+  PT_STATIC_SQL_RANGE *range = (PT_STATIC_SQL_RANGE *) parser_alloc (parser, sizeof (PT_STATIC_SQL_RANGE));
 
-  for (i = 3; i < list->token_count; i++)
+  if (range == NULL)
     {
-      for (k = 0; k < 4; k++)
-	{
-	  const PT_STATIC_SQL_TOKEN *token = &list->tokens[i - 3 + k];
+      return;
+    }
 
-	  if (token->kind != PT_SS_TOKEN_IDENT
-	      || !pt_static_sql_token_equals (list->text, token->start, token->end, keywords[k]))
-	    {
-	      break;
-	    }
-	}
-      if (k == 4)
+  range->kind = kind;
+  range->node = node;
+  range->start = start;
+  range->end = end;
+  range->ref_end = ref_end;
+  range->next = parser->static_sql_ranges;
+  parser->static_sql_ranges = range;
+}
+
+/*
+ * pt_find_static_sql_range () - the part of the text of a static SQL that the grammar recorded for a node
+ *   return: the part, or NULL
+ */
+const PT_STATIC_SQL_RANGE *
+pt_find_static_sql_range (const PARSER_CONTEXT * parser, PT_STATIC_SQL_RANGE_KIND kind, const PT_NODE * node)
+{
+  const PT_STATIC_SQL_RANGE *range;
+
+  for (range = parser->static_sql_ranges; range != NULL; range = range->next)
+    {
+      if (range->kind == kind && range->node == node)
 	{
-	  if (found >= 0)
-	    {
-	      return -1;
-	    }
-	  found = i;
+	  return range;
 	}
     }
 
-  return found;
+  return NULL;
+}
+
+/*
+ * pt_static_sql_name_start () - start of a name or a path expression (e.g. rec.field) in the text
+ *   return: the start of its first name, or -1 if unknown
+ *
+ * Note: the end is buffer_pos of the node. White spaces and comments around the dots are in between.
+ *	 The first name of a path expression may have been replaced by name resolution (e.g. with the OID of a class).
+ */
+int
+pt_static_sql_name_start (const PT_NODE * name)
+{
+  while (name != NULL && name->node_type == PT_DOT_)
+    {
+      if (name->buffer_pos_start >= 0)
+	{
+	  /* set by the grammar */
+	  return name->buffer_pos_start;
+	}
+      name = name->info.dot.arg1;
+    }
+
+  return (name != NULL && name->node_type == PT_NAME) ? name->buffer_pos_start : -1;
+}
+
+typedef struct pt_static_sql_names PT_STATIC_SQL_NAMES;
+struct pt_static_sql_names
+{
+  int *ranges;			/* start and end of each name */
+  int count;
+  int alloc;
+};
+
+static PT_NODE *
+pt_static_sql_name_ranges_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_STATIC_SQL_NAMES *names = (PT_STATIC_SQL_NAMES *) arg;
+
+  if (node->node_type != PT_NAME && node->node_type != PT_DOT_)
+    {
+      return node;
+    }
+
+  if (node->node_type == PT_DOT_)
+    {
+      /* a path expression is a name as a whole */
+      *continue_walk = PT_LIST_WALK;
+    }
+
+  if (names->count == names->alloc)
+    {
+      int new_alloc = (names->alloc == 0) ? 8 : names->alloc * 2;
+      int *new_ranges = (int *) parser_alloc (parser, new_alloc * 2 * sizeof (int));
+
+      if (new_ranges == NULL)
+	{
+	  names->count = -1;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+      if (names->count > 0)
+	{
+	  memcpy (new_ranges, names->ranges, names->count * 2 * sizeof (int));
+	}
+      names->ranges = new_ranges;
+      names->alloc = new_alloc;
+    }
+
+  names->ranges[names->count * 2] = pt_static_sql_name_start (node);
+  names->ranges[names->count * 2 + 1] = node->buffer_pos;
+  names->count++;
+
+  return node;
+}
+
+/*
+ * pt_static_sql_name_ranges () - the places in the text of the names and the path expressions in an expression,
+ *				   in the order they are walked
+ *   return: the number of the names, -1 on error
+ *   parser(in):
+ *   tree(in): the expression (not the list it may be in)
+ *   ranges(out): start and end of each name
+ */
+int
+pt_static_sql_name_ranges (PARSER_CONTEXT * parser, PT_NODE * tree, int **ranges)
+{
+  PT_STATIC_SQL_NAMES names = { NULL, 0, 0 };
+  PT_NODE *next;
+
+  *ranges = NULL;
+  if (tree == NULL)
+    {
+      return 0;
+    }
+
+  next = tree->next;
+  tree->next = NULL;
+  (void) parser_walk_tree (parser, tree, pt_static_sql_name_ranges_pre, &names, NULL, NULL);
+  tree->next = next;
+
+  *ranges = names.ranges;
+  return names.count;
+}
+
+/*
+ * pt_record_static_sql_order_by_names () - record the names of an ORDER BY expression that the grammar replaced
+ *					     with the select list item it matches
+ *   return: none
+ *   parser(in):
+ *   ranges(in): the places of the names of the expression (see pt_static_sql_name_ranges ())
+ *   count(in): the number of the names
+ *   col(in): the select list item
+ *
+ * Note: the expression is kept in the text, and the grammar replaces it again when the text is parsed at runtime.
+ *	 A PL/CSQL variable in it is the same as the one in the item, which is replaced with a host variable by name
+ *	 resolution: it is replaced in the text with the same host variable (see pt_collect_static_sql_edits ()).
+ *	 The names of the item and of the expression print the same, so they come in the same order.
+ */
+void
+pt_record_static_sql_order_by_names (PARSER_CONTEXT * parser, const int *ranges, int count, PT_NODE * col)
+{
+  int *col_ranges;
+  int i;
+
+  if (pt_static_sql_name_ranges (parser, col, &col_ranges) != count)
+    {
+      /* the names are left in the text, and the text fails to be verified (see make_static_sql_text ()) */
+      return;
+    }
+
+  for (i = 0; i < count; i++)
+    {
+      pt_record_static_sql_range (parser, PT_SS_RANGE_ORDER_BY_NAME, NULL, ranges[i * 2], ranges[i * 2 + 1],
+				  col_ranges[i * 2 + 1]);
+    }
 }
 
 /*
@@ -16892,11 +17573,15 @@ pt_static_sql_expand_stars (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * l
 
   for (star = parser->static_sql_stars; star != NULL && !list->failed; star = star->next)
     {
-      int i = (star->kind == PT_SS_MERGE_INSERT_COLUMNS) ? pt_static_sql_merge_insert (list)
-	: pt_static_sql_token_ending_at (list, star->pos);
       const char *text = NULL;
 
-      if (i < 0)
+      if (star->columns == NULL)
+	{
+	  /* a class without columns: nothing to write */
+	  continue;
+	}
+
+      if (star->start < 0 || star->end < star->start || star->end > list->text_len)
 	{
 	  list->failed = true;
 	  return;
@@ -16905,71 +17590,41 @@ pt_static_sql_expand_stars (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * l
       switch (star->kind)
 	{
 	case PT_SS_STAR_ALL:
-	  /* select * */
-	  if (!pt_static_sql_token_is (list, i, '*'))
+	case PT_SS_STAR_QUALIFIED:
+	  /* "*" of "select *" or of "select qualifier.*" */
+	  if (star->end != star->start + 1 || list->text[star->start] != '*')
 	    {
 	      list->failed = true;
 	      return;
 	    }
-	  text = pt_static_sql_column_list (parser, star->columns, NULL, 0, star->qualify);
-	  if (text != NULL)
+	  if (star->kind == PT_SS_STAR_ALL)
 	    {
-	      pt_static_sql_add_edit (parser, list, list->tokens[i].start, list->tokens[i].end, text, -1);
+	      text = pt_static_sql_column_list (parser, star->columns, NULL, 0, star->qualify);
 	    }
-	  break;
-
-	case PT_SS_STAR_QUALIFIED:
-	  /* select qualifier.*: the qualifier can be a path of names (e.g. owner.class) */
-	  {
-	    int first = i;
-
-	    if (list->tokens[i].kind == PT_SS_TOKEN_PUNCT || !pt_static_sql_token_is (list, i + 1, '.')
-		|| !pt_static_sql_token_is (list, i + 2, '*'))
-	      {
-		list->failed = true;
-		return;
-	      }
-	    while (pt_static_sql_token_is (list, first - 1, '.') && first - 2 >= 0
-		   && list->tokens[first - 2].kind != PT_SS_TOKEN_PUNCT)
-	      {
-		first -= 2;
-	      }
-	    text = pt_static_sql_column_list (parser, star->columns, list->text + list->tokens[first].start,
-					      list->tokens[i].end - list->tokens[first].start, false);
-	    if (text != NULL)
-	      {
-		pt_static_sql_add_edit (parser, list, list->tokens[i + 2].start, list->tokens[i + 2].end, text, -1);
-	      }
-	  }
+	  else if (star->qualifier_start >= 0 && star->qualifier_start < star->qualifier_end
+		   && star->qualifier_end <= star->start)
+	    {
+	      text = pt_static_sql_column_list (parser, star->columns, list->text + star->qualifier_start,
+						star->qualifier_end - star->qualifier_start, false);
+	    }
 	  break;
 
 	case PT_SS_INSERT_COLUMNS:
 	case PT_SS_MERGE_INSERT_COLUMNS:
-	  /* insert into class values ...: the column list is added after the class name,
-	   * or after INSERT of "when not matched then insert values ..." */
+	  /* insert into class values ...: the column list is written after the class name (or the partition clause),
+	   * or in place of "()", and after INSERT of "when not matched then insert values ..." */
 	  {
 	    const char *columns = pt_static_sql_column_list (parser, star->columns, NULL, 0, false);
 
-	    /* insert into class partition (name) values ...: the name of the partition replaced the class name
-	     * (see pt_resolve_partition_spec ()), and the column list is added after the partition clause */
-	    if (star->kind == PT_SS_INSERT_COLUMNS && pt_static_sql_token_is (list, i - 1, '(')
-		&& pt_static_sql_token_is (list, i + 1, ')') && i - 2 >= 0
-		&& list->tokens[i - 2].kind == PT_SS_TOKEN_IDENT
-		&& pt_static_sql_token_equals (list->text, list->tokens[i - 2].start, list->tokens[i - 2].end,
-					       "partition"))
-	      {
-		i++;
-	      }
-
-	    if (columns != NULL && (list->tokens[i].kind != PT_SS_TOKEN_PUNCT || pt_static_sql_token_is (list, i, ')')))
+	    if (columns != NULL)
 	      {
 		char *buf = (char *) parser_alloc (parser, (int) strlen (columns) + 4);
 
 		if (buf != NULL)
 		  {
-		    sprintf (buf, " (%s)", columns);
+		    /* in place of "()", or after the class name */
+		    sprintf (buf, (star->start < star->end) ? "(%s)" : " (%s)", columns);
 		    text = buf;
-		    pt_static_sql_add_edit (parser, list, list->tokens[i].end, list->tokens[i].end, text, -1);
 		  }
 	      }
 	  }
@@ -16979,7 +17634,9 @@ pt_static_sql_expand_stars (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * l
       if (text == NULL)
 	{
 	  list->failed = true;
+	  return;
 	}
+      pt_static_sql_add_edit (parser, list, star->start, star->end, text, -1);
     }
 }
 
@@ -16998,6 +17655,22 @@ pt_static_sql_compare_edits (const void *a, const void *b)
 }
 
 /*
+ * pt_static_sql_host_var_text () - "?:N" for the host variable of index N
+ */
+static const char *
+pt_static_sql_host_var_text (PARSER_CONTEXT * parser, int index)
+{
+  char *hv = (char *) parser_alloc (parser, 16);
+
+  if (hv != NULL)
+    {
+      sprintf (hv, "?:%d", index);
+    }
+
+  return hv;
+}
+
+/*
  * pt_collect_static_sql_edits () - collect the edits of the original text of a PL/CSQL static SQL statement
  *   return: none
  *   parser(in):
@@ -17005,13 +17678,17 @@ pt_static_sql_compare_edits (const void *a, const void *b)
  *
  * Note: sets parser->static_sql_edit_status to 1 with the edits sorted by position,
  *	 or to -1 if the statement can not be expressed with text edits.
+ *	 The places of the edits are known by the parser: a PL/CSQL variable replaced with a host variable (see
+ *	 pt_parameterize_for_static_sql ()), the parts of the text recorded by the grammar (see
+ *	 pt_record_static_sql_range ()) and the column lists implied in the text (see pt_record_static_sql_star ()).
  */
 void
 pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   PT_STATIC_SQL_EDIT_LIST list;
-  int i, j;
-  int *seen_host_vars = NULL;
+  const PT_STATIC_SQL_RANGE *range;
+  int i;
+  bool *replaced = NULL;
   PT_NODE *query = NULL;
 
   if (parser->static_sql_edit_status != 0 || statement == NULL)
@@ -17025,19 +17702,71 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
       return;
     }
 
-  /* the text is tokenized with the parameters of the creator; the rewritten query is parsed again with those of the
-   * caller, as any other SQL (e.g. ansi_quotes, no_backslash_escapes, pipes_as_concat, default_week_format) */
   memset (&list, 0, sizeof (list));
   list.text = parser->original_buffer;
   list.text_len = (int) strlen (parser->original_buffer);
-  list.backslash_escapes = !prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES) && !parser->flag.strings_have_no_escapes;
-  list.ansi_quotes = prm_get_bool_value (PRM_ID_ANSI_QUOTES);
-  if (!pt_static_sql_tokenize (parser, &list))
+
+  if (parser->host_var_count > 0)
     {
-      return;
+      replaced = (bool *) parser_alloc (parser, parser->host_var_count * sizeof (bool));
+      if (replaced == NULL)
+	{
+	  return;
+	}
+      memset (replaced, 0, parser->host_var_count * sizeof (bool));
     }
 
-  (void) parser_walk_tree (parser, statement, pt_collect_static_sql_edits_pre, &list, NULL, NULL);
+  /* each PL/CSQL variable, also one that a rewrite removed from the tree (e.g. the ORDER BY of an IN subquery in a
+   * derived table, removed by the type check of the derived table during name resolution): the statement compiled
+   * again at runtime removes it again, and the caller binds it by its label */
+  for (i = 0; i < parser->host_var_count && parser->static_sql_host_vars != NULL; i++)
+    {
+      const PT_STATIC_SQL_HOST_VAR *pl_var;
+      const char *hv;
+
+      if (i >= parser->static_sql_host_var_count)
+	{
+	  break;
+	}
+      pl_var = &parser->static_sql_host_vars[i];
+      if (pl_var->label == NULL)
+	{
+	  /* a host variable written in the text ("?") */
+	  continue;
+	}
+      if (pl_var->start < 0 || pl_var->end <= pl_var->start || pl_var->end > list.text_len
+	  || (hv = pt_static_sql_host_var_text (parser, i)) == NULL)
+	{
+	  return;
+	}
+      pt_static_sql_add_edit (parser, &list, pl_var->start, pl_var->end, hv, i);
+      replaced[i] = true;
+    }
+
+  for (range = parser->static_sql_ranges; range != NULL && !list.failed; range = range->next)
+    {
+      if (range->kind != PT_SS_RANGE_ORDER_BY_NAME)
+	{
+	  continue;
+	}
+
+      /* the name of the select list item is a PL/CSQL variable or not */
+      for (i = 0; i < parser->host_var_count && parser->static_sql_host_vars != NULL; i++)
+	{
+	  if (i < parser->static_sql_host_var_count && parser->static_sql_host_vars[i].label != NULL
+	      && parser->static_sql_host_vars[i].end == range->ref_end)
+	    {
+	      const char *hv = pt_static_sql_host_var_text (parser, i);
+
+	      if (range->start < 0 || range->end <= range->start || range->end > list.text_len || hv == NULL)
+		{
+		  return;
+		}
+	      pt_static_sql_add_edit (parser, &list, range->start, range->end, hv, i);
+	      break;
+	    }
+	}
+    }
 
   if (!list.failed && PT_IS_QUERY (statement))
     {
@@ -17050,7 +17779,12 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
       if (query != NULL && query->info.query.into_list != NULL)
 	{
-	  pt_static_sql_remove_into (parser, &list, pt_length_of_list (query->info.query.into_list));
+	  range = pt_find_static_sql_range (parser, PT_SS_RANGE_INTO, query);
+	  if (range == NULL || range->start < 0 || range->end <= range->start || range->end > list.text_len)
+	    {
+	      return;
+	    }
+	  pt_static_sql_add_edit (parser, &list, range->start, range->end, " ", -1);
 	}
     }
 
@@ -17064,99 +17798,25 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
       return;
     }
 
-  /* a PL/CSQL variable can be removed from the tree before this (e.g. the ORDER BY of an IN subquery in a derived
-   * table, removed by the type check of the derived table during name resolution): its position was recorded by
-   * pt_parameterize_for_static_sql (), so it is replaced there. the statement compiled again at runtime removes it
-   * again, and the caller binds it by its label */
-  if (parser->static_sql_host_vars != NULL)
-    {
-      for (i = 0; i < parser->host_var_count && !list.failed; i++)
-	{
-	  const PT_STATIC_SQL_HOST_VAR *pl_var = &parser->static_sql_host_vars[i];
-	  int start;
-	  char *hv;
-
-	  for (j = 0; j < list.count; j++)
-	    {
-	      if (list.edits[j].host_var_index == i)
-		{
-		  break;
-		}
-	    }
-	  if (j < list.count || pl_var->label == NULL || pl_var->end <= 0)
-	    {
-	      continue;
-	    }
-
-	  start = pt_static_sql_path_start (&list, pl_var->end, pl_var->label);
-	  if (start < 0 || (hv = (char *) parser_alloc (parser, 16)) == NULL)
-	    {
-	      return;
-	    }
-	  sprintf (hv, "?:%d", i);
-	  pt_static_sql_add_edit (parser, &list, start, pl_var->end, hv, i);
-	}
-      if (list.failed)
-	{
-	  return;
-	}
-    }
-
   if (list.count > 1)
     {
       qsort (list.edits, list.count, sizeof (PT_STATIC_SQL_EDIT), pt_static_sql_compare_edits);
-
-      /* the same edit can be collected more than once: an insertion, or a host variable copied by the parser
-       * (see pt_parameterize_for_static_sql ()) */
-      for (i = 1, j = 0; i < list.count; i++)
-	{
-	  if (list.edits[i].start == list.edits[j].start && list.edits[i].end == list.edits[j].end
-	      && list.edits[i].host_var_index == list.edits[j].host_var_index)
-	    {
-	      if (list.edits[i].host_var_index >= 0)
-		{
-		  /* a host variable edit has the text made from its index (see pt_collect_static_sql_edits_pre ()) */
-		  assert (strcmp (list.edits[i].text, list.edits[j].text) == 0);
-		  continue;
-		}
-	      if (strcmp (list.edits[i].text, list.edits[j].text) == 0)
-		{
-		  continue;
-		}
-	    }
-	  list.edits[++j] = list.edits[i];
-	}
-      list.count = j + 1;
     }
 
-  /* edits must not overlap, and every host variable must be replaced exactly once */
-  if (parser->host_var_count > 0)
+  /* edits must not overlap */
+  for (i = 1; i < list.count; i++)
     {
-      seen_host_vars = (int *) parser_alloc (parser, parser->host_var_count * sizeof (int));
-      if (seen_host_vars == NULL)
+      if (list.edits[i].start < list.edits[i - 1].end)
 	{
 	  return;
 	}
-      memset (seen_host_vars, 0, parser->host_var_count * sizeof (int));
     }
 
-  for (i = 0; i < list.count; i++)
-    {
-      if (i > 0 && list.edits[i].start < list.edits[i - 1].end)
-	{
-	  return;
-	}
-      if (list.edits[i].host_var_index >= 0)
-	{
-	  if (seen_host_vars[list.edits[i].host_var_index]++ != 0)
-	    {
-	      return;
-	    }
-	}
-    }
+  /* every host variable must be in the text: a host variable written in the text ("?") is not expected in a static
+   * SQL, whose host variables are its PL/CSQL variables */
   for (i = 0; i < parser->host_var_count; i++)
     {
-      if (seen_host_vars[i] != 1)
+      if (!replaced[i])
 	{
 	  return;
 	}
@@ -17324,7 +17984,7 @@ pt_trigger_text_qualify_function (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO 
     {
       return;
     }
-  if (!jsp_is_exist_stored_procedure (name))
+  if (!jsp_is_existing_stored_procedure (name))
     {
       /* a lookup that failed leaves its error and does not tell the function is not a stored one */
       if (er_errid () != NO_ERROR)
@@ -17595,7 +18255,7 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       name = node->info.method_call.method_name;
       if (info->resolved && name != NULL && name->node_type == PT_NAME && name->info.name.original != NULL
 	  && strchr (name->info.name.original, '.') == NULL
-	  && (jsp_is_exist_stored_procedure (name->info.name.original) || er_errid () != NO_ERROR))
+	  && (jsp_is_existing_stored_procedure (name->info.name.original) || er_errid () != NO_ERROR))
 	{
 	  info->list.failed = true;
 	}
@@ -17661,6 +18321,121 @@ pt_trigger_text_depends_on_parameters (const PT_STATIC_SQL_EDIT_LIST * list)
     }
 
   return false;
+}
+
+/*
+ * pt_external_lob_function_name () - the function of BFILE/CFILE that a function of BLOB/CLOB was before CBRD-26929
+ *   return: name of the function, or NULL if the name is not one of them
+ *   name(in):
+ *   length(in): length of the name
+ */
+const char *
+pt_external_lob_function_name (const char *name, int length)
+{
+  static const char *const names[][2] = {
+    {"bit_to_blob", "bit_to_bfile"},
+    {"blob_from_file", "bfile_from_file"},
+    {"blob_length", "bfile_length"},
+    {"blob_to_bit", "bfile_to_bit"},
+    {"char_to_blob", "char_to_bfile"},
+    {"char_to_clob", "char_to_cfile"},
+    {"clob_from_file", "cfile_from_file"},
+    {"clob_length", "cfile_length"},
+    {"clob_to_char", "cfile_to_char"}
+  };
+
+  for (size_t i = 0; i < sizeof (names) / sizeof (names[0]); i++)
+    {
+      if (pt_static_sql_token_equals (name, 0, length, names[i][0]))
+	{
+	  return names[i][1];
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * pt_text_with_external_lob_names () - the text of a PL/CSQL block with BLOB, CLOB and their functions as BFILE, CFILE
+ *                                      and theirs (see read_blob_clob_as_external)
+ *   return: the text, or NULL if out of memory
+ *   parser(in):
+ *   text(in):
+ *
+ * Note: only a call of a function and the type of a CAST are changed. A string literal is not, even when it is a
+ *       dynamic SQL.
+ */
+char *
+pt_text_with_external_lob_names (PARSER_CONTEXT * parser, const char *text)
+{
+  PT_STATIC_SQL_EDIT_LIST list;
+  char *result, *p;
+  int i, copied = 0;
+
+  /* the lexical options are those of the lexer of PL/CSQL */
+  memset (&list, 0, sizeof (list));
+  list.text = text;
+  list.text_len = (int) strlen (text);
+  list.backslash_escapes = false;
+  list.ansi_quotes = true;
+
+  if (!pt_static_sql_tokenize (parser, &list))
+    {
+      return NULL;
+    }
+
+  /* a name gets longer by one character */
+  result = (char *) parser_alloc (parser, list.text_len + list.token_count + 1);
+  if (result == NULL)
+    {
+      return NULL;
+    }
+
+  p = result;
+  for (i = 0; i < list.token_count; i++)
+    {
+      const PT_STATIC_SQL_TOKEN *token = &list.tokens[i];
+      const char *name = NULL;
+
+      if (token->kind == PT_SS_TOKEN_PUNCT || text[token->start] == '\'')
+	{
+	  continue;
+	}
+
+      if (pt_static_sql_token_is (&list, i + 1, '('))
+	{
+	  if (!pt_static_sql_token_is (&list, i - 1, '.'))
+	    {
+	      name = pt_external_lob_function_name (text + token->start, token->end - token->start);
+	    }
+	}
+      else if (token->kind == PT_SS_TOKEN_IDENT && pt_static_sql_token_is (&list, i + 1, ')')
+	       && i > 0 && token[-1].kind == PT_SS_TOKEN_IDENT
+	       && pt_static_sql_token_equals (text, token[-1].start, token[-1].end, "as"))
+	{
+	  if (pt_static_sql_token_equals (text, token->start, token->end, "blob"))
+	    {
+	      name = "bfile";
+	    }
+	  else if (pt_static_sql_token_equals (text, token->start, token->end, "clob"))
+	    {
+	      name = "cfile";
+	    }
+	}
+
+      if (name != NULL)
+	{
+	  memcpy (p, text + copied, token->start - copied);
+	  p += token->start - copied;
+	  strcpy (p, name);
+	  p += strlen (name);
+	  copied = token->end;
+	  parser->flag.has_blob_clob_as_external = 1;
+	}
+    }
+  strcpy (p, text + copied);
+
+  return result;
 }
 
 /*
@@ -17840,38 +18615,4 @@ pt_trigger_text_is_update_object (const char *text)
 
   return (pt_static_sql_next_token (&list, end, &start, &end) == PT_SS_TOKEN_IDENT
 	  && pt_static_sql_token_equals (text, start, end, "object"));
-}
-
-/*
- * pt_keep_static_sql_tree () - keep what the rewritten query of a PL/CSQL static SQL needs from the statement right
- *				after name resolution
- *   return: none
- *   parser(in):
- *   statement(in): the statement right after name resolution
- *
- * Note: an INSERT on a view is printed before view translation. The translated tree does not always print as a
- *	 statement that compiles again (the assignments of an ON DUPLICATE KEY UPDATE still name the view), and the
- *	 DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
- */
-void
-pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement)
-{
-  unsigned int save_custom;
-  PT_NODE *entity;
-
-  if (statement == NULL || statement->node_type != PT_INSERT || statement->info.insert.spec == NULL)
-    {
-      return;
-    }
-
-  entity = statement->info.insert.spec->info.spec.entity_name;
-  if (statement->info.insert.default_values != NULL
-      || (entity != NULL && entity->node_type == PT_NAME && entity->info.name.db_object != NULL
-	  && db_is_vclass (entity->info.name.db_object) > 0))
-    {
-      save_custom = parser->custom_print;
-      parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;
-      parser->static_sql_untranslated_text = parser_print_tree (parser, statement);
-      parser->custom_print = save_custom;
-    }
 }

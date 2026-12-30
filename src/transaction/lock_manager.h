@@ -124,6 +124,7 @@ struct lk_entry
   LK_ENTRY *next;		/* next entry */
   LK_ENTRY *tran_next;		/* list of locks that trans. holds */
   LK_ENTRY *tran_prev;		/* list of locks that trans. holds */
+  LK_ENTRY *holder_prev;	/* previous entry of the holder list; NULL at its head and off the list */
   LK_ENTRY *class_entry;	/* ptr. to class lk_entry */
   int ngranules;		/* number of finer granules */
   int bind_index_in_tran;
@@ -331,6 +332,8 @@ extern const char *lock_wait_state_to_string (int state);
 extern void lock_force_thread_timeout_lock (THREAD_ENTRY * thread_p);
 extern void lock_group_section_begin (int tran_index);
 extern void lock_group_section_end (int tran_index);
+extern bool lock_group_keep_interrupt (int tran_index);
+extern void lock_group_clear_interrupt (THREAD_ENTRY * thread_p, int tran_index);
 extern void lock_group_clear (int tran_index);
 extern bool lock_group_has_open_section (int tran_index);
 extern bool lock_group_defer_abort (THREAD_ENTRY * thread_p, int tran_index);

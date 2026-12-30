@@ -488,6 +488,18 @@ hm_qresult_clear (T_QUERY_RESULT * q_result)
   memset (q_result, 0, sizeof (T_QUERY_RESULT));
 }
 
+/*
+ * hm_qresult_free_column_list_info () - free what prepare_column_list_info_set () allocated for a result
+ */
+void
+hm_qresult_free_column_list_info (T_QUERY_RESULT * q_result)
+{
+  hm_col_update_info_free (q_result);
+  FREE_MEM (q_result->null_type_column);
+  FREE_MEM (q_result->untyped_column);
+  q_result->num_untyped_column = 0;
+}
+
 void
 hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag)
 {
@@ -519,9 +531,7 @@ hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag)
 	  q_result[i].column_info = NULL;
 	  if (free_flag == TRUE)
 	    {
-	      hm_col_update_info_free (&(q_result[i]));
-	      FREE_MEM (q_result[i].null_type_column);
-	      FREE_MEM (q_result[i].untyped_column);
+	      hm_qresult_free_column_list_info (&(q_result[i]));
 	    }
 	}
 

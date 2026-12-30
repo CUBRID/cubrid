@@ -141,6 +141,15 @@ struct t_srv_handle
   char replace_fallback;	/* 1 = handle was self-healed to the original query after a
 				 * replacement-query execute failure; the next successful recompile
 				 * adopts the compiled statement as prepared (is_prepared -> TRUE) */
+  int num_statements;		/* CBRD-27763: statements of the text ux_prepare () parsed (0: a kept compilation of the
+				 * statement cache, which is of one statement) */
+  char compiles_with_values;	/* CBRD-27763: a text of several statements with host or session variables: every
+				 * execution compiles each statement at its turn with its values
+				 * (db_driver_compiles_with_values ()), so the handle stays unprepared */
+  int unexecuted_statements;	/* CBRD-27763: the statements of the text the last execute, execute_call or
+				 * execute_array refused, or ran only the first of (MULTI_STATEMENT_UNEXECUTED),
+				 * for the SQL log after its result line (ux_log_unexecuted_statements ()) */
+  bool statements_refused;	/* CBRD-27763: with unexecuted_statements: true if none of them ran */
   char qr_demote_pending;	/* 1 = ux_execute_array demoted the rule and the handle still has to
 				 * be swapped back to the original query; fn_execute_array applies it
 				 * after all logging so the logs describe the query that really ran */
@@ -197,6 +206,7 @@ extern void hm_srv_handle_end_transaction_all (void);
 extern T_SRV_HANDLE *hm_find_srv_handle (int h_id);
 extern void hm_qresult_clear (T_QUERY_RESULT * q_result);
 extern void hm_qresult_end (T_SRV_HANDLE * srv_handle, char free_flag);
+extern void hm_qresult_free_column_list_info (T_QUERY_RESULT * q_result);
 extern void hm_session_free (T_SRV_HANDLE * srv_handle);
 extern void *hm_stmt_cache_take (const char *sql, int variant, int *error);
 extern void hm_stmt_cache_keep (const char *sql, int variant, void *session);
