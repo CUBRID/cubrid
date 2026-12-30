@@ -53,6 +53,7 @@ namespace cubthread
     , m_stop (false)
     , m_was_woken_up (false)
     , m_setup_period ()
+    , m_has_work ()
     , m_start_execution_time ()
     , m_stats (*Looper_statistics.create_statset ())
     , m_wait_type (INF_WAITS)
@@ -67,6 +68,7 @@ namespace cubthread
   {
     m_periods_count = other.m_periods_count;
     m_start_execution_time = other.m_start_execution_time;
+    m_has_work = other.m_has_work;
     std::copy (std::begin (other.m_periods), std::end (other.m_periods), std::begin (m_periods));
 
     // we need to use same target function, however for default setup function first argument must be this and not
@@ -94,10 +96,11 @@ namespace cubthread
       }
   }
 
-  looper::looper (const period_function &setup_period_function)
+  looper::looper (const period_function &setup_period_function, const work_function &has_work)
     : looper ()
   {
     m_setup_period = setup_period_function;
+    m_has_work = has_work;
     m_wait_type = CUSTOM_WAITS;
   }
 
@@ -133,6 +136,9 @@ namespace cubthread
 
     m_setup_period (is_timed_wait, period);
 
+    // stop () is followed by a wakeup, which is dropped unless the thread sleeps
+    auto has_work = [this] { return is_stopped () || (m_has_work && m_has_work ()); };
+
     if (is_timed_wait)
       {
 	delta_time wait_time = delta_time (0);
@@ -149,11 +155,11 @@ namespace cubthread
 	    wait_time = period - execution_time;
 	  }
 
-	m_was_woken_up = waiter_arg.wait_for (wait_time);
+	m_was_woken_up = waiter_arg.wait_for (wait_time, has_work);
       }
     else
       {
-	waiter_arg.wait_inf ();
+	waiter_arg.wait_inf (has_work);
 	m_was_woken_up = true;
       }
 

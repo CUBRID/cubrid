@@ -213,6 +213,8 @@ struct fileio_queue
   FILEIO_NODE *free_list;
 };
 
+struct css_conn_entry;
+
 typedef struct fileio_thread_info FILEIO_THREAD_INFO;
 struct fileio_thread_info
 {
@@ -223,6 +225,7 @@ struct fileio_thread_info
 #endif				/* SERVER_MODE */
 
   int tran_index;
+  css_conn_entry *conn_entry;	/* the connection of the backup request thread, which a worker takes while it works */
 
   int num_threads;		/* number of workers plus the backup request thread */
   int num_workers;		/* number of activated workers */

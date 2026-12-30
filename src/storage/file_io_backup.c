@@ -84,6 +84,8 @@
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info and thread_sleep
 #endif // SERVER_MODE || SA_MODE
+#include "fault_injection.h"
+#include "alloc_error.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1904,17 +1906,62 @@ fileio_run_backup_jobs (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session
   pthread_mutex_unlock (&thread_info_p->mtx);
 }
 
+/*
+ * fileio_create_backup_read_tasks () - allocate and construct all backup worker tasks before starting any
+ *
+ * return        : array of n_threads tasks, or NULL with ER_OUT_OF_VIRTUAL_MEMORY set
+ * thread_p (in) : thread entry
+ * session_p (in): backup session
+ * n_threads (in): number of worker tasks to create (> 0)
+ */
 // *INDENT-OFF*
-static void
-fileio_run_backup_jobs_execute (cubthread::entry &thread_ref, FILEIO_BACKUP_SESSION *back_session,
-				css_conn_entry *conn_entry)
+static cubthread::entry_callable_task **
+fileio_create_backup_read_tasks (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, int n_threads)
 {
-  thread_ref.tran_index = back_session->read_thread_info.tran_index;
-  /* an interrupt looks for the session of the backup in the connection */
-  thread_ref.conn_entry = conn_entry;
-  fileio_run_backup_jobs (&thread_ref, back_session, false);
-  /* the thread pool does not clear it */
-  thread_ref.conn_entry = NULL;
+  cubthread::entry_callable_task **read_tasks = NULL;
+  int i;
+
+  read_tasks = (cubthread::entry_callable_task **) malloc ((size_t) n_threads * sizeof (*read_tasks));
+  if (read_tasks == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+              (size_t) n_threads * sizeof (*read_tasks));
+      return NULL;
+    }
+
+  for (i = 0; i < n_threads; i++)
+    {
+      if (i == n_threads - 1 && FI_TEST (thread_p, FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL, 0) != NO_ERROR)
+        {
+          /* as if the allocation of the last task failed */
+          er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (**read_tasks));
+          read_tasks[i] = NULL;
+        }
+      else
+        {
+          read_tasks[i] = cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE,
+            [session_p] (cubthread::entry &thread_ref)
+            {
+              thread_ref.tran_index = session_p->read_thread_info.tran_index;
+              /* an interrupt looks for the session of the backup in the connection */
+              thread_ref.conn_entry = session_p->read_thread_info.conn_entry;
+              fileio_run_backup_jobs (&thread_ref, session_p, false);
+              /* the thread pool does not clear it */
+              thread_ref.conn_entry = NULL;
+            });
+        }
+      if (read_tasks[i] == NULL)
+        {
+          while (--i >= 0)
+            {
+              delete read_tasks[i];
+            }
+          free_and_init (read_tasks);
+          return NULL;
+        }
+    }
+
+  return read_tasks;
 }
 // *INDENT-ON*
 
@@ -1923,6 +1970,9 @@ fileio_start_backup_thread (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
 			    FILEIO_THREAD_INFO * thread_info_p, int from_npages, bool is_only_updated_pages,
 			    int check_ratio, int check_npages, FILEIO_QUEUE * queue_p)
 {
+  // *INDENT-OFF*
+  cubthread::entry_callable_task **read_tasks = NULL;
+  // *INDENT-ON*
   int i;
 
   /* Initialize global MT variables */
@@ -1937,13 +1987,26 @@ fileio_start_backup_thread (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
   thread_info_p->check_ratio = check_ratio;
   thread_info_p->check_npages = check_npages;
   thread_info_p->tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-  /* start the workers */
-  for (i = 1; i <= thread_info_p->num_workers; i++)
+  thread_info_p->conn_entry = thread_p->conn_entry;
+  /* Create every task before starting any: once a worker runs, this thread must run too, because the workers wait for
+   * it to write. A failure to create a task leaves no worker started (pushing a task can still fail in the worker
+   * pool). The task holds a lambda with one pointer, which std::function stores without allocating. */
+  if (thread_info_p->num_workers > 0)
     {
-      // *INDENT-OFF
-      auto exec_f = std::bind (fileio_run_backup_jobs_execute, std::placeholders::_1, session_p, thread_p->conn_entry);
-      logpb_push_backup_read_task (new cubthread::entry_callable_task (exec_f));
-      // *INDENT-ON
+      // *INDENT-OFF*
+      read_tasks = fileio_create_backup_read_tasks (thread_p, session_p, thread_info_p->num_workers);
+      // *INDENT-ON*
+      if (read_tasks == NULL)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+
+      /* start the workers */
+      for (i = 0; i < thread_info_p->num_workers; i++)
+	{
+	  logpb_push_backup_read_task (read_tasks[i]);
+	}
+      free_and_init (read_tasks);
     }
 
   /* this thread works too, and it alone writes */
@@ -2115,7 +2178,7 @@ fileio_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p
   file_header_p = (FILEIO_BACKUP_FILE_HEADER *) (&session_p->dbfile.area->iopage);
   file_header_p->volid = session_p->dbfile.volid;
   file_header_p->nbytes = session_p->dbfile.nbytes;
-  strncpy (file_header_p->vlabel, session_p->dbfile.vlabel, PATH_MAX);
+  strncpy_bufsize (file_header_p->vlabel, session_p->dbfile.vlabel);
   nread = FILEIO_BACKUP_FILE_HEADER_PAGE_SIZE;
   if (fileio_write_backup (thread_p, session_p, nread) != NO_ERROR)
     {
@@ -4285,8 +4348,16 @@ fileio_restore_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_
 
 		  if (!unlinked_volinfo.count (volid))
 		    {
-		      unlinked_volinfo[volid] =
-			std::make_pair (std::string (to_vol_label_p), std::string (prev_vol_label_p));
+		      // *INDENT-OFF*
+		      if (cubmem::catch_alloc_error ([&]
+			{
+			  unlinked_volinfo[volid] =
+			    std::make_pair (std::string (to_vol_label_p), std::string (prev_vol_label_p));
+			}, 2 * PATH_MAX) != NO_ERROR)
+			{
+			  goto error;
+			}
+		      // *INDENT-ON*
 
 		      _er_log_debug (ARG_FILE_LINE, "RESTOREDB: [SAVE UNLINK] [lv%d] volid=%d, vol=%s, prev_vol=%s\n",
 				     session_p->dbfile.level, volid, to_vol_label_p, prev_vol_label_p);
