@@ -5788,9 +5788,11 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
   if (recreate_log == false && logpb_is_recreate_incomplete (thread_p, log_Gl.append.vdes))
     {
       /* log_get_io_page_size () left the active log mounted. Pages of the volumes may keep LSAs of the old log, and a
-       * patch that only skips the recovery does not reset them: do not end as if the database could be used. */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_RECREATE_INCOMPLETE, 1, boot_Db_full_name);
-      error_code = ER_LOG_RECREATE_INCOMPLETE;
+       * patch that only skips the recovery does not reset them: do not end as if the database could be used. With -r, the
+       * patch refuses a log that is sane: a restore over it has not ended, and only another restore can complete it. */
+      error_code = (log_is_active_log_sane (thread_p, boot_Db_full_name, log_path, log_prefix)
+		    ? ER_LOG_RESTORE_INCOMPLETE : ER_LOG_RECREATE_INCOMPLETE);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, boot_Db_full_name);
       goto error_exit;
     }
 
