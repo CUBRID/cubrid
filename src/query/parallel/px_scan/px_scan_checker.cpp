@@ -1654,18 +1654,47 @@ is_unordered_list_source (const XASL_NODE *src)
 	 && src->spec_list->access == ACCESS_METHOD_SEQUENTIAL && src->spec_list->next == nullptr;
 }
 
+/* Keeps the order of a UNION ALL branch that sorts by a column its select list does not show: the block that drops the
+ * column reads the sorted list serially. */
+static void
+keep_union_branch_order (XASL_NODE *xasl)
+{
+  if (xasl->type == UNION_PROC)
+    {
+      if (xasl->option != Q_DISTINCT && xasl->orderby_list == nullptr)
+	{
+	  keep_union_branch_order (xasl->proc.union_.left);
+	  keep_union_branch_order (xasl->proc.union_.right);
+	}
+    }
+  else if (xasl->type == CTE_PROC)
+    {
+      keep_union_branch_order (xasl->proc.cte.non_recursive_part);
+    }
+  else if (xasl->spec_list != nullptr && ACCESS_SPEC_IS_FLAGED (xasl->spec_list, ACCESS_SPEC_FLAG_HIDDEN_SORT_KEY))
+    {
+      ACCESS_SPEC_SET_FLAG (xasl->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+    }
+}
+
 /* Keeps the scan of a list serial where the block returns its rows as they are, so that they reach the client in the
  * order of the list, unless the list surely has none. Call it only for the block whose rows go to the client. */
 extern void
 scan_keep_list_order_for_client (XASL_NODE *xasl)
 {
+  if (xasl->type == UNION_PROC)
+    {
+      keep_union_branch_order (xasl);
+      return;
+    }
+
   if (!is_plain_scan_block (xasl) || xasl->spec_list->type != TARGET_LIST)
     {
       return;
     }
 
   /* a merge join gives its rows in the order of the join key, not in the order of a view it reads */
-  const XASL_NODE *src = xasl->spec_list->s.list_node.xasl_node;
+  XASL_NODE *src = xasl->spec_list->s.list_node.xasl_node;
   if (src->type == MERGELIST_PROC)
     {
       return;
@@ -1677,4 +1706,5 @@ scan_keep_list_order_for_client (XASL_NODE *xasl)
     }
 
   ACCESS_SPEC_SET_FLAG (xasl->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+  keep_union_branch_order (src);
 }

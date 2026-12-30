@@ -1523,6 +1523,11 @@ qo_rewrite_query_without_hidden_col (PARSER_CONTEXT * parser, PT_NODE * node)
   derived->info.query.q.select.flavor = node->info.query.q.select.flavor;
   derived->info.query.is_subquery = node->info.query.is_subquery;
   derived->type_enum = node->type_enum;
+  if (node->info.query.order_by != NULL)
+    {
+      derived->info.query.q.select.from->info.spec.flag =
+	(PT_SPEC_FLAG) (derived->info.query.q.select.from->info.spec.flag | PT_SPEC_FLAG_HIDDEN_SORT_KEY);
+    }
 
   parser_free_tree (parser, node);
 
