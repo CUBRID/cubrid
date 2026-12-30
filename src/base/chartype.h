@@ -31,6 +31,8 @@
 
 #include <assert.h>
 
+#include "porting_inline.hpp"
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -56,60 +58,61 @@ extern "C"
   extern const unsigned char *iso8859_lower_mapper_ptr;
   extern const unsigned char *iso8859_upper_mapper_ptr;
 
-  inline int char_isspace (int c)
+  /* static: the csql parser is compiled as C, where a plain inline function has no definition that can be linked */
+  STATIC_INLINE int char_isspace (int c)
   {
     return (char_properties_ptr[(unsigned char) c] & CHAR_PROP_SPACE);
   }
-  inline int char_isupper (int c)
+  STATIC_INLINE int char_isupper (int c)
   {
     return (char_properties_ptr[(unsigned char) c] & CHAR_PROP_UPPER);
   }
-  inline int char_tolower (int c)
+  STATIC_INLINE int char_tolower (int c)
   {
     return ((int) char_lower_mapper_ptr[(unsigned char) c]);
   }
-  inline int char_islower (int c)
+  STATIC_INLINE int char_islower (int c)
   {
     return (char_properties_ptr[(unsigned char) c] & CHAR_PROP_LOWER);
   }
-  inline int char_isalpha (int c)
+  STATIC_INLINE int char_isalpha (int c)
   {
     return (char_properties_ptr[(unsigned char) c] & CHAR_PROP_ALPHA);
   }
-  inline int char_isdigit (int c)
+  STATIC_INLINE int char_isdigit (int c)
   {
     return (char_properties_ptr[(unsigned char) c] & CHAR_PROP_DIGIT);
   }
-  inline int char_isalnum (int c)
+  STATIC_INLINE int char_isalnum (int c)
   {
     return (char_properties_ptr[(unsigned char) c] & CHAR_PROP_ALPHA_NUM);
   }
-  inline int char_iseol (int c)
+  STATIC_INLINE int char_iseol (int c)
   {
     return (char_properties_ptr[(unsigned char) c] & CHAR_PROP_EOL);
   }
-  inline int char_isxdigit (int c)
+  STATIC_INLINE int char_isxdigit (int c)
   {
     return (char_properties_ptr[(unsigned char) c] & CHAR_PROP_HEXNUM);
   }
-  inline int char_toupper (int c)
+  STATIC_INLINE int char_toupper (int c)
   {
     return ((int) char_upper_mapper_ptr[(unsigned char) c]);
   }
 
-  inline int char_tolower_iso8859 (int c)
+  STATIC_INLINE int char_tolower_iso8859 (int c)
   {
     return ((int) iso8859_lower_mapper_ptr[(unsigned char) c]);
   }
-  inline int char_toupper_iso8859 (int c)
+  STATIC_INLINE int char_toupper_iso8859 (int c)
   {
     return ((int) iso8859_upper_mapper_ptr[(unsigned char) c]);
   }
-  inline int char_islower_iso8859 (int c)
+  STATIC_INLINE int char_islower_iso8859 (int c)
   {
     return (char_properties_ptr[(unsigned char) c] & (CHAR_PROP_LOWER | CHAR_PROP_ISO8859_LOWER));
   }
-  inline int char_isupper_iso8859 (int c)
+  STATIC_INLINE int char_isupper_iso8859 (int c)
   {
     return (char_properties_ptr[(unsigned char) c] & (CHAR_PROP_UPPER | CHAR_PROP_ISO8859_UPPER));
   }

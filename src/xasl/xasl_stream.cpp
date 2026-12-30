@@ -22,8 +22,12 @@
 
 #include "xasl_stream.hpp"
 
+#include "expr_compile.h"
+
+#include "dbtype.h"
 #include "memory_alloc.h"
 #include "object_domain_convert.h"
+#include "object_primitive.h"
 #include "object_representation.h"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
@@ -70,6 +74,15 @@ stx_set_xasl_errcode (THREAD_ENTRY *thread_p, int errcode)
   stx_Xasl_errcode = errcode;
 #endif /* SERVER_MODE */
 }
+
+#if defined (SERVER_MODE)
+/* The arena the tree is unpacked into, a clone of the plan cache; NULL when the tree goes to another heap. */
+static rtmem_arena_t *
+stx_get_arena (THREAD_ENTRY *thread_p)
+{
+  return rtmem_heap_id_to_arena (thread_p->private_heap_id);
+}
+#endif /* SERVER_MODE */
 
 /*
  * stx_set_invalid_stream () - fail the unpacking of a stream that does not hold what the server reads from it
@@ -137,12 +150,19 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
 
   head_offset = sizeof (XASL_UNPACK_INFO);
   head_offset = xasl_stream_make_align (head_offset);
-  body_offset = xasl_stream_size * UNPACK_SCALE;
-  body_offset = xasl_stream_make_align (body_offset);
-  unpack_info = (XASL_UNPACK_INFO *) db_private_alloc (thread_p, head_offset + body_offset);
+  int body_size = (int) MIN ((size_t) xasl_stream_size * UNPACK_SCALE, UNPACK_BUFFER_MAX);
+#if defined (SERVER_MODE)
+  if (stx_get_arena (thread_p) != NULL)
+    {
+      body_size = 0;		/* an arena gives the structs one by one: no buffer */
+    }
+#endif /* SERVER_MODE */
+  body_offset = xasl_stream_make_align (body_size);
+  unpack_info = (XASL_UNPACK_INFO *) db_private_alloc (thread_p, (size_t) head_offset + body_offset);
   set_xasl_unpack_info_ptr (thread_p, unpack_info);
   if (unpack_info == NULL)
     {
+      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
     }
   unpack_info->packed_xasl = xasl_stream;
@@ -152,9 +172,15 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
   memset (unpack_info->ptr_lwm, 0x00, sizeof (unpack_info->ptr_lwm));
   memset (unpack_info->ptr_max, 0x00, sizeof (unpack_info->ptr_max));
 
-  unpack_info->alloc_size = xasl_stream_size * UNPACK_SCALE;
+  unpack_info->alloc_size = body_size;
   unpack_info->alloc_buf = (char *) unpack_info + head_offset;
+  unpack_info->owned_parts = NULL;
+  unpack_info->owned_count = 0;
+  unpack_info->owned_max = 0;
   unpack_info->additional_buffers = NULL;
+  unpack_info->clone_arena = NULL;
+  unpack_info->charged_account = NULL;
+  unpack_info->charged_bytes = 0;
   unpack_info->track_allocated_bufers = 0;
   unpack_info->index_stream = false;
   unpack_info->n_undecided = 0;
@@ -164,6 +190,39 @@ stx_init_xasl_unpack_info (THREAD_ENTRY *thread_p, char *xasl_stream, int xasl_s
 #endif /* SERVER_MODE */
 
   return NO_ERROR;
+}
+
+/*
+ * stx_grow_array () - a larger array of visited pointers or owned parts, with what the old one holds; free with a size
+ *                     of 0
+ *   return: the array, or NULL (the old one then stays as it is)
+ *
+ * Note: the arrays live as long as the unpacking of one stream does. They are not on the current private heap, which
+ *       is the arena of a cached plan here: it would keep them for the life of the plan.
+ */
+static void *
+stx_grow_array (THREAD_ENTRY *thread_p, void *old_array, size_t size)
+{
+#if defined (SERVER_MODE)
+  if (size == 0)
+    {
+      (void) rtmem_free (thread_p->own_heap_id, old_array);
+      return NULL;
+    }
+  return rtmem_realloc (thread_p->own_heap_id, old_array, size);
+#else /* SERVER_MODE */
+  if (size == 0)
+    {
+      free (old_array);
+      return NULL;
+    }
+  void *new_array = realloc (old_array, size);
+  if (new_array == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+    }
+  return new_array;
+#endif /* SERVER_MODE */
 }
 
 /*
@@ -186,24 +245,19 @@ stx_mark_struct_visited (THREAD_ENTRY *thread_p, const void *ptr, void *str)
   block_no = xasl_stream_get_ptr_block (ptr);
   new_lwm = xasl_unpack_info->ptr_lwm[block_no];
 
-  if (xasl_unpack_info->ptr_max[block_no] == 0)
+  if (xasl_unpack_info->ptr_max[block_no] <= new_lwm)
     {
-      xasl_unpack_info->ptr_max[block_no] = START_PTR_PER_BLOCK;
-      xasl_unpack_info->ptr_blocks[block_no] =
-	      (STX_VISITED_PTR *) db_private_alloc (thread_p, sizeof (STX_VISITED_PTR) * xasl_unpack_info->ptr_max[block_no]);
-    }
-  else if (xasl_unpack_info->ptr_max[block_no] <= new_lwm)
-    {
-      xasl_unpack_info->ptr_max[block_no] *= 2;
-      xasl_unpack_info->ptr_blocks[block_no] =
-	      (STX_VISITED_PTR *) db_private_realloc (thread_p, xasl_unpack_info->ptr_blocks[block_no],
-		  sizeof (STX_VISITED_PTR) * xasl_unpack_info->ptr_max[block_no]);
-    }
+      const int new_max = MAX ((int) START_PTR_PER_BLOCK, xasl_unpack_info->ptr_max[block_no] * 2);
+      STX_VISITED_PTR *new_ptrs = (STX_VISITED_PTR *) stx_grow_array (thread_p, xasl_unpack_info->ptr_blocks[block_no],
+				  sizeof (STX_VISITED_PTR) * new_max);
 
-  if (xasl_unpack_info->ptr_blocks[block_no] == (STX_VISITED_PTR *) NULL)
-    {
-      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
-      return ER_FAILED;
+      if (new_ptrs == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return ER_FAILED;
+	}
+      xasl_unpack_info->ptr_blocks[block_no] = new_ptrs;
+      xasl_unpack_info->ptr_max[block_no] = new_max;
     }
 
   xasl_unpack_info->ptr_blocks[block_no][new_lwm].ptr = ptr;
@@ -250,21 +304,84 @@ stx_get_struct_visited_ptr (THREAD_ENTRY *thread_p, const void *ptr)
 }
 
 /*
+ * stx_own_part () - note a part of the tree that has memory of its own, for a tree that fails later in its read
+ *   return: NO_ERROR, or ER_FAILED with xasl_errcode set: the part is freed then
+ *   ptr(in): the part
+ *   free_func(in): what frees it
+ */
+int
+stx_own_part (THREAD_ENTRY *thread_p, void *ptr, void (*free_func) (void *ptr))
+{
+  XASL_UNPACK_INFO *info = get_xasl_unpack_info_ptr (thread_p);
+
+  if (info->owned_count >= info->owned_max)
+    {
+      const int new_max = MAX ((int) START_PTR_PER_BLOCK, info->owned_max * 2);
+      STX_OWNED_PART *new_parts = (STX_OWNED_PART *) stx_grow_array (thread_p, info->owned_parts,
+				  sizeof (STX_OWNED_PART) * new_max);
+
+      if (new_parts == NULL)
+	{
+	  free_func (ptr);
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return ER_FAILED;
+	}
+      info->owned_parts = new_parts;
+      info->owned_max = new_max;
+    }
+  info->owned_parts[info->owned_count++] = { ptr, free_func };
+  return NO_ERROR;
+}
+
+static void
+stx_free_db_value (void *value)
+{
+  pr_clear_value ((DB_VALUE *) value);
+}
+
+/* stx_own_part () for a value of the tree; one without memory of its own needs no note */
+int
+stx_own_db_value (THREAD_ENTRY *thread_p, DB_VALUE *value)
+{
+  const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (value);
+  const bool is_collection = TP_IS_SET_TYPE (type) || type == DB_TYPE_VOBJ;
+
+  if (!DB_NEED_CLEAR (value) && (DB_IS_NULL (value) || !is_collection))
+    {
+      return NO_ERROR;
+    }
+  return stx_own_part (thread_p, value, stx_free_db_value);
+}
+
+/*
  * stx_free_visited_ptrs () -
  *   return:
+ *   is_tree_built(in): false for a read that failed: what its parts own is freed as well
  *
- * Note: free memory allocated to manage visited ptr constants
+ * Note: free memory allocated to manage visited ptr constants and owned parts
  */
 void
-stx_free_visited_ptrs (THREAD_ENTRY *thread_p)
+stx_free_visited_ptrs (THREAD_ENTRY *thread_p, bool is_tree_built)
 {
   XASL_UNPACK_INFO *xasl_unpack_info = get_xasl_unpack_info_ptr (thread_p);
+
+  if (xasl_unpack_info->owned_parts != NULL)
+    {
+      for (int i = 0; !is_tree_built && i < xasl_unpack_info->owned_count; i++)
+	{
+	  xasl_unpack_info->owned_parts[i].free_func (xasl_unpack_info->owned_parts[i].ptr);
+	}
+      xasl_unpack_info->owned_parts = (STX_OWNED_PART *) stx_grow_array (thread_p, xasl_unpack_info->owned_parts, 0);
+      xasl_unpack_info->owned_count = 0;
+      xasl_unpack_info->owned_max = 0;
+    }
 
   for (size_t i = 0; i < MAX_PTR_BLOCKS; i++)
     {
       if (xasl_unpack_info->ptr_blocks[i])
 	{
-	  db_private_free_and_init (thread_p, xasl_unpack_info->ptr_blocks[i]);
+	  xasl_unpack_info->ptr_blocks[i] =
+		  (STX_VISITED_PTR *) stx_grow_array (thread_p, xasl_unpack_info->ptr_blocks[i], 0);
 	}
     }
   memset (xasl_unpack_info->ptr_lwm, 0x00, sizeof (xasl_unpack_info->ptr_lwm));
@@ -290,12 +407,19 @@ stx_alloc_struct (THREAD_ENTRY *thread_p, int size)
     }
 
   size = xasl_stream_make_align (size);	/* alignment */
+#if defined (SERVER_MODE)
+  rtmem_arena_t *arena = stx_get_arena (thread_p);
+  if (arena != NULL)
+    {
+      return (char *) rtmem_arena_alloc (arena, size, MAX_ALIGNMENT);
+    }
+#endif /* SERVER_MODE */
   if (size > xasl_unpack_info->alloc_size)
     {
       /* need to alloc */
       int p_size;
 
-      p_size = MAX (size, xasl_unpack_info->packed_size);
+      p_size = MAX (size, MIN (xasl_unpack_info->packed_size, (int) UNPACK_BUFFER_MAX));
       p_size = xasl_stream_make_align (p_size);	/* alignment */
       ptr = (char *) db_private_alloc (thread_p, p_size);
       if (ptr == NULL)
@@ -336,12 +460,49 @@ stx_alloc_struct (THREAD_ENTRY *thread_p, int size)
   return ptr;
 }
 
+/*
+ * stx_copy_prog_image () - a compiled expression's image, with the memory for the program read from it in front
+ */
+char *
+stx_copy_prog_image (THREAD_ENTRY *thread_p, const char *image, int size)
+{
+  EXPR_IMAGE_HEAD *head = (EXPR_IMAGE_HEAD *) stx_alloc_struct (thread_p, (int) sizeof (EXPR_IMAGE_HEAD) + size);
+
+  if (head == NULL)
+    {
+      return NULL;
+    }
+  head->arena = NULL;
+#if defined (SERVER_MODE)
+  head->arena = stx_get_arena (thread_p);
+#endif /* SERVER_MODE */
+  memcpy (head + 1, image, size);
+  return (char *) (head + 1);
+}
+
+/* a domain that could not be read, as that of a JSON schema without memory: the callers read on with any domain, and the
+ * plan is not used */
+void
+stx_check_domain (THREAD_ENTRY *thread_p, TP_DOMAIN *&domain)
+{
+  if (domain == NULL)
+    {
+      stx_set_xasl_errcode (thread_p, er_errid () != NO_ERROR ? er_errid () : ER_FAILED);
+      domain = &tp_Json_domain;
+    }
+}
+
 char *
 stx_build_db_value (THREAD_ENTRY *thread_p, char *ptr, DB_VALUE *value)
 {
   ptr = or_unpack_db_value (ptr, value);
+  if (ptr == NULL)
+    {
+      stx_set_xasl_errcode (thread_p, er_errid ());
+      return NULL;
+    }
 
-  return ptr;
+  return stx_own_db_value (thread_p, value) == NO_ERROR ? ptr : NULL;
 }
 
 char *
@@ -441,6 +602,10 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::column &jtc)
   jtc.m_function = (json_table_column_function) temp_int;
 
   stx_restore (thread_p, ptr, jtc.m_output_value_pointer);
+  if (jtc.m_output_value_pointer == NULL && stx_get_xasl_errcode (thread_p) != NO_ERROR)
+    {
+      return NULL;
+    }
 
   if (jtc.m_function == JSON_TABLE_ORDINALITY)
     {
@@ -449,6 +614,7 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::column &jtc)
     }
 
   ptr = or_unpack_domain (ptr, &jtc.m_domain, NULL);
+  stx_check_domain (thread_p, jtc.m_domain);
   /* CBRD-27583: the column's conversion, chosen once for every row */
   jtc.m_converter = tp_value_find_converter (jtc.m_function == JSON_TABLE_EXISTS ? DB_TYPE_SHORT : DB_TYPE_JSON,
 		    jtc.m_domain, DOMAIN_CONVERT_ASSIGN);
@@ -462,6 +628,10 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::column &jtc)
     }
 
   ptr = stx_unpack (thread_p, ptr, jtc.m_on_error);
+  if (ptr == NULL)
+    {
+      return NULL;
+    }
   ptr = stx_unpack (thread_p, ptr, jtc.m_on_empty);
 
   return ptr;
@@ -482,10 +652,19 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::node &jtn)
     {
       jtn.m_output_columns =
 	      (json_table_column *) stx_alloc_struct (thread_p, (int) (sizeof (json_table_column) * jtn.m_output_columns_size));
+      if (jtn.m_output_columns == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
       for (size_t i = 0; i < jtn.m_output_columns_size; ++i)
 	{
 	  jtn.m_output_columns[i].init ();
 	  ptr = stx_build (thread_p, ptr, jtn.m_output_columns[i]);
+	  if (ptr == NULL)
+	    {
+	      return NULL;
+	    }
 	}
     }
 
@@ -495,10 +674,19 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::node &jtn)
     {
       jtn.m_nested_nodes =
 	      (json_table_node *) stx_alloc_struct (thread_p, (int) (sizeof (json_table_node) * jtn.m_nested_nodes_size));
+      if (jtn.m_nested_nodes == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
       for (size_t i = 0; i < jtn.m_nested_nodes_size; ++i)
 	{
 	  jtn.m_nested_nodes[i].init ();
 	  ptr = stx_build (thread_p, ptr, jtn.m_nested_nodes[i]);
+	  if (ptr == NULL)
+	    {
+	      return NULL;
+	    }
 	}
     }
 
@@ -521,9 +709,17 @@ stx_build (THREAD_ENTRY *thread_p, char *ptr, cubxasl::json_table::spec_node &js
   json_table_spec.m_node_count = (size_t) (node_count);
 
   stx_restore (thread_p, ptr, json_table_spec.m_json_reguvar);
+  if (json_table_spec.m_json_reguvar == NULL && stx_get_xasl_errcode (thread_p) != NO_ERROR)
+    {
+      return NULL;
+    }
 
   stx_alloc (thread_p, json_table_spec.m_root_node);
-  assert (json_table_spec.m_root_node != NULL);
+  if (json_table_spec.m_root_node == NULL)
+    {
+      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+      return NULL;
+    }
 
   json_table_spec.m_root_node->init ();
   ptr = stx_build (thread_p, ptr, *json_table_spec.m_root_node);
@@ -548,6 +744,11 @@ stx_unpack (THREAD_ENTRY *thread_p, char *ptr, json_table_column_behavior &behav
   if (behavior.m_behavior == JSON_TABLE_DEFAULT_VALUE)
     {
       behavior.m_default_value = (DB_VALUE *) stx_alloc_struct (thread_p, sizeof (DB_VALUE));
+      if (behavior.m_default_value == NULL)
+	{
+	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
       ptr = stx_build (thread_p, ptr, *behavior.m_default_value);
     }
 

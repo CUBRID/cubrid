@@ -36,6 +36,7 @@
 #include "db_value_printer.hpp"
 #include "dbtype.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "set_object.h"
@@ -54,6 +55,10 @@
 #endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#undef set_copy
+#endif /* SERVER_MODE && !NDEBUG */
 
 
 /* If this is the server stub out ws_pin.
@@ -613,6 +618,10 @@ col_sort (COL * col)
 
   /* now each block is a sorted run. We can sort the rest be successively merging runs until we have one run left */
   error = col_successive_merge (col, top);
+  if (error != NO_ERROR)
+    {
+      col->sorted = 0;
+    }
 
   if (debug_level > 1)
     {
@@ -645,18 +654,15 @@ col_expand_array (COL * col, long blockindex)
       return NO_ERROR;
     }
 
-  if (col->array)
-    {
-      col->array = (DB_VALUE **) db_private_realloc (NULL, col->array, EXPAND (blockindex) * sizeof (DB_VALUE *));
-    }
-  else
-    {
-      col->array = (DB_VALUE **) db_private_alloc (NULL, EXPAND (blockindex) * sizeof (DB_VALUE *));
-    }
-  if (!col->array)
+  /* on a failure the collection keeps its blocks, which setobj_free () reads through col->array */
+  const size_t size = EXPAND (blockindex) * sizeof (DB_VALUE *);
+  DB_VALUE **array = (DB_VALUE **) ((col->array != NULL) ? db_private_realloc (NULL, col->array, size)
+				    : db_private_alloc (NULL, size));
+  if (array == NULL)
     {
       return ER_GENERIC_ERROR;	/* error set by memory system */
     }
+  col->array = array;
   for (i = col->topblock + 1; i < EXPAND (blockindex); i++)
     {
       col->array[i] = NULL;
@@ -992,8 +998,13 @@ col_bsearch (COL * col, long lower, long upper, long *found, DB_VALUE * val, int
   while (lowblock < highblock)
     {
       midblock = (lowblock + highblock) / 2;
-      if (col_element_compare (val, &col->array[midblock][0], do_coerce, 1) < 0)
+      compare = col_element_compare (val, &col->array[midblock][0], do_coerce, 1);
+      if (compare < 0)
 	{
+	  if (compare == DB_UNK && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      return ER_GENERIC_ERROR;
+	    }
 	  /* value is left of/lower than the middle block */
 	  highblock = midblock - 1;
 	}
@@ -1923,8 +1934,7 @@ col_debug (COL * col)
  *    owner field must serve as a root for the garbage collector.
  */
 
-DB_COLLECTION *
-set_make_reference (void)
+DB_COLLECTION *(set_make_reference) (void)
 {
   DB_COLLECTION *ref;
 
@@ -2117,6 +2127,8 @@ set_tform_disk_set (DB_COLLECTION * ref, COL ** setptr)
 
   if (ref->disk_set)
     {
+      /* compares and hashes come here and cannot report a failure; compression makes a string at most 255 times smaller */
+      cubmem::no_refusal scope ((size_t) ref->disk_size * 256);
       or_init (&buf, ref->disk_set, 0);
       ref->set = or_get_set (&buf, ref->disk_domain);
       if (ref->set == NULL)
@@ -2360,8 +2372,7 @@ set_change_owner (DB_COLLECTION * ref, MOP owner, int attid, TP_DOMAIN * domain)
  *
  */
 
-DB_COLLECTION *
-set_create (DB_TYPE type, int initial_size)
+DB_COLLECTION *(set_create) (DB_TYPE type, int initial_size)
 {
   DB_COLLECTION *col;
   COL *setobj;
@@ -2394,8 +2405,7 @@ set_create (DB_TYPE type, int initial_size)
  *
  */
 
-DB_COLLECTION *
-set_create_basic (void)
+DB_COLLECTION *(set_create_basic) (void)
 {
   return set_create (DB_TYPE_SET, 1);
 }
@@ -2406,8 +2416,7 @@ set_create_basic (void)
  *
  */
 
-DB_COLLECTION *
-set_create_multi (void)
+DB_COLLECTION *(set_create_multi) (void)
 {
   return set_create (DB_TYPE_MULTISET, 1);
 }
@@ -2419,8 +2428,7 @@ set_create_multi (void)
  *
  */
 
-DB_COLLECTION *
-set_create_sequence (int size)
+DB_COLLECTION *(set_create_sequence) (int size)
 {
   return set_create (DB_TYPE_SEQUENCE, size);
 }
@@ -4156,7 +4164,10 @@ set_iterate (DB_COLLECTION * set)
   error = set_get_setobj (set, &it->set, 1);
   if (error != NO_ERROR || it->set == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
       free_iterator (it);
       return NULL;
     }
@@ -4255,8 +4266,7 @@ set_iterator_next (SET_ITERATOR * it)
  *      If NULL is returned, an error condition will have been set
  */
 
-COL *
-setobj_create_with_domain (TP_DOMAIN * domain, int initial_size)
+COL *(setobj_create_with_domain) (TP_DOMAIN * domain, int initial_size)
 {
   COL *new_ = NULL;
 
@@ -4276,8 +4286,7 @@ setobj_create_with_domain (TP_DOMAIN * domain, int initial_size)
  *
  */
 
-COL *
-setobj_create (DB_TYPE collection_type, int size)
+COL *(setobj_create) (DB_TYPE collection_type, int size)
 {
   if (!TP_IS_SET_TYPE (collection_type) && collection_type != DB_TYPE_VOBJ)
     {
@@ -4328,8 +4337,6 @@ setobj_clear (COL * col)
 void
 setobj_free (COL * col)
 {
-  DB_COLLECTION *start, *r;
-
   if (col == NULL)
     {
       return;
@@ -4342,6 +4349,21 @@ setobj_free (COL * col)
       col->array = NULL;
     }
 
+  setobj_release_references (col);
+
+  (void) area_free (Set_Obj_Area, col);
+}
+
+/*
+ * setobj_release_references() - take the set object away from its references: their next use reads the owner again
+ *  return: none
+ *  col(in): set object, which lives on
+ */
+void
+setobj_release_references (COL * col)
+{
+  DB_COLLECTION *start, *r;
+
   start = r = col->references;
   if (start)
     {
@@ -4352,8 +4374,7 @@ setobj_free (COL * col)
 	}
       while (r != start);
     }
-
-  (void) area_free (Set_Obj_Area, col);
+  col->references = NULL;
 }
 
 /*
@@ -4363,8 +4384,7 @@ setobj_free (COL * col)
  *
  */
 
-COL *
-setobj_copy (COL * col)
+COL *(setobj_copy) (COL * col)
 {
   COL *new_;
   int i;
@@ -4757,7 +4777,11 @@ assign_set_value (COL * set, DB_VALUE * src, DB_VALUE * dest, bool implicit_coer
 	  status = tp_value_cast (&temp, dest, domain->setdomain, implicit_coercion);
 	  if (status != DOMAIN_COMPATIBLE)
 	    {
-	      /* handle all non-compatible states as a domain failure */
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
+	      /* handle all other non-compatible states as a domain failure */
 	      error = ER_SET_DOMAIN_CONFLICT;
 	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, error, 0);
 	    }
@@ -5047,6 +5071,8 @@ setobj_ismember (COL * col, DB_VALUE * proposed_value, int check_null)
       if (status != DOMAIN_COMPATIBLE)
 	{
 	  value = &coerced_value;
+	  /* false says that it is no member */
+	  cubmem::no_refusal scope (SIZE_MAX);
 	  status = tp_value_coerce (proposed_value, value, domain->setdomain);
 	  if (status != DOMAIN_COMPATIBLE)
 	    {
@@ -5330,6 +5356,10 @@ setobj_difference (COL * set1, COL * set2, COL * result)
 	    case DB_UNK:	/* a NULL encountered (also unexpected results) */
 	    default:		/* NULL's are not equal to nulls. so {NULL} - {NULL} is = {NULL} ie, the first value
 				 * result SHOULD be added to the result. */
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
 	      /* At least one of these must be a collection with an embedded NULL, we need to increment to the next
 	       * pair of values, but must check again to see which index to increase for total ordering. */
 	      rc = col_element_compare (val1, val2, 1, 1);
@@ -5426,13 +5456,21 @@ setobj_union (COL * set1, COL * set2, COL * result)
 	      switch (rc)
 		{
 		case DB_UNK:	/* a NULL encountered (also unexpected results) */
+		  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		    {
+		      return ER_OUT_OF_VIRTUAL_MEMORY;
+		    }
+		  /* FALLTHRU */
 		default:	/* NULL's are not equal to nulls. so {NULL} + {NULL} is = {NULL, NULL} even with sets.
 				 * ie. both should be added to the result. */
 		case DB_EQ:	/* element appears in both sets */
 		  index1++;	/* both should be in result */
 		  index2++;
 		  error = setobj_add_element (result, val1);
-		  error = setobj_add_element (result, val2);
+		  if (!(error < NO_ERROR))
+		    {
+		      error = setobj_add_element (result, val2);
+		    }
 		  break;
 		case DB_GT:	/* element of second set not in first */
 		  index2++;	/* should be in result */
@@ -5523,6 +5561,10 @@ setobj_intersection (COL * set1, COL * set2, COL * result)
 	    case DB_UNK:	/* a NULL encountered (also unexpected results) */
 	    default:		/* NULL's are not equal to nulls. so {NULL} * {NULL} is = {} ie, the value should NOT
 				 * be added to the result. */
+	      if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  return ER_OUT_OF_VIRTUAL_MEMORY;
+		}
 	      /* At least one of these must be a collection with an embedded NULL, we need to increment to the next
 	       * pair of values, but must check again to see which side to increase for total ordering. */
 	      rc = col_element_compare (val1, val2, 1, 1);
@@ -5847,7 +5889,11 @@ setobj_put_element (COL * col, int index, DB_VALUE * value)
     }
 
   /* temp contains the new value, just blast it in */
-  col_put (col, index, &temp);
+  error = col_put (col, index, &temp);
+  if (error != NO_ERROR)
+    {
+      pr_clear_value (&temp);
+    }
 
   return (error);
 }
@@ -5886,7 +5932,11 @@ setobj_insert_element (COL * col, int index, DB_VALUE * value)
   if (error == NO_ERROR)
     {
       /* assign_set_value has done the necessary cloning */
-      col_insert (col, index, &temp);
+      error = col_insert (col, index, &temp);
+      if (error != NO_ERROR)
+	{
+	  pr_clear_value (&temp);
+	}
     }
 
   return (error);
@@ -6033,8 +6083,7 @@ setobj_find_seq_element (COL * col, DB_VALUE * value, int index)
  *    right now.
  */
 
-COL *
-setobj_coerce (COL * col, TP_DOMAIN * domain, bool implicit_coercion)
+COL *(setobj_coerce) (COL * col, TP_DOMAIN * domain, bool implicit_coercion)
 {
   COL *new_;
   DB_VALUE *val, temp;
@@ -6056,6 +6105,10 @@ setobj_coerce (COL * col, TP_DOMAIN * domain, bool implicit_coercion)
 	{
 	  /* assign_set_value has done the necessary cloning */
 	  error = col_put (new_, new_->size, &temp);
+	  if (error != NO_ERROR)
+	    {
+	      pr_clear_value (&temp);
+	    }
 	}
       if (error != NO_ERROR)
 	{
@@ -6074,7 +6127,11 @@ setobj_coerce (COL * col, TP_DOMAIN * domain, bool implicit_coercion)
       && (!col->sorted || (col->coltype != DB_TYPE_SET && col->coltype != DB_TYPE_MULTISET)))
     {
       new_->sorted = 0;
-      setobj_sort (new_);
+      if (setobj_sort (new_) != NO_ERROR)
+	{
+	  setobj_free (new_);
+	  return NULL;
+	}
     }
 
   if (new_->coltype == DB_TYPE_SET)
@@ -6301,10 +6358,15 @@ setobj_release (COL * set)
  *  col(in): input collection
  *  set_domain(in/out): set domain to be build, requires an already created
  *			domain
+ * Note:
+ *    The server caches the result until it stops, so elements of one domain add it once, whatever their number is.
+ *    The domains keep the order in which their first elements come: a search for the first domain that takes a value
+ *    finds the same one as with the duplicates.
  */
 int
 setobj_build_domain_from_col (COL * col, TP_DOMAIN ** set_domain)
 {
+  TP_DOMAIN value_domain;
   int i;
   int error_status = NO_ERROR;
 
@@ -6313,11 +6375,32 @@ setobj_build_domain_from_col (COL * col, TP_DOMAIN ** set_domain)
       for (i = 0; i < col->size; i++)
 	{
 	  DB_VALUE *curr_value = INDEX (col, i);
+	  /* a JSON domain owns its validator, so it is not built on the stack */
+	  TP_DOMAIN *dbuf = DB_VALUE_DOMAIN_TYPE (curr_value) == DB_TYPE_JSON ? NULL : &value_domain;
+	  TP_DOMAIN *domain = tp_domain_resolve_value (curr_value, dbuf);
+	  TP_DOMAIN *curr_domain;
+
+	  for (curr_domain = *set_domain; curr_domain != NULL; curr_domain = curr_domain->next)
+	    {
+	      if (tp_domain_match (curr_domain, domain, TP_EXACT_MATCH))
+		{
+		  break;
+		}
+	    }
+	  if (curr_domain != NULL)
+	    {
+	      continue;
+	    }
+
 	  /* force copy of component set domains: domains are chained by next in the set domain, so cached/primary
 	   * domain should not be included in this chain; component domain is not cached - it should be freed when
 	   * collection domain is freed */
-	  TP_DOMAIN *curr_domain = tp_domain_copy (tp_domain_resolve_value (curr_value, NULL),
-						   false);
+	  curr_domain = domain != NULL ? tp_domain_copy (domain, false) : NULL;
+	  if (curr_domain == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (error_status);
+	      return error_status;
+	    }
 
 	  error_status = tp_domain_add (set_domain, curr_domain);
 	  if (error_status != NO_ERROR)

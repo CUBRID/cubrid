@@ -1459,7 +1459,7 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
   int error, count = 0;
   char hb_info_str[HB_INFO_STR_MAX];
   HB_PROC_ENTRY *proc;
-  pid_t *pids = NULL;
+  pid_t *pids = NULL, *new_pids;
   size_t size;
   bool emergency_kill_enabled = false;
 
@@ -1510,8 +1510,8 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
       if (emergency_kill_enabled == false)
 	{
 	  size = sizeof (pid_t) * (count + 1);
-	  pids = (pid_t *) realloc (pids, size);
-	  if (pids == NULL)
+	  new_pids = (pid_t *) realloc (pids, size);
+	  if (new_pids == NULL)
 	    {
 	      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 
@@ -1523,6 +1523,7 @@ hb_cluster_job_failback (HB_JOB_ARG * arg)
 	      proc = hb_Resource->procs;
 	      continue;
 	    }
+	  pids = new_pids;
 	  pids[count++] = proc->pid;
 	}
       else
@@ -4580,7 +4581,7 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
   HB_PROC_ENTRY *proc;
   unsigned char proc_state = HB_PSTATE_UNKNOWN;
   char buffer[HB_BUFFER_SZ];
-  char error_string[LINE_MAX] = "";
+  char error_string[LINE_MAX + HB_BUFFER_SZ] = "";	/* args can fill the rest of buffer */
 
   if (hb_Resource == NULL)
     {
@@ -4662,7 +4663,7 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
       hb_print_procs ();
 #endif
 
-      snprintf (error_string, LINE_MAX, "%s (pid:%d, state:%s, args:%s)", HB_RESULT_SUCCESS_STR,
+      snprintf (error_string, sizeof (error_string), "%s (pid:%d, state:%s, args:%s)", HB_RESULT_SUCCESS_STR,
 		ntohl (hbp_proc_register->pid), hb_process_state_string (proc->type, proc->state),
 		hbp_proc_register->args);
       MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2, "Registered as local process entries",
@@ -4674,9 +4675,9 @@ hb_register_new_process (CSS_CONN_ENTRY * conn)
 
   pthread_mutex_unlock (&hb_Resource->lock);
 
-  snprintf (error_string, LINE_MAX, "%s (expected pid: %d, pid:%d, state:%s, args:%s)", HB_RESULT_FAILURE_STR,
-	    proc->pid, ntohl (hbp_proc_register->pid), hb_process_state_string (proc->type, proc->state),
-	    hbp_proc_register->args);
+  snprintf (error_string, sizeof (error_string), "%s (expected pid: %d, pid:%d, state:%s, args:%s)",
+	    HB_RESULT_FAILURE_STR, proc->pid, ntohl (hbp_proc_register->pid),
+	    hb_process_state_string (proc->type, proc->state), hbp_proc_register->args);
   MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2, "Registered as local process entries",
 		 error_string);
 
@@ -6772,7 +6773,7 @@ void
 hb_kill_all_heartbeat_process (char **str)
 {
   int rv, count, i;
-  pid_t *pids;
+  pid_t *pids, *new_pids;
   HB_PROC_ENTRY *proc;
   size_t size;
 
@@ -6790,13 +6791,14 @@ hb_kill_all_heartbeat_process (char **str)
       if (proc->type == HB_PTYPE_APPLYLOGDB || proc->type == HB_PTYPE_COPYLOGDB)
 	{
 	  size = sizeof (pid_t) * (count + 1);
-	  pids = (pid_t *) realloc (pids, size);
-	  if (pids == NULL)
+	  new_pids = (pid_t *) realloc (pids, size);
+	  if (new_pids == NULL)
 	    {
-	      pthread_mutex_unlock (&hb_Resource->lock);
+	      /* deregister the processes collected so far */
 	      MASTER_ER_SET (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-	      return;
+	      break;
 	    }
+	  pids = new_pids;
 	  pids[count] = proc->pid;
 	  count++;
 	}

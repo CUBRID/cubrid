@@ -71,13 +71,13 @@
 #include "authenticate_cache.hpp"
 #include "authenticate_grant.hpp"
 
-#if defined (SUPPRESS_STRLEN_WARNING)
-#define strlen(s1)  ((int) strlen(s1))
-#endif /* defined (SUPPRESS_STRLEN_WARNING) */
-
 #if defined(SA_MODE)
 #include "catalog_class.h"
 #endif /* SA_MODE */
+
+#if defined (SUPPRESS_STRLEN_WARNING)
+#define strlen(s1)  ((int) strlen(s1))
+#endif /* defined (SUPPRESS_STRLEN_WARNING) */
 
 /* Macro to determine if a name is system catalog class */
 

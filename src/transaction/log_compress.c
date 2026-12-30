@@ -278,11 +278,13 @@ log_zip_realloc_if_needed (LOG_ZIP & log_zip, LOG_ZIP_SIZE_T new_size)
       const LOG_ZIP_SIZE_T buf_size = LOG_ZIP_BUF_SIZE (LZ4, new_size);
       assert (buf_size <= LZ4_MAX_INPUT_SIZE);
 
-      log_zip.log_data = (char *) realloc (log_zip.log_data, buf_size);
-      if (log_zip.log_data == nullptr)
+      char *log_data = (char *) realloc (log_zip.log_data, buf_size);
+      if (log_data == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buf_size);
+	  free (log_zip.log_data);
 	}
+      log_zip.log_data = log_data;
       log_zip.buf_size = buf_size;
     }
 
@@ -317,13 +319,11 @@ log_zip_alloc (LOG_ZIP_SIZE_T size)
 
       return NULL;
     }
-  log_zip->data_length = 0;
-  log_zip->buf_size = 0;
-  log_zip->log_data = nullptr;
+  placement_new (log_zip);
 
   if (!log_zip_realloc_if_needed (*log_zip, size))
     {
-      free_and_init (log_zip);
+      log_zip_free (log_zip);
       return nullptr;
     }
 
@@ -349,5 +349,8 @@ log_zip_free (LOG_ZIP * log_zip)
 {
   assert (log_zip != NULL);
   log_zip_free_data (*log_zip);
+  // *INDENT-OFF*
+  log_zip->~log_zip ();
+  // *INDENT-ON*
   free_and_init (log_zip);
 }
