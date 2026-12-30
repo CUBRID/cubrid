@@ -56,8 +56,7 @@ enum
  */
 enum
 {
-  CSECT_WFG = 0,		/* Latch for wait-for-graph */
-  CSECT_LOG,			/* Latch for log manager */
+  CSECT_LOG = 0,		/* Latch for log manager */
   CSECT_LOCATOR_SR_CLASSNAME_TABLE,	/* Latch for classname to classOID entries */
   CSECT_QPROC_QUERY_TABLE,	/* Latch for query manager table */
   CSECT_QPROC_LIST_CACHE,	/* Latch for query result(list file) cache (mht) */
