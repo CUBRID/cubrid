@@ -295,8 +295,6 @@ static PT_NODE *pt_own_default_slot_tree (PARSER_CONTEXT * parser, PT_NODE * val
 					  const TP_DOMAIN * domain);
 static XASL_NODE *pt_to_merge_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * non_null_attrs,
 					   PT_NODE * default_expr_attrs);
-static PT_NODE *pt_append_assignment_references (PARSER_CONTEXT * parser, PT_NODE * assignments, PT_NODE * from,
-						 PT_NODE * select_list);
 static ODKU_INFO *pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl);
 static REGU_VARIABLE *pt_to_cume_dist_percent_rank_regu_variable (PARSER_CONTEXT * parser, PT_NODE * tree, UNBOX unbox);
 
@@ -395,11 +393,21 @@ typedef struct corr_info
   UINTPTR id;
 } CORR_INFO;
 
+/* an XASL generated on its own inside the INSERT or MERGE being generated: a subquery of ON DUPLICATE KEY UPDATE or a
+ * nested insert.  Its class_oid_list is not part of the one collected for the statement (xasl_Supp_info). */
+typedef struct pt_separate_xasl PT_SEPARATE_XASL;
+struct pt_separate_xasl
+{
+  const XASL_NODE *xasl;
+  PT_SEPARATE_XASL *next;
+};
+
 typedef struct pt_collected_class_oids PT_COLLECTED_CLASS_OIDS;
 struct pt_collected_class_oids
 {
   OID *subinsert_class_oids;
   int num_subinsert_class_oids;
+  PT_SEPARATE_XASL *separate_xasls;
   OID *click_counter_class_oids;
   int num_click_counter_class_oids;
 };
@@ -412,6 +420,7 @@ static XASL_SUPP_INFO xasl_Supp_info = { NULL, NULL, NULL, NULL, 0, 0, 0 };
 
 static OID *pt_Subinsert_class_oids = NULL;
 static int pt_Num_subinsert_class_oids = 0;
+static PT_SEPARATE_XASL *pt_Separate_xasls = NULL;
 static OID *pt_Click_counter_class_oids = NULL;
 static int pt_Num_click_counter_class_oids = 0;
 
@@ -520,6 +529,9 @@ static int pt_add_subinsert_class_oids (const OID * class_oids, int count);
 static PT_NODE *pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl);
 static int pt_move_subinsert_class_oids (XASL_NODE * xasl);
+static int pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl);
+static int pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from);
+static int pt_merge_separate_class_oid_lists (XASL_NODE * xasl);
 static int pt_add_for_update_class_oids (XASL_NODE * xasl, PT_NODE * select);
 static bool pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node);
 static bool pt_gby_output_reads_order (PARSER_CONTEXT * parser, PT_NODE * select_node);
@@ -531,6 +543,8 @@ static int pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NOD
 					   int *includes_tde_class, bool is_scanned);
 static int pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes,
 							 XASL_SUPP_INFO * info);
+static int pt_path_entities_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec,
+						    XASL_SUPP_INFO * info);
 static int pt_serial_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * serial, OID ** oid_listp,
 					     int **lock_listp, int **tcard_listp, int *nump, int *sizep);
 static PT_NODE *parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
@@ -1292,7 +1306,8 @@ pt_plan_single_table_hq_iterations (PARSER_CONTEXT * parser, PT_NODE * select_no
 
   if (!plan && select_node->info.query.q.select.hint != PT_HINT_NONE)
     {
-      PT_NODE *leading, *use_nl, *use_idx, *index_ss, *index_ls, *use_merge, *no_use_hash, *use_hash;
+      PT_NODE *leading, *use_nl, *use_idx, *index_ss, *index_ss_asc, *index_ss_desc, *index_ls, *use_merge;
+      PT_NODE *no_use_hash, *use_hash;
       PT_HINT_ENUM hint;
       const char *alias_print;
 
@@ -1311,6 +1326,12 @@ pt_plan_single_table_hq_iterations (PARSER_CONTEXT * parser, PT_NODE * select_no
 
       index_ss = select_node->info.query.q.select.index_ss;
       select_node->info.query.q.select.index_ss = NULL;
+
+      index_ss_asc = select_node->info.query.q.select.index_ss_asc;
+      select_node->info.query.q.select.index_ss_asc = NULL;
+
+      index_ss_desc = select_node->info.query.q.select.index_ss_desc;
+      select_node->info.query.q.select.index_ss_desc = NULL;
 
       index_ls = select_node->info.query.q.select.index_ls;
       select_node->info.query.q.select.index_ls = NULL;
@@ -1336,6 +1357,8 @@ pt_plan_single_table_hq_iterations (PARSER_CONTEXT * parser, PT_NODE * select_no
       select_node->info.query.q.select.use_nl = use_nl;
       select_node->info.query.q.select.use_idx = use_idx;
       select_node->info.query.q.select.index_ss = index_ss;
+      select_node->info.query.q.select.index_ss_asc = index_ss_asc;
+      select_node->info.query.q.select.index_ss_desc = index_ss_desc;
       select_node->info.query.q.select.index_ls = index_ls;
       select_node->info.query.q.select.use_merge = use_merge;
       select_node->info.query.q.select.no_use_hash = no_use_hash;
@@ -10511,7 +10534,7 @@ pt_add_write_class_oids (XASL_NODE * xasl, const OID * class_oids, int count)
 
 /*
  * pt_reset_subinsert_class_oids () - forget the classes the nested inserts of the INSERT or MERGE being generated
- *				       write
+ *				       write, and the XASLs generated on their own inside it
  *   return: none
  */
 static void
@@ -10519,6 +10542,7 @@ pt_reset_subinsert_class_oids (void)
 {
   pt_Subinsert_class_oids = NULL;
   pt_Num_subinsert_class_oids = 0;
+  pt_Separate_xasls = NULL;
 }
 
 /*
@@ -10532,6 +10556,7 @@ pt_push_collected_class_oids (PT_COLLECTED_CLASS_OIDS * outer)
 {
   outer->subinsert_class_oids = pt_Subinsert_class_oids;
   outer->num_subinsert_class_oids = pt_Num_subinsert_class_oids;
+  outer->separate_xasls = pt_Separate_xasls;
   outer->click_counter_class_oids = pt_Click_counter_class_oids;
   outer->num_click_counter_class_oids = pt_Num_click_counter_class_oids;
   pt_reset_subinsert_class_oids ();
@@ -10549,6 +10574,7 @@ pt_pop_collected_class_oids (const PT_COLLECTED_CLASS_OIDS * outer)
 {
   pt_Subinsert_class_oids = outer->subinsert_class_oids;
   pt_Num_subinsert_class_oids = outer->num_subinsert_class_oids;
+  pt_Separate_xasls = outer->separate_xasls;
   pt_Click_counter_class_oids = outer->click_counter_class_oids;
   pt_Num_click_counter_class_oids = outer->num_click_counter_class_oids;
 }
@@ -10579,6 +10605,116 @@ pt_move_subinsert_class_oids (XASL_NODE * xasl)
   pt_reset_subinsert_class_oids ();
 
   return error;
+}
+
+/*
+ * pt_add_separate_xasl () - note an XASL generated on its own, for the INSERT or MERGE that contains it
+ *   return: NO_ERROR or ER_FAILED
+ *   parser(in): parser context
+ *   xasl(in): the XASL, with its class_oid_list
+ */
+static int
+pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl)
+{
+  PT_SEPARATE_XASL *separate = (PT_SEPARATE_XASL *) parser_alloc (parser, sizeof (PT_SEPARATE_XASL));
+
+  if (separate == NULL)
+    {
+      PT_ERRORm (parser, NULL, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+      return ER_FAILED;
+    }
+  separate->xasl = xasl;
+  separate->next = pt_Separate_xasls;
+  pt_Separate_xasls = separate;
+
+  return NO_ERROR;
+}
+
+/*
+ * pt_merge_class_oid_list () - add the class_oid_list of an XASL to that of the statement it is part of
+ *   return: NO_ERROR or ER_FAILED
+ *   xasl(in/out): the XASL of the statement
+ *   from(in): the XASL generated for a part of it
+ *
+ * Note: The server locks the classes of the list before it runs the plan, and drops the plan when one of them changes. A
+ *	 class in both lists merges its lock the way pt_spec_to_xasl_class_oid_list () does when two specs reach the same
+ *	 class; the first tcard stands unless it is XASL_CLASS_NO_TCARD (e.g. one part removed the class by the FK join
+ *	 elimination) and the other scanned the class.
+ */
+static int
+pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from)
+{
+  OID *class_oid_list;
+  int *class_locks, *tcard_list;
+  int i, j;
+
+  XASL_SET_FLAG (xasl, from->flag & XASL_INCLUDES_TDE_CLASS);
+  if (from->n_oid_list <= 0)
+    {
+      return NO_ERROR;
+    }
+
+  class_oid_list = regu_oid_array_alloc (xasl->n_oid_list + from->n_oid_list);
+  class_locks = regu_int_array_alloc (xasl->n_oid_list + from->n_oid_list);
+  tcard_list = regu_int_array_alloc (xasl->n_oid_list + from->n_oid_list);
+  if (class_oid_list == NULL || class_locks == NULL || tcard_list == NULL)
+    {
+      return ER_FAILED;
+    }
+  if (xasl->n_oid_list > 0)
+    {
+      memcpy (class_oid_list, xasl->class_oid_list, sizeof (OID) * xasl->n_oid_list);
+      memcpy (class_locks, xasl->class_locks, sizeof (int) * xasl->n_oid_list);
+      memcpy (tcard_list, xasl->tcard_list, sizeof (int) * xasl->n_oid_list);
+    }
+  xasl->class_oid_list = class_oid_list;
+  xasl->class_locks = class_locks;
+  xasl->tcard_list = tcard_list;
+
+  for (i = 0; i < from->n_oid_list; i++)
+    {
+      for (j = 0; j < xasl->n_oid_list && !OID_EQ (&class_oid_list[j], &from->class_oid_list[i]); j++)
+	{
+	  ;
+	}
+      if (j < xasl->n_oid_list)
+	{
+	  class_locks[j] = (int) lock_conv ((LOCK) class_locks[j], (LOCK) from->class_locks[i]);
+	  if (tcard_list[j] == XASL_CLASS_NO_TCARD && from->tcard_list[i] >= 0)
+	    {
+	      tcard_list[j] = from->tcard_list[i];
+	    }
+	  continue;
+	}
+
+      COPY_OID (&class_oid_list[j], &from->class_oid_list[i]);
+      class_locks[j] = from->class_locks[i];
+      tcard_list[j] = from->tcard_list[i];
+      xasl->n_oid_list++;
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * pt_merge_separate_class_oid_lists () - add the class_oid_lists of the XASLs generated on their own inside an INSERT or
+ *					  MERGE to that of the statement
+ *   return: NO_ERROR or ER_FAILED
+ *   xasl(in/out): the XASL of the statement
+ */
+static int
+pt_merge_separate_class_oid_lists (XASL_NODE * xasl)
+{
+  for (const PT_SEPARATE_XASL * separate = pt_Separate_xasls; separate != NULL; separate = separate->next)
+    {
+      if (pt_merge_class_oid_list (xasl, separate->xasl) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+  pt_Separate_xasls = NULL;
+
+  return NO_ERROR;
 }
 
 /*
@@ -10635,9 +10771,8 @@ pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 }
 
 /*
- * pt_add_read_class_oids () - add classes the statement reads that the class_oid_list of its XASL misses, such as
- *			       the classes of a path expression or of an ON DUPLICATE KEY UPDATE subquery, when a stored
- *			       procedure was called in the XASL generated (regu_has_sp_call)
+ * pt_add_read_class_oids () - add classes the statement reads that the class_oid_list of its XASL misses,
+ *			       when a stored procedure was called in the XASL generated (regu_has_sp_call)
  *   return: NO_ERROR or ER_FAILED
  *   parser(in): parser context
  *   statement(in): the statement
@@ -10686,7 +10821,8 @@ pt_make_regu_insert (PARSER_CONTEXT * parser, PT_NODE * statement)
       return NULL;
     }
 
-  if (pt_add_subinsert_class_oids (&xasl->proc.insert.class_oid, 1) != NO_ERROR
+  if (pt_add_separate_xasl (parser, xasl) != NO_ERROR
+      || pt_add_subinsert_class_oids (&xasl->proc.insert.class_oid, 1) != NO_ERROR
       || pt_add_subinsert_class_oids (xasl->write_class_oid_list, xasl->n_write_oid_list) != NO_ERROR)
     {
       return NULL;
@@ -13250,7 +13386,17 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 
 		case PT_ROW_COUNT:
 		  {
-		    regu = pt_make_regu_arith (NULL, r1, NULL, T_ROW_COUNT, domain);
+		    /* a constant of this XASL: a statement with ROW_COUNT () is never cached or prepared, so every
+		     * execution makes its own. Not T_ROW_COUNT, as the session on the server learns the count only
+		     * with a commit request */
+		    PT_NODE *row_count_val = pt_make_integer_value (parser, pt_get_row_count ());
+		    if (row_count_val == NULL)
+		      {
+			PT_ERRORm (parser, node, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+			return NULL;
+		      }
+		    regu = pt_to_regu_variable (parser, row_count_val, unbox);
+		    parser_free_node (parser, row_count_val);
 		    break;
 		  }
 
@@ -13988,6 +14134,10 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 	      if (xasl == NULL && !pt_has_error (parser))
 		{
 		  xasl = parser_generate_xasl (parser, node);
+		  if (xasl != NULL && pt_add_separate_xasl (parser, xasl) != NO_ERROR)
+		    {
+		      return NULL;
+		    }
 		}
 
 	      if (xasl)
@@ -23703,7 +23853,7 @@ exit_on_error:
  * aggregates' results, constants and the outer blocks' values.  A column of its own scans there reads what the row
  * loop last fetched into the slot, the last row that passed the filters.  A select list cannot name such a column
  * beside an aggregate ("not single valued"), but two rewrites put one there: INSERT ... SELECT ... ON DUPLICATE KEY
- * UPDATE appends the columns its assignments read to the SELECT's list (pt_append_assignment_references ()), and a
+ * UPDATE appends the columns its assignments read to the SELECT's list (mq_carry_odku_source_refs ()), and a
  * select list of aggregates whose correlated subquery reads a column of the source becomes a derived table that
  * carries the column (mq_rewrite_aggregate_as_derived ()).  A SELECT of aggregates without GROUP BY carries them so.
  * The page batch (qexec_batch_eligible ()) accumulates the aggregates without fetching any row into the slots: such a
@@ -24553,7 +24703,7 @@ pt_add_null_filter_for_min_max_opt (PARSER_CONTEXT * parser, PT_NODE * select_no
    * disqualify those scans (e.g. loose index scan eligibility), and with ISS/LIS the
    * min/max column is not the leading sort column anyway, so the min/max-only scan
    * would not engage */
-  if (select_node->info.query.q.select.hint & (PT_HINT_INDEX_SS | PT_HINT_INDEX_LS))
+  if (select_node->info.query.q.select.hint & (PT_HINT_INDEX_SS_ANY | PT_HINT_INDEX_LS))
     {
       return;
     }
@@ -24740,6 +24890,16 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 	  parser_free_tree (parser, select_node->info.query.q.select.index_ss);
 	  select_node->info.query.q.select.index_ss = NULL;
 	}
+      if (select_node->info.query.q.select.index_ss_asc)
+	{
+	  parser_free_tree (parser, select_node->info.query.q.select.index_ss_asc);
+	  select_node->info.query.q.select.index_ss_asc = NULL;
+	}
+      if (select_node->info.query.q.select.index_ss_desc)
+	{
+	  parser_free_tree (parser, select_node->info.query.q.select.index_ss_desc);
+	  select_node->info.query.q.select.index_ss_desc = NULL;
+	}
       if (select_node->info.query.q.select.index_ls)
 	{
 	  parser_free_tree (parser, select_node->info.query.q.select.index_ls);
@@ -24804,7 +24964,7 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
   if (xasl != NULL && !pt_is_subquery (select_node) && histogram_bind_watch_candidate (parser, select_node))
     {
       /* target selection for the bind-value plan variants. No condition looks at the values
-       * (real-class specs, most-common values on the column, no unique key pinning the node), so
+       * (most-common values on the column, no unique key pinning the node, a choice of access path for one table), so
        * whatever values the plan was chosen under, every compile of the statement gives the same
        * answer and the flag travels with every variant of it. Only the statement's own header
        * is read, and its walk covers the subqueries, so a subquery is not judged on its own. */
@@ -25542,6 +25702,35 @@ pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE *
 
 
 /*
+ * pt_path_entities_to_xasl_class_oid_list () - add the classes that path expressions reach through an object column
+ *   return: same as pt_spec_to_xasl_class_oid_list ()
+ *   parser(in): parser context
+ *   spec(in): the specs of a FROM clause, or path entities
+ *   info(in/out): lists to add the classes to
+ *
+ * Note: Their instances are fetched by OID, not scanned. The plan depends on them as it does on the scanned classes.
+ */
+static int
+pt_path_entities_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, XASL_SUPP_INFO * info)
+{
+  for (; spec != NULL; spec = spec->next)
+    {
+      const PT_NODE *path_entities = spec->info.spec.path_entities;
+
+      if (path_entities != NULL
+	  && (pt_spec_to_xasl_class_oid_list (parser, path_entities, &info->class_oid_list, &info->class_locks,
+					      &info->tcard_list, &info->n_oid_list, &info->oid_list_size,
+					      &info->includes_tde_class, false) < 0
+	      || pt_path_entities_to_xasl_class_oid_list (parser, path_entities, info) < 0))
+	{
+	  return -1;
+	}
+    }
+
+  return info->n_oid_list;
+}
+
+/*
  * pt_serial_to_xasl_class_oid_list () - get serial OID list
  *                                     from the node
  *   return:
@@ -26155,8 +26344,6 @@ pt_finish_remote_dml_xasl (XASL_NODE * xasl)
 {
   const OID *oid;
   XASL_NODE *aptr;
-  int n_oids = 0;
-  int i, j;
 
   assert (xasl->n_oid_list == 0 && xasl->class_oid_list == NULL);
 
@@ -26178,54 +26365,13 @@ pt_finish_remote_dml_xasl (XASL_NODE * xasl)
    * single aptr -- the INSERT SELECT and DELETE sinks -- this is what copying from the head did. */
   for (aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
     {
-      n_oids += aptr->n_oid_list;
       if (aptr->dbval_cnt > xasl->dbval_cnt)
 	{
 	  xasl->dbval_cnt = aptr->dbval_cnt;
 	}
-      XASL_SET_FLAG (xasl, aptr->flag & XASL_INCLUDES_TDE_CLASS);
-    }
-
-  if (n_oids > 0)
-    {
-      xasl->class_oid_list = regu_oid_array_alloc (n_oids);
-      xasl->class_locks = regu_int_array_alloc (n_oids);
-      xasl->tcard_list = regu_int_array_alloc (n_oids);
-      if (xasl->class_oid_list == NULL || xasl->class_locks == NULL || xasl->tcard_list == NULL)
+      if (pt_merge_class_oid_list (xasl, aptr) != NO_ERROR)
 	{
 	  return false;
-	}
-
-      /* union, not concatenation: two subqueries reading the same local table would otherwise register it
-       * twice. A repeated class merges its lock the way pt_spec_to_xasl_class_oid_list does when two
-       * specs reach the same class; the first tcard stands unless it is XASL_CLASS_NO_TCARD (e.g. one subquery
-       * removed the class by the FK join elimination) and another subquery scanned the class. */
-      for (aptr = xasl->aptr_list; aptr != NULL; aptr = aptr->next)
-	{
-	  for (i = 0; i < aptr->n_oid_list; i++)
-	    {
-	      for (j = 0; j < xasl->n_oid_list; j++)
-		{
-		  if (OID_EQ (&xasl->class_oid_list[j], &aptr->class_oid_list[i]))
-		    {
-		      break;
-		    }
-		}
-	      if (j < xasl->n_oid_list)
-		{
-		  xasl->class_locks[j] = (int) lock_conv ((LOCK) xasl->class_locks[j], (LOCK) aptr->class_locks[i]);
-		  if (xasl->tcard_list[j] == XASL_CLASS_NO_TCARD && aptr->tcard_list[i] >= 0)
-		    {
-		      xasl->tcard_list[j] = aptr->tcard_list[i];
-		    }
-		  continue;
-		}
-
-	      COPY_OID (&xasl->class_oid_list[xasl->n_oid_list], &aptr->class_oid_list[i]);
-	      xasl->class_locks[xasl->n_oid_list] = aptr->class_locks[i];
-	      xasl->tcard_list[xasl->n_oid_list] = aptr->tcard_list[i];
-	      xasl->n_oid_list++;
-	    }
 	}
     }
 
@@ -27439,20 +27585,6 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       num_vals = pt_length_of_select_list (pt_get_select_list (parser, query), EXCLUDE_HIDDEN_COLUMNS)
 	+ num_given_defaults;
-      /* also add columns referenced in assignments */
-      if (PT_IS_SELECT (query) && statement->info.insert.odku_assignments != NULL)
-	{
-	  PT_NODE *select_list = query->info.query.q.select.list;
-	  PT_NODE *select_from = query->info.query.q.select.from;
-	  PT_NODE *assigns = statement->info.insert.odku_assignments;
-
-	  select_list = pt_append_assignment_references (parser, assigns, select_from, select_list);
-	  if (select_list == NULL)
-	    {
-	      PT_INTERNAL_ERROR (parser, "Error appending odku references to select list");
-	      return NULL;
-	    }
-	}
     }
   else
     {
@@ -27702,6 +27834,9 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  return NULL;
 	}
+
+      /* the subqueries of the assignments that read the source run again for each duplicate row */
+      pt_set_dptr (parser, statement->info.insert.odku_assignments, xasl, MATCH_ALL);
     }
 
   if (xasl != NULL && error >= NO_ERROR && num_given_defaults > 0)
@@ -27818,7 +27953,7 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
 	}
-      if (pt_move_subinsert_class_oids (xasl) != NO_ERROR
+      if (pt_merge_separate_class_oid_lists (xasl) != NO_ERROR || pt_move_subinsert_class_oids (xasl) != NO_ERROR
 	  || pt_add_read_class_oids (parser, statement, xasl) != NO_ERROR)
 	{
 	  return NULL;
@@ -27843,76 +27978,6 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 }
 
 /*
- * pt_append_assignment_references () - append names referenced in right side of ON DUPLICATE KEY UPDATE to
- *					SELECT list of an INSERT...SELECT statement
- * return : updated node or NULL
- * parser (in)	    : parser context
- * assignments (in) : assignments
- * from (in)	    : SELECT spec list
- * select_list (in/out) : SELECT list
- */
-static PT_NODE *
-pt_append_assignment_references (PARSER_CONTEXT * parser, PT_NODE * assignments, PT_NODE * from, PT_NODE * select_list)
-{
-  PT_NODE *spec;
-  TABLE_INFO *table_info;
-  PT_NODE *ref_nodes;
-  PT_NODE *save_next;
-  PT_NODE *save_ref = NULL;
-
-  if (assignments == NULL)
-    {
-      return select_list;
-    }
-
-  parser->symbols = pt_symbol_info_alloc ();
-  if (parser->symbols == NULL)
-    {
-      PT_ERRORm (parser, from, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
-      return NULL;
-    }
-
-  for (spec = from; spec != NULL; spec = spec->next)
-    {
-      save_ref = spec->info.spec.referenced_attrs;
-      spec->info.spec.referenced_attrs = NULL;
-      table_info = pt_make_table_info (parser, spec);
-      if (table_info == NULL)
-	{
-	  spec->info.spec.referenced_attrs = save_ref;
-	  return NULL;
-	}
-
-      parser->symbols->table_info = table_info;
-
-      /* make sure we only get references from assignments, not from the spec also: call mq_get_references_helper with
-       * false for the last argument */
-      ref_nodes = mq_get_references_helper (parser, assignments, spec, false);
-
-      if (pt_has_error (parser))
-	{
-	  spec->info.spec.referenced_attrs = save_ref;
-	  return NULL;
-	}
-
-      while (ref_nodes != NULL)
-	{
-	  save_next = ref_nodes->next;
-	  ref_nodes->next = NULL;
-	  if (pt_find_name (parser, ref_nodes, select_list) == NULL)
-	    {
-	      parser_append_node (ref_nodes, select_list);
-	    }
-	  ref_nodes = save_next;
-	}
-      spec->info.spec.referenced_attrs = save_ref;
-    }
-
-  parser->symbols = NULL;
-  return select_list;
-}
-
-/*
  * pt_to_odku_info () - build a ODKU_INFO for an INSERT ... ON DUPLICATE KEY UPDATE statement
  * return : ODKU info or NULL
  * parser (in)	: parser context
@@ -27923,12 +27988,11 @@ static ODKU_INFO *
 pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
 {
   PT_NODE *insert_spec = NULL;
-  PT_NODE *select_specs = NULL;
-  PT_NODE *select_list = NULL;
+  PT_NODE *source_refs = NULL, *ref = NULL;
+  VAL_LIST *source_vals = NULL;
   PT_NODE *assignments = NULL;
-  PT_NODE *prev = NULL, *node = NULL, *next = NULL, *tmp = NULL;
-  PT_NODE *spec = NULL, *constraint = NULL, *save = NULL, *pt_pred = NULL;
-  int insert_subquery;
+  PT_NODE *prev = NULL, *node = NULL, *next = NULL;
+  PT_NODE *spec = NULL;
   PT_ASSIGNMENTS_HELPER assignments_helper;
   DB_OBJECT *cls_obj = NULL;
   int i = 0, error = NO_ERROR;
@@ -27956,19 +28020,6 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
     }
 
   insert_spec = insert->info.insert.spec;
-
-  insert_subquery = PT_IS_SELECT (insert->info.insert.value_clauses->info.node_list.list);
-
-  if (insert_subquery)
-    {
-      select_specs = insert->info.insert.value_clauses->info.node_list.list->info.query.q.select.from;
-      select_list = insert->info.insert.value_clauses->info.node_list.list->info.query.q.select.list;
-    }
-  else
-    {
-      select_list = NULL;
-      select_specs = NULL;
-    }
 
   assignments = insert->info.insert.odku_assignments;
   error = pt_append_omitted_on_update_expr_assignments (parser, assignments, insert_spec);
@@ -28021,16 +28072,45 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
   ti->next = parser->symbols->table_info;
   parser->symbols->table_info = ti;
 
-  for (spec = select_specs; spec != NULL; spec = spec->next)
+  source_refs = insert->info.insert.odku_source_refs;
+  if (source_refs != NULL)
     {
-      ti = pt_make_table_info (parser, spec);
+      /* the values of the source columns the assignments read: part of the values of the source row */
+      regu_alloc (source_vals);
+      if (source_vals == NULL)
+	{
+	  goto exit_on_error;
+	}
+      source_vals->valp = xasl->val_list->valp;
+      for (i = 0; i < insert->info.insert.odku_source_pos && source_vals->valp != NULL; i++)
+	{
+	  source_vals->valp = source_vals->valp->next;
+	}
+      source_vals->val_cnt = pt_length_of_list (source_refs);
+    }
+
+  for (ref = source_refs; ref != NULL; ref = ref->next)
+    {
+      /* The names keep the spec they had before view translation, which the source may not have any more. */
+      UINTPTR spec_id = (ref->node_type == PT_DOT_ ? ref->info.dot.arg2 : ref)->info.name.spec_id;
+
+      if (pt_find_table_info (spec_id, parser->symbols->table_info) != NULL)
+	{
+	  continue;
+	}
+
+      ti = pt_table_info_alloc ();
       if (ti == NULL)
 	{
-	  PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
+	  PT_ERRORm (parser, ref, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
 	  error = MSGCAT_RUNTIME_RESOURCES_EXHAUSTED;
 	  goto exit_on_error;
 	}
 
+      ti->class_spec = insert_spec;
+      ti->spec_id = spec_id;
+      ti->attribute_list = source_refs;
+      ti->value_list = source_vals;
       ti->next = parser->symbols->table_info;
       parser->symbols->table_info = ti;
     }
@@ -28038,8 +28118,8 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
   /* init symbols */
   parser->symbols->current_class = insert_spec->info.spec.entity_name;
   parser->symbols->cache_attrinfo = odku->attr_info;
-  parser->symbols->current_listfile = select_list;
-  parser->symbols->listfile_value_list = xasl->val_list;
+  parser->symbols->current_listfile = source_refs;
+  parser->symbols->listfile_value_list = source_vals;
   parser->symbols->listfile_attr_offset = 0;
 
   cls_obj = insert_spec->info.spec.entity_name->info.name.db_object;
@@ -28127,6 +28207,10 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
 		  ASSERT_ERROR_AND_SET (error);
 		  goto exit_on_error;
 		}
+	      if (pt_add_separate_xasl (parser, rhs_xasl) != NO_ERROR)
+		{
+		  goto exit_on_error;
+		}
 	    }
 
 	  if (assignments_helper.rhs->node_type == PT_EXPR && assignments_helper.rhs->type_enum == PT_TYPE_NONE)
@@ -28151,68 +28235,6 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
       i++;
     }
 
-  if (insert->info.insert.odku_non_null_attrs)
-    {
-      /* build constraint pred */
-      pt_init_assignments_helper (parser, &assignments_helper, assignments);
-
-      node = insert->info.insert.odku_non_null_attrs;
-      while (node)
-	{
-	  save = node->next;
-	  CAST_POINTER_TO_NODE (node);
-	  do
-	    {
-	      pt_get_next_assignment (&assignments_helper);
-	    }
-	  while (assignments_helper.lhs != NULL && !pt_name_equal (parser, assignments_helper.lhs, node));
-
-	  if (assignments_helper.lhs == NULL)
-	    {
-	      /* I don't think this should happen */
-	      assert (false);
-	      break;
-	    }
-
-	  constraint = parser_new_node (parser, PT_EXPR);
-	  if (constraint == NULL)
-	    {
-	      PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
-	      error = MSGCAT_RUNTIME_RESOURCES_EXHAUSTED;
-	      goto exit_on_error;
-	    }
-
-	  tmp = parser_copy_tree (parser, node);
-	  if (tmp == NULL)
-	    {
-	      parser_free_tree (parser, constraint);
-	      PT_ERRORm (parser, spec, MSGCAT_SET_PARSER_RUNTIME, MSGCAT_RUNTIME_RESOURCES_EXHAUSTED);
-	      error = MSGCAT_RUNTIME_RESOURCES_EXHAUSTED;
-	      goto exit_on_error;
-	    }
-
-	  constraint->next = pt_pred;
-	  constraint->line_number = node->line_number;
-	  constraint->column_number = node->column_number;
-	  constraint->info.expr.op = PT_IS_NOT_NULL;
-	  constraint->info.expr.arg1 = tmp;
-	  pt_pred = constraint;
-
-	  node = save;
-	}
-
-      odku->cons_pred = pt_to_pred_expr (parser, pt_pred);
-      if (odku->cons_pred == NULL)
-	{
-	  goto exit_on_error;
-	}
-    }
-
-  if (pt_pred != NULL)
-    {
-      parser_free_tree (parser, pt_pred);
-    }
-
   /* symbols are allocated with pt_alloc_packing_buf, and freed at end of xasl generation. */
   parser->symbols = NULL;
   return odku;
@@ -28232,10 +28254,6 @@ exit_on_error:
 	      pr_clear_value (odku->assignments[i].constant);
 	    }
 	}
-    }
-  if (pt_pred != NULL)
-    {
-      parser_free_tree (parser, pt_pred);
     }
   parser->symbols = NULL;
   return NULL;
@@ -28416,10 +28434,7 @@ pt_translate_dml_query_unbound (PARSER_CONTEXT * parser, PT_NODE * query)
  *	       copied to the select statement.
  *   select_stmt(in): select statement that will receive hints.
  *
- * Note :
- * The hints that are copied from delete/update statement to SELECT statement
- * are: ORDERED, USE_DESC_IDX, NO_COVERING_INDEX, NO_DESC_IDX, USE_NL, USE_IDX,
- *	USE_MERGE, NO_MULTI_RANGE_OPT, RECOMPILE, LEADING.
+ * Note : copies the hints in hint_flags and their table arguments.
  */
 int
 pt_copy_upddel_hints_to_select (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * select_stmt)
@@ -28430,8 +28445,11 @@ pt_copy_upddel_hints_to_select (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE
     PT_HINT_USE_IDX | PT_HINT_USE_MERGE | PT_HINT_NO_MULTI_RANGE_OPT | PT_HINT_RECOMPILE | PT_HINT_NO_SORT_LIMIT |
     PT_HINT_LEADING | PT_HINT_NO_USE_HASH | PT_HINT_USE_HASH | PT_HINT_NO_PARALLEL_SCAN |
     PT_HINT_NO_PARALLEL_SUBQUERY | PT_HINT_NO_PARALLEL_HASH_JOIN | PT_HINT_PARALLEL | PT_HINT_ROW_SNAPSHOT |
-    PT_HINT_NO_ROW_SNAPSHOT;
+    PT_HINT_NO_ROW_SNAPSHOT | PT_HINT_NO_INDEX_SS | PT_HINT_INDEX_SS_ANY;
   PT_NODE *arg = NULL;
+  PT_NODE *ss_args[3] = { NULL, NULL, NULL };
+  PT_NODE **ss_targets[3];
+  int i;
 
   switch (node->node_type)
     {
@@ -28592,6 +28610,40 @@ pt_copy_upddel_hints_to_select (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE
 	    }
 	}
       select_stmt->info.query.q.select.use_hash = arg;
+    }
+
+  if (hint_flags & PT_HINT_INDEX_SS_ANY)
+    {
+      switch (node->node_type)
+	{
+	case PT_DELETE:
+	  ss_args[0] = node->info.delete_.index_ss_hint;
+	  ss_args[1] = node->info.delete_.index_ss_asc_hint;
+	  ss_args[2] = node->info.delete_.index_ss_desc_hint;
+	  break;
+	case PT_UPDATE:
+	  ss_args[0] = node->info.update.index_ss_hint;
+	  ss_args[1] = node->info.update.index_ss_asc_hint;
+	  ss_args[2] = node->info.update.index_ss_desc_hint;
+	  break;
+	default:
+	  break;
+	}
+
+      ss_targets[0] = &select_stmt->info.query.q.select.index_ss;
+      ss_targets[1] = &select_stmt->info.query.q.select.index_ss_asc;
+      ss_targets[2] = &select_stmt->info.query.q.select.index_ss_desc;
+      for (i = 0; i < 3; i++)
+	{
+	  if (ss_args[i] != NULL)
+	    {
+	      *ss_targets[i] = parser_copy_tree_list (parser, ss_args[i]);
+	      if (*ss_targets[i] == NULL)
+		{
+		  goto exit_on_error;
+		}
+	    }
+	}
     }
 
   if (hint_flags & PT_HINT_PARALLEL)
@@ -31047,7 +31099,8 @@ pt_append_omitted_on_update_expr_assignments (PARSER_CONTEXT * parser, PT_NODE *
 	    }
 
 	  /* add attribute to default_expr_attrs list */
-	  new_lhs_of_assign = parser_new_node (parser, PT_NAME);
+	  /* copies: the tree of a prepared statement outlives the class, which a rollback takes out of the cache */
+	  new_lhs_of_assign = pt_name (parser, att->header.name);
 	  if (new_lhs_of_assign == NULL)
 	    {
 	      if (default_expr_attrs != NULL)
@@ -31057,8 +31110,7 @@ pt_append_omitted_on_update_expr_assignments (PARSER_CONTEXT * parser, PT_NODE *
 	      PT_INTERNAL_ERROR (parser, "allocate new node");
 	      return ER_FAILED;
 	    }
-	  new_lhs_of_assign->info.name.original = att->header.name;
-	  new_lhs_of_assign->info.name.resolved = cls->header.ch_name;
+	  new_lhs_of_assign->info.name.resolved = pt_append_string (parser, NULL, cls->header.ch_name);
 	  new_lhs_of_assign->info.name.spec_id = spec_id;
 
 	  PT_NODE *new_rhs_of_assign = pt_make_expression_default_expr (parser, NULL, att->on_update_default_expr);
@@ -31675,6 +31727,7 @@ parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	      && (pt_spec_to_xasl_class_oid_list (parser, node->info.query.q.select.from, &info->class_oid_list,
 						  &info->class_locks, &info->tcard_list, &info->n_oid_list,
 						  &info->oid_list_size, &info->includes_tde_class, true) < 0
+		  || pt_path_entities_to_xasl_class_oid_list (parser, node->info.query.q.select.from, info) < 0
 		  || (node->info.query.q.select.fk_reduced_classes != NULL
 		      && pt_fk_reduced_classes_to_xasl_class_oid_list (parser,
 								       node->info.query.q.select.fk_reduced_classes,
@@ -35687,8 +35740,11 @@ pt_to_merge_update_query (PARSER_CONTEXT * parser, PT_NODE * select_list, PT_MER
       del_search_cond = parser_copy_tree_list (parser, info->update.del_search_cond);
       if (del_search_cond)
 	{
-	  (void) parser_walk_tree (parser, del_search_cond, NULL, NULL, pt_substitute_assigned_name_node,
-				   (void *) info->update.assignment);
+	  if (!(info->flags & PT_MERGE_INFO_DELETE_COND_ASSIGNED))
+	    {
+	      (void) parser_walk_tree (parser, del_search_cond, NULL, NULL, pt_substitute_assigned_name_node,
+				       (void *) info->update.assignment);
+	    }
 	}
       else
 	{
@@ -36495,7 +36551,7 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
 {
   assert (parser != NULL && statement != NULL);
 
-  XASL_NODE *xasl, *xptr;
+  XASL_NODE *xasl;
   XASL_NODE *update_xasl = NULL, *insert_xasl = NULL;
   OID *oid = NULL;
   int error = NO_ERROR;
@@ -36556,7 +36612,10 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
     {
       xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
     }
-  if (pt_move_subinsert_class_oids (xasl) != NO_ERROR)
+  /* list of class OIDs used in this XASL: the subqueries of the INSERT part may read classes the UPDATE part does not */
+  if ((update_xasl != NULL && pt_merge_class_oid_list (xasl, update_xasl) != NO_ERROR)
+      || (insert_xasl != NULL && pt_merge_class_oid_list (xasl, insert_xasl) != NO_ERROR)
+      || pt_merge_separate_class_oid_lists (xasl) != NO_ERROR || pt_move_subinsert_class_oids (xasl) != NO_ERROR)
     {
       return NULL;
     }
@@ -36570,36 +36629,8 @@ pt_to_merge_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_n
       OID_SET_NULL (&xasl->creator_oid);
     }
 
-  /* list of class OIDs used in this XASL */
-  xptr = (update_xasl ? update_xasl : insert_xasl);
-
-  xasl->class_oid_list = regu_oid_array_alloc (xptr->n_oid_list);
-  xasl->class_locks = regu_int_array_alloc (xptr->n_oid_list);
-  xasl->tcard_list = regu_int_array_alloc (xptr->n_oid_list);
-  if (xasl->class_oid_list == NULL || xasl->class_locks == NULL || xasl->tcard_list == NULL)
-    {
-      assert (er_errid () != NO_ERROR);
-      error = er_errid ();
-      if (error == NO_ERROR)
-	{
-	  error = ER_GENERIC_ERROR;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
-	}
-      return NULL;
-    }
-
-  xasl->n_oid_list = xptr->n_oid_list;
-
-  /* copy xptr oids to xasl */
-  (void) memcpy (xasl->class_oid_list, xptr->class_oid_list, sizeof (OID) * xptr->n_oid_list);
-  (void) memcpy (xasl->class_locks, xptr->class_locks, sizeof (int) * xptr->n_oid_list);
-  (void) memcpy (xasl->tcard_list, xptr->tcard_list, sizeof (int) * xptr->n_oid_list);
-
   /* set host variable count */
   xasl->dbval_cnt = parser->dbval_cnt;
-
-  /* set TDE flag */
-  XASL_SET_FLAG (xasl, xptr->flag & XASL_INCLUDES_TDE_CLASS);
 
   if (pt_add_read_class_oids (parser, statement, xasl) != NO_ERROR)
     {
@@ -38600,6 +38631,33 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	    {
 	      cnt += ret;
 	    }
+
+	  /* outer values that no predicate holds: the set or the JSON document that the scan reads, and a ROWNUM or
+	   * ORDERBY_NUM () bound that became the key limit of an index scan (pt_instnum_to_key_limit ()) */
+	  REGU_VARIABLE *scan_regus[2] = { NULL, NULL };
+
+	  if (spec->type == TARGET_SET)
+	    {
+	      scan_regus[0] = ACCESS_SPEC_SET_PTR (spec);
+	    }
+	  else if (spec->type == TARGET_JSON_TABLE)
+	    {
+	      scan_regus[0] = ACCESS_SPEC_JSON_TABLE_REGU_VAR (spec);
+	    }
+	  else if (spec->indexptr != NULL)
+	    {
+	      scan_regus[0] = spec->indexptr->key_info.key_limit_l;
+	      scan_regus[1] = spec->indexptr->key_info.key_limit_u;
+	    }
+	  for (i = 0; i < 2; i++)
+	    {
+	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) scan_regus[i], SQ_TYPE_REGU_VAR);
+	      if (ret == ER_FAILED)
+		{
+		  return ER_FAILED;
+		}
+	      cnt += ret;
+	    }
 	}
       if (xasl_src->scan_ptr)
 	{
@@ -38667,6 +38725,20 @@ pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
 	      cnt += ret;
 	    }
 	}
+      /* a ROWNUM or ORDERBY_NUM () condition can hold outer columns too. Those of a GROUPBY_NUM () condition are items
+       * of outptr_list, which the groups are made of */
+      ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->instnum_pred, SQ_TYPE_PRED);
+      if (ret == ER_FAILED)
+	{
+	  return ER_FAILED;
+	}
+      cnt += ret;
+      ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->ordbynum_pred, SQ_TYPE_PRED);
+      if (ret == ER_FAILED)
+	{
+	  return ER_FAILED;
+	}
+      cnt += ret;
       if (xasl_src->outptr_list)
 	{
 	  regu_var_list_p = xasl_src->outptr_list->valptrp;
@@ -39338,8 +39410,9 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
   index_entry = qo_plan->plan_un.scan.index->head;
 
   /* the direction pt_gen_optimized_plan () gives the scan: NO_DESC_IDX clears what USE_DESC_IDX sets */
-  is_desc_index = ((qo_plan->info->env->pt_tree->info.query.q.select.hint & PT_HINT_USE_IDX_DESC) != 0
-		   && (qo_plan->info->env->pt_tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC) == 0);
+  is_desc_index = (((qo_plan->info->env->pt_tree->info.query.q.select.hint & PT_HINT_USE_IDX_DESC) != 0
+		    && (qo_plan->info->env->pt_tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC) == 0)
+		   || qo_iss_hint_direction (qo_plan) == PT_HINT_INDEX_SS_DESC);
 
   sort_list = eval->sort_list;
   /* the order a key list is read in keeps one bit per sort column (INDX_INFO.analytic_desc_cols) */

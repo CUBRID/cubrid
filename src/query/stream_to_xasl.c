@@ -303,6 +303,7 @@ stx_map_stream_to_xasl (THREAD_ENTRY * thread_p, xasl_node ** xasl_tree, bool us
   xasl->n_read_oid_list = 0;
   xasl->read_class_oid_list = NULL;
   xasl->px_executor = NULL;
+  xasl->is_px_job = false;
   xasl->memoize_storage = NULL;
   xasl->nl_batch = NULL;
   xasl->nl_state = 0;
@@ -424,8 +425,8 @@ end:
  *   xasl_unpack_info_ptr(in)   : pointer to where to return the pack info
  */
 int
-stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *xasl_stream, int xasl_stream_size,
-			     XASL_UNPACK_INFO ** xasl_unpack_info_ptr)
+stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, bool use_xasl_clone, char *xasl_stream,
+			     int xasl_stream_size, XASL_UNPACK_INFO ** xasl_unpack_info_ptr)
 {
   FUNC_PRED *p_xasl = NULL;
   char *p = NULL;
@@ -448,7 +449,7 @@ stx_map_stream_to_func_pred (THREAD_ENTRY * thread_p, func_pred ** xasl, char *x
       return stx_get_xasl_errcode (thread_p);
     }
   unpack_info_p = get_xasl_unpack_info_ptr (thread_p);
-  unpack_info_p->use_xasl_clone = false;
+  unpack_info_p->use_xasl_clone = use_xasl_clone;
   unpack_info_p->track_allocated_bufers = 1;
   unpack_info_p->index_stream = true;
 
@@ -3250,6 +3251,7 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
   xasl->analytic_stats = NULL;
   xasl->max_iterations = -1;
   xasl->px_executor = NULL;
+  xasl->is_px_job = false;
   xasl->memoize_storage = NULL;
   xasl->nl_batch = NULL;
   xasl->nl_state = 0;
@@ -4849,21 +4851,6 @@ stx_restore_odku_info (THREAD_ENTRY * thread_p, char *ptr)
 	  UPDATE_ASSIGNMENT *assign = &odku_info->assignments[i];
 	  stx_plan_assignment (assign, assign->constant != NULL ? DB_VALUE_DOMAIN_TYPE (assign->constant)
 			       : stx_value_type_of (assign->regu_var != NULL ? assign->regu_var->domain : NULL));
-	}
-    }
-
-  /* constraint predicate */
-  ptr = or_unpack_int (ptr, &offset);
-  if (offset == 0)
-    {
-      odku_info->cons_pred = NULL;
-    }
-  else
-    {
-      odku_info->cons_pred = stx_restore_pred_expr (thread_p, &xasl_unpack_info->packed_xasl[offset]);
-      if (odku_info->cons_pred == NULL)
-	{
-	  return NULL;
 	}
     }
 
@@ -7752,7 +7739,9 @@ stx_unpack_regu_variable_value (THREAD_ENTRY * thread_p, char *ptr, REGU_VARIABL
 
     case TYPE_DBVAL:
       ptr = stx_build_db_value (thread_p, ptr, &regu_var->value.dbval);
-      if (xasl_unpack_info_p->use_xasl_clone && !db_value_is_null (&regu_var->value.dbval))
+      /* with oracle_style_empty_string an empty string is NULL, but it can have a buffer to free */
+      if (xasl_unpack_info_p->use_xasl_clone
+	  && (!db_value_is_null (&regu_var->value.dbval) || regu_var->value.dbval.need_clear))
 	{
 	  REGU_VARIABLE_SET_FLAG (regu_var, REGU_VARIABLE_CLEAR_AT_CLONE_DECACHE);
 	}

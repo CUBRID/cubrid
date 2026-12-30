@@ -567,6 +567,7 @@ extern int ws_map (MAPFUNC function, void *args);
 extern void ws_reset_authorization_cache (void);
 extern void ws_clear_hints (MOP obj, bool leave_pinned);
 extern void ws_clear_all_hints (bool retain_lock, bool committed);
+extern void ws_clear_uncached_deleted_marks (void);
 extern void ws_abort_mops (bool only_unpinned);
 extern void ws_free_deferred_instances (struct sm_class *class_);
 extern void ws_free_deferred_objects (void);
