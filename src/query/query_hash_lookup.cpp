@@ -290,7 +290,9 @@ hash_lookup_create_table (THREAD_ENTRY *thread_p, HASH_LOOKUP_INFO *info, QFILE_
   table->qctx = qmgr_get_query_ctx (thread_p, list_id->query_id);
   assert (table->qctx != NULL);
   rtmem_qctx_attach (table->qctx);
-  mem_limit = workmem_area_acquire (&table->wm_area, true, false, 0, (size_t) mem_limit,
+  /* at least 256 KB, as a hash join gets, so that a small list has a hash table when other queries hold the memory */
+  const size_t floor_bytes = MIN ((size_t) mem_limit, (size_t) (256 * 1024));
+  mem_limit = workmem_area_acquire (&table->wm_area, true, false, floor_bytes, (size_t) mem_limit,
 				    rtmem_heap_get_account (thread_p->private_heap_id));
 
   if (on_trace)
