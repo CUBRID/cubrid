@@ -807,6 +807,7 @@ static void vacuum_finished_block_vacuum (THREAD_ENTRY * thread_p, VACUUM_DATA_E
 static bool vacuum_is_work_in_progress (THREAD_ENTRY * thread_p);
 static int vacuum_worker_allocate_resources (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker);
 static void vacuum_finalize_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker_info);
+static bool vacuum_worker_has_grown (const VACUUM_WORKER * worker);
 
 static int vacuum_compare_heap_object (const void *a, const void *b);
 static int vacuum_collect_heap_objects (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, OID * oid, VFID * vfid);
@@ -1008,6 +1009,7 @@ class vacuum_worker_entry_manager : public cubthread::entry_manager
 
       /* what needs memory is taken by the first job, which can end without it */
       vacuum_init_thread_context (context, TT_VACUUM_WORKER, m_pool->claim ());
+      workmem_heap_take_over (context.vacuum_worker->scratch_heap_id);
 
       // get private LRU index
       context.private_lru_index = context.vacuum_worker->private_lru_index;
@@ -1019,7 +1021,11 @@ class vacuum_worker_entry_manager : public cubthread::entry_manager
 
       if (context.vacuum_worker != NULL)
 	{
-	  vacuum_finalize_worker (&context, context.vacuum_worker);
+	  /* The buffers stay for the next thread of this worker, as workers come and go with the load. What grew does not. */
+	  if (vacuum_worker_has_grown (context.vacuum_worker) || workmem_is_under_pressure ())
+	    {
+	      vacuum_finalize_worker (&context, context.vacuum_worker);
+	    }
 	  context.vacuum_worker->state = VACUUM_WORKER_STATE::VACUUM_WORKER_STATE_INACTIVE;
 	  m_pool->retire (*context.vacuum_worker);
 	  __atomic_store_n (&context.vacuum_worker, (VACUUM_WORKER *) NULL, __ATOMIC_RELEASE);
@@ -1875,6 +1881,9 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
   /* Free all resources allocated for vacuum workers */
   for (i = 0; i < VACUUM_MAX_WORKER_COUNT; i++)
     {
+#if defined (SERVER_MODE)
+      workmem_heap_take_over (vacuum_Workers[i].scratch_heap_id);
+#endif
       vacuum_finalize_worker (thread_p, &vacuum_Workers[i]);
     }
   vacuum_finalize_worker (thread_p, &vacuum_Master);
@@ -1899,6 +1908,58 @@ vacuum_finalize (THREAD_ENTRY * thread_p)
   /* Unlock data */
   pthread_mutex_destroy (&vacuum_Dropped_files_mutex);
 }
+
+#if defined (SERVER_MODE)
+/*
+ * vacuum_sum_worker_workmem_stats () - sum retained scratch heaps of vacuum workers and master
+ */
+void
+vacuum_sum_worker_workmem_stats (uint64_t * sum_out, uint64_t * largest_out)
+{
+  uint64_t sum = 0;
+  uint64_t largest = 0;
+
+  for (int i = 0; i < VACUUM_MAX_WORKER_COUNT; i++)
+    {
+      UINTPTR hid = __atomic_load_n (&vacuum_Workers[i].scratch_heap_id, __ATOMIC_ACQUIRE);
+      if (hid > MEMSEG_EMERGENCY_SYS_HEAP_ID)
+	{
+	  uint64_t u = 0;
+	  uint64_t f = 0;
+	  workmem_heap_get_stats (hid, &u, &f);
+	  uint64_t b = u + f;
+	  sum += b;
+	  if (b > largest)
+	    {
+	      largest = b;
+	    }
+	}
+    }
+  {
+    UINTPTR hid = __atomic_load_n (&vacuum_Master.scratch_heap_id, __ATOMIC_ACQUIRE);
+    if (hid > MEMSEG_EMERGENCY_SYS_HEAP_ID)
+      {
+	uint64_t u = 0;
+	uint64_t f = 0;
+	workmem_heap_get_stats (hid, &u, &f);
+	uint64_t b = u + f;
+	sum += b;
+	if (b > largest)
+	  {
+	    largest = b;
+	  }
+      }
+  }
+  if (sum_out != NULL)
+    {
+      *sum_out = sum;
+    }
+  if (largest_out != NULL)
+    {
+      *largest_out = largest;
+    }
+}
+#endif /* SERVER_MODE */
 
 /*
  * vacuum_heap () - Vacuum heap objects.
@@ -4684,6 +4745,17 @@ vacuum_worker_allocate_resources (THREAD_ENTRY * thread_p, VACUUM_WORKER * worke
   worker->allocated_resources = true;
 
   return NO_ERROR;
+}
+
+/*
+ * vacuum_worker_has_grown () - whether a job needed a larger buffer than the first ones of the worker
+ */
+static bool
+vacuum_worker_has_grown (const VACUUM_WORKER * worker)
+{
+  return worker->heap_objects_capacity > VACUUM_DEFAULT_HEAP_OBJECT_BUFFER_SIZE
+    || worker->undo_data_buffer_capacity > IO_PAGESIZE
+    || (worker->log_zip_p != NULL && worker->log_zip_p->buf_size > 2 * IO_PAGESIZE);
 }
 
 /*

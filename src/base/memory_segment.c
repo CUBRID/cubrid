@@ -5206,6 +5206,34 @@ workmem_heap_release_all (UINTPTR heap_id)
 }
 
 /*
+ * workmem_heap_take_over () - this thread goes on with a heap, and with what is allocated on it, after its last thread ended
+ *
+ * Note: The heap has no other tie to a thread than the owner that the debug builds check.
+ */
+void
+workmem_heap_take_over (UINTPTR heap_id)
+{
+#if !defined (NDEBUG)
+  if (heap_id <= MEMSEG_SYS_MALLOC_ID || (heap_id & MEMSEG_TAG_MASK) != 0)
+    {
+      return;
+    }
+  workmem_heap_t *heap = (workmem_heap_t *) heap_id;
+  heap->owner_tid = memseg_self_tid ();
+  for (memseg_extent_meta_t * meta = heap->extents_head; meta != NULL; meta = meta->next)
+    {
+      meta->owner_tid = heap->owner_tid;
+    }
+  for (memseg_extent_meta_t * meta = heap->large_head; meta != NULL; meta = meta->next)
+    {
+      meta->owner_tid = heap->owner_tid;
+    }
+#else
+  (void) heap_id;
+#endif
+}
+
+/*
  * workmem_heap_give_back_free () - give back now what the heap has free over what the end of the request keeps
  *
  * Note: For a request that has just freed megabytes and goes on: many workers would each hold the most they ever used.

@@ -747,16 +747,9 @@ mmon_collect_summary (mmon_summary &out, int top_n)
     uint64_t f = 0;
     uint64_t lu = 0;
     uint64_t lf = 0;
-    uint64_t vu = 0;
-    uint64_t vf = 0;
     workmem_heap_get_stats (e.own_heap_id, &u, &f);
     workmem_heap_get_stats (__atomic_load_n (&e.log_scratch_heap_id, __ATOMIC_ACQUIRE), &lu, &lf);
-    VACUUM_WORKER *vw = __atomic_load_n (&e.vacuum_worker, __ATOMIC_ACQUIRE);
-    if (vw != NULL)
-      {
-	workmem_heap_get_stats (__atomic_load_n (&vw->scratch_heap_id, __ATOMIC_ACQUIRE), &vu, &vf);
-      }
-    uint64_t b = u + f + lu + lf + vu + vf;
+    uint64_t b = u + f + lu + lf;
     int k = 6;
     if (thread_is_px_worker (&e))
       {
@@ -805,6 +798,15 @@ mmon_collect_summary (mmon_summary &out, int top_n)
   if (conn_largest > out.tk[0].largest)
     {
       out.tk[0].largest = conn_largest;
+    }
+
+  uint64_t vac_sum = 0;
+  uint64_t vac_largest = 0;
+  vacuum_sum_worker_workmem_stats (&vac_sum, &vac_largest);
+  out.tk[3].sum += vac_sum;
+  if (vac_largest > out.tk[3].largest)
+    {
+      out.tk[3].largest = vac_largest;
     }
 
   out.n_sess = 0;

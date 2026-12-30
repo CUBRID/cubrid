@@ -515,6 +515,7 @@ extern void workmem_heap_trim_long_lived (UINTPTR heap_id);
 extern void workmem_heap_clear (UINTPTR heap_id);
 extern void workmem_heap_trim_idle (UINTPTR heap_id);
 extern void workmem_heap_release_all (UINTPTR heap_id);
+extern void workmem_heap_take_over (UINTPTR heap_id);
 extern void workmem_heap_give_back_free (UINTPTR heap_id);
 extern void workmem_heap_destroy (UINTPTR heap_id);
 
