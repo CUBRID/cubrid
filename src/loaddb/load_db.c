@@ -29,6 +29,7 @@
 #include "load_object.h"
 #if defined (SA_MODE)
 #include "load_sa_loader.hpp"
+#include "log_impl.h"
 #endif // SA_MODE
 #include "network_interface_cl.h"
 #include "parser.h"
@@ -1079,7 +1080,11 @@ ldr_exec_query_interrupt_handler (void)
 {
   interrupt_query = true;
 
+#if defined (SA_MODE)
+  logtb_set_interrupt_in_signal_handler ();
+#else /* !SA_MODE */
   log_set_interrupt (true);
+#endif /* !SA_MODE */
 }
 
 /*

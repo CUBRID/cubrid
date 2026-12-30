@@ -62,6 +62,9 @@
 #include "util_func.h"
 #include "xasl.h"
 #include "log_volids.hpp"
+#if defined (SA_MODE)
+#include "log_impl.h"
+#endif /* SA_MODE */
 #include "tde.h"
 #include "flashback_cl.h"
 #include "connection_support.hpp"
@@ -4550,7 +4553,11 @@ error_exit:
 static void
 backupdb_sig_interrupt_handler (int sig_no)
 {
+#if defined (SA_MODE)
+  logtb_set_interrupt_in_signal_handler ();
+#else /* !SA_MODE */
   db_set_interrupt (1);
+#endif /* !SA_MODE */
 }
 
 STATIC_INLINE char *
