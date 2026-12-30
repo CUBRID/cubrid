@@ -11362,6 +11362,7 @@ struct hjoin_px_exchange
   parallel_scan::result_handler<parallel_scan::RESULT_TYPE::MERGEABLE_LIST> *list_rh;
   parallel_scan::result_handler<parallel_scan::RESULT_TYPE::BUILDVALUE_OPT> *bv_rh;
 
+  void *pool_area;		/* the block that holds pool */
   HJOIN_EXCH_BUF *pool;
   HJOIN_EXCH_BUF *cur_buf;
 
@@ -11377,7 +11378,7 @@ struct hjoin_px_exchange
       query_entry (nullptr), snapshot_xasl_state (nullptr),
       err_messages (hid), pre_exec_info (hid),
       worker_manager (nullptr), work_q (nullptr), free_q (nullptr), list_rh (nullptr), bv_rh (nullptr),
-      pool (nullptr), cur_buf (nullptr), px_stats (nullptr)
+      pool_area (nullptr), pool (nullptr), cur_buf (nullptr), px_stats (nullptr)
   {
     memset (&upstream, 0, sizeof (upstream));
   }
@@ -12012,7 +12013,14 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (void *) * q_cap);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  exch->pool = (HJOIN_EXCH_BUF *) hjoin_qctx_calloc_for (exch->qctx, (size_t) pool_cnt, sizeof (HJOIN_EXCH_BUF), "buffers of a hash join exchange");
+  /* the memory of the query is aligned to 16 bytes only, less than what the type needs: one more element makes room */
+  exch->pool_area =
+    hjoin_qctx_calloc_for (exch->qctx, (size_t) pool_cnt + 1, sizeof (HJOIN_EXCH_BUF),
+			   "buffers of a hash join exchange");
+  if (exch->pool_area != nullptr)
+    {
+      exch->pool = (HJOIN_EXCH_BUF *) DB_ALIGN ((uintptr_t) exch->pool_area, alignof (HJOIN_EXCH_BUF));
+    }
   if (exch->work_q == nullptr || exch->free_q == nullptr || exch->pool == nullptr)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HJOIN_EXCH_BUF) * pool_cnt);
@@ -12641,8 +12649,9 @@ hjoin_px_exchange_destroy (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl)
 	  hjoin_qctx_free (qctx, exch->pool[i].data);
 	  exch->pool[i].data = nullptr;
 	}
-      hjoin_qctx_free (qctx, exch->pool);
       exch->pool = nullptr;
+      hjoin_qctx_free (exch->qctx, exch->pool_area);
+      exch->pool_area = nullptr;
     }
 
   if (exch->snapshot_xasl_state != nullptr)

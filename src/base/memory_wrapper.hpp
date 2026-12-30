@@ -23,6 +23,7 @@
 #ifndef _MEMORY_WRAPPER_HPP_
 #define _MEMORY_WRAPPER_HPP_
 
+#include <new>
 #include <utility>
 
 template <typename T, typename... Args>
@@ -48,7 +49,6 @@ inline T *placement_new (T *ptr, Args &&... args)
 
 #if defined(SERVER_MODE) && !defined(CUBRID_UNIT_TEST_BINARY)
 #include <cstddef>
-#include <new>
 
 /* Server code must allocate from an owner heap in BOTH optdebug and release builds.
  * Audited libc calls use cub_sys_* (..., reason) and are listed in cubrid/server_alloc_allowlist.txt. */
@@ -86,7 +86,7 @@ void *operator new[] (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, c
 #define strndup(str, sz) cub_server_strndup_forbidden (str, sz)
 #define free(ptr) cub_server_free_forbidden (ptr)
 #define new new (cubmem::forbidden_plain_new_t {}, __FILE__, __LINE__)
-#endif // SERVER_MODE
+#endif // SERVER_MODE && !CUBRID_UNIT_TEST_BINARY
 #endif // !WINDOWS
 
 #endif // _MEMORY_WRAPPER_HPP_
