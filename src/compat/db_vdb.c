@@ -327,7 +327,9 @@ db_bind_watch_is_open (PT_NODE * statement)
     {
       return false;
     }
-  return db_is_bind_sensitive (statement) || statement->flag.hv_pred_plan_unpeeked;
+  /* with the plan cache off every execution makes its plan under its own values */
+  return prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_ENTRIES) > 0
+    && (db_is_bind_sensitive (statement) || statement->flag.hv_pred_plan_unpeeked);
 }
 
 /*
@@ -3364,8 +3366,7 @@ db_needs_bind_signature_plan (const DB_SESSION * session)
   const PARSER_CONTEXT *parser = session->parser;
 
   if (session->is_subsession_for_prepared || session->kept_stmt_name != NULL || session->dimension < 1
-      || session->stage == NULL || parser->flag.set_host_var == 0 || parser->flag.is_parsing_static_sql
-      || prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_ENTRIES) <= 0)
+      || session->stage == NULL || parser->flag.set_host_var == 0 || parser->flag.is_parsing_static_sql)
     {
       return false;
     }
@@ -4280,6 +4281,24 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	  statement->flag.hv_pred_plan_unpeeked = 0;
 	}
 
+      if (statement->flag.limit_opt_unchecked && parser->flag.set_host_var)
+	{
+	  /* the prepare took a plan made for a LIMIT without seeing this session's; a plan made above for these
+	   * values has its own flags and passes */
+	  statement->flag.limit_opt_unchecked = 0;
+	  if (statement->xasl_id != NULL && PT_IS_QUERY (statement)
+	      && pt_recompile_for_limit_optimizations (parser, statement, statement->info.query.limit_opt_flags))
+	    {
+	      err = do_replan_statement_with_bind_peek (parser, statement);
+	      if (err != NO_ERROR)
+		{
+		  update_execution_values (parser, -1, CUBRID_MAX_STMT_TYPE);
+		  assert (result == NULL || *result == NULL);
+		  return err;
+		}
+	    }
+	}
+
       if (statement->flag.plan_deferred && statement->xasl_id == NULL)
 	{
 	  /* CBRD-28656: the prepare left the plan to this execution and the watch above did not make it: no value
@@ -4417,7 +4436,15 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
        * coercibility, a compile-time collation error where the row evaluation gives -1150) */
       const bool signature_compiled = parser->host_var_compiled_domains != NULL && db_is_plan_statement (statement)
 	&& pt_has_session_variable (parser, statement);
-      if ((parser->host_var_count > 0 || parser->auto_param_count > 0) && !signature_compiled)
+      /* With the plan cache off, a statement that can be prepared runs its compilation too, as with the cache on:
+       * the tree is typed and rewritten already, and typing it again with the values bound gives other results. A
+       * query runs a copy, because the generation of its XASL changes the tree. CREATE TABLE ... AS SELECT compiles
+       * its SELECT again by itself and runs the tree. The other statements evaluate the bound values. */
+      const bool cache_off = prm_get_integer_value (PRM_ID_XASL_CACHE_MAX_ENTRIES) <= 0
+	&& statement->flag.cannot_prepare == 0;
+      const bool runs_copy = cache_off && db_is_plan_statement (statement);
+      const bool runs_tree = signature_compiled || (cache_off && statement->node_type == PT_CREATE_ENTITY);
+      if ((runs_copy || parser->host_var_count > 0 || parser->auto_param_count > 0) && !runs_tree)
 	{
 	  /* In this case, pt_bind_values_to_hostvars() will change PT_HOST_VAR node. Must duplicate the statement and
 	   * execute with the new one and free the copied one before returning. CBRD-27976: its specs go back with it
@@ -4430,7 +4457,7 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	   * would then fold the set operation into a value, which is not the query the client prepared and which
 	   * do_statement () cannot execute: marked, it folds into one of its empty operands instead, which returns no
 	   * row (pt_check_union_is_foldable ()). A copy that failed is reported below. */
-	  if (statement != NULL)
+	  if (statement != NULL && !runs_copy)
 	    {
 	      pt_mark_statement_stay_queries (parser, statement);
 	    }
@@ -4438,9 +4465,11 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 	  sc_info.top_node = statement;
 	  sc_info.donot_fold = false;
 
-	  if (!(statement = pt_bind_values_to_hostvars (parser, statement))
-	      || !(statement = pt_resolve_names (parser, statement, &sc_info))
-	      || !(statement = pt_semantic_type (parser, statement, &sc_info)))
+	  if (statement == NULL
+	      || (!runs_copy
+		  && (!(statement = pt_bind_values_to_hostvars (parser, statement))
+		      || !(statement = pt_resolve_names (parser, statement, &sc_info))
+		      || !(statement = pt_semantic_type (parser, statement, &sc_info)))))
 	    {
 	      /* something wrong */
 	      if (er_errid () == NO_ERROR)
@@ -4643,12 +4672,9 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
       err = er_errid ();
     }
 
-  /* reset the parser values */
-  if (statement->flag.si_datetime || statement->node_type == PT_CREATE_ENTITY || statement->node_type == PT_ALTER)
-    {
-      db_make_null (&parser->sys_datetime);
-      db_make_null (&parser->sys_epochtime);
-    }
+  /* reset the parser values; a statement without the mark can have fetched the clock for an ON UPDATE column */
+  db_make_null (&parser->sys_datetime);
+  db_make_null (&parser->sys_epochtime);
   if (statement->flag.si_tran_id)
     {
       db_make_null (&parser->local_transaction_id);
@@ -5807,8 +5833,9 @@ exit:
 /*
  * do_replan_statement_with_bind_peek () - regenerate plan selection and XASL from an
  *   already-compiled statement with the CURRENT bind values in place, so the optimizer's
- *   histogram probes price the predicates with the actual values. Only called when the
- *   statement has a host-variable predicate the histogram can use (see the call sites).
+ *   histogram probes price the predicates with the actual values. Called for a host-variable
+ *   predicate the histogram can use, and for a cached plan made for a LIMIT that the LIMIT of
+ *   this execution does not allow, with or without a histogram (see the call sites).
  *   The values only price the plan: the host variables keep their compiled domains.
  * return : error code
  * parser (in)    : parser holding the compiled statement and the bound values

@@ -44,7 +44,7 @@ namespace cubpl
       compile_handler ();
       ~compile_handler ();
 
-      int compile (const compile_request &req, cubmem::extensible_block &out_blk);
+      int compile (const plcsql_compile_request &req, cubmem::extensible_block &out_blk);
 
       /* the response of a compile that ended with an error: the client takes an empty one as a receive failure */
       static void create_error_response (cubmem::extensible_block &res, int error_code);

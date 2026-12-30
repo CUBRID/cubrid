@@ -2033,8 +2033,7 @@ namespace parallel_scan
 	      }
 	    if (m_worker_manager != nullptr)
 	      {
-		m_worker_manager->release_workers ();
-		m_worker_manager = nullptr;
+		m_worker_manager->wait_workers ();
 	      }
 	  }
 
@@ -2067,11 +2066,6 @@ namespace parallel_scan
 	  {
 	    m_interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_MAIN_THREAD);
 	  }
-	if (m_worker_manager != nullptr)
-	  {
-	    m_worker_manager->release_workers ();
-	    m_worker_manager = nullptr;
-	  }
       }
 
     if (unlikely (m_interrupt.get_code() != parallel_query::interrupt::interrupt_code::NO_INTERRUPT))
@@ -2094,7 +2088,7 @@ namespace parallel_scan
 	      {
 		cuberr::context::get_thread_local_error().swap (*m_err_messages.m_error_messages[0]);
 	      }
-	    return S_ERROR;
+	    scan_code = S_ERROR;
 	  }
 	  break;
 	  case parallel_query::interrupt::interrupt_code::JOB_ENDED:
@@ -2108,6 +2102,12 @@ namespace parallel_scan
 	  default:
 	    break;
 	  }
+      }
+    if (unlikely (scan_code == S_ERROR) && m_worker_manager != nullptr)
+      {
+	/* once the error is this thread's: the section's end clears an interrupt that has been answered by one */
+	m_worker_manager->release_workers ();
+	m_worker_manager = nullptr;
       }
     return scan_code;
   }

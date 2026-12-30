@@ -28,6 +28,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -59,10 +60,18 @@ namespace cubthread
       waiter ();
       ~waiter();
 
+      // tells whether the waiter has work already and must not sleep
+      typedef std::function<bool (void)> work_function;
+
       void wakeup (void);                                             // wakeup waiter thread
 
-      void wait_inf (void);                                           // wait until wakeup
-      bool wait_for (const std::chrono::system_clock::duration &delta);   // wait for period of time or until wakeup
+      // A wakeup that comes while the thread runs is dropped. A caller that must not lose one publishes its request in a
+      // sequentially consistent atomic before wakeup (), and the waiting thread passes has_work, which reads it. has_work is
+      // called after the thread is marked as sleeping, so either it sees the request or wakeup () sees the sleeper.
+
+      void wait_inf (const work_function &has_work = work_function ());   // wait until wakeup
+      // wait for period of time or until wakeup
+      bool wait_for (const std::chrono::system_clock::duration &delta, const work_function &has_work = work_function ());
       // returns true if woke up before timeout
       bool wait_until (const std::chrono::system_clock::time_point &timeout_time);  // wait until time or until wakeup
       // returns true if woke up before timeout
@@ -90,7 +99,7 @@ namespace cubthread
 
       std::mutex m_mutex;                 // mutex used to synchronize waiter states
       std::condition_variable m_condvar;  // condition variable used to wait/wakeup
-      status m_status;                    // current status
+      std::atomic<status> m_status;       // current status; wakeup () reads it without the mutex
 
       // stats
       cubperf::statset &m_stats;

@@ -2558,7 +2558,8 @@ sqst_server_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   char *ptr;
   char *buffer;
   int buffer_length;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  int error = NO_ERROR;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
   ptr = or_unpack_oid (request, &classoid);
@@ -2568,10 +2569,13 @@ sqst_server_get_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
   if (buffer == NULL && buffer_length < 0)
     {
       (void) return_error_to_client (thread_p, rid);
+      error = (er_errid () != NO_ERROR) ? er_errid () : ER_FAILED;
       buffer_length = 0;
     }
 
-  (void) or_pack_int (reply, buffer_length);
+  /* no statistics and no error: the client has the latest ones */
+  ptr = or_pack_int (reply, buffer_length);
+  (void) or_pack_int (ptr, error);
 
   auto deleter = [buffer]() noexcept
   {
@@ -5125,7 +5129,7 @@ sqst_update_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
       ptr = or_unpack_int (ptr, &class_attr_ndv.attr_ndv[i].id);
       ptr = or_unpack_int64 (ptr, &class_attr_ndv.attr_ndv[i].ndv);
     }
-  /* the trailing sentinel entry's ndv carries the caller-provided exact row count (0 if none) */
+  /* the trailing sentinel entry's ndv carries the row count of the caller's scan */
   class_attr_ndv.total_rows = class_attr_ndv.attr_ndv[class_attr_ndv.attr_cnt].ndv;
   ptr = or_unpack_oid (ptr, &classoid);
   ptr = or_unpack_int (ptr, &with_fullscan);
@@ -5178,6 +5182,40 @@ send:
       db_private_free_and_init (thread_p, class_attr_ndv.attr_ndv);
     }
   stats_free_partition_ndv (&class_attr_ndv);
+}
+
+/*
+ * sqst_update_new_index_statistics - collect the statistics of the indexes that DDL made on a class
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in): class oid
+ *   reqlen(in):
+ */
+void
+sqst_update_new_index_statistics (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OID class_oid;
+  int error;
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+
+  if (!net_check_request_remaining (request, reqlen, request, OR_OID_SIZE))
+    {
+      css_send_abort_to_client (thread_p->conn_entry, rid);
+      return;
+    }
+
+  (void) or_unpack_oid (request, &class_oid);
+  error = xstats_update_new_index_statistics (thread_p, &class_oid);
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  (void) or_pack_errcode (reply, error);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
 /*
@@ -14988,7 +15026,7 @@ css_send_error:
 
 
 void
-splcsql_transfer_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+splcsql_compile (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   int error = ER_FAILED;
   PLCSQL_COMPILE_REQUEST compile_request;
@@ -15389,7 +15427,8 @@ sfile_tracker_dump_file_list (THREAD_ENTRY *thread_p, unsigned int rid, char *re
   int buffer_size;
   int send_size;
   int invalid_only;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  int error;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
 
@@ -15412,15 +15451,26 @@ sfile_tracker_dump_file_list (THREAD_ENTRY *thread_p, unsigned int rid, char *re
       return;
     }
 
-  xfile_tracker_dump_file_list (thread_p, outfp, (bool) invalid_only);
-  file_size = ftell (outfp);
+  error = xfile_tracker_dump_file_list (thread_p, outfp, (bool) invalid_only);
+  if (error != NO_ERROR)
+    {
+      /* Send the error instead of a list cut short by it. */
+      (void) return_error_to_client (thread_p, rid);
+      file_size = 0;
+    }
+  else
+    {
+      file_size = ftell (outfp);
+    }
 
   /*
    * Send the file in pieces
    */
   rewind (outfp);
 
-  (void) or_pack_int (reply, (int) file_size);
+  /* the client reads the file size, then the error code (file_dump_file_list) */
+  ptr = or_pack_int (reply, (int) file_size);
+  (void) or_pack_errcode (ptr, error);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 
   while (file_size > 0)

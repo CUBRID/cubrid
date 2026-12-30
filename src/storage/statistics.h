@@ -146,7 +146,7 @@ struct class_attr_ndv
 {
   int attr_cnt;			/* column id */
   ATTR_NDV *attr_ndv;		/* Number of Distinct Values of column */
-  INT64 total_rows;		/* exact row count when caller-provided (0 => server counts itself); on the
+  INT64 total_rows;		/* row count of the scan attr_ndv comes from (unused when attr_cnt is 0); on the
 				 * wire it rides in the trailing sentinel ATTR_NDV entry's ndv field */
 
   /* what the same scan counted in each partition, for a partitioned class; none (0, NULL, NULL) when the scan did not
@@ -196,6 +196,7 @@ extern int stats_analyze_mcv_list (const INT64 * mcv_counts, int num_candidates,
 
 #if !defined(SERVER_MODE)
 extern int stats_get_statistics (OID * classoid, unsigned int timestamp, CLASS_STATS ** stats_p);
+extern int stats_get_statistics_or_error (OID * classoid, unsigned int timestamp, CLASS_STATS ** stats_p);
 extern void stats_free_statistics (CLASS_STATS * stats);
 extern void stats_dump (const char *classname, FILE * fp);
 extern void stats_ndv_dump (const char *classname, FILE * fp);
