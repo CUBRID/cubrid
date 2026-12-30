@@ -41,11 +41,21 @@
 #include "page_buffer.h"
 #include "porting_inline.hpp"
 #include "recovery.h"
+#include "scope_exit.hpp"
 #include "slotted_page.h"
 #include "system_parameter.h"
 #include "thread_manager.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+/* The directory restoredb -u (newvolpath) restores the database volumes to, filled by logpb_restore () through
+ * log_recovery_set_volume_relocation () before log_recovery () runs.  The log names a volume by the full path it had
+ * when the record was written, so media recovery uses it to put a volume added after the backup in the same
+ * directory as the restored ones.  log_Rcv_is_volume_relocation tells whether it applies: the directory is empty
+ * for a database in the root directory, as for the volumes of the backup (fileio_get_next_restore_file).  Both are
+ * cleared when log_recovery () returns. */
+static bool log_Rcv_is_volume_relocation = false;
+static char log_Rcv_volume_relocation_dir[PATH_MAX] = "";
 
 static void log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p,
 				LOG_RCVINDEX rcvindex, const VPID * rcv_vpid, LOG_RCV * rcv,
@@ -781,6 +791,14 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 
   assert (LOG_CS_OWN_WRITE_MODE (thread_p));
 
+  /* Cleared on every path out of this function. */
+  // *INDENT-OFF*
+  scope_exit reset_rcv_volume_relocation {[] {
+    log_Rcv_is_volume_relocation = false;
+    log_Rcv_volume_relocation_dir[0] = '\0';
+  }};
+  // *INDENT-ON*
+
   /* Save the transaction index and find the transaction descriptor */
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
@@ -1017,8 +1035,13 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 	  // dead-ended. not reach here
 	  return false;
 	}
-      /* the restored volumes are now on disk with the log replayed */
-      log_Gl.hdr.is_restore_incomplete = 0;
+      /* the restored volumes are now on disk with the log replayed. without the checkpoint, a restart would redo the
+       * log again at the logged paths, not in the directory restoredb -u moved the volumes to: keep the mark until
+       * log_run_deferred_restart_checkpoint () or log_final () moves the redo point */
+      if (chkpt_done || !log_Rcv_is_volume_relocation)
+	{
+	  log_Gl.hdr.is_restore_incomplete = 0;
+	}
     }
   logpb_flush_header (thread_p);
 
@@ -1294,6 +1317,12 @@ log_rv_analysis_compensate (THREAD_ENTRY * thread_p, int tran_id, LOG_LSA * log_
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_analysis_compensate");
       return ER_FAILED;
     }
+
+  /* The records that the transaction logs after the restart follow this one in its chain, and a checkpoint saves an
+   * aborting transaction with its tail as the undo point. A prepared branch that crashed in the middle of its rollback
+   * goes on after the restart: with the tail left at its prepare record, a rollback that is interrupted again would
+   * undo once more what this record compensated. */
+  LSA_COPY (&tdes->tail_lsa, log_lsa);
 
   /*
    * Need to read the compensating record to set the next undo address
@@ -3417,6 +3446,56 @@ log_recovery_2pc_reactivate_mvccids (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * log_recovery_set_volume_relocation () - make media recovery put the volumes it names in the directory of the
+ *   given database, as restoredb -u does with the volumes of the backup.  Called by logpb_restore () before
+ *   log_recovery () runs.
+ *
+ * return: nothing
+ * db_fullname(in): full name of the database in the database location file
+ */
+void
+log_recovery_set_volume_relocation (const char *db_fullname)
+{
+  /* an empty directory is the root directory: the name becomes "/" followed by the file name */
+  (void) fileio_get_directory_path (log_Rcv_volume_relocation_dir, db_fullname);
+  log_Rcv_is_volume_relocation = true;
+}
+
+/*
+ * log_recovery_relocate_volume_label () - the name media recovery uses for a volume the log names by logged_label
+ *
+ * return: logged_label when the volumes keep their logged paths or the label is empty, buf with the label moved to
+ *         the relocation directory otherwise, NULL (error set) when that name does not fit PATH_MAX
+ * logged_label(in): full volume name written in a log record
+ * buf(out): buffer of PATH_MAX bytes
+ *
+ * Note: The relocated name keeps the file name and takes the directory of the restored database, the rule restoredb
+ *       -u uses for the volumes in the backup (fileio_get_next_restore_file).
+ */
+const char *
+log_recovery_relocate_volume_label (const char *logged_label, char *buf)
+{
+  const char *file_name;
+  int length;
+
+  if (!log_Rcv_is_volume_relocation || logged_label == NULL || logged_label[0] == '\0')
+    {
+      return logged_label;
+    }
+
+  file_name = fileio_get_base_file_name (logged_label);
+  length = snprintf (buf, PATH_MAX, "%s%c%s", log_Rcv_volume_relocation_dir, PATH_SEPARATOR, file_name);
+  if (length < 0 || length >= PATH_MAX)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG, 4, log_Rcv_volume_relocation_dir,
+	      file_name, length, PATH_MAX);
+      return NULL;
+    }
+
+  return buf;
+}
+
+/*
  * log_recovery_2pc_restore_prev_versions - set back the prev version lsa of the rows in-doubt transactions updated
  *
  * Note: An update stores that lsa without logging it, so redo leaves it null. Only a reader of an active
@@ -3458,6 +3537,7 @@ log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_
       LOG_LSA read_lsa = lsa;
       LOG_LSA next_lsa;
       LOG_REC_SYSOP_END *sysop_end;
+      LOG_REC_COMPENSATE *compensate;
       LOG_REC_UNDOREDO *undoredo = NULL;
       LOG_DATA data;
       VPID vpid;
@@ -3478,7 +3558,35 @@ log_recovery_2pc_restore_tran_prev_versions (THREAD_ENTRY * thread_p, const LOG_
 	case LOG_COMPENSATE:
 	  /* skip what a partial rollback undid: its slots may hold other rows since */
 	  LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_COMPENSATE), &read_lsa, log_page);
-	  next_lsa = ((LOG_REC_COMPENSATE *) (log_page->area + read_lsa.offset))->undo_nxlsa;
+	  compensate = (LOG_REC_COMPENSATE *) (log_page->area + read_lsa.offset);
+	  next_lsa = compensate->undo_nxlsa;
+	  if (compensate->data.rcvindex == RVHF_DELETE)
+	    {
+	      /* An update of a relocated row logs the delete of the old forward record right after the home. A crash in
+	       * a rollback can leave the delete undone and the home not, and the home needs the lsa of the delete: go
+	       * back to the delete, the one record that follows undo_nxlsa in the chain. */
+	      LOG_LSA undone_lsa = rec_header.prev_tranlsa;
+	      LOG_LSA home_lsa = next_lsa;
+
+	      while (LSA_GT (&undone_lsa, &home_lsa))
+		{
+		  LOG_LSA prev_lsa;
+
+		  if (log_page->hdr.logical_pageid != undone_lsa.pageid
+		      && logpb_fetch_page (thread_p, &undone_lsa, LOG_CS_FORCE_USE, log_page) != NO_ERROR)
+		    {
+		      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_2pc_restore_tran_prev_versions");
+		      return;
+		    }
+		  prev_lsa = LOG_GET_LOG_RECORD_HEADER (log_page, &undone_lsa)->prev_tranlsa;
+		  if (LSA_EQ (&prev_lsa, &home_lsa))
+		    {
+		      next_lsa = undone_lsa;
+		      break;
+		    }
+		  undone_lsa = prev_lsa;
+		}
+	    }
 	  break;
 
 	case LOG_SYSOP_END:
@@ -4216,6 +4324,12 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 		LOG_TDES *const tdes = LOG_FIND_TDES (tran_index);
 		if (tdes == NULL)
 		  {
+		    break;
+		  }
+		if (tdes->prepare_restored)
+		  {
+		    /* The analysis already read this record, from the tail that the checkpoint saved: the prepare was
+		     * logged after the start of the checkpoint and before its snapshot of the transaction table. */
 		    break;
 		  }
 		/*
@@ -5374,6 +5488,15 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		  /* Break switch to go to previous record */
 		  break;
 
+		case LOG_2PC_PREPARE:
+		  /* A prepared transaction whose rollback was interrupted before its first compensating record: a
+		   * checkpoint saves an aborting transaction with its tail as the undo point, and that tail is this
+		   * record. Skip it as log_rollback does and undo the records before it. LOG_2PC_START and
+		   * LOG_2PC_ABORT_DECISION, which log_rollback also skips, stay in the error group below: a
+		   * coordinator that is not prepared itself logs them, and its restart has to inform its participants
+		   * too, which is left to its own recovery. */
+		  break;
+
 		case LOG_COMPENSATE:
 		  /* Only for REDO .. Go to next undo record Need to read the compensating record to set the next undo
 		   * address. */
@@ -5454,7 +5577,6 @@ log_recovery_undo (THREAD_ENTRY * thread_p)
 		case LOG_ABORT:
 		case LOG_START_CHKPT:
 		case LOG_END_CHKPT:
-		case LOG_2PC_PREPARE:
 		case LOG_2PC_START:
 		case LOG_2PC_ABORT_DECISION:
 		case LOG_2PC_COMMIT_DECISION:

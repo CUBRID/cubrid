@@ -52,7 +52,7 @@ namespace cuberr
 
       void clear_error (void);            // clear error and message
       void set_error (int error_id, int error_severity, const char *filename, int line_no);  // set error
-      void reserve_message_area (std::size_t size);
+      void reserve_message_area (std::size_t size);	// without memory the area stays smaller: check msg_area_size
       void clear_message_area (void);
       void clear_args (void);
 
@@ -109,6 +109,8 @@ namespace cuberr
 
       er_message m_base_level;
       std::stack<er_message> m_stack;
+      er_message m_spare_level;                     // the levels that find no memory: the error may be that there is none
+      std::size_t m_spare_depth;                    // how many levels are in m_spare_level
       bool m_automatic_registration;
       bool m_logging;                               // activate logging
       bool m_destroyed;                             // set to true on destruction

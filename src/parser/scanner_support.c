@@ -41,7 +41,7 @@
 
 #define IS_WHITE_SPACE(c) (char_isspace2((c)))
 
-#define IS_HINT_ON_TABLE(h)  ((h) & (PT_HINT_INDEX_SS | PT_HINT_INDEX_LS))
+#define IS_HINT_ON_TABLE(h)  ((h) & (PT_HINT_INDEX_SS_ANY | PT_HINT_INDEX_LS))
 
 int parser_input_host_index = 0;
 int parser_statement_OK = 0;
@@ -198,6 +198,8 @@ static struct st_hint_msg s_hint_msg;
 #define HINT_LEAD_CHAR_SIZE (129)
 static u_char hint_table_lead_offset[HINT_LEAD_CHAR_SIZE] = { 0, };
 
+static void pt_attach_index_ss_hint (PT_NODE * node, PT_HINT * hint);
+
 /*
  * pt_makename () -
  *   return:
@@ -348,6 +350,58 @@ pt_cleanup_hint (PARSER_CONTEXT * parser, PT_HINT hint_table[])
 }
 
 /*
+ * pt_attach_index_ss_hint () - put an INDEX_SS, INDEX_SS_ASC or INDEX_SS_DESC hint on a statement
+ *   return: none
+ *   node(in/out): SELECT, UPDATE or DELETE statement
+ *   hint(in/out): the hint; its table list moves to the statement
+ */
+static void
+pt_attach_index_ss_hint (PT_NODE * node, PT_HINT * hint)
+{
+  PT_HINT_ENUM *hint_flags;
+  PT_NODE **ss_list, **asc_list, **desc_list, **target;
+
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+      hint_flags = &node->info.query.q.select.hint;
+      ss_list = &node->info.query.q.select.index_ss;
+      asc_list = &node->info.query.q.select.index_ss_asc;
+      desc_list = &node->info.query.q.select.index_ss_desc;
+      break;
+    case PT_DELETE:
+      hint_flags = &node->info.delete_.hint;
+      ss_list = &node->info.delete_.index_ss_hint;
+      asc_list = &node->info.delete_.index_ss_asc_hint;
+      desc_list = &node->info.delete_.index_ss_desc_hint;
+      break;
+    case PT_UPDATE:
+      hint_flags = &node->info.update.hint;
+      ss_list = &node->info.update.index_ss_hint;
+      asc_list = &node->info.update.index_ss_asc_hint;
+      desc_list = &node->info.update.index_ss_desc_hint;
+      break;
+    default:
+      return;
+    }
+
+  target = (hint->hint == PT_HINT_INDEX_SS_ASC ? asc_list : hint->hint == PT_HINT_INDEX_SS_DESC ? desc_list : ss_list);
+
+  if (hint->arg_list != NULL && PT_IS_NULL_NODE (hint->arg_list))
+    {
+      /* empty parentheses: the hint names no table */
+      *hint_flags &= ~hint->hint;
+      *target = NULL;
+    }
+  else
+    {
+      *hint_flags |= hint->hint;
+      *target = hint->arg_list;
+      hint->arg_list = NULL;
+    }
+}
+
+/*
  * pt_get_hint () - get hint value from hint table
  *   text(in): hint text
  *   hint_table(in): hint info structure list
@@ -427,23 +481,19 @@ pt_get_hint (const char *text, PT_HINT hint_table[], PT_NODE * node)
 	    {
 	      node->info.query.q.select.hint = (PT_HINT_ENUM) (node->info.query.q.select.hint | hint_table[i].hint);
 	    }
+	  else if (node->node_type == PT_DELETE)
+	    {
+	      node->info.delete_.hint = (PT_HINT_ENUM) (node->info.delete_.hint | hint_table[i].hint);
+	    }
+	  else if (node->node_type == PT_UPDATE)
+	    {
+	      node->info.update.hint = (PT_HINT_ENUM) (node->info.update.hint | hint_table[i].hint);
+	    }
 	  break;
 	case PT_HINT_INDEX_SS:
-	  if (node->node_type == PT_SELECT)
-	    {
-	      if (hint_table[i].arg_list != NULL && PT_IS_NULL_NODE (hint_table[i].arg_list))
-		{
-		  /* For INDEX_SS(), just ignore index skip scan hint */
-		  node->info.query.q.select.hint = (PT_HINT_ENUM) (node->info.query.q.select.hint & ~PT_HINT_INDEX_SS);
-		  node->info.query.q.select.index_ss = NULL;
-		}
-	      else
-		{
-		  node->info.query.q.select.hint = (PT_HINT_ENUM) (node->info.query.q.select.hint | hint_table[i].hint);
-		  node->info.query.q.select.index_ss = hint_table[i].arg_list;
-		  hint_table[i].arg_list = NULL;
-		}
-	    }
+	case PT_HINT_INDEX_SS_ASC:
+	case PT_HINT_INDEX_SS_DESC:
+	  pt_attach_index_ss_hint (node, &hint_table[i]);
 	  break;
 	case PT_HINT_USE_NL:	/* force nl-join */
 	  if (node->node_type == PT_SELECT)
