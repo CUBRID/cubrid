@@ -1,0 +1,44 @@
+# Audited allowlist for libcubrid.so (SERVER_MODE) object files.
+# Format (tab-separated, exact relative object path, no wildcards/patterns):
+# <rel_obj>	<malloc|new|both|debug_new|debug_both|malloc+debug_new>	<max_size>	<reason>
+__/src/base/error_manager.c.o	malloc	<1 MiB transient	cub_sys_free for crash/error stack buffer
+__/src/base/memory_alloc.c.o	malloc+debug_new	caller-bounded	MEMSEG_EMERGENCY_SYS_HEAP_ID (2) and !NDEBUG cubbase::resource_tracker
+__/src/base/memory_wrapper.cpp.o	malloc	bounded by stat/debug count	mmon_untracked TBB cub_sys_malloc/free and global operator new/delete forwarding
+__/src/base/memory_segment.c.o	malloc+debug_new	L2 + active sys blocks	memseg bootstrap, side-table L2, use_system_malloc=yes, qctx alloc_tracker, non-memseg fallback, and !NDEBUG cubbase::resource_tracker
+__/src/base/stack_dump.c.o	malloc	<1 MiB transient	crash call stack dump and __cxa_demangle result
+__/src/transaction/log_manager.c.o	new	<=64 B	std::function/std::bind in CDC and log archive daemon (cpp_runtime)
+__/load_grammar.cpp.o	new	<1 KiB per error	Bison-generated parser stack and syntax_error messages (cpp_runtime)
+__/src/base/cgroup.cpp.o	new	<4 KiB per path	std::filesystem::path in boot-time cgroup probe (cpp_runtime)
+__/src/base/locale_helper.cpp.o	new	few KiB per locale	libstdc++ locale/codecvt names and facets (cpp_runtime)
+__/src/base/memory_monitor_api.cpp.o	new	sizeof(memory_monitor)	new (std::nothrow) memory_monitor at server boot (cpp_runtime)
+__/src/base/memory_monitor_sr.cpp.o	new	bounded by stat count	mmon_untracked MMON_SERVER_INFO std::vector<std::pair<std::string, uint64_t>>
+__/src/compat/db_json.cpp.o	new	<=64 B per call	std::function capture >16B in db_json_contains_path and db_json_search_func (cpp_runtime)
+__/src/connection/connection_pool.cpp.o	new	bounded by pool init	std::make_shared<thread_watcher> and coordinator at server init (cpp_runtime)
+__/src/connection/connection_worker.cpp.o	new	<=128 B per blocker	std::shared_ptr<message_blocker>, std::thread, and std::bind timer callbacks (cpp_runtime)
+__/src/connection/coordinator.cpp.o	new	bounded by coordinator init	std::thread, std::bind timer callbacks, and random_bit (cpp_runtime)
+__/src/connection/server_support.c.o	new	bounded by worker count	std::thread in worker_pool_impl::start_thread (cpp_runtime)
+__/src/loaddb/load_worker_manager.cpp.o	new	bounded by worker count	std::thread in worker_pool_impl::start_thread (cpp_runtime)
+__/src/query/dblink_2pc_daemon.c.o	new	bounded by worker count	std::thread in worker_pool_impl::start_thread and pool name std::string (cpp_runtime)
+__/src/query/parallel/px_query_execute/px_query_executor.cpp.o	new	<=64 B per plan node	std::function capture >16B in make_parallel_query_executor_recursively (cpp_runtime)
+__/src/query/parallel/px_worker_manager_global.cpp.o	new	bounded by worker count	std::thread in worker_pool_impl::start_thread (cpp_runtime)
+__/src/query/query_executor.c.o	new	<=64 B per merge	std::function capture >16B in qexec_gby_px_merge (cpp_runtime)
+__/src/query/string_regex_std.cpp.o	new	unbounded when cppstd enabled	opt-in std::regex (regexp_engine=cppstd); default RE2 has kDefaultMaxMem=8 MiB (cpp_runtime)
+__/src/query/vacuum.c.o	new	bounded by worker count	std::thread in worker_pool_impl::start_thread (cpp_runtime)
+__/src/sp/pl_executor.cpp.o	new	<=64 B per callback	std::function capture >16B in cubpl::executor::callback_execute (cpp_runtime)
+__/src/storage/btree_load.c.o	new	bounded by worker count	std::thread in worker_pool_impl::start_thread (cpp_runtime)
+__/src/storage/external_sort.c.o	new	<=64 B per sort task	std::bind in parallel_query::callable_task (cpp_runtime)
+__/src/thread/concurrency_slot.cpp.o	new	bounded by worker count	std::thread in worker_pool_impl::start_thread (cpp_runtime)
+__/src/thread/thread_daemon.cpp.o	new	bounded by daemon count	std::thread and daemon name std::string in cubthread::daemon (cpp_runtime)
+__/src/transaction/locator_sr.c.o	new	<=64 B per drop	std::function capture >16B in locator_drop_transient_class_name_entries (cpp_runtime)
+__/src/transaction/log_page_buffer.c.o	new	<=64 B per checkpoint	std::function capture >16B in logpb_checkpoint and std::thread (cpp_runtime)
+__/src/transaction/log_recovery.c.o	new	recovery-only	libstdc++ std::string instantiations during crash recovery (cpp_runtime)
+__/src/transaction/log_recovery_redo_parallel.cpp.o	new	bounded by recovery workers	std::thread and std::bind in redo_parallel (cpp_runtime)
+__/src/transaction/log_tran_table.c.o	new	<=64 B per recovery call	std::function wrapper in logtb_rv_read_only_map_undo_tdes (cpp_runtime)
+__/src/xasl/xasl_iteration.cpp.o	new	<=64 B per plan dump	std::function capture >16B in xasl_dump_with_id (cpp_runtime)
+__/src/base/area_alloc.c.o	debug_new	!NDEBUG tracker only	!NDEBUG cubbase::resource_tracker (cpp_runtime)
+__/src/base/work_memory.c.o	debug_both	!NDEBUG sys/tracker only	!NDEBUG use_system_malloc cub_sys_malloc/free and cubbase::resource_tracker
+__/src/query/xasl_cache.c.o	debug_new	!NDEBUG tracker only	!NDEBUG cubbase::resource_tracker (cpp_runtime)
+__/src/storage/heap_file.c.o	debug_new	!NDEBUG tracker only	!NDEBUG cubbase::resource_tracker (cpp_runtime)
+__/src/storage/page_buffer.c.o	debug_new	!NDEBUG tracker only	!NDEBUG cubbase::resource_tracker (cpp_runtime)
+__/src/thread/critical_section_tracker.cpp.o	debug_new	!NDEBUG tracker only	!NDEBUG cubbase::resource_tracker (cpp_runtime)
+__/src/thread/thread_entry.cpp.o	debug_new	!NDEBUG tracker only	!NDEBUG cubbase::resource_tracker (cpp_runtime)

@@ -104,7 +104,7 @@ set(BASE_SOURCES
   ${BASE_DIR}/lockfree_transaction_system.cpp
   ${BASE_DIR}/mem_block.cpp
   ${BASE_DIR}/memory_alloc.c
-  ${BASE_DIR}/runtime_memory.c
+  ${BASE_DIR}/memory_segment.c
   ${BASE_DIR}/work_memory.c
   ${BASE_DIR}/memory_hash.c
   ${BASE_DIR}/memory_monitor_api.cpp
@@ -162,6 +162,7 @@ set (BASE_HEADERS
   ${BASE_DIR}/lockfree_transaction_def.hpp
   ${BASE_DIR}/lockfree_transaction_descriptor.hpp
   ${BASE_DIR}/lockfree_transaction_reclaimable.hpp
+  ${BASE_DIR}/evict_oldest_heap.hpp
   ${BASE_DIR}/lockfree_transaction_table.hpp
   ${BASE_DIR}/lockfree_transaction_system.hpp
   ${BASE_DIR}/mem_block.hpp
@@ -806,6 +807,17 @@ if(UNIX)
   # bind libcubrid's own function references at link time, so the template instances of the executable
   # or of cascci do not take them over with a different operator new and delete
   target_link_options(cubrid PRIVATE "LINKER:-Bsymbolic-functions")
+
+  if(NOT AT_LEAST_ONE_UNIT_TEST)
+    add_custom_command(TARGET cubrid POST_BUILD
+      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/check_server_alloc_symbols.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/cubrid.dir"
+        "${CMAKE_CURRENT_SOURCE_DIR}/server_alloc_allowlist.txt"
+        "${CMAKE_BUILD_TYPE}"
+      COMMENT "Checking server object files for forbidden allocation symbols"
+      VERBATIM
+      )
+  endif()
 else(UNIX)
   target_link_libraries(cubrid LINK_PRIVATE ${EP_LIBS})
 endif(UNIX)
