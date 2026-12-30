@@ -680,8 +680,13 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 	   * execute 0 tuple 1 time 0.004
 	   */
 	  srv_h_id = log_execute (linebuf, &query_p);
-	  if (srv_h_id < 0 || query_p == NULL)
-	    goto log_top_err;
+	  if (srv_h_id < 0)
+	    {
+	      /* log_execute () has reported the line.  Skip only this line, so that the queries after it are still added:
+	       * with -F, the first line read can be the result line of a query that started before the given time. */
+	      start_date[0] = '\0';
+	      continue;
+	    }
 
 	  t_string_clear (sql_buf);
 	  t_string_clear (cas_log_buf);
@@ -818,15 +823,14 @@ log_execute (char *linebuf, char **query_p)
   int exec_h_id;
 
   p = strstr (linebuf, "srv_h_id ");
-  if (p == NULL)
+  *query_p = (p != NULL) ? strchr (p + 9, ' ') : NULL;
+  if (*query_p == NULL)
     {
       fprintf (stderr, "log error[%s]\n", linebuf);
       return -1;
     }
   exec_h_id = atoi (p + 9);
-  *query_p = strchr (p + 9, ' ');
-  if (*query_p)
-    *query_p = *query_p + 1;
+  *query_p = *query_p + 1;
 
   if (exec_h_id <= 0)
     {
