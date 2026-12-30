@@ -330,7 +330,7 @@ static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in
 static int check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_statements);
 static void log_skipped_statements (unsigned int seq_num, const char *func_name, int num_statements);
 static bool has_only_queries (DB_SESSION * session);
-static int prepare_again_for_query_info (T_SRV_HANDLE * srv_handle, char flag);
+static int prepare_again_for_query_info (T_SRV_HANDLE * srv_handle, char flag, int num_bind, DB_VALUE * value_list);
 static void restore_kept_session (T_SRV_HANDLE * srv_handle);
 static int check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag, bool may_refuse);
 static int compile_and_check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag);
@@ -1995,6 +1995,13 @@ prepare_error:
     {
       db_close_session (session);
     }
+
+  if (flag & CCI_PREPARE_QUERY_INFO)
+    {
+      /* no execution of this handle puts back the level the query info raised. Left raised, the saved level of this
+       * client would be put back for the next one */
+      reset_optimization_level_as_saved ();
+    }
   return err_code;
 }
 
@@ -2151,28 +2158,6 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
   hm_qresult_end (srv_handle, FALSE);
   restore_kept_session (srv_handle);
 
-  if (srv_handle->is_prepared == TRUE && (flag & CCI_EXEC_QUERY_INFO))
-    {
-      /* A statement was already prepared, but an user wants to see a plan for the statement after execution. See the
-       * following Java codes: PreparedStatement ps = con.prepareStatement("..."); ((CUBRIDPreparedStatement)
-       * ps).setQueryInfo(true); ps.executeQuery(); String plan = ((CUBRIDPreparedStatement) ps).getQueryplan(); In
-       * this case, we prepare the statement again at execution time, for this execution only, and write its plan to a
-       * temporary plan dump file.
-       * A handle prepared with the query info is prepared again too, at every such execution: only so the file holds
-       * the plan of this execution, and nothing else. What the prepare or an earlier execution wrote may be the plan of
-       * other values or bind types, or the text of a handle prepared later.
-       * The prepared session of the handle is kept as it is, and the next execution takes it back. */
-      logddl_reset_query_text ();
-      /* the level raised for the plan dump is put back when the execution ends, by an error too */
-      reset_level = true;
-      err_code = prepare_again_for_query_info (srv_handle, flag);
-      session = (DB_SESSION *) srv_handle->session;
-      if (err_code != NO_ERROR)
-	{
-	  goto execute_error;
-	}
-    }
-
   if (srv_handle->is_prepared == FALSE)
     {
       hm_session_free (srv_handle);
@@ -2213,17 +2198,39 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	  goto execute_error;
 	}
       note_internal_lob_upload_tokens (srv_handle, value_list, num_bind);
+    }
 
-      /* a query replace fallback compiles the original without the values below, as a PREPARE does, because the
-       * handle keeps that compilation and a compilation made with the values would keep them */
-      if (srv_handle->is_prepared == TRUE || !srv_handle->replace_fallback)
+  if (srv_handle->is_prepared == TRUE && (flag & CCI_EXEC_QUERY_INFO))
+    {
+      /* A statement was already prepared, but an user wants to see a plan for the statement after execution. See the
+       * following Java codes: PreparedStatement ps = con.prepareStatement("..."); ((CUBRIDPreparedStatement)
+       * ps).setQueryInfo(true); ps.executeQuery(); String plan = ((CUBRIDPreparedStatement) ps).getQueryplan(); In
+       * this case, we prepare the statement again at execution time, for this execution only, and write its plan to a
+       * temporary plan dump file.
+       * A handle prepared with the query info is prepared again too, at every such execution: only so the file holds
+       * the plan of this execution, and nothing else. What the prepare or an earlier execution wrote may be the plan of
+       * other values or bind types, or the text of a handle prepared later.
+       * The prepared session of the handle is kept as it is, and the next execution takes it back. */
+      logddl_reset_query_text ();
+      /* the level raised for the plan dump is put back when the execution ends, by an error too */
+      reset_level = true;
+      err_code = prepare_again_for_query_info (srv_handle, flag, num_bind, value_list);
+      session = (DB_SESSION *) srv_handle->session;
+      if (err_code != NO_ERROR)
 	{
-	  err_code = set_host_variables (session, num_bind, value_list);
-	  if (err_code != NO_ERROR)
-	    {
-	      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
-	      goto execute_error;
-	    }
+	  goto execute_error;
+	}
+    }
+
+  /* a query replace fallback compiles the original without the values below, as a PREPARE does, because the handle
+   * keeps that compilation and a compilation made with the values would keep them */
+  if (num_bind > 0 && (srv_handle->is_prepared == TRUE || !srv_handle->replace_fallback))
+    {
+      err_code = set_host_variables (session, num_bind, value_list);
+      if (err_code != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  goto execute_error;
 	}
     }
 
@@ -12837,10 +12844,14 @@ set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values)
  *   (restore_kept_session ()): only this execution runs the plan made for the query info, or makes no plan to run at
  *   all for the plan only. The handle stays prepared, by a failure too, and the execution compares the result columns
  *   with those of the PREPARE reply.
- *   flag(in): of the execution; the plan only is compiled at the level that runs nothing, as for a handle not prepared
+ *   The plan only runs nothing and reads no row: it is compiled with the values, at the level that makes no plan to
+ *   run, as for a handle not prepared. A plan made before the values would not be the plan of the values, and the
+ *   execution has no plan it could make again with them.
+ *   flag(in): of the execution
+ *   num_bind(in), value_list(in): the values of the execution
  */
 static int
-prepare_again_for_query_info (T_SRV_HANDLE * srv_handle, char flag)
+prepare_again_for_query_info (T_SRV_HANDLE * srv_handle, char flag, int num_bind, DB_VALUE * value_list)
 {
   DB_SESSION *session;
   int stmt_id, err_code;
@@ -12871,6 +12882,17 @@ prepare_again_for_query_info (T_SRV_HANDLE * srv_handle, char flag)
 
   cas_log_query_info_init (srv_handle->id, flag & CCI_EXEC_ONLY_QUERY_PLAN);
   srv_handle->query_info_flag = TRUE;
+
+  if ((flag & CCI_EXEC_ONLY_QUERY_PLAN) && num_bind > 0)
+    {
+      err_code = set_host_variables (session, num_bind, value_list);
+      if (err_code != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  restore_kept_session (srv_handle);
+	  return err_code;
+	}
+    }
 
   stmt_id = db_compile_statement (session);
   if (session->statements && session->statements[0])
@@ -13257,6 +13279,9 @@ recompile_statement (T_SRV_HANDLE * srv_handle)
   int stmt_id = 0;
   DB_SESSION *session = NULL;
 
+  /* the execution that calls this took back a session kept for the query info (restore_kept_session ()) */
+  assert (srv_handle->kept_session == NULL);
+
   db_init_lexer_lineno ();
   session = db_open_buffer (srv_handle->sql_stmt);
   if (!session)
@@ -13285,12 +13310,6 @@ recompile_statement (T_SRV_HANDLE * srv_handle)
 
   srv_handle->session = session;
   srv_handle->q_result->stmt_id = stmt_id;
-  if (srv_handle->kept_session != NULL)
-    {
-      /* this compilation is the prepared one now */
-      db_close_session ((DB_SESSION *) srv_handle->kept_session);
-      srv_handle->kept_session = NULL;
-    }
 
   return err_code;
 }
