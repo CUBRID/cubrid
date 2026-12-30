@@ -2970,7 +2970,8 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 		      assert (start_record_block < end_record_block);
 
 		      /* A block of 0xff may be data of the record or a block that was not written. If the record was
-		       * written, the next record links back to it. Without that link, the record is corrupted. */
+		       * written, the next record links back to it. Without that link, the record is corrupted. With
+		       * it, the block may still be one that was not written, but this page alone cannot tell. */
 		      if (is_null_block && !is_linked_back)
 			{
 			  /* The current record is corrupted - ends into a corrupted block. */
