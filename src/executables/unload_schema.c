@@ -91,6 +91,9 @@
  * serial dropped during the query. */
 #define SERIAL_LAST_VALUE "nvl (serial_current_value_by_oid ([serial]), [serial].[current_val])"
 
+/* what CREATE SERVER has before the cipher text of its password; emit_internal_lob_mark () looks for it */
+#define SERVER_PASSWORD_PREFIX "\n\t PASSWORD= '"
+
 
 #define EX_ERROR_CHECK(c,d,m)                                 \
   do {                                                        \
@@ -5637,7 +5640,7 @@ export_server (extract_context & ctxt, print_output & output_ctx)
 	  output_ctx (",\n\t USER= ");
 	  desc_value_print (output_ctx, values + 4);
 
-	  output_ctx (",\n\t PASSWORD= '%s'", (char *) db_get_string (values + 5));
+	  output_ctx ("," SERVER_PASSWORD_PREFIX "%s'", (char *) db_get_string (values + 5));
 
 	  str = (char *) db_get_string (values + 6);
 	  if (str)
@@ -7197,14 +7200,16 @@ filter_user_classes (DB_OBJLIST ** class_list, const char *user)
  *
  * Note: any "blob" or "clob" counts, be it a type, a part of a function name or an identifier. The mark only keeps
  *       loaddb from reading them as BFILE and CFILE, so one too many does no harm.
+ *       The password of a server does not count: it is a cipher text that can have them by chance.
  */
 static void
 emit_internal_lob_mark (print_output & output_ctx, const char *output_filename)
 {
   static const char word[] = "lob";
+  static const char password_prefix[] = SERVER_PASSWORD_PREFIX;
   FILE *file = NULL;
   struct stat file_stat;
-  int c, prev = 0, matched = 0;
+  int c, prev = 0, matched = 0, password_matched = 0;
 
   /* only a regular file can be read again: a FIFO would wait for its own output */
   if (stat (output_filename, &file_stat) == 0 && S_ISREG (file_stat.st_mode))
@@ -7220,6 +7225,26 @@ emit_internal_lob_mark (print_output & output_ctx, const char *output_filename)
 
   while (matched < 3 && (c = fgetc (file)) != EOF)
     {
+      if (c == password_prefix[password_matched])
+	{
+	  password_matched++;
+	  if (password_prefix[password_matched] == '\0')
+	    {
+	      /* skip only the characters of a cipher text: the prefix can also be the end of a string literal */
+	      do
+		{
+		  c = fgetc (file);
+		}
+	      while (c != EOF && (char_isalnum (c) || c == '+' || c == '/' || c == '='));
+	      password_matched = 0;
+	    }
+	}
+      else
+	{
+	  /* the prefix has a new line only at its start */
+	  password_matched = (c == '\n') ? 1 : 0;
+	}
+
       c = char_tolower (c);
       if (c == word[matched] && (matched > 0 || prev == 'b' || prev == 'c'))
 	{
