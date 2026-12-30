@@ -875,7 +875,10 @@ session_drain_workmem_kills (THREAD_ENTRY * thread_p)
 void
 session_control_daemon_execute (cubthread::entry & thread_ref)
 {
+  /* a free log chunk that no thread needed for so long goes back: the time after which an idle worker gives back memory */
+  static const uint32_t LOG_CHUNK_TRIM_TICKS = 30U;
   static uint32_t expire_ticks = 0U;
+  static uint32_t log_chunk_ticks = 0U;
 
   if (!BO_IS_SERVER_RESTARTED ())
     {
@@ -885,7 +888,11 @@ session_control_daemon_execute (cubthread::entry & thread_ref)
 
   session_drain_workmem_kills (&thread_ref);
   workmem_periodic_check ();
-  log_prior_pool_trim ();
+  if (++log_chunk_ticks >= LOG_CHUNK_TRIM_TICKS || workmem_is_under_pressure ())
+    {
+      log_chunk_ticks = 0U;
+      log_prior_pool_trim ();
+    }
   css_expire_emergency_dba_slot (&thread_ref);
   session_drain_workmem_kills (&thread_ref);
 

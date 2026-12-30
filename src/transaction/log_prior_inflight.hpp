@@ -152,7 +152,7 @@ void log_prior_chunk_list_free (log_prior_chunk *&list);
 /* The thread cuts no more nodes from its open chunk, if it has one. */
 void log_prior_chunk_close (log_prior_chunk *&chunk);
 
-/* Once a second: unmaps the free chunks that no thread needed since the last call, all of them near the memory limit. */
+/* Unmaps the free chunks that no thread needed since the last call, all of them near the memory limit. */
 void log_prior_pool_trim ();
 void log_prior_pool_trim_trylock ();
 
