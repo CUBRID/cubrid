@@ -728,6 +728,102 @@ CATCH_TEST_CASE ("the skip ends at the end of the log of a source that is standb
   CATCH_CHECK (la_Info.cut_end_lsa == LOG_LSA (100, 64));
 }
 
+CATCH_TEST_CASE ("a skip that ends while the source is active asks to rebuild this node", "[log_applier_apply_info]")
+{
+  alignas (LOG_PAGE) char area[IO_MAX_PAGE_SIZE] = { 0 };
+  LOG_PAGE *page = (LOG_PAGE *) area;
+  page->hdr.logical_pageid = 100;
+
+  static int num_errors;	/* logged as errors, not as notifications */
+
+  /* how many errors the skip that ends at the given record of the source logs */
+  const auto count_errors = [&] (LOG_RECTYPE type, int server_state, bool is_skipped_again)
+  {
+    /* the cut file can be written, so that a failure to write it is not the error counted */
+    char path[] = "/tmp/cut_file_XXXXXX";
+    int fd = mkstemp (path);
+    CATCH_REQUIRE (fd >= 0);
+    close (fd);
+    set_lost_source_with_cut (path);
+    la_Info.cut_active_seen = true;
+    la_Info.is_skipping_tail = true;
+    la_Info.final_lsa = LOG_LSA (100, 64);
+    if (is_skipped_again)
+      {
+	la_Info.cut_end_lsa = la_Info.final_lsa;
+      }
+    strcpy (la_Info.log_path, "/tmp");
+    la_Info.act_log.log_hdr->ha_server_state = server_state;
+
+    LOG_RECORD_HEADER *lrec = LOG_GET_LOG_RECORD_HEADER (page, &la_Info.final_lsa);
+    lrec->type = type;
+    lrec->forw_lsa = LOG_LSA (100, 256);
+    ((LOG_REC_HA_SERVER_STATE *) (lrec + 1))->state = HA_SERVER_STATE_STANDBY;
+    num_errors = 0;
+    er_log_handler_t old_handler = er_register_log_handler ([] (unsigned int)
+    {
+      num_errors += er_get_severity () == ER_ERROR_SEVERITY && er_errid () == ER_HA_GENERIC_ERROR ? 1 : 0;
+    });
+    CATCH_CHECK (la_skip_tail_record (lrec, page) == LA_TAIL_APPLY);
+    (void) er_register_log_handler (old_handler);
+    CATCH_CHECK (!la_Info.is_skipping_tail);
+    unlink (path);
+    return num_errors;
+  };
+
+  const LOG_RECTYPE end_types[] = { LOG_DUMMY_CRASH_RECOVERY, LOG_DUMMY_HA_SERVER_STATE };
+  for (LOG_RECTYPE type : end_types)
+    {
+      CATCH_CHECK (count_errors (type, HA_SERVER_STATE_ACTIVE, false) == 1);
+      CATCH_CHECK (count_errors (type, HA_SERVER_STATE_TO_BE_ACTIVE, false) == 1);
+      CATCH_CHECK (count_errors (type, HA_SERVER_STATE_TO_BE_STANDBY, false) == 1);
+      CATCH_CHECK (count_errors (type, HA_SERVER_STATE_STANDBY, false) == 0);
+      CATCH_CHECK (count_errors (type, HA_SERVER_STATE_DEAD, false) == 0);
+      CATCH_CHECK (count_errors (type, HA_SERVER_STATE_ACTIVE, true) == 0);
+    }
+}
+
+CATCH_TEST_CASE ("a lost source that is heard again is not cut anew", "[log_applier_apply_info]")
+{
+  set_lost_source_with_cut ("/nonexistent/cut");
+  const LOG_LSA kept_cut_lsa = la_Info.cut_lsa;
+  LSA_SET_NULL (&la_Info.cut_lsa);
+  server.ha_state = HA_SERVER_STATE_TO_BE_ACTIVE;
+
+  const auto is_failing_over = [] (bool is_heard)
+  {
+    HB_HA_VERDICT_NODE node;
+    memset (&node, 0, sizeof (node));
+    node.flags = HB_VERDICT_NODE_SOURCE_LOST | (is_heard ? 0 : HB_VERDICT_NODE_GONE);
+    node.wait_reason = HB_WAIT_NONE;
+    la_Info.is_verdict_fresh = true;
+    la_read_verdict_node (&node);
+    la_Info.local_server_state = HA_SERVER_STATE_TO_BE_ACTIVE;
+    la_check_lost_source (la_Info.act_log.log_hdr);
+    return la_Info.is_failing_over;
+  };
+
+  CATCH_CHECK (is_failing_over (false));
+  /* the node came back and its server is still recovering */
+  CATCH_CHECK (!is_failing_over (true));
+  CATCH_CHECK (la_Info.last_wait_reason == HB_WAIT_NOT_ELAPSED);
+  /* and it is lost again */
+  CATCH_CHECK (is_failing_over (false));
+
+  /* what arrives past a cut that has not ended is not applied: it does not wait, before the local server is seen
+   * active, after that, and in a later promotion */
+  la_Info.cut_lsa = kept_cut_lsa;
+  CATCH_CHECK (is_failing_over (true));
+  la_Info.cut_active_seen = true;
+  CATCH_CHECK (is_failing_over (true));
+  la_Info.verdict.epoch.seq++;
+  CATCH_CHECK (is_failing_over (true));
+
+  /* the skip ended: the log that arrives is applied */
+  la_Info.cut_end_lsa = LOG_LSA (200, 16);
+  CATCH_CHECK (!is_failing_over (true));
+}
+
 CATCH_TEST_CASE ("the notice of a forced promotion tells what becomes of the log not received",
 		 "[log_applier_apply_info]")
 {

@@ -448,6 +448,7 @@ struct la_info
   HB_HA_VERDICT verdict;	/* the HA verdict of cub_master, copied once a loop (la_refresh_ha_verdict ()) */
   bool is_verdict_fresh;	/* verdict has arrived and is not stale */
   bool is_source_lost;		/* verdict is fresh and declares the source lost */
+  bool is_lost_source_heard;	/* the source declared lost is heard again: its log may still arrive */
   int peer_wait_reason;		/* HB_WAIT_REASON of the source in verdict, or LA_WAIT_NO_VERDICT */
   int local_server_state;	/* the state of the local server, asked once a second when needed */
   INT64 local_state_asked_time;	/* monotonic seconds, as the ones below: a clock set back must not stop them */
@@ -12171,6 +12172,21 @@ la_is_cut_active_pending (void)
 }
 
 /*
+ * la_read_verdict_node() - what the HA verdict of this loop tells of the source
+ *   node(in): the source in the verdict
+ *
+ * Note: a source declared lost stays so until the promotion ends, for the done reported at a cut. If its node is
+ *       heard again meanwhile, it is not gone any more.
+ */
+static void
+la_read_verdict_node (const HB_HA_VERDICT_NODE * node)
+{
+  la_Info.is_source_lost = (node->flags & HB_VERDICT_NODE_SOURCE_LOST) != 0;
+  la_Info.is_lost_source_heard = la_Info.is_source_lost && !(node->flags & HB_VERDICT_NODE_GONE);
+  la_Info.peer_wait_reason = la_Info.is_lost_source_heard ? HB_WAIT_NOT_ELAPSED : node->wait_reason;
+}
+
+/*
  * la_refresh_ha_verdict() - copy the HA verdict cub_master pushed, and find the source in it
  *
  * Note: called once a loop of the applier. Every decision in the loop reads this copy, so that the cut and its
@@ -12184,6 +12200,7 @@ la_refresh_ha_verdict (void)
 
   la_Info.is_verdict_fresh = false;
   la_Info.is_source_lost = false;
+  la_Info.is_lost_source_heard = false;
   la_Info.peer_wait_reason = LA_WAIT_NO_VERDICT;
 
   if (!hb_get_ha_verdict (&la_Info.verdict))
@@ -12205,8 +12222,7 @@ la_refresh_ha_verdict (void)
       return;
     }
 
-  la_Info.is_source_lost = (node->flags & HB_VERDICT_NODE_SOURCE_LOST) != 0;
-  la_Info.peer_wait_reason = node->wait_reason;
+  la_read_verdict_node (node);
 }
 
 /*
@@ -12272,6 +12288,9 @@ la_forced_active_tail_notice (void)
  *       cub_master declared it lost, and the local server is to-be-active (heartbeat fails over to it). The local
  *       server is asked once a second while it matters, less often otherwise. la_change_state () asks it again
  *       right before it reports done at a cut.
+ *       A lost source that is heard again is not cut: its server may be recovering, and the rest of its log arrives
+ *       after that. With a cut that has not ended it does not wait: what arrives past the cut is not applied, at least up
+ *       to the next restart of the source.
  *       While it is not set and the local server waits to-be-active for this source, the applier tells why, when
  *       the reason changes and every LA_WAIT_WARNING_INTERVAL_IN_SECS: an operator who restarts heartbeat to end
  *       the wait makes cub_master forget it heard the source.
@@ -12284,7 +12303,7 @@ la_forced_active_tail_notice (void)
 static void
 la_check_lost_source (const LOG_HEADER * log_hdr)
 {
-  bool is_dead_short;
+  bool is_dead_short, is_given_up;
   INT64 now, ask_interval;
   char buffer[LINE_MAX];
 
@@ -12360,17 +12379,19 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
       (void) la_halt_tail (buffer);
     }
 
-  la_Info.is_failing_over = is_dead_short && la_Info.is_source_lost
-    && la_Info.local_server_state == HA_SERVER_STATE_TO_BE_ACTIVE;
+  is_given_up = la_Info.is_source_lost
+    && (!la_Info.is_lost_source_heard || (!LSA_ISNULL (&la_Info.cut_lsa) && LSA_ISNULL (&la_Info.cut_end_lsa)));
+  la_Info.is_failing_over = is_dead_short && is_given_up && la_Info.local_server_state == HA_SERVER_STATE_TO_BE_ACTIVE;
 
-  /* the local server waits for this source, which cub_master does not declare lost */
-  if (is_dead_short && !la_Info.is_source_lost && la_Info.local_server_state == HA_SERVER_STATE_TO_BE_ACTIVE)
+  /* the local server waits for this source, which cub_master does not declare lost or hears again */
+  if (is_dead_short && !is_given_up && la_Info.local_server_state == HA_SERVER_STATE_TO_BE_ACTIVE)
     {
       if (la_Info.peer_wait_reason != la_Info.last_wait_reason)
 	{
 	  snprintf_dots_truncate (buffer, sizeof (buffer) - 1,
-				  "the source node (%s@%s) is not declared lost by the heartbeat of this node "
+				  "the source node (%s@%s) is %s by the heartbeat of this node "
 				  "(wait reason %s): waiting for the rest of its log", la_slave_db_name, la_peer_host,
+				  la_Info.is_lost_source_heard ? "heard again" : "not declared lost",
 				  la_wait_reason_string (la_Info.peer_wait_reason));
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 	  la_Info.last_wait_reason = la_Info.peer_wait_reason;
@@ -12380,9 +12401,10 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
 	{
 	  snprintf_dots_truncate (buffer, sizeof (buffer) - 1,
 				  "the local server is still to-be-active, waiting for the rest of the log of the source "
-				  "node (%s@%s), which is not declared lost by the heartbeat of this node (wait reason %s). "
-				  "start the source node, or make this node active with 'cubrid changemode -m active "
+				  "node (%s@%s), which is %s by the heartbeat of this node (wait reason %s). "
+				  "start the source node and its server, or make this node active with 'cubrid changemode -m active "
 				  "--force'. %s", la_slave_db_name, la_peer_host,
+				  la_Info.is_lost_source_heard ? "heard again" : "not declared lost",
 				  la_wait_reason_string (la_Info.peer_wait_reason), la_forced_active_tail_notice ());
 	  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
 	  la_Info.last_wait_warning_time = now;
@@ -12395,7 +12417,7 @@ la_check_lost_source (const LOG_HEADER * log_hdr)
 
   /* cub_master does not hear the source, but its log still arrives: heartbeat may be cut from it alone */
   if (!is_dead_short && log_hdr->ha_server_state != HA_SERVER_STATE_DEAD && la_Info.is_source_lost
-      && la_Info.local_server_state == HA_SERVER_STATE_TO_BE_ACTIVE)
+      && !la_Info.is_lost_source_heard && la_Info.local_server_state == HA_SERVER_STATE_TO_BE_ACTIVE)
     {
       if (la_Info.lost_connected_since == 0)
 	{
@@ -12707,6 +12729,10 @@ la_remove_ended_cut_file (void)
  *       restarted applier skips the same records, and no more (la_skip_tail_record ()). The file goes only when the
  *       catalog keeps a required LSA at or past where the skip ended (la_remove_ended_cut_file ()). It is updated
  *       here, as no transaction may commit for long after the skip (the source may be standby and write no replication log).
+ *       A source that is active when the skip ends keeps what it committed in the skipped log, and the local server
+ *       does not have it. It may have been active while the local server was, and heartbeat did not tell if the two
+ *       nodes did not hear each other meanwhile. An error asks to rebuild this node. It is not told if the copied
+ *       log header has another state when the skip ends: the source becomes active only later, or is dead again.
  */
 static void
 la_end_tail_skip (const char *reason)
@@ -12717,6 +12743,24 @@ la_end_tail_skip (const char *reason)
   snprintf_dots_truncate (buffer, sizeof (buffer) - 1, "the skip of the log past the cut %lld|%d ended (%s@%s): %s",
 			  LSA_AS_ARGS (&la_Info.cut_lsa), la_slave_db_name, la_peer_host, reason);
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+
+  /* told once: a restarted applier that skips the same records again has where the skip ended */
+  if (LSA_ISNULL (&la_Info.cut_end_lsa)
+      && (la_Info.act_log.log_hdr->ha_server_state == HA_SERVER_STATE_ACTIVE
+	  || la_Info.act_log.log_hdr->ha_server_state == HA_SERVER_STATE_TO_BE_ACTIVE
+	  || la_Info.act_log.log_hdr->ha_server_state == HA_SERVER_STATE_TO_BE_STANDBY))
+    {
+      snprintf_dots_truncate (buffer, sizeof (buffer) - 1,
+			      "the source (%s@%s) is %s, and its log between the cut %lld|%d and %lld|%d was skipped "
+			      "(epoch %lld.%d): this node does not have what the source committed there, if anything. "
+			      "rebuild this node, or one of the two if this node is active too", la_slave_db_name,
+			      la_peer_host,
+			      css_ha_server_state_string ((HA_SERVER_STATE) la_Info.act_log.log_hdr->ha_server_state),
+			      LSA_AS_ARGS (&la_Info.cut_lsa),
+			      LSA_AS_ARGS (&la_Info.final_lsa), (long long int) la_Info.cut_epoch.start,
+			      la_Info.cut_epoch.seq);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HA_GENERIC_ERROR, 1, buffer);
+    }
 
   LSA_COPY (&la_Info.cut_end_lsa, &la_Info.final_lsa);
   LSA_COPY (&la_Info.ended_cut_lsa, &la_Info.cut_lsa);
@@ -13989,6 +14033,7 @@ la_init (const char *log_path, const int max_mem_size)
   la_Info.is_tail_halted = false;
   la_Info.is_verdict_fresh = false;
   la_Info.is_source_lost = false;
+  la_Info.is_lost_source_heard = false;
   la_Info.peer_wait_reason = LA_WAIT_NO_VERDICT;
   la_Info.local_server_state = HA_SERVER_STATE_NA;
   la_Info.local_state_asked_time = 0;
