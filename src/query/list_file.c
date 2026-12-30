@@ -2657,7 +2657,7 @@ qfile_make_deferred_file (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id, int 
     }
   VFID_COPY (&list_id->temp_vfid, &list_id->tfile_vfid->temp_vfid);
 #if defined (SERVER_MODE)
-  if (list_id->tfile_vfid->qctx != NULL && list_id->tpl_descr.tpl == NULL)
+  if (list_id->tfile_vfid->qctx != NULL && list_id->tpl_descr.f_valp == NULL && list_id->tpl_descr.col_src == NULL)
     {
       list_id->tpl_descr.heap_id = workmem_qctx_to_heap_id (list_id->tfile_vfid->qctx);
     }
