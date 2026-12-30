@@ -141,6 +141,10 @@ log_top_tran (int argc, char *argv[], int arg_start)
 	}
 
       error = log_top (fp, filename, start_offset, end_offset);
+      if (error == LT_OTHER_ERROR)
+	{
+	  print_stop_line (fp, filename);
+	}
       fclose (fp);
       if (error == LT_INVAILD_VERSION)
 	{

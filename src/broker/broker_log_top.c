@@ -370,6 +370,35 @@ check_log_time (char *start_date, char *end_date)
   return 0;
 }
 
+/*
+ * print_stop_line () - print the file name and the line at which log_top () stopped reading
+ *   fp(in): the log file, right after the last line that was read
+ *   filename(in):
+ *
+ *   The line is counted from the top of the file. The line number that log_top () keeps starts at the -F date, and it
+ *   counts a bind value longer than the read buffer as two lines.
+ */
+void
+print_stop_line (FILE * fp, const char *filename)
+{
+  long stop_offset = ftell (fp);
+  long offset;
+  int lineno = 0;
+  int prev = '\n';
+
+  rewind (fp);
+  for (offset = 0; offset < stop_offset; offset++)
+    {
+      if (prev == '\n')
+	{
+	  lineno++;
+	}
+      prev = getc (fp);
+    }
+
+  fprintf (stderr, "%s:%d: stopped reading here, the rest of the file is not counted\n", filename, lineno);
+}
+
 static int
 log_top_query (int argc, char *argv[], int arg_start)
 {
@@ -497,6 +526,10 @@ log_top_query (int argc, char *argv[], int arg_start)
 	}
 #else
       error = log_top (fp, filename, start_offset, end_offset);
+      if (error == LT_OTHER_ERROR)
+	{
+	  print_stop_line (fp, filename);
+	}
       fclose (fp);
       if (error == LT_INVAILD_VERSION)
 	{
