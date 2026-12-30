@@ -1507,8 +1507,15 @@ do_alter_one_clause_with_template (PARSER_CONTEXT * parser, PT_NODE * alter)
    * "add_col_not_null_no_default_behavior" to "cubrid". The parameter is true by default. */
   if (alter_code == PT_ADD_ATTR_MTHD)
     {
-      /* a foreign key added to a partitioned class may reference the class itself */
-      error = sm_register_partition_self_fk (vclass);
+      for (PT_NODE * cnstr = alter->info.alter.constraint_list; cnstr != NULL; cnstr = cnstr->next)
+	{
+	  if (cnstr->info.constraint.type == PT_CONSTRAIN_FOREIGN_KEY)
+	    {
+	      /* a foreign key added to a partitioned class may reference the class itself */
+	      error = sm_register_partition_self_fk (vclass);
+	      break;
+	    }
+	}
       if (error != NO_ERROR)
 	{
 	  if (error != ER_LK_UNILATERALLY_ABORTED)
