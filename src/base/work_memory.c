@@ -37,15 +37,25 @@
 #include "cgroup.hpp"
 #include "system_parameter.h"
 #include "storage_common.h"
-#include "bestspace_map.hpp"
 #include "error_manager.h"
 #include "xasl_cache.h"
+#if defined (SERVER_MODE) || defined (SA_MODE)
+#include "log_prior_inflight.hpp"
+#endif
 #if defined (SERVER_MODE)
+#include <chrono>
+#include <errno.h>
+#include <time.h>
 #include "connection_defs.h"
 #include "critical_section_tracker.hpp"
+#include "filter_pred_cache.h"
+#include "list_file.h"
 #include "log_impl.h"
 #include "page_buffer.h"
+#include "perf_monitor.h"
 #include "resource_tracker.hpp"
+#include "thread_daemon.hpp"
+#include "thread_entry_task.hpp"
 #include "thread_manager.hpp"	// for thread_sleep
 #endif
 
@@ -54,12 +64,12 @@
 
 #define WORKMEM_MIN_AVAIL_RAM       ((size_t) 64U * 1024U * 1024U)	/* 64 MiB safe container floor */
 #define WORKMEM_MIN_TARGET_BYTES    ((size_t) 32U * 1024U * 1024U)	/* 32 MiB minimum target */
+#define WORKMEM_SHARED_MIN_FREE_ROOM ((uint64_t) 64ULL * 1024ULL * 1024ULL)	/* 64 MiB shared free-room floor */
 #define WORKMEM_SET_USED_BATCH      ((int64_t) 4096)	/* flush delta to global/account atomics per 4 KiB */
 #define WORKMEM_MIN_RESERVE_STEP	((size_t) 256U * 1024U)
 /* A buffer that fills is counted up to so far ahead at each end. shortcut: when the system gives a huge page for a first write,
  * it takes up to 2 MB there before they are counted; make this 2 MB, on 2 MB addresses, if that ever matters. */
 #define WORKMEM_BUF_STEP	((size_t) 512U * 1024U)
-#define WORKMEM_BESTSPACE_STEPS	64	/* a change of the bestspaces below 1/64 of the available memory moves no limit */
 #define WORKMEM_BOUND_ROUNDS	8	/* of one maker of the bound */
 #define WORKMEM_BOUND_UNTUN_DRIFT   ((int64_t) 1U * 1024U * 1024U)	/* recompute bound on 1 MiB untunable drift */
 
@@ -69,11 +79,10 @@ struct alignas (64) wm_config_line
   size_t target_bytes;
   int policy;
   bool initialized;
-  int64_t bestspace_bytes;	/* what the limits have set aside for the bestspaces */
-  int64_t bestspace_step;	/* the limits are computed again when these bytes have moved so far */
+  bool shmem_initialized;
 };
 
-static wm_config_line g_wm_cfg = { 256ULL * 1024ULL * 1024ULL, WORKMEM_POLICY_AUTO, false, 0, 0 };
+static wm_config_line g_wm_cfg = { 256ULL * 1024ULL * 1024ULL, WORKMEM_POLICY_AUTO, false, false };
 
 /* Lock-free workarea reservation counters (co-located on one 64B line since updated together) */
 struct alignas (64) wm_grant_line
@@ -103,16 +112,8 @@ static wm_bound_line g_wm_bound = { 256ULL * 1024ULL * 1024ULL, 0, 0, 0 };
 static uint64_t g_wm_sleeps = 0;
 static uint64_t g_wm_slept_msecs = 0;
 
-/*
- * workmem_detect_available_ram () - the memory for statements: what the shared memory leaves (the buffers, the bestspaces of
- *				     the tables, the plan cache)
- *   return: at least WORKMEM_MIN_AVAIL_RAM
- *   total(out): the RAM, or the limit of the container
- *   left(out): what is left indeed, 0 when the shared memory takes it all
- *   is_reduced(out): whether less is left than the floor, or the plan cache may take more than half of it
- */
-static size_t
-workmem_detect_available_ram (size_t * total, size_t * left, bool * is_reduced)
+static uint64_t
+workmem_detect_eff_ram (void)
 {
   uint64_t host_bytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 #if !defined (WINDOWS)
@@ -120,7 +121,7 @@ workmem_detect_available_ram (size_t * total, size_t * left, bool * is_reduced)
   long page_sz = sysconf (_SC_PAGESIZE);
   if (pages > 0 && page_sz > 0)
     {
-      host_bytes = (uint64_t) pages *(uint64_t) page_sz;
+      host_bytes = (uint64_t) pages * (uint64_t) page_sz;
     }
   uint64_t eff_bytes = host_bytes;
   if (auto cg_limit = os::cgroup::memory::limit ())
@@ -133,36 +134,101 @@ workmem_detect_available_ram (size_t * total, size_t * left, bool * is_reduced)
 #else
   uint64_t eff_bytes = host_bytes;
 #endif
+  return eff_bytes;
+}
 
+static uint64_t
+workmem_detect_non_buffer_ram (uint64_t * total_out)
+{
+  uint64_t eff_bytes = workmem_detect_eff_ram ();
   int data_buf_pages = prm_get_integer_value (PRM_ID_PAGE_BUFFER_SIZE);
   int log_buf_pages = prm_get_integer_value (PRM_ID_LOG_BUFFER_SIZE);
+  int dwb_size = prm_get_integer_value (PRM_ID_DWB_SIZE);
   uint64_t io_pg_sz = (IO_PAGESIZE > 0) ? (uint64_t) IO_PAGESIZE : 16384ULL;
   uint64_t log_pg_sz = (LOG_PAGESIZE > 0) ? (uint64_t) LOG_PAGESIZE : 16384ULL;
-  uint64_t shared_bytes = ((data_buf_pages > 0) ? (uint64_t) data_buf_pages * io_pg_sz : 0ULL)
-    + ((log_buf_pages > 0) ? (uint64_t) log_buf_pages * log_pg_sz : 0ULL);
+  uint64_t buf_bytes = ((data_buf_pages > 0) ? (uint64_t) data_buf_pages * io_pg_sz : 0ULL)
+    + ((log_buf_pages > 0) ? (uint64_t) log_buf_pages * log_pg_sz : 0ULL)
+    + ((dwb_size > 0) ? (uint64_t) dwb_size : 0ULL);
 
-  /* The bestspaces have no limit: what they hold now is set aside. */
-  int64_t bestspace_bytes = MAX (cubstorage::bestspace_get_total_bytes (), 0);
-  shared_bytes += (uint64_t) bestspace_bytes;
-  __atomic_store_n (&g_wm_cfg.bestspace_bytes, bestspace_bytes, __ATOMIC_RELAXED);
-  uint64_t avail = (eff_bytes > shared_bytes + WORKMEM_MIN_AVAIL_RAM)
-    ? (eff_bytes - shared_bytes) : WORKMEM_MIN_AVAIL_RAM;
+  if (total_out != NULL)
+    {
+      *total_out = eff_bytes;
+    }
+  return (eff_bytes > buf_bytes) ? (eff_bytes - buf_bytes) : 0ULL;
+}
 
-  /* The plan cache has a limit of its own and is not counted in the runtime memory, so its room is set aside here. At
-   * most half: the maximum assumes entries far larger than most plans, and a large max_plan_cache_entries must not leave
-   * the queries without memory. */
-  uint64_t plan_cache_bytes = (uint64_t) xcache_get_max_memory_size ();
+static size_t
+workmem_measure_boot_shared_bytes (void)
+{
+  int64_t total = MAX (shmem_get_non_preaccounted_held_bytes (), 0);
+#if !defined (CS_MODE)
+  size_t pool_free = 0;
+  total += (int64_t) shmem_get_pool_bytes (&pool_free);
+  size_t fp_free = 0;
+  total += (int64_t) shmem_get_fpcache_pool_bytes (&fp_free);
+#endif
+#if defined (SERVER_MODE) || defined (SA_MODE)
+  size_t log_prior_free = 0;
+  total += (int64_t) log_prior_pool_get_bytes (log_prior_free) + (int64_t) log_prior_free;
+#endif
+#if defined (SERVER_MODE)
+  total += (int64_t) SHMEM_DBA_RESERVE_BYTES;
+  total += (int64_t) SHMEM_RV_RESERVE_BYTES;
+#endif
+  return (total > 0) ? (size_t) total : 0U;
+}
+
+/*
+ * workmem_compute_shared_budget () - fixed two-space split between shared_memory_limit and work memory
+ */
+static size_t
+workmem_compute_shared_budget (uint64_t non_buf_ram, size_t min_required, size_t * shared_limit_out)
+{
+  UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
+  bool shared_is_auto = prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
+    || (cfg_shared_limit == PRM_SHARED_MEMORY_LIMIT_AUTO);
+  uint64_t plan_cap = MIN ((uint64_t) xcache_get_max_memory_size (), non_buf_ram / 2U);
+  uint64_t free_room = MAX (WORKMEM_SHARED_MIN_FREE_ROOM, non_buf_ram / 20U);
+
+  if (shared_is_auto)
+    {
+      uint64_t auto_lim = (uint64_t) min_required + plan_cap + free_room;
+      *shared_limit_out = (size_t) auto_lim;
+      return (size_t) auto_lim;
+    }
+  if (cfg_shared_limit == 0ULL)
+    {
+      /* Enforcement disabled; still reserve boot fixed + plan cache cap out of work_avail. */
+      *shared_limit_out = 0U;
+      return (size_t) ((uint64_t) min_required + plan_cap);
+    }
+  *shared_limit_out = (size_t) cfg_shared_limit;
+  return (size_t) cfg_shared_limit;
+}
+
+/*
+ * workmem_detect_available_ram () - work space derived solely from R minus the fixed shared budget
+ *   return: at least WORKMEM_MIN_AVAIL_RAM
+ */
+static size_t
+workmem_detect_available_ram (size_t * total, size_t * left, bool * is_reduced)
+{
+  uint64_t eff_bytes = 0ULL;
+  uint64_t non_buf_ram = workmem_detect_non_buffer_ram (&eff_bytes);
+  size_t min_required = shmem_get_min_required_bytes ();
+  size_t shared_limit = 0U;
+  size_t shared_budget = workmem_compute_shared_budget (non_buf_ram, min_required, &shared_limit);
+
   *total = (size_t) eff_bytes;
-  *left = (eff_bytes > shared_bytes + plan_cache_bytes) ? (size_t) (eff_bytes - shared_bytes - plan_cache_bytes) : 0U;
-  *is_reduced = *left < WORKMEM_MIN_AVAIL_RAM || plan_cache_bytes > avail / 2U;
-  plan_cache_bytes = MIN (plan_cache_bytes, avail / 2U);
-  return (size_t) MAX (avail - plan_cache_bytes, WORKMEM_MIN_AVAIL_RAM);
+  *left = (non_buf_ram > (uint64_t) shared_budget) ? (size_t) (non_buf_ram - (uint64_t) shared_budget) : 0U;
+  *is_reduced = (*left < WORKMEM_MIN_AVAIL_RAM);
+  return MAX (*left, WORKMEM_MIN_AVAIL_RAM);
 }
 
 static inline int64_t
 workmem_get_non_workarea_untunable_bytes (void)
 {
-  int64_t u = rtmem_get_untunable_bytes ();
+  int64_t u = workmem_get_untunable_bytes ();
   int64_t hb = __atomic_load_n (&g_wm_grant.heap_backed_used_bytes, __ATOMIC_RELAXED);
   int64_t pure_u = u - ((hb > 0) ? hb : 0);
   return (pure_u > 0) ? pure_u : 0;
@@ -188,7 +254,7 @@ workmem_maybe_recompute_bound (int64_t active, int64_t untunable, bool force)
 	{
 	  drift = 65536;
 	}
-      if (!boundary && da * 4 < prev_a && du < drift && !rtmem_is_under_pressure ())
+      if (!boundary && da * 4 < prev_a && du < drift && !workmem_is_under_pressure ())
 	{
 	  return;
 	}
@@ -250,12 +316,11 @@ workmem_apply_config (void)
   size_t total, left;
   bool is_reduced;
   size_t avail = workmem_detect_available_ram (&total, &left, &is_reduced);
-  __atomic_store_n (&g_wm_cfg.bestspace_step, (int64_t) (avail / WORKMEM_BESTSPACE_STEPS), __ATOMIC_RELAXED);
-  UINT64 cfg_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
-  UINT64 cfg_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
+  UINT64 cfg_target = prm_get_bigint_value (PRM_ID_WORK_MEMORY_TARGET);
+  UINT64 cfg_limit = prm_get_bigint_value (PRM_ID_WORK_MEMORY_LIMIT);
   int cfg_policy = prm_get_integer_value (PRM_ID_WORK_MEMORY_POLICY);
-  bool limit_is_auto = prm_is_default_val_used (PRM_ID_RUNTIME_MEMORY_LIMIT)
-    || (cfg_limit == PRM_RUNTIME_MEMORY_LIMIT_AUTO);
+  bool limit_is_auto = prm_is_default_val_used (PRM_ID_WORK_MEMORY_LIMIT)
+    || (cfg_limit == PRM_WORK_MEMORY_LIMIT_AUTO);
 
   size_t target = 0;
   if (cfg_target > 0ULL)
@@ -298,12 +363,12 @@ workmem_apply_config (void)
   if (((limit_is_auto && is_reduced) || (!limit_is_auto && limit > avail)) && er_is_initialized ())
     {
       er_stack_push ();
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_RUNTIME_MEMORY_LIMIT_NOT_FIT, 3, limit, left, total);
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_WORK_MEMORY_LIMIT_NOT_FIT, 3, limit, left, total);
       er_stack_pop ();
     }
 
-  rtmem_set_limit_bytes (limit, workmem_on_pressure);
-  rtmem_set_untunable_cb (workmem_on_untunable_drift);
+  workmem_set_limit_bytes (limit, workmem_on_pressure);
+  workmem_set_untunable_cb (workmem_on_untunable_drift);
 
   __atomic_store_n (&g_wm_cfg.target_bytes, target, __ATOMIC_RELEASE);
   __atomic_store_n (&g_wm_cfg.policy,
@@ -325,25 +390,110 @@ workmem_refresh_config (void)
   pthread_mutex_unlock (&g_wm_config_mutex);
 }
 
-/*
- * workmem_check_bestspaces () - compute the limits again when the bestspaces have grown or shrunk by a step
- *
- * Note: Once a second by the daemon. Who loads a table or adds pages to it only counts: it may hold a latch or a mutex.
- */
+/* Apply explicit shared_memory_limit before log recovery so parallel redo respects it. */
 void
-workmem_check_bestspaces (void)
+shmem_pre_recovery_init (void)
 {
-  int64_t moved =
-    cubstorage::bestspace_get_total_bytes () - __atomic_load_n (&g_wm_cfg.bestspace_bytes, __ATOMIC_RELAXED);
-  if (llabs (moved) > __atomic_load_n (&g_wm_cfg.bestspace_step, __ATOMIC_RELAXED))
+  pthread_mutex_lock (&g_wm_config_mutex);
+  if (!g_wm_cfg.shmem_initialized)
     {
-      workmem_refresh_config ();
+      UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
+      bool shared_is_auto = prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
+	|| (cfg_shared_limit == PRM_SHARED_MEMORY_LIMIT_AUTO);
+      if (!shared_is_auto && cfg_shared_limit > 0ULL)
+	{
+#if defined (SERVER_MODE)
+	  size_t rv_reserve = (cfg_shared_limit > (UINT64) SHMEM_RV_RESERVE_BYTES) ? SHMEM_RV_RESERVE_BYTES : 0U;
+	  shmem_set_rv_reserve_bytes (rv_reserve);
+#endif
+	  shmem_set_budget (0U, (size_t) cfg_shared_limit);
+	}
     }
+  pthread_mutex_unlock (&g_wm_config_mutex);
+}
+
+void
+shmem_post_recovery_reset (void)
+{
+  pthread_mutex_lock (&g_wm_config_mutex);
+  if (!g_wm_cfg.shmem_initialized)
+    {
+      shmem_set_rv_reserve_bytes (0U);
+      shmem_set_budget (0U, 0U);
+    }
+  pthread_mutex_unlock (&g_wm_config_mutex);
+}
+
+/* Snapshot boot fixed shared memory once before work memory limits are computed. */
+int
+shmem_initialize (void)
+{
+  int error_code = NO_ERROR;
+  pthread_mutex_lock (&g_wm_config_mutex);
+  if (!g_wm_cfg.shmem_initialized)
+    {
+      uint64_t eff_bytes = 0ULL;
+      uint64_t non_buf_ram = workmem_detect_non_buffer_ram (&eff_bytes);
+      size_t min_required = workmem_measure_boot_shared_bytes ();
+      size_t base_reserve = shmem_get_reserve_bytes ();
+      size_t dba_reserve = 0U;
+      size_t rv_reserve = 0U;
+#if defined (SERVER_MODE)
+      dba_reserve = SHMEM_DBA_RESERVE_BYTES;
+      rv_reserve = SHMEM_RV_RESERVE_BYTES;
+#endif
+      size_t reserve = base_reserve + dba_reserve + rv_reserve;
+      size_t fixed = (min_required > reserve) ? (min_required - reserve) : 0U;
+      UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
+      bool shared_is_auto = prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
+	|| (cfg_shared_limit == PRM_SHARED_MEMORY_LIMIT_AUTO);
+      size_t shared_limit = 0U;
+
+      if (!shared_is_auto && cfg_shared_limit > 0ULL && cfg_shared_limit < (UINT64) min_required)
+	{
+	  if (er_is_initialized ())
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
+		      (size_t) cfg_shared_limit, min_required, fixed, reserve);
+	    }
+	  error_code = ER_SHARED_MEMORY_LIMIT_TOO_SMALL;
+	  pthread_mutex_unlock (&g_wm_config_mutex);
+	  return error_code;
+	}
+
+      (void) workmem_compute_shared_budget (non_buf_ram, min_required, &shared_limit);
+      if (!shared_is_auto && cfg_shared_limit > 0ULL)
+	{
+	  size_t xcache_max = xcache_get_max_memory_size ();
+	  if (xcache_max > 0U && cfg_shared_limit < (UINT64) min_required + (UINT64) xcache_max)
+	    {
+	      size_t cap = (size_t) (cfg_shared_limit - (UINT64) min_required);
+	      if (er_is_initialized ())
+		{
+		  er_stack_push ();
+		  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_XCACHE_CAPPED, 3,
+			  (size_t) cfg_shared_limit, cap, xcache_max);
+		  er_stack_pop ();
+		}
+	      xcache_cap_memory_limit (cap);
+	    }
+	}
+
+      shmem_set_reserve_bytes (reserve);
+      shmem_set_dba_reserve_bytes ((shared_limit > dba_reserve + rv_reserve) ? dba_reserve
+				   : ((shared_limit > dba_reserve) ? dba_reserve : 0U));
+      shmem_set_rv_reserve_bytes ((shared_limit > dba_reserve + rv_reserve) ? rv_reserve : 0U);
+      shmem_set_budget (min_required, shared_limit);
+      g_wm_cfg.shmem_initialized = true;
+    }
+  pthread_mutex_unlock (&g_wm_config_mutex);
+  return error_code;
 }
 
 void
 workmem_initialize (void)
 {
+  (void) shmem_initialize ();
   pthread_mutex_lock (&g_wm_config_mutex);
   workmem_apply_config ();
   __atomic_store_n (&g_wm_cfg.initialized, true, __ATOMIC_RELEASE);
@@ -355,21 +505,296 @@ workmem_finalize (void)
 {
   if (g_wm_sleeps > 0 && er_is_initialized ())
     {
-      _er_log_debug (ARG_FILE_LINE, "runtime memory was near its limit: growth slowed %llu times, %llu ms in all\n",
+      _er_log_debug (ARG_FILE_LINE, "work memory was near its limit: growth slowed %llu times, %llu ms in all\n",
 		     (unsigned long long) g_wm_sleeps, (unsigned long long) g_wm_slept_msecs);
     }
+#if defined (SERVER_MODE)
+  {
+    uint64_t wait_count = 0ULL;
+    uint64_t wait_usecs = 0ULL;
+    shmem_get_evict_wait_stats (&wait_count, &wait_usecs);
+    if (wait_count > 0ULL && er_is_initialized ())
+      {
+	_er_log_debug (ARG_FILE_LINE, "shared memory eviction waited %llu times, %llu ms in all\n",
+		       (unsigned long long) wait_count, (unsigned long long) (wait_usecs / 1000ULL));
+      }
+  }
+#endif
   pthread_mutex_lock (&g_wm_config_mutex);
   __atomic_store_n (&g_wm_cfg.initialized, false, __ATOMIC_RELEASE);
-  rtmem_set_pressure_mode (false);
-  rtmem_set_untunable_cb (NULL);
-  rtmem_set_limit_bytes (0, NULL);
+  workmem_set_pressure_mode (false);
+  workmem_set_untunable_cb (NULL);
+  workmem_set_limit_bytes (0, NULL);
   pthread_mutex_unlock (&g_wm_config_mutex);
 }
+
+#if defined (SERVER_MODE)
+/* Rank-2 mutex/condvar: never held across reclaim or eviction work. */
+static pthread_mutex_t g_shmem_evict_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_shmem_evict_done_cond = PTHREAD_COND_INITIALIZER;
+static cubthread::daemon *g_shmem_evict_daemon = NULL;
+static bool g_shmem_evict_running = false;
+static bool g_shmem_evict_req_a = false;
+static bool g_shmem_evict_req_b = false;
+static size_t g_shmem_evict_wanted_bytes = 0U;
+
+static size_t
+shmem_evictable_extra_bytes (void)
+{
+  return log_prior_pool_get_mapped_bytes_relaxed ();
+}
+
+static size_t
+shmem_still_needed (size_t wanted, size_t margin)
+{
+  size_t limit = shmem_get_limit_bytes ();
+  if (limit == 0U)
+    {
+      return 0U;
+    }
+  size_t withhold = shmem_get_dba_reserve_bytes () + shmem_get_rv_reserve_bytes ();
+  size_t normal_ceil = (withhold > 0U && limit > withhold) ? (limit - withhold) : limit;
+  int64_t held_s = shmem_get_held_bytes ();
+  uint64_t held = (held_s > 0) ? (uint64_t) held_s : 0ULL;
+  uint64_t target_free = (uint64_t) wanted + (uint64_t) margin;
+  if (target_free < (uint64_t) wanted || held + target_free < held)
+    {
+      return SIZE_MAX;
+    }
+  uint64_t need_total = held + target_free;
+  return (need_total > (uint64_t) normal_ceil) ? (size_t) (need_total - (uint64_t) normal_ceil) : 0U;
+}
+
+static void
+shmem_evict_execute (cubthread::entry &entry_p)
+{
+  shmem_set_evict_tid (shmem_self_tid ());
+  bool do_a = __atomic_exchange_n (&g_shmem_evict_req_a, false, __ATOMIC_ACQ_REL);
+  bool do_b = __atomic_exchange_n (&g_shmem_evict_req_b, false, __ATOMIC_ACQ_REL)
+    || shmem_consume_proactive_evict ();
+  size_t wanted = __atomic_exchange_n (&g_shmem_evict_wanted_bytes, 0U, __ATOMIC_ACQ_REL);
+  size_t limit = shmem_get_limit_bytes ();
+  size_t withhold = shmem_get_dba_reserve_bytes () + shmem_get_rv_reserve_bytes ();
+  size_t normal_ceil = (withhold > 0U && limit > withhold) ? (limit - withhold) : limit;
+  if (!do_a && limit > 0U && shmem_get_held_bytes () > (int64_t) normal_ceil)
+    {
+      /* Refill the RV reserve promptly when async wake runs above the normal ceiling. */
+      do_a = true;
+    }
+  size_t min_req = shmem_get_min_required_bytes ();
+  size_t margin = MIN (MAX (limit / 64U, (size_t) 2U * 1024U * 1024U), (size_t) 4U * 1024U * 1024U);
+  if (limit > min_req)
+    {
+      margin = MIN (margin, (limit - min_req) / 4U);
+    }
+  size_t need = 0U;
+
+  if (do_a)
+    {
+      /* Tier 2a: finite single pass, strictly non-blocking on rank-1 locks. */
+      log_prior_pool_trim_trylock ();
+      shmem_trim_tier1 ();
+      need = shmem_still_needed (wanted, margin);
+      if (need > 0U)
+	{
+	  (void) xcache_evict_clones_trylock (&entry_p, need);
+	  shmem_trim_tier1 ();
+	  need = shmem_still_needed (wanted, margin);
+	}
+      if (need > 0U)
+	{
+	  (void) fpcache_evict_trylock (&entry_p, need);
+	  shmem_trim_tier1 ();
+	  need = shmem_still_needed (wanted, margin);
+	}
+      if (need > 0U)
+	{
+	  (void) xcache_evict_no_list_trylock (&entry_p, need);
+	  shmem_trim_tier1 ();
+	  need = shmem_still_needed (wanted, margin);
+	}
+
+      pthread_mutex_lock (&g_shmem_evict_mutex);
+      (void) shmem_finish_evict_round_a ();
+      pthread_cond_broadcast (&g_shmem_evict_done_cond);
+      pthread_mutex_unlock (&g_shmem_evict_mutex);
+    }
+
+  size_t target_b = 0U;
+  if (need > 0U)
+    {
+      do_b = true;
+      target_b = need;
+    }
+  else if (do_b && limit > 0U)
+    {
+      size_t proactive_margin = limit - (limit / 20U) * 17U;
+      target_b = MIN (shmem_still_needed (0U, proactive_margin), (size_t) 4U * 1024U * 1024U);
+    }
+
+  if (do_b && target_b > 0U)
+    {
+      /* Tier 2b: runs after evict_gen_a broadcast (or proactively at 90%). */
+      (void) qfile_evict_list_cache_trylock (&entry_p, target_b);
+      shmem_trim_tier1 ();
+    }
+}
+
+static bool
+shmem_wake_evict (bool urgent, uint64_t seen_gen, size_t wanted_bytes)
+{
+  if (!__atomic_load_n (&g_shmem_evict_running, __ATOMIC_ACQUIRE))
+    {
+      return false;
+    }
+  if (!urgent)
+    {
+      if (wanted_bytes > 0U)
+	{
+	  size_t cur_want = __atomic_load_n (&g_shmem_evict_wanted_bytes, __ATOMIC_RELAXED);
+	  while (wanted_bytes > cur_want
+		 && !__atomic_compare_exchange_n (&g_shmem_evict_wanted_bytes, &cur_want, wanted_bytes,
+						  true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+	    {
+	    }
+	}
+      __atomic_store_n (&g_shmem_evict_req_b, true, __ATOMIC_RELEASE);
+      if (pthread_mutex_trylock (&g_shmem_evict_mutex) == 0)
+	{
+	  if (g_shmem_evict_running && g_shmem_evict_daemon != NULL)
+	    {
+	      g_shmem_evict_daemon->wakeup ();
+	    }
+	  pthread_mutex_unlock (&g_shmem_evict_mutex);
+	}
+      return true;
+    }
+
+  size_t cur_want = __atomic_load_n (&g_shmem_evict_wanted_bytes, __ATOMIC_RELAXED);
+  while (wanted_bytes > cur_want
+	 && !__atomic_compare_exchange_n (&g_shmem_evict_wanted_bytes, &cur_want, wanted_bytes,
+					  true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+    {
+    }
+  __atomic_store_n (&g_shmem_evict_req_a, true, __ATOMIC_RELEASE);
+  pthread_mutex_lock (&g_shmem_evict_mutex);
+  if (!g_shmem_evict_running)
+    {
+      pthread_mutex_unlock (&g_shmem_evict_mutex);
+      return false;
+    }
+  if (g_shmem_evict_daemon != NULL)
+    {
+      g_shmem_evict_daemon->wakeup ();
+    }
+  struct timespec ts;
+  (void) clock_gettime (CLOCK_REALTIME, &ts);
+  ts.tv_nsec += 100000000L;	/* 100 ms safety timeout */
+  if (ts.tv_nsec >= 1000000000L)
+    {
+      ts.tv_sec += 1;
+      ts.tv_nsec -= 1000000000L;
+    }
+  bool waited = false;
+  struct timespec wait_start = { 0, 0 };
+  struct timespec wait_end = { 0, 0 };
+  THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
+  bool track_perf = (thread_p != NULL && !thread_p->is_cleared ());
+  PERF_UTIME_TRACKER wait_track = PERF_UTIME_TRACKER_INITIALIZER;
+  while (g_shmem_evict_running && shmem_get_evict_gen_a () == seen_gen)
+    {
+      if (!waited)
+	{
+	  waited = true;
+	  (void) clock_gettime (CLOCK_MONOTONIC, &wait_start);
+	  if (track_perf)
+	    {
+	      PERF_UTIME_TRACKER_START (thread_p, &wait_track);
+	    }
+	}
+      int rc = pthread_cond_timedwait (&g_shmem_evict_done_cond, &g_shmem_evict_mutex, &ts);
+      if (rc == ETIMEDOUT)
+	{
+	  break;
+	}
+    }
+  if (waited)
+    {
+      (void) clock_gettime (CLOCK_MONOTONIC, &wait_end);
+      if (track_perf)
+	{
+	  PERF_UTIME_TRACKER_TIME (thread_p, &wait_track, PSTAT_SHMEM_EVICT_WAIT);
+	}
+      int64_t sec_diff = (int64_t) (wait_end.tv_sec - wait_start.tv_sec);
+      int64_t nsec_diff = (int64_t) (wait_end.tv_nsec - wait_start.tv_nsec);
+      int64_t total_us = sec_diff * 1000000LL + nsec_diff / 1000LL;
+      shmem_record_evict_wait ((total_us > 0) ? (uint64_t) total_us : 0ULL);
+    }
+  pthread_mutex_unlock (&g_shmem_evict_mutex);
+  return true;
+}
+
+REGISTER_DAEMON (shmem_evict);
+
+void
+shmem_evict_start (void)
+{
+  if (g_shmem_evict_daemon != NULL)
+    {
+      return;
+    }
+  cubthread::looper looper = cubthread::looper (std::chrono::seconds (1));
+  cubthread::entry_callable_task *task =
+    cubmem::alloc_new<cubthread::entry_callable_task> (shmem_heap_id (SHMEM_ID_BOOT_CONFIG),
+						       [] (cubthread::entry &entry_p)
+  {
+    shmem_evict_execute (entry_p);
+  });
+  if (task == NULL)
+    {
+      return;
+    }
+  cubthread::daemon *d = cubthread::get_manager ()->create_daemon (looper, task, "shmem-evict");
+  pthread_mutex_lock (&g_shmem_evict_mutex);
+  g_shmem_evict_daemon = d;
+  __atomic_store_n (&g_shmem_evict_running, (d != NULL), __ATOMIC_RELEASE);
+  pthread_mutex_unlock (&g_shmem_evict_mutex);
+  if (d != NULL)
+    {
+      shmem_set_evictable_cb (shmem_evictable_extra_bytes);
+      shmem_set_evict_cb (shmem_wake_evict);
+    }
+}
+
+void
+shmem_evict_stop (void)
+{
+  shmem_set_evict_cb (NULL);
+  shmem_set_evictable_cb (NULL);
+  pthread_mutex_lock (&g_shmem_evict_mutex);
+  __atomic_store_n (&g_shmem_evict_running, false, __ATOMIC_RELEASE);
+  cubthread::daemon *d = g_shmem_evict_daemon;
+  g_shmem_evict_daemon = NULL;
+  pthread_cond_broadcast (&g_shmem_evict_done_cond);
+  pthread_mutex_unlock (&g_shmem_evict_mutex);
+  if (d != NULL)
+    {
+      cubthread::get_manager ()->destroy_daemon (d);
+    }
+  shmem_set_evict_tid (0ULL);
+}
+#endif /* SERVER_MODE */
 
 workmem_policy_t
 workmem_get_policy (void)
 {
   return (workmem_policy_t) __atomic_load_n (&g_wm_cfg.policy, __ATOMIC_RELAXED);
+}
+
+size_t
+workmem_get_target_bytes (void)
+{
+  return __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_ACQUIRE);
 }
 
 /* The bytes the work areas may reserve in all. 0 with MANUAL: each area gets the size of its parameter, whatever the others
@@ -414,7 +839,7 @@ workmem_unreserve (size_t bytes)
 
 size_t
 workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, bool reserve_all,
-		      size_t floor_bytes, size_t op_max_bytes, rtmem_query_account_t * account)
+		      size_t floor_bytes, size_t op_max_bytes, workmem_query_account_t * account)
 {
   if (area == NULL)
     {
@@ -433,7 +858,7 @@ workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, bool reserve_a
   area->backed_by_heap = backed_by_heap;
   area->floor_bytes = floor_bytes;
   area->op_max_bytes = op_max_bytes;
-  rtmem_account_ref (account);
+  workmem_account_ref (account);
   area->account = account;
   area->registered = true;
   area->growing = true;
@@ -633,11 +1058,11 @@ workmem_area_set_used (workmem_area_t * area, size_t new_used_bytes)
 	}
       else
 	{
-	  rtmem_account_add_tunable (area->account, delta);
-	  rtmem_account_tunable_delta (delta);
-	  if (delta > 0 || (delta < 0 && (rtmem_is_under_pressure ())))
+	  workmem_account_add_tunable (area->account, delta);
+	  workmem_account_tunable_delta (delta);
+	  if (delta > 0 || (delta < 0 && (workmem_is_under_pressure ())))
 	    {
-	      rtmem_check_growth ((delta > 0) ? area->account : NULL, (delta > 0) ? (size_t) delta : 0, 0);
+	      workmem_check_growth ((delta > 0) ? area->account : NULL, (delta > 0) ? (size_t) delta : 0, 0);
 	    }
 	}
       cur_grant = workmem_area_check_grant (area, new_used_bytes);
@@ -687,11 +1112,11 @@ workmem_area_add_used_concurrent (workmem_area_t * area, int64_t delta_bytes)
     }
   else
     {
-      rtmem_account_add_tunable (area->account, actual_delta);
-      rtmem_account_tunable_delta (actual_delta);
-      if (actual_delta > 0 || (actual_delta < 0 && (rtmem_is_under_pressure ())))
+      workmem_account_add_tunable (area->account, actual_delta);
+      workmem_account_tunable_delta (actual_delta);
+      if (actual_delta > 0 || (actual_delta < 0 && (workmem_is_under_pressure ())))
 	{
-	  rtmem_check_growth ((actual_delta > 0) ? area->account : NULL,
+	  workmem_check_growth ((actual_delta > 0) ? area->account : NULL,
 			      (actual_delta > 0) ? (size_t) actual_delta : 0, 0);
 	}
     }
@@ -732,8 +1157,8 @@ workmem_area_release (workmem_area_t * area)
 	}
       else
 	{
-	  rtmem_account_add_tunable (area->account, sub);
-	  rtmem_account_tunable_delta (sub);
+	  workmem_account_add_tunable (area->account, sub);
+	  workmem_account_tunable_delta (sub);
 	}
       __atomic_store_n (&area->reported_used_bytes, 0, __ATOMIC_RELEASE);
     }
@@ -747,7 +1172,7 @@ workmem_area_release (workmem_area_t * area)
       workmem_maybe_recompute_bound ((n_after > 0) ? n_after : 0, workmem_get_non_workarea_untunable_bytes (), false);
     }
 
-  rtmem_query_account_t *old_account = area->account;
+  workmem_query_account_t *old_account = area->account;
   __atomic_store_n (&area->grant_bytes, 0, __ATOMIC_RELEASE);
   __atomic_store_n (&area->reserved_bytes, 0, __ATOMIC_RELEASE);
   area->account = NULL;
@@ -755,10 +1180,10 @@ workmem_area_release (workmem_area_t * area)
   area->backed_by_heap = false;
   area->fixed_grant = false;
   area->registered = false;
-  rtmem_account_unref (old_account);
-  if (rtmem_is_under_pressure ())
+  workmem_account_unref (old_account);
+  if (workmem_is_under_pressure ())
     {
-      rtmem_check_pressure_hook ();
+      workmem_check_pressure_hook ();
     }
 }
 
@@ -808,12 +1233,12 @@ workmem_buf_alloc_with_gap (workmem_area_t * area, size_t size, size_t gap_from,
 #if !defined (NDEBUG)
   if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
     {
-      ptr = malloc (size);
+      ptr = cub_sys_malloc (size, "workbuf sys passthrough");
     }
   else
 #endif
     {
-      ptr = rtmem_workbuf_alloc (size, gap_from, gap_to);
+      ptr = workmem_workbuf_alloc (size, gap_from, gap_to);
     }
   if (ptr == NULL)
     {
@@ -841,10 +1266,10 @@ workmem_buf_alloc_with_gap (workmem_area_t * area, size_t size, size_t gap_from,
   thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size,
 								   "work buffer", ptr);
 #endif
-  if (area != NULL && area->registered && rtmem_must_refuse (area->account))
+  if (area != NULL && area->registered && workmem_must_refuse (area->account))
     {
       workmem_buf_free (area, ptr, size);
-      rtmem_set_limit_error (ARG_FILE_LINE, size);
+      workmem_set_limit_error (ARG_FILE_LINE, size);
       return NULL;
     }
   return ptr;
@@ -901,12 +1326,12 @@ workmem_buf_extend (workmem_area_t * area, void *ptr, size_t low_end, size_t hig
   if (!prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
 #endif
     {
-      rtmem_workbuf_shrink_gap (ptr, from, to, taken);
+      workmem_workbuf_shrink_gap (ptr, from, to, taken);
     }
   (void) workmem_area_add_used (area, (int64_t) taken);
-  if (rtmem_must_refuse (area->account))
+  if (workmem_must_refuse (area->account))
     {
-      rtmem_set_limit_error (ARG_FILE_LINE, taken);
+      workmem_set_limit_error (ARG_FILE_LINE, taken);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   return NO_ERROR;
@@ -933,12 +1358,12 @@ workmem_buf_free (workmem_area_t * area, void *ptr, size_t size)
 #endif
   if (prm_get_bool_value (PRM_ID_USE_SYSTEM_MALLOC))
     {
-      free (ptr);
+      cub_sys_free (ptr, "workbuf sys passthrough");
     }
   else
 #endif
     {
-      rtmem_workbuf_free (ptr, size, gap_bytes);
+      workmem_workbuf_free (ptr, size, gap_bytes);
     }
 }
 
@@ -980,7 +1405,7 @@ workmem_pay_growth_debt (THREAD_ENTRY * thread_p)
   int slept = 0;
   while (slept < units && !logtb_is_stop_requested (thread_p))
     {
-      if (!is_watched && !rtmem_is_growth_slowed ())
+      if (!is_watched && !workmem_is_growth_slowed ())
 	{
 	  thread_p->growth_debt_usecs = 0;
 	  break;

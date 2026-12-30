@@ -1876,7 +1876,7 @@
 #define ER_LOG_2PC_FORGET_AMBIGUOUS                 -1453
 #define ER_SM_FIXED_PART_EXCEEDS_MAX_RECORD_SIZE    -1454
 #define ER_SM_INVALID_DEFAULT_EXPR_STREAM           -1455
-#define ER_RUNTIME_MEMORY_LIMIT_NOT_FIT             -1456
+#define ER_WORK_MEMORY_LIMIT_NOT_FIT             -1456
 
 #define ER_PKG_ALREADY_EXIST                        -1457
 #define ER_PKG_BODY_ALREADY_EXIST                   -1458
@@ -1896,11 +1896,12 @@
 #define ER_PKG_ALTER_NOT_ALLOWED_SYSTEM_GENERATED   -1470
 
 #define ER_SP_EXECUTE_AUTH_FAILURE                  -1471
-
 #define ER_VACUUM_BLOCK_BUFFER_OVERFLOW             -1472
 #define ER_VACUUM_BLOCK_HANDOFF_STOPPED             -1473
+#define ER_SHARED_MEMORY_LIMIT_TOO_SMALL            -1474
+#define ER_SHARED_MEMORY_LIMIT_XCACHE_CAPPED        -1475
 
-#define ER_LAST_ERROR                               -1474
+#define ER_LAST_ERROR                               -1476
 
 /*
  * CAUTION!

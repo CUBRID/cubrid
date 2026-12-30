@@ -102,6 +102,39 @@
 #endif
 #include "host_lookup.h"
 
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
+
+static inline void *
+sysprm_rt_malloc (size_t sz)
+{
+  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void *
+sysprm_rt_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc (SHMEM_ID_BOOT_CONFIG, n, sz);
+}
+
+static inline void *
+sysprm_rt_realloc (void *p, size_t sz)
+{
+  return shmem_realloc (SHMEM_ID_BOOT_CONFIG, p, sz);
+}
+
+static inline char *
+sysprm_rt_strdup (const char *s)
+{
+  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+}
+
+static inline void
+sysprm_rt_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -856,9 +889,10 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
 #define PRM_NAME_HA_WRITESET_MAX_KEYS "ha_writeset_max_keys"
 #define PRM_NAME_HA_WRITESET_TRACE_LEVEL "ha_writeset_trace_level"
 #define PRM_NAME_HA_APPLY_WORKER_COUNT "ha_apply_worker_count"
-#define PRM_NAME_RUNTIME_MEMORY_TARGET "runtime_memory_target"
-#define PRM_NAME_RUNTIME_MEMORY_LIMIT "runtime_memory_limit"
+#define PRM_NAME_WORK_MEMORY_TARGET "work_memory_target"
+#define PRM_NAME_WORK_MEMORY_LIMIT "work_memory_limit"
 #define PRM_NAME_WORK_MEMORY_POLICY "work_memory_policy"
+#define PRM_NAME_SHARED_MEMORY_LIMIT "shared_memory_limit"
 
 #define PRM_NAME_COST_SEQ_PAGE "cost_seq_page"
 #define PRM_NAME_COST_RANDOM_PAGE "cost_random_page"
@@ -6021,8 +6055,8 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
-  {PRM_ID_RUNTIME_MEMORY_TARGET,
-   PRM_NAME_RUNTIME_MEMORY_TARGET,
+  {PRM_ID_WORK_MEMORY_TARGET,
+   PRM_NAME_WORK_MEMORY_TARGET,
    (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER | PRM_SIZE_UNIT),
    PRM_BIGINT,
    PRM_CLEAR_DYNAMIC_FLAG,
@@ -6032,13 +6066,13 @@ SYSPRM_PARAM prm_Def[] = {
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
-  {PRM_ID_RUNTIME_MEMORY_LIMIT,
-   PRM_NAME_RUNTIME_MEMORY_LIMIT,
+  {PRM_ID_WORK_MEMORY_LIMIT,
+   PRM_NAME_WORK_MEMORY_LIMIT,
    (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_USER_CHANGE | PRM_GET_SERVER | PRM_SIZE_UNIT),
    PRM_BIGINT,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.bi = PRM_RUNTIME_MEMORY_LIMIT_AUTO}},
-   {false, {.bi = PRM_RUNTIME_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = PRM_WORK_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = PRM_WORK_MEMORY_LIMIT_AUTO}},
    {false, {.bi = (UINT64) INT64_MAX}}, {false, {.bi = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -6051,6 +6085,17 @@ SYSPRM_PARAM prm_Def[] = {
    {false, {.i = 0}},
    {false, {.i = 0}},
    {false, {.i = 1}}, {false, {.i = 0}},
+   (char *) NULL,
+   (DUP_PRM_FUNC) NULL,
+   (DUP_PRM_FUNC) NULL},
+  {PRM_ID_SHARED_MEMORY_LIMIT,
+   PRM_NAME_SHARED_MEMORY_LIMIT,
+   (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_SIZE_UNIT),
+   PRM_BIGINT,
+   PRM_CLEAR_DYNAMIC_FLAG,
+   {false, {.bi = PRM_SHARED_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = PRM_SHARED_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = (UINT64) INT64_MAX}}, {false, {.bi = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
    (DUP_PRM_FUNC) NULL},
@@ -6550,11 +6595,21 @@ public:
 	m_used--;
 	if (m_loaded[m_used].conf_path)
 	  {
-	    free_and_init (m_loaded[m_used].conf_path);
+	    do
+	      {
+		sysprm_rt_free (m_loaded[m_used].conf_path);
+		(m_loaded[m_used].conf_path) = NULL;
+	      }
+	    while (0);
 	  }
 	if (m_loaded[m_used].db_name)
 	  {
-	    free_and_init (m_loaded[m_used].db_name);
+	    do
+	      {
+		sysprm_rt_free (m_loaded[m_used].db_name);
+		(m_loaded[m_used].db_name) = NULL;
+	      }
+	    while (0);
 	  }
       }
   }
@@ -6586,8 +6641,8 @@ public:
       {
 	assert (m_loaded[m_used].conf_path == NULL);
 
-	m_loaded[m_used].conf_path = strdup (conf_path);
-	m_loaded[m_used].db_name = db_name ? strdup (db_name) : NULL;
+	m_loaded[m_used].conf_path = sysprm_rt_strdup (conf_path);
+	m_loaded[m_used].db_name = db_name ? sysprm_rt_strdup (db_name) : NULL;
 	m_used++;
       }
   }
@@ -6977,11 +7032,11 @@ sysprm_load_and_init_internal (const char *db_name, const char *conf_file, bool 
    */
   prm_check_environment ();
   {
-    UINT64 rt_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
-    UINT64 rt_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
-    if (rt_limit != 0ULL && rt_limit != PRM_RUNTIME_MEMORY_LIMIT_AUTO && rt_target > 0ULL && rt_limit < rt_target)
+    UINT64 rt_target = prm_get_bigint_value (PRM_ID_WORK_MEMORY_TARGET);
+    UINT64 rt_limit = prm_get_bigint_value (PRM_ID_WORK_MEMORY_LIMIT);
+    if (rt_limit != 0ULL && rt_limit != PRM_WORK_MEMORY_LIMIT_AUTO && rt_target > 0ULL && rt_limit < rt_target)
       {
-	prm_report_bad_entry (PRM_NAME_RUNTIME_MEMORY_LIMIT, 0, PRM_ERR_BAD_RANGE, file_path_ptr);
+	prm_report_bad_entry (PRM_NAME_WORK_MEMORY_LIMIT, 0, PRM_ERR_BAD_RANGE, file_path_ptr);
 	return ER_FAILED;
       }
   }
@@ -7173,7 +7228,11 @@ sysprm_read_ha_node_lists (const char *db_name, char *node_list, size_t node_siz
   /* the ini parser works in static buffers: one reader at a time. The lists the files gave are kept with the
    * stamps of the files they were read from */
   static std::mutex ini_mutex;
-  static std::string cached_db_name, cached_conf_stamp, cached_ha_conf_stamp, cached_node_list, cached_replica_list;
+  static cubmem::string cached_db_name (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+  static cubmem::string cached_conf_stamp (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+  static cubmem::string cached_ha_conf_stamp (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+  static cubmem::string cached_node_list (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+  static cubmem::string cached_replica_list (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
   static bool cache_valid = false;
   std::lock_guard < std::mutex > lock (ini_mutex);
 
@@ -8132,28 +8191,28 @@ prm_check_environment (void)
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
 static SYSPRM_ERR
-sysprm_validate_runtime_memory_parameters (const SYSPRM_ASSIGN_VALUE * assignment_list)
+sysprm_validate_work_memory_parameters (const SYSPRM_ASSIGN_VALUE * assignment_list)
 {
   const SYSPRM_ASSIGN_VALUE *assignment = NULL;
-  UINT64 eff_target = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_TARGET);
-  UINT64 eff_limit = prm_get_bigint_value (PRM_ID_RUNTIME_MEMORY_LIMIT);
+  UINT64 eff_target = prm_get_bigint_value (PRM_ID_WORK_MEMORY_TARGET);
+  UINT64 eff_limit = prm_get_bigint_value (PRM_ID_WORK_MEMORY_LIMIT);
   bool touched = false;
 
   for (assignment = assignment_list; assignment != NULL; assignment = assignment->next)
     {
-      if (assignment->prm_id == PRM_ID_RUNTIME_MEMORY_TARGET)
+      if (assignment->prm_id == PRM_ID_WORK_MEMORY_TARGET)
 	{
 	  eff_target = assignment->value.bi;
 	  touched = true;
 	}
-      else if (assignment->prm_id == PRM_ID_RUNTIME_MEMORY_LIMIT)
+      else if (assignment->prm_id == PRM_ID_WORK_MEMORY_LIMIT)
 	{
 	  eff_limit = assignment->value.bi;
 	  touched = true;
 	}
     }
 
-  if (touched && eff_limit != 0ULL && eff_limit != PRM_RUNTIME_MEMORY_LIMIT_AUTO && eff_target > 0ULL
+  if (touched && eff_limit != 0ULL && eff_limit != PRM_WORK_MEMORY_LIMIT_AUTO && eff_target > 0ULL
       && eff_limit < eff_target)
     {
       return PRM_ERR_BAD_RANGE;
@@ -8292,7 +8351,7 @@ sysprm_validate_change_parameters (const char *data, bool check, SYSPRM_ASSIGN_V
 	}
 
       /* create a SYSPRM_CHANGE_VAL object */
-      assign = (SYSPRM_ASSIGN_VALUE *) malloc (sizeof (SYSPRM_ASSIGN_VALUE));
+      assign = (SYSPRM_ASSIGN_VALUE *) sysprm_rt_malloc (sizeof (SYSPRM_ASSIGN_VALUE));
       if (assign == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SYSPRM_ASSIGN_VALUE));
@@ -8316,7 +8375,12 @@ sysprm_validate_change_parameters (const char *data, bool check, SYSPRM_ASSIGN_V
 	  else
 	    {
 	      /* bad value */
-	      free_and_init (assign);
+	      do
+		{
+		  sysprm_rt_free (assign);
+		  (assign) = NULL;
+		}
+	      while (0);
 	      break;
 	    }
 	}
@@ -8344,7 +8408,7 @@ sysprm_validate_change_parameters (const char *data, bool check, SYSPRM_ASSIGN_V
 #if defined (SA_MODE)
   if (err == PRM_ERR_NO_ERROR)
     {
-      err = sysprm_validate_runtime_memory_parameters (assignments);
+      err = sysprm_validate_work_memory_parameters (assignments);
     }
 #endif /* SA_MODE */
 
@@ -8721,7 +8785,8 @@ prm_print (const SYSPRM_PARAM * prm, char *buf, size_t len, PRM_PRINT_MODE print
 
       if (PRM_HAS_SIZE_UNIT (prm))
 	{
-	  if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	  if ((prm->id == PRM_ID_WORK_MEMORY_LIMIT && val == PRM_WORK_MEMORY_LIMIT_AUTO)
+	      || (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && val == PRM_SHARED_MEMORY_LIMIT_AUTO))
 	    {
 	      n = snprintf (buf, len, "%s%s", left_side, PRM_VALUE_DEFAULT);
 	    }
@@ -8952,7 +9017,8 @@ sysprm_print_sysprm_value (PARAM_ID prm_id, SYSPRM_VALUE value, char *buf, size_
 
       if (PRM_HAS_SIZE_UNIT (prm))
 	{
-	  if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+	  if ((prm->id == PRM_ID_WORK_MEMORY_LIMIT && val == PRM_WORK_MEMORY_LIMIT_AUTO)
+	      || (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && val == PRM_SHARED_MEMORY_LIMIT_AUTO))
 	    {
 	      n = snprintf (buf, len, "%s%s", left_side, PRM_VALUE_DEFAULT);
 	    }
@@ -9140,7 +9206,7 @@ sysprm_obtain_parameters (char *data, SYSPRM_ASSIGN_VALUE ** prm_values_ptr)
 #endif /* CS_MODE */
 
       /* create a SYSPRM_ASSING_VALUE object to store parameter value */
-      prm_value = (SYSPRM_ASSIGN_VALUE *) malloc (sizeof (SYSPRM_ASSIGN_VALUE));
+      prm_value = (SYSPRM_ASSIGN_VALUE *) sysprm_rt_malloc (sizeof (SYSPRM_ASSIGN_VALUE));
       if (prm_value == NULL)
 	{
 	  error = PRM_ERR_NO_MEM_FOR_PRM;
@@ -9266,7 +9332,7 @@ xsysprm_get_force_server_parameters (void)
       prm = GET_PRM (i);
       if (PRM_GET_FROM_SERVER (prm))
 	{
-	  SYSPRM_ASSIGN_VALUE *change_val = (SYSPRM_ASSIGN_VALUE *) malloc (sizeof (SYSPRM_ASSIGN_VALUE));
+	  SYSPRM_ASSIGN_VALUE *change_val = (SYSPRM_ASSIGN_VALUE *) sysprm_rt_malloc (sizeof (SYSPRM_ASSIGN_VALUE));
 	  if (change_val == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SYSPRM_ASSIGN_VALUE));
@@ -9324,7 +9390,7 @@ xsysprm_get_pl_context_parameters (int flag)
       prm = GET_PRM (i);
       if (PRM_IS_FOR_PL_CONTEXT (prm) && (prm->static_flag & flag))
 	{
-	  SYSPRM_ASSIGN_VALUE *change_val = (SYSPRM_ASSIGN_VALUE *) malloc (sizeof (SYSPRM_ASSIGN_VALUE));
+	  SYSPRM_ASSIGN_VALUE *change_val = (SYSPRM_ASSIGN_VALUE *) sysprm_rt_malloc (sizeof (SYSPRM_ASSIGN_VALUE));
 	  if (change_val == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SYSPRM_ASSIGN_VALUE));
@@ -9650,11 +9716,11 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
-      if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET && val != 0ULL && val < PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES)
+      if (prm->id == PRM_ID_WORK_MEMORY_TARGET && val != 0ULL && val < PRM_WORK_MEMORY_TARGET_MIN_BYTES)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
-      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && val != 0ULL && val < PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES)
+      if (prm->id == PRM_ID_WORK_MEMORY_LIMIT && val != 0ULL && val < PRM_WORK_MEMORY_LIMIT_MIN_BYTES)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
@@ -9722,7 +9788,8 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
     }
   else if (PRM_IS_BIGINT (prm))
     {
-      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value->bi == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+      if ((prm->id == PRM_ID_WORK_MEMORY_LIMIT && value->bi == PRM_WORK_MEMORY_LIMIT_AUTO)
+	  || (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && value->bi == PRM_SHARED_MEMORY_LIMIT_AUTO))
 	{
 	  return PRM_ERR_NO_ERROR;
 	}
@@ -9731,12 +9798,12 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
-      if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET && value->bi != 0ULL
-	  && value->bi < PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES)
+      if (prm->id == PRM_ID_WORK_MEMORY_TARGET && value->bi != 0ULL
+	  && value->bi < PRM_WORK_MEMORY_TARGET_MIN_BYTES)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
-      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value->bi != 0ULL && value->bi < PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES)
+      if (prm->id == PRM_ID_WORK_MEMORY_LIMIT && value->bi != 0ULL && value->bi < PRM_WORK_MEMORY_LIMIT_MIN_BYTES)
 	{
 	  return PRM_ERR_BAD_RANGE;
 	}
@@ -9810,7 +9877,7 @@ sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool *
 	}
     }
 
-  return sysprm_validate_runtime_memory_parameters (first_assign);
+  return sysprm_validate_work_memory_parameters (first_assign);
 }
 #endif /* SERVER_MODE */
 
@@ -9892,7 +9959,9 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
     }
 #endif /* SERVER_MODE */
 
-  if (strcasecmp (value, PRM_VALUE_DEFAULT) == 0)
+  if (strcasecmp (value, PRM_VALUE_DEFAULT) == 0
+      || ((prm->id == PRM_ID_SHARED_MEMORY_LIMIT || prm->id == PRM_ID_WORK_MEMORY_LIMIT)
+	  && strcasecmp (value, "auto") == 0))
     {
       set_default = true;
     }
@@ -10230,7 +10299,7 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	      }
 	    else
 	      {
-		new_value->str = strdup (val);
+		new_value->str = sysprm_rt_strdup (val);
 		if (new_value->str == NULL)
 		  {
 		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (strlen (val)));
@@ -10247,7 +10316,7 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	  }
 	else
 	  {
-	    new_value->str = strdup (value);
+	    new_value->str = sysprm_rt_strdup (value);
 	    if (new_value->str == NULL)
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (strlen (value)));
@@ -10272,7 +10341,7 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	    else
 	      {
 		size_t size = (size_t) ((val[0] + 1) * sizeof (int));
-		new_value->integer_list = (int *) malloc (size);
+		new_value->integer_list = (int *) sysprm_rt_malloc (size);
 
 		if (new_value->integer_list == NULL)
 		  {
@@ -10297,7 +10366,7 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	    char save;
 	    int list_size, tmp;
 
-	    val = (int *) calloc (PRM_MAX_INT_LIST_COUNT + 1, sizeof (int));
+	    val = (int *) sysprm_rt_calloc (PRM_MAX_INT_LIST_COUNT + 1, sizeof (int));
 	    if (val == NULL)
 	      {
 		size_t size = (PRM_MAX_INT_LIST_COUNT + 1) * sizeof (int);
@@ -10323,7 +10392,12 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 			      {
 				/* the list would overflow val */
 				*s = save;
-				free_and_init (val);
+				do
+				  {
+				    sysprm_rt_free (val);
+				    (val) = NULL;
+				  }
+				while (0);
 				return PRM_ERR_BAD_VALUE;
 			      }
 			    memcpy (&val[list_size + 1], call_stack_dump_error_codes,
@@ -10333,7 +10407,12 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 			else
 			  {
 			    *s = save;
-			    free_and_init (val);
+			    do
+			      {
+				sysprm_rt_free (val);
+				(val) = NULL;
+			      }
+			    while (0);
 			    return PRM_ERR_BAD_VALUE;
 			  }
 		      }
@@ -10346,7 +10425,12 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 			  {
 			    /* not an integer, or the list would overflow val */
 			    *s = save;
-			    free_and_init (val);
+			    do
+			      {
+				sysprm_rt_free (val);
+				(val) = NULL;
+			      }
+			    while (0);
 			    return PRM_ERR_BAD_VALUE;
 			  }
 			val[++list_size] = tmp;
@@ -10459,7 +10543,7 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
 	case PRM_STRING:
 	  if (value.str != NULL)
 	    {
-	      tmp_ptr = strdup (value.str);
+	      tmp_ptr = sysprm_rt_strdup (value.str);
 	      if (tmp_ptr == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -10475,7 +10559,7 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
 	  if (value.integer_list != NULL)
 	    {
 	      int *integer_list = value.integer_list;
-	      tmp_ptr = (int *) malloc ((integer_list[0] + 1) * sizeof (int));
+	      tmp_ptr = (int *) sysprm_rt_malloc ((integer_list[0] + 1) * sizeof (int));
 	      if (tmp_ptr == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -10506,7 +10590,7 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
 	{
 	  if (tmp_ptr != NULL)
 	    {
-	      free (tmp_ptr);
+	      sysprm_rt_free (tmp_ptr);
 	    }
 
 	  return PRM_ERR_UNKNOWN_PARAM;
@@ -10589,7 +10673,8 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
 
   if (set_flag)
     {
-      if (prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT && value.bi == PRM_RUNTIME_MEMORY_LIMIT_AUTO)
+      if ((prm->id == PRM_ID_WORK_MEMORY_LIMIT && value.bi == PRM_WORK_MEMORY_LIMIT_AUTO)
+	  || (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && value.bi == PRM_SHARED_MEMORY_LIMIT_AUTO))
 	{
 	  PRM_CLEAR_BIT (PRM_SET, prm->dynamic_flag);
 	  PRM_SET_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
@@ -10603,7 +10688,7 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
     }
 
 #if !defined (CS_MODE)
-  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
+  if (prm->id == PRM_ID_WORK_MEMORY_TARGET || prm->id == PRM_ID_WORK_MEMORY_LIMIT
       || prm->id == PRM_ID_WORK_MEMORY_POLICY)
     {
       workmem_refresh_config ();
@@ -10764,10 +10849,15 @@ prm_set_force (SYSPRM_PARAM * prm, const char *value)
 {
   if (prm->force_value)
     {
-      free_and_init (prm->force_value);
+      do
+	{
+	  sysprm_rt_free (prm->force_value);
+	  (prm->force_value) = NULL;
+	}
+      while (0);
     }
 
-  prm->force_value = strdup (value);
+  prm->force_value = sysprm_rt_strdup (value);
   if (prm->force_value == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (strlen (value) + 1));
@@ -10794,7 +10884,12 @@ prm_set_default_internal (SYSPRM_PARAM * prm)
       if (PRM_IS_ALLOCATED (prm))
 	{
 	  char *str = PRM_GET_STRING (prm->value);
-	  free_and_init (str);
+	  do
+	    {
+	      sysprm_rt_free (str);
+	      (str) = NULL;
+	    }
+	  while (0);
 	  PRM_CLEAR_BIT (PRM_ALLOCATED, prm->dynamic_flag);
 	}
 
@@ -10806,7 +10901,12 @@ prm_set_default_internal (SYSPRM_PARAM * prm)
 	{
 	  int *int_list = PRM_GET_INTEGER_LIST (prm->value);
 
-	  free_and_init (int_list);
+	  do
+	    {
+	      sysprm_rt_free (int_list);
+	      (int_list) = NULL;
+	    }
+	  while (0);
 	  PRM_CLEAR_BIT (PRM_ALLOCATED, prm->dynamic_flag);
 	}
       prm->value = prm->default_value;
@@ -10825,7 +10925,7 @@ prm_set_default_internal (SYSPRM_PARAM * prm)
     }
 
 #if !defined (CS_MODE)
-  if (prm->id == PRM_ID_RUNTIME_MEMORY_TARGET || prm->id == PRM_ID_RUNTIME_MEMORY_LIMIT
+  if (prm->id == PRM_ID_WORK_MEMORY_TARGET || prm->id == PRM_ID_WORK_MEMORY_LIMIT
       || prm->id == PRM_ID_WORK_MEMORY_POLICY)
     {
       workmem_refresh_config ();
@@ -11101,12 +11201,22 @@ sysprm_final (void)
 	  switch (prm->datatype)
 	    {
 	    case PRM_STRING:
-	      free_and_init (PRM_GET_STRING (prm->value));
+	      do
+		{
+		  sysprm_rt_free (PRM_GET_STRING (prm->value));
+		  (PRM_GET_STRING (prm->value)) = NULL;
+		}
+	      while (0);
 	      PRM_CLEAR_BIT (PRM_ALLOCATED, prm->dynamic_flag);
 	      break;
 
 	    case PRM_INTEGER_LIST:
-	      free_and_init (PRM_GET_INTEGER_LIST (prm->value));
+	      do
+		{
+		  sysprm_rt_free (PRM_GET_INTEGER_LIST (prm->value));
+		  (PRM_GET_INTEGER_LIST (prm->value)) = NULL;
+		}
+	      while (0);
 	      PRM_CLEAR_BIT (PRM_ALLOCATED, prm->dynamic_flag);
 	      break;
 
@@ -11138,7 +11248,12 @@ init_server_timezone_parameter (void)
 
       if (PRM_GET_STRING (prm_server_timezone->value))
 	{
-	  free_and_init (PRM_GET_STRING (prm_server_timezone->value));
+	  do
+	    {
+	      sysprm_rt_free (PRM_GET_STRING (prm_server_timezone->value));
+	      (PRM_GET_STRING (prm_server_timezone->value)) = NULL;
+	    }
+	  while (0);
 	}
       PRM_CLEAR_BIT (PRM_ALLOCATED, prm_server_timezone->dynamic_flag);
 
@@ -11421,11 +11536,16 @@ prm_tune_parameters (void)
 
       if (PRM_IS_ALLOCATED (call_stack_dump_activation_prm))
 	{
-	  free_and_init (PRM_GET_INTEGER_LIST (call_stack_dump_activation_prm->value));
+	  do
+	    {
+	      sysprm_rt_free (PRM_GET_INTEGER_LIST (call_stack_dump_activation_prm->value));
+	      (PRM_GET_INTEGER_LIST (call_stack_dump_activation_prm->value)) = NULL;
+	    }
+	  while (0);
 	}
 
       dim = DIM (call_stack_dump_error_codes);
-      integer_list = (int *) malloc ((dim + 1) * sizeof (int));
+      integer_list = (int *) sysprm_rt_malloc ((dim + 1) * sizeof (int));
       if (integer_list == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (dim + 1) * sizeof (int));
@@ -11452,7 +11572,12 @@ prm_tune_parameters (void)
 
       if (PRM_IS_ALLOCATED (fault_injection_ids_prm))
 	{
-	  free_and_init (PRM_GET_INTEGER_LIST (fault_injection_ids_prm->value));
+	  do
+	    {
+	      sysprm_rt_free (PRM_GET_INTEGER_LIST (fault_injection_ids_prm->value));
+	      (PRM_GET_INTEGER_LIST (fault_injection_ids_prm->value)) = NULL;
+	    }
+	  while (0);
 	}
 
       for (dim = 0; fi_Groups[group_code][dim] != FI_TEST_NONE; dim++)
@@ -11460,7 +11585,7 @@ prm_tune_parameters (void)
 	  ;
 	}
 
-      integer_list = (int *) malloc ((dim + 1) * sizeof (int));
+      integer_list = (int *) sysprm_rt_malloc ((dim + 1) * sizeof (int));
       if (integer_list == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (dim + 1) * sizeof (int));
@@ -12087,7 +12212,7 @@ sysprm_release_replaced_value (void *value)
     }
 
 #if defined (SERVER_MODE)
-  SYSPRM_REPLACED_VALUE *node = (SYSPRM_REPLACED_VALUE *) malloc (sizeof (SYSPRM_REPLACED_VALUE));
+  SYSPRM_REPLACED_VALUE *node = (SYSPRM_REPLACED_VALUE *) sysprm_rt_malloc (sizeof (SYSPRM_REPLACED_VALUE));
   if (node == NULL)
     {
       /* do not free it: a reader may still use it */
@@ -12098,7 +12223,12 @@ sysprm_release_replaced_value (void *value)
   node->next = sysprm_Replaced_values;
   sysprm_Replaced_values = node;
 #else /* SERVER_MODE */
-  free_and_init (value);
+  do
+    {
+      sysprm_rt_free (value);
+      (value) = NULL;
+    }
+  while (0);
 #endif /* !SERVER_MODE */
 }
 
@@ -12118,8 +12248,18 @@ sysprm_free_replaced_values (void)
     {
       node = sysprm_Replaced_values;
       sysprm_Replaced_values = node->next;
-      free_and_init (node->value);
-      free_and_init (node);
+      do
+	{
+	  sysprm_rt_free (node->value);
+	  (node->value) = NULL;
+	}
+      while (0);
+      do
+	{
+	  sysprm_rt_free (node);
+	  (node) = NULL;
+	}
+      while (0);
     }
 #endif /* SERVER_MODE */
 }
@@ -12335,11 +12475,21 @@ sysprm_clear_sysprm_value (SYSPRM_VALUE * value, SYSPRM_DATATYPE datatype)
   switch (datatype)
     {
     case PRM_STRING:
-      free_and_init (value->str);
+      do
+	{
+	  sysprm_rt_free (value->str);
+	  (value->str) = NULL;
+	}
+      while (0);
       break;
 
     case PRM_INTEGER_LIST:
-      free_and_init (value->integer_list);
+      do
+	{
+	  sysprm_rt_free (value->integer_list);
+	  (value->integer_list) = NULL;
+	}
+      while (0);
       break;
 
     default:
@@ -12363,7 +12513,7 @@ sysprm_alloc_session_parameters (void)
   assert (NUM_SESSION_PRM > 0);
 
   size = NUM_SESSION_PRM * sizeof (SESSION_PARAM);
-  result = (SESSION_PARAM *) malloc (size);
+  result = (SESSION_PARAM *) sysprm_rt_malloc (size);
   if (result == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
@@ -12398,7 +12548,12 @@ sysprm_free_session_parameters (SESSION_PARAM ** session_parameters_ptr)
       sysprm_clear_sysprm_value (&sprm->value, (SYSPRM_DATATYPE) sprm->datatype);
     }
 
-  free_and_init (*session_parameters_ptr);
+  do
+    {
+      sysprm_rt_free (*session_parameters_ptr);
+      (*session_parameters_ptr) = NULL;
+    }
+  while (0);
 }
 
 #if defined (CS_MODE) && defined (MULTI_CONN_TO_A_SERVER)
@@ -12655,7 +12810,7 @@ sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM_DATATYPE dat
 	ptr = or_unpack_string_nocopy (ptr, &str);
 	if (str != NULL)
 	  {
-	    value->str = strdup (str);
+	    value->str = sysprm_rt_strdup (str);
 	    if (value->str == NULL)
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (strlen (str) + 1));
@@ -12684,7 +12839,7 @@ sysprm_unpack_sysprm_value (char *ptr, SYSPRM_VALUE * value, SYSPRM_DATATYPE dat
 	  }
 	else
 	  {
-	    value->integer_list = (int *) malloc ((temp + 1) * OR_INT_SIZE);
+	    value->integer_list = (int *) sysprm_rt_malloc ((temp + 1) * OR_INT_SIZE);
 	    if (value->integer_list == NULL)
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -12931,7 +13086,7 @@ sysprm_unpack_assign_values (char *ptr, SYSPRM_ASSIGN_VALUE ** assign_values_ptr
 
   for (i = 0; i < count; i++)
     {
-      assign_val = (SYSPRM_ASSIGN_VALUE *) malloc (sizeof (SYSPRM_ASSIGN_VALUE));
+      assign_val = (SYSPRM_ASSIGN_VALUE *) sysprm_rt_malloc (sizeof (SYSPRM_ASSIGN_VALUE));
       if (assign_val == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SYSPRM_ASSIGN_VALUE));
@@ -12942,7 +13097,12 @@ sysprm_unpack_assign_values (char *ptr, SYSPRM_ASSIGN_VALUE ** assign_values_ptr
       if (tmp < PRM_FIRST_ID || tmp > PRM_LAST_ID)
 	{
 	  /* the id comes from the peer; do not index the parameter table with it */
-	  free_and_init (assign_val);
+	  do
+	    {
+	      sysprm_rt_free (assign_val);
+	      (assign_val) = NULL;
+	    }
+	  while (0);
 	  goto error;
 	}
       assign_val->prm_id = (PARAM_ID) tmp;
@@ -12950,7 +13110,12 @@ sysprm_unpack_assign_values (char *ptr, SYSPRM_ASSIGN_VALUE ** assign_values_ptr
       ptr = sysprm_unpack_sysprm_value (ptr, &assign_val->value, GET_PRM (assign_val->prm_id)->datatype);
       if (ptr == NULL)
 	{
-	  free_and_init (assign_val);
+	  do
+	    {
+	      sysprm_rt_free (assign_val);
+	      (assign_val) = NULL;
+	    }
+	  while (0);
 	  goto error;
 	}
       assign_val->next = NULL;
@@ -12994,7 +13159,12 @@ sysprm_free_assign_values (SYSPRM_ASSIGN_VALUE ** assign_values_ptr)
     {
       save_next = assignment->next;
       sysprm_clear_sysprm_value (&assignment->value, GET_PRM (assignment->prm_id)->datatype);
-      free_and_init (assignment);
+      do
+	{
+	  sysprm_rt_free (assignment);
+	  (assignment) = NULL;
+	}
+      while (0);
       assignment = save_next;
     }
 
@@ -13130,7 +13300,12 @@ sysprm_set_session_parameter_value (SESSION_PARAM * session_parameter, SYSPRM_VA
     case PRM_STRING:
       if (session_parameter->flag & PRM_ALLOCATED)
 	{
-	  free_and_init (session_parameter->value.str);
+	  do
+	    {
+	      sysprm_rt_free (session_parameter->value.str);
+	      (session_parameter->value.str) = NULL;
+	    }
+	  while (0);
 	  PRM_CLEAR_BIT (PRM_ALLOCATED, session_parameter->flag);
 	}
       session_parameter->value.str = value.str;
@@ -13143,7 +13318,12 @@ sysprm_set_session_parameter_value (SESSION_PARAM * session_parameter, SYSPRM_VA
     case PRM_INTEGER_LIST:
       if (session_parameter->flag & PRM_ALLOCATED)
 	{
-	  free_and_init (session_parameter->value.integer_list);
+	  do
+	    {
+	      sysprm_rt_free (session_parameter->value.integer_list);
+	      (session_parameter->value.integer_list) = NULL;
+	    }
+	  while (0);
 	  PRM_CLEAR_BIT (PRM_ALLOCATED, session_parameter->flag);
 	}
       session_parameter->value.integer_list = value.integer_list;
@@ -13192,7 +13372,12 @@ sysprm_set_session_parameter_default (SESSION_PARAM * session_parameter, PARAM_I
       {
 	if (session_parameter->flag & PRM_ALLOCATED)
 	  {
-	    free_and_init (session_parameter->value.str);
+	    do
+	      {
+		sysprm_rt_free (session_parameter->value.str);
+		(session_parameter->value.str) = NULL;
+	      }
+	    while (0);
 	    PRM_CLEAR_BIT (PRM_ALLOCATED, session_parameter->flag);
 	  }
 	session_parameter->value.str = PRM_GET_STRING (prm->default_value);
@@ -13202,7 +13387,12 @@ sysprm_set_session_parameter_default (SESSION_PARAM * session_parameter, PARAM_I
       {
 	if (session_parameter->flag & PRM_ALLOCATED)
 	  {
-	    free_and_init (session_parameter->value.integer_list);
+	    do
+	      {
+		sysprm_rt_free (session_parameter->value.integer_list);
+		(session_parameter->value.integer_list) = NULL;
+	      }
+	    while (0);
 	    PRM_CLEAR_BIT (PRM_ALLOCATED, session_parameter->flag);
 	  }
 	session_parameter->value.integer_list = PRM_GET_INTEGER_LIST (prm->default_value);
@@ -13344,7 +13534,7 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
 	  {
 	    old_str = prm_value->str;
 
-	    prm_value->str = strdup (str);
+	    prm_value->str = sysprm_rt_strdup (str);
 	    if (prm_value->str == NULL)
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -13353,7 +13543,7 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
 	      }
 	    else
 	      {
-		free (old_str);
+		sysprm_rt_free (old_str);
 	      }
 	  }
 	else
@@ -13371,7 +13561,7 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
 	    old_list = prm_value->integer_list;
 
 	    size = (integer_list[0] + 1) * sizeof (int);
-	    prm_value->integer_list = (int *) malloc (size);
+	    prm_value->integer_list = (int *) sysprm_rt_malloc (size);
 	    if (prm_value->integer_list == NULL)
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
@@ -13380,7 +13570,7 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
 	    else
 	      {
 		memcpy (prm_value->integer_list, integer_list, size);
-		free (old_list);
+		sysprm_rt_free (old_list);
 	      }
 	  }
 	else
@@ -13578,7 +13768,7 @@ sysprm_print_parameters_for_qry_string (void)
       return NULL;
     }
 
-  q = (char *) malloc (size + 1);
+  q = (char *) sysprm_rt_malloc (size + 1);
   if (q == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size + 1);
@@ -13680,7 +13870,7 @@ sysprm_print_parameters_for_ha_repl (void)
       return NULL;
     }
 
-  q = (char *) malloc (size + 1);
+  q = (char *) sysprm_rt_malloc (size + 1);
   if (q == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size + 1);

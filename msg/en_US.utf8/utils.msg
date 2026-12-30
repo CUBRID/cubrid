@@ -1403,6 +1403,7 @@ $set 59 MSGCAT_UTIL_SET_MEMMON
 5 disable-force cannot be used with other options.\n
 6 Memory monitoring on the server has been disabled. You can use it again after restarting the server.\n
 7 memmon is not supported on this operating system.\n
+8 Another memmon request is already running. Try again later.\n
 60 \
 memmon: Provides memory usage information of a database server.\n\
 usage: %1$s memmon [OPTION] database-name\n\
@@ -1410,7 +1411,11 @@ usage: %1$s memmon [OPTION] database-name\n\
 valid option:\n\
     -o, --output-file=FILE    output results to FILE\n\
     --disable-force           disable memory monitor of server forcibly\n\
-    -p, --dba-password=PASS   password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n
+    -p, --dba-password=PASS   password of the DBA user; needed when run from a host other than the server's or an HA node, asked for on a terminal if not given\n\
+    -n, --top=N               number of top sessions and queries to display (default: 50)\n\
+    -b, --bytes               display memory sizes in raw bytes instead of MB/KB\n\
+\n\
+Use the Tran column with 'cubrid tranlist' (Tran index) to find the running statement.\n
 
 $set 60 MSGCAT_UTIL_SET_CLEANFILEDB
 10 Couldn't open output file '%1$s'\n

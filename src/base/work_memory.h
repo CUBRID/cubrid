@@ -30,7 +30,7 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #if defined (SERVER_MODE)
 #include "thread_entry.hpp"
 #endif
@@ -57,22 +57,29 @@ typedef struct workmem_area
   size_t reported_used_bytes;	/* atomic: last byte count flushed to global/account atomics */
   size_t gap_from;		/* the part of its buffer nobody has written yet, which is not in used_bytes: */
   size_t gap_to;		/* offsets, both 0 when all of the buffer is counted */
-  rtmem_query_account_t *account;
+  workmem_query_account_t *account;
 } workmem_area_t;
 
 /* Global lifecycle & parameter refresh */
+extern void shmem_pre_recovery_init (void);
+extern void shmem_post_recovery_reset (void);
+extern int shmem_initialize (void);
 extern void workmem_initialize (void);
 extern void workmem_finalize (void);
+#if defined (SERVER_MODE)
+extern void shmem_evict_start (void);
+extern void shmem_evict_stop (void);
+#endif
 extern void workmem_refresh_config (void);
-extern void workmem_check_bestspaces (void);
 extern workmem_policy_t workmem_get_policy (void);
+extern size_t workmem_get_target_bytes (void);
 
 /* Workarea budget API for tunable operators.
  * Set backed_by_heap=true for operators allocating through db_private_alloc/query_ctx so
  * their bytes are not double-counted into both untunable and tunable global totals.
  * Set reserve_all=true for an operator that takes all it is granted at once; the others reserve as they grow. */
 extern size_t workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, bool reserve_all,
-				    size_t floor_bytes, size_t op_max_bytes, rtmem_query_account_t * account);
+				    size_t floor_bytes, size_t op_max_bytes, workmem_query_account_t * account);
 /* What the operator may hold now, asked before it holds want_bytes in all: less than before when global_bound dropped or
  * when no more can be reserved. */
 extern size_t workmem_area_check_grant (workmem_area_t * area, size_t want_bytes);
