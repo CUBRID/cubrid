@@ -154,8 +154,10 @@ void log_prior_chunk_close (log_prior_chunk *&chunk);
 
 /* Once a second: unmaps the free chunks that no thread needed since the last call, all of them near the memory limit. */
 void log_prior_pool_trim ();
+void log_prior_pool_trim_trylock ();
 
 /* Bytes of the chunks in use, and of the free ones. */
 size_t log_prior_pool_get_bytes (size_t &free_bytes);
+size_t log_prior_pool_get_mapped_bytes_relaxed ();
 
 #endif // !_LOG_PRIOR_INFLIGHT_HPP_

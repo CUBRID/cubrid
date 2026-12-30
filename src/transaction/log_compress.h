@@ -56,6 +56,7 @@ struct log_zip
   LOG_ZIP_SIZE_T data_length = 0;	/* length of stored (compressed/uncompressed)log_zip data */
   LOG_ZIP_SIZE_T buf_size = 0;	/* size of log_zip data buffer */
   char *log_data = nullptr;	/* compressed/uncompressed log_zip data (used as data buffer) */
+  UINTPTR heap_id = 0;		/* owning heap id in SERVER_MODE; 0 defaults to LOG_MGR shared heap */
 
   // *INDENT-OFF*
   log_zip () = default;
@@ -68,6 +69,7 @@ struct log_zip
 };
 
 extern LOG_ZIP *log_zip_alloc (LOG_ZIP_SIZE_T size);
+extern LOG_ZIP *log_zip_alloc_on (UINTPTR heap_id, LOG_ZIP_SIZE_T size);
 extern bool log_zip_realloc_if_needed (LOG_ZIP & log_zip, LOG_ZIP_SIZE_T new_size);
 extern void log_zip_free_data (LOG_ZIP & log_zip);
 extern void log_zip_free (LOG_ZIP * log_zip);

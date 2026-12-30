@@ -43,8 +43,9 @@
 #include "lockfree_transaction_table.hpp"
 #include "log_impl.h"
 #include "log_manager.h"
+#include "scope_exit.hpp"
 #include "log_prior_inflight_ring.hpp"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "thread_entry.hpp"
 #include "thread_lockfree_hash_map.hpp"
 #include "thread_manager.hpp"
@@ -58,6 +59,7 @@
 #include <unistd.h>
 #endif
 #include <thread>
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -138,6 +140,9 @@ namespace
   /* Free chunks of class 0, mapped at the start, that only a thread which waits for a chunk takes. It cuts one record and
    * closes the chunk, so the next drain brings it back: with one of them there is always progress. */
   constexpr int LOG_PRIOR_SPARE_CHUNKS = 8;
+  /* Half of the class-0 spares are reserved strictly for critical appends (abort, commit, postpone, sysop end). */
+  constexpr int LOG_PRIOR_CRITICAL_SPARES = 4;
+  std::atomic<int> g_log_prior_critical_waiters { 0 };
   /* A thread that waits drains the prior list this many times, 1 ms apart, before it stops the server or fails. */
   constexpr int LOG_PRIOR_DRAINS_TO_STOP = 10000;
   constexpr int LOG_PRIOR_DRAINS_TO_FAIL = 100;
@@ -301,10 +306,19 @@ namespace
   log_prior_chunk_map (int size_class)
   {
     const size_t size = log_prior_chunk_bytes (size_class);
+#if defined (SERVER_MODE)
+    if (!shmem_try_charge_external (size, true))
+      {
+	return NULL;
+      }
+#endif
     void *base = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
     if (base == MAP_FAILED)
       {
+#if defined (SERVER_MODE)
+	shmem_uncharge_external (size);
+#endif
 	return NULL;
       }
 
@@ -361,10 +375,53 @@ namespace
   }
 #endif
 
+  bool
+  log_prior_is_critical_append (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type)
+  {
+    switch (rec_type)
+      {
+      case LOG_COMPENSATE:
+      case LOG_ABORT:
+      case LOG_COMMIT:
+      case LOG_COMMIT_WITH_POSTPONE:
+      case LOG_COMMIT_WITH_POSTPONE_OBSOLETE:
+      case LOG_SYSOP_END:
+      case LOG_SYSOP_START_POSTPONE:
+      case LOG_RUN_POSTPONE:
+      case LOG_2PC_COMMIT_DECISION:
+      case LOG_2PC_ABORT_DECISION:
+      case LOG_2PC_COMMIT_INFORM_PARTICPS:
+      case LOG_2PC_ABORT_INFORM_PARTICPS:
+	return true;
+      default:
+	break;
+      }
+#if defined (SERVER_MODE)
+    if (thread_p != NULL && thread_p->tran_index >= 0 && thread_p->tran_index < log_Gl.trantable.num_total_indices)
+      {
+	LOG_TDES *tdes = log_Gl.trantable.all_tdes[thread_p->tran_index];
+	if (tdes != NULL && tdes->state != TRAN_ACTIVE && tdes->state != TRAN_UNACTIVE_UNKNOWN)
+	  {
+	    return true;
+	  }
+      }
+#else
+    (void) thread_p;
+#endif
+    return false;
+  }
+
+  int
+  log_prior_noncritical_spare_floor ()
+  {
+    return (g_log_prior_critical_waiters.load (std::memory_order_relaxed) > 0)
+	   ? LOG_PRIOR_SPARE_CHUNKS : LOG_PRIOR_CRITICAL_SPARES;
+  }
+
   /* The system gave no chunk: drains the prior list, whose records hold the others, and looks again. noexcept: a caller
    * that catches std::bad_alloc must not go on with LOG_CS held and a record half copied. */
   log_prior_chunk *
-  log_prior_chunk_drain_and_get (THREAD_ENTRY *thread_p, int size_class) noexcept
+  log_prior_chunk_drain_and_get (THREAD_ENTRY *thread_p, int size_class, int n_spare) noexcept
   {
     /* entered once, a flush in the drain can still let the log writers in (LOG_CS_DEMOTE) */
     const bool is_owner = LOG_CS_OWN_WRITE_MODE (thread_p);
@@ -380,13 +437,13 @@ namespace
       }
     log_prior_pool_reclaim_all ();
 
-    log_prior_chunk *chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+    log_prior_chunk *chunk = log_prior_chunk_get (size_class, n_spare);
 
     if (chunk == NULL)
       {
 	/* the free chunks of the other classes are room for this one */
 	log_prior_pool_unmap_free (true);
-	chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+	chunk = log_prior_chunk_get (size_class, n_spare);
       }
     return chunk;
   }
@@ -394,18 +451,37 @@ namespace
   /* is_spare: NULL, or where to say that the chunk is for one record. NULL, without an error set, when n_drains bring no
    * chunk back. */
   log_prior_chunk *
-  log_prior_chunk_wait (THREAD_ENTRY *thread_p, int size_class, int n_drains, bool *is_spare)
+  log_prior_chunk_wait (THREAD_ENTRY *thread_p, int size_class, int n_drains, bool *is_spare, bool is_critical)
   {
 #if !defined (NDEBUG)
     log_prior_check_can_drain (thread_p);
 #endif
+    const bool count_waiter = (is_critical && is_spare != NULL);
+    if (count_waiter)
+      {
+	g_log_prior_critical_waiters.fetch_add (1, std::memory_order_relaxed);
+      }
+    auto waiter_guard = make_scope_exit ([count_waiter] ()
+    {
+      if (count_waiter)
+	{
+	  g_log_prior_critical_waiters.fetch_sub (1, std::memory_order_relaxed);
+	}
+    });
+
     for (int i = 0; i < n_drains; i++)
       {
-	log_prior_chunk *chunk = log_prior_chunk_drain_and_get (thread_p, size_class);
+	const int drain_spare = (is_critical && size_class == 0 && is_spare != NULL)
+				? 0
+				: ((size_class == 0 && !is_critical)
+				   ? log_prior_noncritical_spare_floor ()
+				   : log_prior_spare_count (size_class));
+	log_prior_chunk *chunk = log_prior_chunk_drain_and_get (thread_p, size_class, drain_spare);
 
 	if (chunk == NULL && size_class == 0 && is_spare != NULL)
 	  {
-	    chunk = log_prior_chunk_get (size_class, 0);
+	    const int spare_floor = is_critical ? 0 : log_prior_noncritical_spare_floor ();
+	    chunk = log_prior_chunk_get (size_class, spare_floor);
 	    *is_spare = (chunk != NULL);
 	  }
 	if (chunk != NULL)
@@ -423,7 +499,7 @@ namespace
   {
     log_prior_chunk *chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
 
-    return (chunk != NULL) ? chunk : log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_FAIL, NULL);
+    return (chunk != NULL) ? chunk : log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_FAIL, NULL, false);
   }
 
   /* What log_prior_reserve () or log_prior_reserve_record () set aside for this thread, or NULL. The smallest one that fits:
@@ -458,7 +534,8 @@ namespace
   }
 
   log_prior_chunk *
-  log_prior_chunk_open (THREAD_ENTRY *thread_p, int size_class, log_prior_no_memory no_memory, bool &is_spare)
+  log_prior_chunk_open (THREAD_ENTRY *thread_p, int size_class, log_prior_no_memory no_memory, bool is_critical,
+			bool &is_spare)
   {
     /* a large chunk was set aside for this very record */
     log_prior_chunk *chunk = (size_class > 0) ? log_prior_chunk_take_reserved (thread_p, size_class) : NULL;
@@ -475,11 +552,11 @@ namespace
 	  }
 	if (chunk == NULL && no_memory == LOG_PRIOR_WAIT_OR_FAIL)
 	  {
-	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_FAIL, NULL);
+	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_FAIL, NULL, is_critical);
 	  }
 	else if (chunk == NULL && no_memory == LOG_PRIOR_WAIT_OR_STOP)
 	  {
-	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_STOP, &is_spare);
+	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_STOP, &is_spare, is_critical);
 	    if (chunk == NULL)
 	      {
 		/* a page has a change without its record, or is about to: nothing of it may reach the disk */
@@ -754,13 +831,14 @@ log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_hea
       charge += LOG_PRIOR_CHUNK_HEAD;
 
       bool is_spare = false;
-      log_prior_chunk *const fresh = log_prior_chunk_open (thread_p, size_class, no_memory, is_spare);
+      const bool is_critical = log_prior_is_critical_append (thread_p, rec_type);
+      log_prior_chunk *const fresh = log_prior_chunk_open (thread_p, size_class, no_memory, is_critical, is_spare);
 
       if (fresh == NULL)
 	{
 	  return NULL;
 	}
-      if (is_spare)
+      if (is_spare || g_log_prior_critical_waiters.load (std::memory_order_relaxed) > 0)
 	{
 	  open = &own;
 	}
@@ -790,6 +868,10 @@ log_prior_node_alloc (THREAD_ENTRY *thread_p, LOG_RECTYPE rec_type, int data_hea
   memset (base + header_at, 0, data_header_length);
 
   log_prior_chunk_close (own);
+  if (size_class == 0 && g_log_prior_critical_waiters.load (std::memory_order_relaxed) > 0)
+    {
+      log_prior_chunk_close (thread_p->log_chunk);
+    }
   return node;
 }
 
@@ -854,6 +936,9 @@ log_prior_pool_unmap_free (bool is_all)
 	      if (munmap (chunk, size) == 0)
 		{
 		  log_Prior_pool.mapped.fetch_sub (size, std::memory_order_relaxed);
+#if defined (SERVER_MODE)
+		  shmem_uncharge_external (size);
+#endif
 		}
 	      else
 		{
@@ -870,7 +955,70 @@ void
 log_prior_pool_trim ()
 {
   log_prior_pool_reclaim_all ();
-  log_prior_pool_unmap_free (rtmem_is_under_pressure ());
+  log_prior_pool_unmap_free (workmem_is_under_pressure ());
+}
+
+/* Non-blocking trim for shmem-evict Tier 2a: skips immediately if log_Prior_pool.mutex is busy. */
+void
+log_prior_pool_trim_trylock ()
+{
+  lockfree::tran::id limit;
+  bool is_claimed = false;
+
+  {
+    std::unique_lock<std::mutex> guard (log_Prior_pool.mutex, std::try_to_lock);
+    if (!guard.owns_lock ())
+      {
+	return;
+      }
+    is_claimed = log_prior_pool_claim_scan (1, limit);
+  }
+  if (is_claimed)
+    {
+      log_prior_pool_reclaim (limit);
+    }
+
+  for (int size_class = 0; size_class < LOG_PRIOR_CHUNK_CLASSES; size_class++)
+    {
+      const int n_spare = log_prior_spare_count (size_class);
+      log_prior_chunk *gone = NULL;
+      {
+	std::unique_lock<std::mutex> guard (log_Prior_pool.mutex, std::try_to_lock);
+	if (!guard.owns_lock ())
+	  {
+	    return;
+	  }
+	for (int i = 0; i < LOG_PRIOR_MOVES_PER_HOLD; i++)
+	  {
+	    log_prior_chunk *chunk = log_prior_pool_pop_free (size_class, n_spare);
+	    if (chunk == NULL)
+	      {
+		break;
+	      }
+	    chunk->next = gone;
+	    gone = chunk;
+	  }
+      }
+      while (gone != NULL)
+	{
+	  log_prior_chunk *chunk = gone;
+	  const size_t size = log_prior_chunk_bytes (size_class);
+
+	  gone = chunk->next;
+	  if (munmap (chunk, size) == 0)
+	    {
+	      log_Prior_pool.mapped.fetch_sub (size, std::memory_order_relaxed);
+#if defined (SERVER_MODE)
+	      shmem_uncharge_external (size);
+#endif
+	    }
+	  else
+	    {
+	      std::lock_guard<std::mutex> guard (log_Prior_pool.mutex);
+	      log_prior_pool_push_free (chunk);
+	    }
+	}
+    }
 }
 
 int
@@ -905,6 +1053,12 @@ log_prior_pool_get_bytes (size_t &free_bytes)
   return log_Prior_pool.mapped.load (std::memory_order_relaxed) - free_bytes;
 }
 
+size_t
+log_prior_pool_get_mapped_bytes_relaxed ()
+{
+  return log_Prior_pool.mapped.load (std::memory_order_relaxed);
+}
+
 void
 log_prior_inflight_initialize ()
 {
@@ -920,7 +1074,8 @@ log_prior_inflight_initialize ()
 
   try
     {
-      table = new lockfree::tran::table (cubthread::get_thread_entry_lftransys (), log_Inflight_no_owner);
+      table = shmem_new (SHMEM_ID_TRAN_TABLE, lockfree::tran::table, cubthread::get_thread_entry_lftransys (),
+			    log_Inflight_no_owner);
     }
   catch (const std::bad_alloc &)
     {
@@ -966,7 +1121,7 @@ log_prior_inflight_finalize ()
       node->is_inflight = false;
     }
 
-  delete table;
+  shmem_delete (SHMEM_ID_TRAN_TABLE, table);
 }
 
 void

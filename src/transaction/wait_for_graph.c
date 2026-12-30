@@ -35,6 +35,7 @@
 #if defined(SERVER_MODE)
 #include "connection_error.h"
 #endif /* SERVER_MODE */
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -255,7 +256,7 @@ wfg_alloc_nodes (THREAD_ENTRY * thread_p, const int num_trans)
    */
   if (wfg_Nodes == NULL)
     {
-      temp_node_p = (WFG_NODE *) malloc (sizeof (WFG_NODE) * num_trans);
+      temp_node_p = (WFG_NODE *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (WFG_NODE) * num_trans);
       if (temp_node_p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WFG_NODE) * num_trans);
@@ -270,7 +271,8 @@ wfg_alloc_nodes (THREAD_ENTRY * thread_p, const int num_trans)
 	  error_code = NO_ERROR;
 	  goto end;
 	}
-      temp_node_p = (WFG_NODE *) realloc (wfg_Nodes, sizeof (WFG_NODE) * num_trans);
+      temp_node_p =
+	(WFG_NODE *) shmem_realloc (SHMEM_ID_LOCK_TABLE, wfg_Nodes, sizeof (WFG_NODE) * num_trans);
       if (temp_node_p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WFG_NODE) * num_trans);
@@ -317,13 +319,13 @@ wfg_free_group_list (void)
 	{			/* free holders */
 	  temp_p = tran_list_p;
 	  tran_list_p = tran_list_p->next;
-	  free_and_init (temp_p);
+	  shmem_free_and_init (temp_p);
 	}
       for (tran_list_p = wfg_Tran_group[i].waiter_tran_list_p; tran_list_p != NULL;)
 	{			/* free waiters */
 	  temp_p = tran_list_p;
 	  tran_list_p = tran_list_p->next;
-	  free_and_init (temp_p);
+	  shmem_free_and_init (temp_p);
 	}
     }
 
@@ -359,10 +361,10 @@ wfg_free_nodes (THREAD_ENTRY * thread_p)
 	    {
 	      temp_p = edge_p;
 	      edge_p = edge_p->next_holder_edge_p;
-	      free_and_init (temp_p);
+	      shmem_free_and_init (temp_p);
 	    }
 	}
-      free_and_init (wfg_Nodes);
+      shmem_free_and_init (wfg_Nodes);
       wfg_Total_nodes = wfg_Total_edges = wfg_Total_waiters = 0;
     }
 
@@ -587,7 +589,7 @@ wfg_allocate_edges (WFG_EDGE ** first_edge_p, WFG_EDGE ** last_edge_p, const int
 
   for (i = num_holders - 1; i >= 0; i--)
     {
-      edge_p = (WFG_EDGE *) malloc (sizeof (WFG_EDGE));
+      edge_p = (WFG_EDGE *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (WFG_EDGE));
       if (edge_p == NULL)
 	{
 	  /* Deallocate all edges and return a failure */
@@ -595,7 +597,7 @@ wfg_allocate_edges (WFG_EDGE ** first_edge_p, WFG_EDGE ** last_edge_p, const int
 	    {
 	      temp_p = *first_edge_p;
 	      *first_edge_p = (*first_edge_p)->next_holder_edge_p;
-	      free_and_init (temp_p);
+	      shmem_free_and_init (temp_p);
 	    }
 
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WFG_EDGE));
@@ -843,7 +845,7 @@ wfg_remove_out_edges (THREAD_ENTRY * thread_p, const int waiter_tran_index, cons
 	  /* Remove from holder list of the waiter */
 	  edge_p = *prev_holder_p;
 	  *prev_holder_p = (*prev_holder_p)->next_holder_edge_p;
-	  free_and_init (edge_p);
+	  shmem_free_and_init (edge_p);
 	  wfg_Total_edges--;
 	}
       else
@@ -1037,12 +1039,12 @@ wfg_free_cycle (WFG_CYCLE * list_cycles_p)
 	{
 	  if (current_cycle_p->waiters != NULL)
 	    {
-	      free_and_init (current_cycle_p->waiters);
+	      shmem_free_and_init (current_cycle_p->waiters);
 	    }
 
 	  temp_p = current_cycle_p;
 	  current_cycle_p = current_cycle_p->next;
-	  free_and_init (temp_p);
+	  shmem_free_and_init (temp_p);
 	}
     }
 
@@ -1254,11 +1256,11 @@ wfg_alloc_tran_group (THREAD_ENTRY * thread_p)
   bytes = sizeof (WFG_TRAN_GROUP) * (wfg_Total_tran_groups + 1);
   if (wfg_Total_tran_groups == 0)
     {
-      temp_p = (WFG_TRAN_GROUP *) malloc (bytes);
+      temp_p = (WFG_TRAN_GROUP *) shmem_alloc (SHMEM_ID_LOCK_TABLE, bytes);
     }
   else
     {
-      temp_p = (WFG_TRAN_GROUP *) realloc (wfg_Tran_group, bytes);
+      temp_p = (WFG_TRAN_GROUP *) shmem_realloc (SHMEM_ID_LOCK_TABLE, wfg_Tran_group, bytes);
     }
 
   if (temp_p == NULL)
@@ -1304,7 +1306,7 @@ wfg_insert_holder_tran_group (THREAD_ENTRY * thread_p, const int tran_group_inde
   int error_code = NO_ERROR;
 
   /* Create a node for the tran_index and insert it to the TG's holder list */
-  tran_list_p = (WFG_TRANS_LIST *) malloc (sizeof (WFG_TRANS_LIST));
+  tran_list_p = (WFG_TRANS_LIST *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (WFG_TRANS_LIST));
   if (tran_list_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WFG_TRANS_LIST));
@@ -1313,7 +1315,7 @@ wfg_insert_holder_tran_group (THREAD_ENTRY * thread_p, const int tran_group_inde
 
   if (csect_enter (thread_p, CSECT_WFG, INF_WAIT) != NO_ERROR)
     {
-      free_and_init (tran_list_p);
+      shmem_free_and_init (tran_list_p);
       return ER_FAILED;
     }
 
@@ -1429,7 +1431,7 @@ wfg_remove_holder_tran_group (THREAD_ENTRY * thread_p, const int tran_group_inde
 	      /* Remove it, and change the pointer in the previous structure */
 	      temp_p = *tran_list_p;
 	      *tran_list_p = (*tran_list_p)->next;
-	      free_and_init (temp_p);
+	      shmem_free_and_init (temp_p);
 	      wfg_Tran_group[tran_group_index].num_holders--;
 	      break;
 	    }
@@ -1513,7 +1515,7 @@ wfg_insert_waiter_tran_group (THREAD_ENTRY * thread_p, const int tran_group_inde
    * allocate a node for the waiter_tran_index and insert it to the TG's waiter
    * list
    */
-  tran_list_p = (WFG_TRANS_LIST *) malloc (sizeof (WFG_TRANS_LIST));
+  tran_list_p = (WFG_TRANS_LIST *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (WFG_TRANS_LIST));
   if (tran_list_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WFG_TRANS_LIST));
@@ -1607,7 +1609,7 @@ wfg_remove_waiter_tran_group (THREAD_ENTRY * thread_p, const int tran_group_inde
 	  /* Remove it */
 	  temp_p = *tran_list_p;
 	  *tran_list_p = (*tran_list_p)->next;
-	  free_and_init (temp_p);
+	  shmem_free_and_init (temp_p);
 	  wfg_Tran_group[tran_group_index].num_waiters--;
 	  break;
 	}
@@ -1685,7 +1687,7 @@ wfg_detect_ordinary_cycle (THREAD_ENTRY * thread_p, WFG_CYCLE_CASE * cycle_case_
     }
 
   /* allocate stack for DFS search */
-  bottom_p = (WFG_STACK *) malloc (sizeof (WFG_STACK) * wfg_Total_waiters);
+  bottom_p = (WFG_STACK *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (WFG_STACK) * wfg_Total_waiters);
   if (bottom_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WFG_STACK) * wfg_Total_waiters);
@@ -1769,7 +1771,7 @@ wfg_detect_ordinary_cycle (THREAD_ENTRY * thread_p, WFG_CYCLE_CASE * cycle_case_
 		    }
 
 		  /* construct a cycle */
-		  cycle_p = (WFG_CYCLE *) malloc (sizeof (WFG_CYCLE));
+		  cycle_p = (WFG_CYCLE *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (WFG_CYCLE));
 		  if (cycle_p == NULL)
 		    {
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WFG_CYCLE));
@@ -1779,13 +1781,15 @@ wfg_detect_ordinary_cycle (THREAD_ENTRY * thread_p, WFG_CYCLE_CASE * cycle_case_
 
 		  cycle_p->num_trans = (int) ((top_p - stack_elem_p) + 1);
 		  cycle_p->next = NULL;
-		  cycle_p->waiters = (WFG_WAITER *) malloc (sizeof (WFG_WAITER) * cycle_p->num_trans);
+		  cycle_p->waiters =
+		    (WFG_WAITER *) shmem_alloc (SHMEM_ID_LOCK_TABLE,
+						   sizeof (WFG_WAITER) * cycle_p->num_trans);
 		  if (cycle_p->waiters == NULL)
 		    {
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 			      sizeof (WFG_WAITER) * cycle_p->num_trans);
 		      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
-		      free_and_init (cycle_p);
+		      shmem_free_and_init (cycle_p);
 		      goto error;
 		    }
 
@@ -1867,7 +1871,7 @@ wfg_detect_ordinary_cycle (THREAD_ENTRY * thread_p, WFG_CYCLE_CASE * cycle_case_
       num_total_cycles += num_cycles_in_group;
     }
 
-  free_and_init (bottom_p);	/* free stack */
+  shmem_free_and_init (bottom_p);	/* free stack */
 
   csect_exit (thread_p, CSECT_WFG);
   return error_code;
@@ -1881,7 +1885,7 @@ error:
 
   if (bottom_p != NULL)
     {
-      free_and_init (bottom_p);
+      shmem_free_and_init (bottom_p);
     }
   csect_exit (thread_p, CSECT_WFG);
 
@@ -2086,7 +2090,7 @@ wfg_detect_tran_group_cycle_internal (WFG_CYCLE_CASE * cycle_case_p, WFG_TRANS_L
       *cycle_case_p = WFG_CYCLE_YES;
     }
 
-  cycle_p = (WFG_CYCLE *) malloc (sizeof (WFG_CYCLE));
+  cycle_p = (WFG_CYCLE *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (WFG_CYCLE));
   if (cycle_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WFG_CYCLE));
@@ -2102,11 +2106,12 @@ wfg_detect_tran_group_cycle_internal (WFG_CYCLE_CASE * cycle_case_p, WFG_TRANS_L
     }
 
   cycle_p->next = NULL;
-  cycle_p->waiters = (WFG_WAITER *) malloc (sizeof (WFG_WAITER) * cycle_p->num_trans);
+  cycle_p->waiters =
+    (WFG_WAITER *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (WFG_WAITER) * cycle_p->num_trans);
   if (cycle_p->waiters == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (WFG_WAITER) * cycle_p->num_trans);
-      free_and_init (cycle_p);
+      shmem_free_and_init (cycle_p);
       return NULL;
     }
 
