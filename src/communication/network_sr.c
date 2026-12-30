@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <new>
 
 #if defined(CS_MODE)
 #include "server_interface.h"
@@ -40,6 +41,7 @@
 #include "event_log.h"
 #include "log_impl.h"
 #include "memory_alloc.h"
+#include "memory_segment.h"
 #include "message_catalog.h"
 #include "network.h"
 #include "network_interface_sr.h"
@@ -866,9 +868,11 @@ net_server_init (void)
 
   /* memmon */
   req_p = &net_Requests[NET_SERVER_MMON_GET_SERVER_INFO];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = smmon_get_server_info;
 
   req_p = &net_Requests[NET_SERVER_MMON_DISABLE_FORCE];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = smmon_disable_force;
 
   /* tdes */
@@ -1107,7 +1111,20 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	{
 	  logtb_invalidate_snapshot_data (thread_p);
 	}
-      (*func) (thread_p, rid, buffer, size);
+      try
+	{
+	  (*func) (thread_p, rid, buffer, size);
+	}
+      catch (const std::bad_alloc &)
+	{
+	  cubthread::on_bad_alloc_in_worker (thread_p, get_net_request_name (request), false);
+	  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	    }
+	  return_error_to_client (thread_p, rid);
+	  css_send_abort_to_client (conn, rid);
+	}
 
       thread_p->pop_resource_tracks ();
 
@@ -1279,6 +1296,8 @@ net_server_start (const char *server_name)
   CHECK_ARGS check_coll_and_timezone = { true, true };
   THREAD_ENTRY *thread_p = NULL;
 
+  cub_malloc_guard_init ();
+
   if (er_init (NULL, ER_NEVER_EXIT) != NO_ERROR)
     {
       PRINT_AND_LOG_ERR_MSG ("Failed to initialize error manager\n");
@@ -1361,7 +1380,8 @@ net_server_start (const char *server_name)
       packed_name = css_pack_server_name (server_name, &name_length);
 
       r = css_init (thread_p, packed_name, name_length, prm_get_integer_value (PRM_ID_TCP_PORT_ID));
-      free_and_init (packed_name);
+      shmem_heap_free (packed_name);
+      packed_name = NULL;
 
       if (r < 0)
 	{

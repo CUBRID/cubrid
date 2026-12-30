@@ -52,6 +52,38 @@
 #endif /* !defined (SERVER_MODE) */
 #include "dbtype.h"
 
+#include "memory_segment.h"
+
+static inline void *
+lang_rt_malloc (size_t sz)
+{
+  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void *
+lang_rt_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc (SHMEM_ID_BOOT_CONFIG, n, sz);
+}
+
+static inline void *
+lang_rt_realloc (void *p, size_t sz)
+{
+  return shmem_realloc (SHMEM_ID_BOOT_CONFIG, p, sz);
+}
+
+static inline char *
+lang_rt_strdup (const char *s)
+{
+  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+}
+
+static inline void
+lang_rt_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1471,7 +1503,7 @@ init_user_locales (void)
     }
   assert (num_user_loc > 0);
 
-  loclib_Handle = (void **) malloc (loclib_Handle_size * sizeof (void *));
+  loclib_Handle = (void **) lang_rt_malloc (loclib_Handle_size * sizeof (void *));
   if (loclib_Handle == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, loclib_Handle_size * sizeof (void *));
@@ -1540,7 +1572,7 @@ init_user_locales (void)
 		}
 	    }
 
-	  lld = (LANG_LOCALE_DATA *) malloc (sizeof (LANG_LOCALE_DATA));
+	  lld = (LANG_LOCALE_DATA *) lang_rt_malloc (sizeof (LANG_LOCALE_DATA));
 	  if (lld == NULL)
 	    {
 	      er_status = ER_LOC_INIT;
@@ -1616,14 +1648,29 @@ exit:
   /* free user defined locale files struct */
   for (i = 0; i < num_user_loc; i++)
     {
-      free_and_init (user_lf[i].locale_name);
-      free_and_init (user_lf[i].ldml_file);
-      free_and_init (user_lf[i].lib_file);
+      do
+	{
+	  lang_rt_free (user_lf[i].locale_name);
+	  (user_lf[i].locale_name) = NULL;
+	}
+      while (0);
+      do
+	{
+	  lang_rt_free (user_lf[i].ldml_file);
+	  (user_lf[i].ldml_file) = NULL;
+	}
+      while (0);
+      do
+	{
+	  lang_rt_free (user_lf[i].lib_file);
+	  (user_lf[i].lib_file) = NULL;
+	}
+      while (0);
     }
 
   if (user_lf != NULL)
     {
-      free (user_lf);
+      lang_rt_free (user_lf);
     }
 
   return er_status;
@@ -1950,7 +1997,7 @@ register_lang_locale_data (LANG_LOCALE_DATA * lld)
   if (!lld->is_user_data)
     {
       /* make a copy of built-in */
-      LANG_LOCALE_DATA *new_lld = (LANG_LOCALE_DATA *) malloc (sizeof (LANG_LOCALE_DATA));
+      LANG_LOCALE_DATA *new_lld = (LANG_LOCALE_DATA *) lang_rt_malloc (sizeof (LANG_LOCALE_DATA));
       if (new_lld == NULL)
 	{
 	  LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_INIT, false);
@@ -2009,12 +2056,12 @@ free_lang_locale_data (LANG_LOCALE_DATA * lld)
       /* Text conversions having init_conv_func not NULL are built-in. They can't be deallocated. */
       if (lld->txt_conv != NULL && lld->txt_conv->init_conv_func == NULL)
 	{
-	  free (lld->txt_conv);
+	  lang_rt_free (lld->txt_conv);
 	  lld->txt_conv = NULL;
 	}
     }
 
-  free (lld);
+  lang_rt_free (lld);
 }
 
 /*
@@ -4744,7 +4791,7 @@ lang_uca_weight_key (const LANG_COLLATION * lang_coll, const unsigned char *str,
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, key_capacity);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
-  key = (unsigned char *) malloc (key_capacity);
+  key = (unsigned char *) lang_rt_malloc (key_capacity);
   if (key == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, key_capacity);
@@ -4804,7 +4851,12 @@ lang_uca_weight_key (const LANG_COLLATION * lang_coll, const unsigned char *str,
 	  if ((size_t) out + 3 > key_capacity)
 	    {
 	      assert (false);
-	      free_and_init (key);
+	      do
+		{
+		  lang_rt_free (key);
+		  (key) = NULL;
+		}
+	      while (0);
 	      return ER_FAILED;
 	    }
 	  key[out++] = 0x01;
@@ -4827,7 +4879,12 @@ lang_uca_weight_key (const LANG_COLLATION * lang_coll, const unsigned char *str,
 	  if ((size_t) out + (size_t) trailing_zero > key_capacity)
 	    {
 	      assert (false);
-	      free_and_init (key);
+	      do
+		{
+		  lang_rt_free (key);
+		  (key) = NULL;
+		}
+	      while (0);
 	      return ER_FAILED;
 	    }
 	  while (trailing_zero-- > 0)
@@ -4839,7 +4896,12 @@ lang_uca_weight_key (const LANG_COLLATION * lang_coll, const unsigned char *str,
       if ((size_t) out + 1 > key_capacity)
 	{
 	  assert (false);
-	  free_and_init (key);
+	  do
+	    {
+	      lang_rt_free (key);
+	      (key) = NULL;
+	    }
+	  while (0);
 	  return ER_FAILED;
 	}
       key[out++] = 0x00;
@@ -7830,7 +7892,7 @@ lang_locale_data_load_from_lib (LANG_LOCALE_DATA * lld, void *lib_handle, const 
       unsigned char *is_lead_byte;
       assert (txt_conv_type == TEXT_CONV_GENERIC_1BYTE || txt_conv_type == TEXT_CONV_GENERIC_2BYTE);
 
-      lld->txt_conv = (TEXT_CONVERSION *) malloc (sizeof (TEXT_CONVERSION));
+      lld->txt_conv = (TEXT_CONVERSION *) lang_rt_malloc (sizeof (TEXT_CONVERSION));
       if (lld->txt_conv == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (TEXT_CONVERSION));
@@ -7898,7 +7960,7 @@ lang_locale_data_load_from_lib (LANG_LOCALE_DATA * lld, void *lib_handle, const 
 	  continue;
 	}
 
-      lang_coll = (LANG_COLLATION *) malloc (sizeof (LANG_COLLATION));
+      lang_coll = (LANG_COLLATION *) lang_rt_malloc (sizeof (LANG_COLLATION));
       if (lang_coll == NULL)
 	{
 	  LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_INIT, false);
@@ -7915,7 +7977,7 @@ lang_locale_data_load_from_lib (LANG_LOCALE_DATA * lld, void *lib_handle, const 
       if (err_status != NO_ERROR)
 	{
 	  assert (lang_coll != NULL);
-	  free (lang_coll);
+	  lang_rt_free (lang_coll);
 	  goto exit;
 	}
 
@@ -7964,7 +8026,7 @@ lang_locale_data_load_from_lib (LANG_LOCALE_DATA * lld, void *lib_handle, const 
       if (err_status != NO_ERROR)
 	{
 	  assert (lang_coll != NULL);
-	  free (lang_coll);
+	  lang_rt_free (lang_coll);
 	  goto exit;
 	}
 
@@ -8303,7 +8365,7 @@ lang_unload_libraries (void)
 #endif
       loclib_Handle[i] = NULL;
     }
-  free (loclib_Handle);
+  lang_rt_free (loclib_Handle);
   loclib_Handle = NULL;
   loclib_Handle_count = 0;
 }
@@ -8398,7 +8460,7 @@ lang_free_collations (void)
       assert (lang_Collations[i] != NULL);
       if (!(lang_Collations[i]->built_in))
 	{
-	  free (lang_Collations[i]);
+	  lang_rt_free (lang_Collations[i]);
 	}
       lang_Collations[i] = NULL;
     }

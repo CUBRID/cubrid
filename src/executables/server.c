@@ -58,6 +58,7 @@
 #include "heartbeat.h"
 #include "log_impl.h"
 #endif /* !defined (WINDOWS) */
+#include "memory_segment.h"
 
 #if defined(WINDOWS)
 LONG WINAPI CreateMiniDump (struct _EXCEPTION_POINTERS *pException, char *db_name);
@@ -256,7 +257,7 @@ abort_handler (int signo, siginfo_t * siginfo, void *dummyp)
 
   if (local_clients_pid != NULL)
     {
-      free (local_clients_pid);
+      shmem_heap_free (local_clients_pid);
     }
 
   er_print_crash_callstack (signo);

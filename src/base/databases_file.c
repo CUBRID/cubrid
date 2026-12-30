@@ -48,6 +48,34 @@
 #include "boot.h"
 #include "connection_defs.h"
 #include "memory_alloc.h"
+#include "memory_segment.h"
+
+static inline void *
+cfg_malloc (size_t sz)
+{
+  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void *
+cfg_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc (SHMEM_ID_BOOT_CONFIG, n, sz);
+}
+
+static inline char *
+cfg_strdup (const char *s)
+{
+  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+}
+
+static inline void
+cfg_free (void *p)
+{
+  shmem_free (p);
+}
+
+#define cfg_free_and_init(p) \
+  do { cfg_free ((p)); (p) = NULL; } while (0)
 #include "environment_variable.h"
 #include "system_parameter.h"
 
@@ -154,7 +182,7 @@ cfg_pop_token (char *str_p, char **token_p)
   length = (int) (end - p);
   if (length > 0)
     {
-      token = (char *) malloc (length + 1);
+      token = (char *) cfg_malloc (length + 1);
       if (token != NULL)
 	{
 	  strncpy (token, p, length);
@@ -199,7 +227,7 @@ cfg_pop_linetoken (char *str_p, char **token_p)
   length = (int) (end - p);
   if (length > 0)
     {
-      token = (char *) malloc (length + 1);
+      token = (char *) cfg_malloc (length + 1);
       if (token != NULL)
 	{
 	  strncpy (token, p, length);
@@ -418,7 +446,7 @@ cfg_read_directory (DB_INFO ** info_p, bool write_flag)
 	      str = cfg_next_char (line);
 	      if (*str != '\0' && *str != '#')
 		{
-		  db = (DB_INFO *) malloc (sizeof (DB_INFO));
+		  db = (DB_INFO *) cfg_malloc (sizeof (DB_INFO));
 		  if (db == NULL)
 		    {
 		      if (databases != NULL)
@@ -443,7 +471,7 @@ cfg_read_directory (DB_INFO ** info_p, bool write_flag)
 		    }
 		  if (primary_host != NULL)
 		    {
-		      free_and_init (primary_host);
+		      cfg_free_and_init (primary_host);
 		    }
 
 		  str = cfg_pop_token (str, &db->logpath);
@@ -509,7 +537,7 @@ cfg_read_directory_ex (int vdes, DB_INFO ** info_p, bool write_flag)
   if (lseek (vdes, 0L, SEEK_SET) == 0L)
     {
       fstat (vdes, &stat_buffer);
-      line = (char *) malloc (stat_buffer.st_size + 1);
+      line = (char *) cfg_malloc (stat_buffer.st_size + 1);
       if (line == NULL)
 	{
 	  *info_p = NULL;
@@ -523,14 +551,14 @@ cfg_read_directory_ex (int vdes, DB_INFO ** info_p, bool write_flag)
 	{
 	  if (*str != '#')
 	    {
-	      if ((db = (DB_INFO *) malloc (sizeof (DB_INFO))) == NULL)
+	      if ((db = (DB_INFO *) cfg_malloc (sizeof (DB_INFO))) == NULL)
 		{
 		  if (databases != NULL)
 		    {
 		      cfg_free_directory (databases);
 		    }
 		  *info_p = NULL;
-		  free_and_init (line);
+		  cfg_free_and_init (line);
 
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_INFO));
 		  return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -543,7 +571,7 @@ cfg_read_directory_ex (int vdes, DB_INFO ** info_p, bool write_flag)
 	      db->hosts = cfg_get_hosts (primary_host, &db->num_hosts, false);
 	      if (primary_host != NULL)
 		{
-		  free_and_init (primary_host);
+		  cfg_free_and_init (primary_host);
 		}
 	      str = cfg_pop_linetoken (str, &db->logpath);
 	      str = cfg_pop_linetoken (str, &db->lobfilepath);
@@ -567,7 +595,7 @@ cfg_read_directory_ex (int vdes, DB_INFO ** info_p, bool write_flag)
 		      cfg_free_directory (databases);
 		    }
 		  *info_p = NULL;
-		  free_and_init (line);
+		  cfg_free_and_init (line);
 		  return ER_CFG_INVALID_DATABASES;
 		}
 	    }
@@ -575,7 +603,7 @@ cfg_read_directory_ex (int vdes, DB_INFO ** info_p, bool write_flag)
 	  str = cfg_next_char (str);
 	}
       error_code = NO_ERROR;
-      free_and_init (line);
+      cfg_free_and_init (line);
     }
   *info_p = databases;
   return (error_code);
@@ -764,11 +792,11 @@ cfg_free_directory (DB_INFO * databases)
 
       if (db_info_p->name != NULL)
 	{
-	  free_and_init (db_info_p->name);
+	  cfg_free_and_init (db_info_p->name);
 	}
       if (db_info_p->pathname != NULL)
 	{
-	  free_and_init (db_info_p->pathname);
+	  cfg_free_and_init (db_info_p->pathname);
 	}
       if (db_info_p->hosts != NULL)
 	{
@@ -776,13 +804,13 @@ cfg_free_directory (DB_INFO * databases)
 	}
       if (db_info_p->logpath != NULL)
 	{
-	  free_and_init (db_info_p->logpath);
+	  cfg_free_and_init (db_info_p->logpath);
 	}
       if (db_info_p->lobfilepath != NULL)
 	{
-	  free_and_init (db_info_p->lobfilepath);
+	  cfg_free_and_init (db_info_p->lobfilepath);
 	}
-      free_and_init (db_info_p);
+      cfg_free_and_init (db_info_p);
     }
 }
 
@@ -851,27 +879,27 @@ cfg_update_db (DB_INFO * db_info_p, const char *path, const char *logpath, const
 	{
 	  if (db_info_p->pathname != NULL)
 	    {
-	      free_and_init (db_info_p->pathname);
+	      cfg_free_and_init (db_info_p->pathname);
 	    }
-	  db_info_p->pathname = strdup (path);
+	  db_info_p->pathname = cfg_strdup (path);
 	}
 
       if (logpath != NULL)
 	{
 	  if (db_info_p->logpath != NULL)
 	    {
-	      free_and_init (db_info_p->logpath);
+	      cfg_free_and_init (db_info_p->logpath);
 	    }
-	  db_info_p->logpath = strdup (logpath);
+	  db_info_p->logpath = cfg_strdup (logpath);
 	}
 
       if (lobfilepath != NULL)
 	{
 	  if (db_info_p->lobfilepath != NULL)
 	    {
-	      free_and_init (db_info_p->lobfilepath);
+	      cfg_free_and_init (db_info_p->lobfilepath);
 	    }
-	  db_info_p->lobfilepath = strdup (lobfilepath);
+	  db_info_p->lobfilepath = cfg_strdup (lobfilepath);
 	}
 
       if (host != NULL)
@@ -902,7 +930,7 @@ cfg_new_db (const char *name, const char *path, const char *logpath, const char 
 {
   DB_INFO *db_info_p;
 
-  db_info_p = (DB_INFO *) malloc (DB_SIZEOF (DB_INFO));
+  db_info_p = (DB_INFO *) cfg_malloc (DB_SIZEOF (DB_INFO));
   if (db_info_p == NULL)
     {
       goto error;
@@ -914,7 +942,7 @@ cfg_new_db (const char *name, const char *path, const char *logpath, const char 
   db_info_p->hosts = NULL;
   db_info_p->num_hosts = 0;
 
-  db_info_p->name = strdup (name);
+  db_info_p->name = cfg_strdup (name);
   if (db_info_p->name == NULL)
     goto error;
 
@@ -936,7 +964,7 @@ cfg_new_db (const char *name, const char *path, const char *logpath, const char 
       db_info_p->hosts = cfg_copy_hosts (hosts, &db_info_p->num_hosts);
     }
 
-  db_info_p->pathname = (path != NULL) ? strdup (path) : NULL;
+  db_info_p->pathname = (path != NULL) ? cfg_strdup (path) : NULL;
   if (db_info_p->pathname == NULL)
     {
       goto error;
@@ -944,11 +972,11 @@ cfg_new_db (const char *name, const char *path, const char *logpath, const char 
 
   if (logpath == NULL)
     {
-      db_info_p->logpath = strdup (db_info_p->pathname);
+      db_info_p->logpath = cfg_strdup (db_info_p->pathname);
     }
   else
     {
-      db_info_p->logpath = strdup (logpath);
+      db_info_p->logpath = cfg_strdup (logpath);
     }
 
   if (db_info_p->logpath == NULL)
@@ -958,7 +986,7 @@ cfg_new_db (const char *name, const char *path, const char *logpath, const char 
 
   if (lobfilepath != NULL)
     {
-      db_info_p->lobfilepath = strdup (lobfilepath);
+      db_info_p->lobfilepath = cfg_strdup (lobfilepath);
     }
 
   db_info_p->next = NULL;
@@ -970,26 +998,26 @@ error:
     {
       if (db_info_p->name != NULL)
 	{
-	  free_and_init (db_info_p->name);
+	  cfg_free_and_init (db_info_p->name);
 	}
       if (db_info_p->pathname != NULL)
 	{
-	  free_and_init (db_info_p->pathname);
+	  cfg_free_and_init (db_info_p->pathname);
 	}
       if (db_info_p->logpath != NULL)
 	{
-	  free_and_init (db_info_p->logpath);
+	  cfg_free_and_init (db_info_p->logpath);
 	}
       if (db_info_p->lobfilepath != NULL)
 	{
-	  free_and_init (db_info_p->lobfilepath);
+	  cfg_free_and_init (db_info_p->lobfilepath);
 	}
       if (db_info_p->hosts != NULL)
 	{
-	  free_and_init (db_info_p->hosts);
+	  cfg_free_and_init (db_info_p->hosts);
 	}
 
-      free_and_init (db_info_p);
+      cfg_free_and_init (db_info_p);
     }
 
   return NULL;
@@ -1190,10 +1218,10 @@ cfg_get_hosts (const char *prim_host, int *count, bool include_local_host)
     }
 
   /* create a list of pointers to point to the hosts in hosts_data */
-  host_array = (char **) calloc (*count + 1, sizeof (char **));
+  host_array = (char **) cfg_calloc (*count + 1, sizeof (char **));
   if (host_array == NULL)
     {
-      free_and_init (hosts_data);
+      cfg_free_and_init (hosts_data);
       return NULL;
     }
   for (i = 0; i < *count; i++)
@@ -1223,9 +1251,9 @@ cfg_free_hosts (char **host_array)
     {
       if (*host_array != NULL)
 	{
-	  free_and_init (*host_array);
+	  cfg_free_and_init (*host_array);
 	}
-      free_and_init (host_array);
+      cfg_free_and_init (host_array);
     }
 }
 
@@ -1375,18 +1403,18 @@ cfg_copy_hosts (const char **host_array, int *num_hosts)
     }
 
   /* copy the hosts array into the buffer and make new pointer array */
-  buffer = (char *) malloc (buffer_size);
+  buffer = (char *) cfg_malloc (buffer_size);
   if (buffer == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, buffer_size);
       return NULL;
     }
 
-  new_array = (char **) calloc (num + 1, sizeof (char **));
+  new_array = (char **) cfg_calloc (num + 1, sizeof (char **));
   if (new_array == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, ((num + 1) * sizeof (char **)));
-      free_and_init (buffer);
+      cfg_free_and_init (buffer);
       return NULL;
     }
 
@@ -1399,7 +1427,7 @@ cfg_copy_hosts (const char **host_array, int *num_hosts)
 
   if (host_array[0] == NULL)
     {
-      free_and_init (buffer);
+      cfg_free_and_init (buffer);
     }
 
   *num_hosts = num;
@@ -1467,7 +1495,7 @@ cfg_create_host_list (const char *primary_host_name, bool include_local_host, in
     {
       return NULL;
     }
-  full_host_list = (char *) malloc (host_list_length + 1);
+  full_host_list = (char *) cfg_malloc (host_list_length + 1);
   if (full_host_list == NULL)
     {
       return NULL;
@@ -1538,6 +1566,6 @@ cfg_create_host_list (const char *primary_host_name, bool include_local_host, in
     }
 
   /* no valid host name */
-  free_and_init (full_host_list);
+  cfg_free_and_init (full_host_list);
   return NULL;
 }

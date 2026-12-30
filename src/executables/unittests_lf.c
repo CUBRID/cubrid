@@ -22,6 +22,7 @@
 
 #include "porting.h"
 #include "lock_free.h"
+#include "memory_segment.h"
 #include <stdio.h>
 #include <pthread.h>
 #include <time.h>
@@ -738,7 +739,7 @@ test_freelist (LF_ENTRY_DESCRIPTOR * edesc, int nthreads, bool test_local_tran)
       return fail ("too many threads");
     }
 
-  if (lf_tran_system_init (&ts, nthreads) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&ts, nthreads, shmem_get_heap_id (SHMEM_ID_TRAN_TABLE)) != NO_ERROR)
     {
       return fail ("transaction system init");
     }
@@ -844,7 +845,7 @@ test_hash_table (LF_ENTRY_DESCRIPTOR * edesc, int nthreads, void *(*proc) (void 
       return fail ("too many threads");
     }
 
-  if (lf_tran_system_init (&ts, nthreads) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&ts, nthreads, shmem_get_heap_id (SHMEM_ID_TRAN_TABLE)) != NO_ERROR)
     {
       return fail ("transaction system init");
     }
@@ -981,7 +982,7 @@ test_hash_iterator ()
   begin ("hash table iterator");
 
   /* initialization */
-  if (lf_tran_system_init (&ts, NUM_THREADS) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&ts, NUM_THREADS, shmem_get_heap_id (SHMEM_ID_TRAN_TABLE)) != NO_ERROR)
     {
       return fail ("transaction system init");
     }

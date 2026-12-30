@@ -20,9 +20,11 @@
  */
 
 #include "json_builder.h"
+#include "memory_segment.h"
 
 #include "db_rapidjson.hpp"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "rapidjson/prettywriter.h"
 #include "rapidjson/stringbuffer.h"
 
@@ -92,9 +94,7 @@ namespace
    */
   struct key_index
   {
-    // *INDENT-OFF*
-    std::vector<rapidjson::SizeType> cells;
-    // *INDENT-ON*
+    cubmem::vector<rapidjson::SizeType> cells { shmem_heap_id (SHMEM_ID_QUERY_MGR) };
     size_t used = 0;
   };
 
@@ -140,7 +140,7 @@ namespace
 
     ~node_impl ()
     {
-      delete index;
+      shmem_delete (SHMEM_ID_QUERY_MGR, index);
     }
 
     rapidjson::Value *value ();
@@ -149,9 +149,7 @@ namespace
   struct json_arena
   {
     pool_type pool;
-    // *INDENT-OFF*
-    std::vector<node_impl *> nodes;
-    // *INDENT-ON*
+    cubmem::vector<node_impl *> nodes { shmem_heap_id (SHMEM_ID_QUERY_MGR) };
     long owned = 0;
 
     ~json_arena ()
@@ -160,7 +158,7 @@ namespace
        * nodes back here, rather than leaving them to the process */
       for (size_t i = 0; i < nodes.size (); i++)
 	{
-	  delete nodes[i];
+	  shmem_delete (SHMEM_ID_QUERY_MGR, nodes[i]);
 	}
     }
   };
@@ -197,7 +195,7 @@ namespace
   {
     for (size_t i = 0; i < a->nodes.size (); i++)
       {
-	delete a->nodes[i];
+	shmem_delete (SHMEM_ID_QUERY_MGR, a->nodes[i]);
       }
     a->nodes.clear ();
     a->owned = 0;
@@ -218,7 +216,7 @@ namespace
     try
       {
 	a->nodes.reserve (a->nodes.size () < a->nodes.capacity () ? 0 : 2 * a->nodes.size () + 16);
-	n = new node_impl ();
+	n = shmem_new (SHMEM_ID_QUERY_MGR, node_impl);
       }
     catch (const std::bad_alloc &)
       {
@@ -389,7 +387,7 @@ namespace
       {
 	if (object->index == NULL)
 	  {
-	    object->index = new key_index ();
+	    object->index = shmem_new (SHMEM_ID_QUERY_MGR, key_index);
 	  }
 	if (object->index != NULL)
 	  {
@@ -398,7 +396,7 @@ namespace
       }
     catch (const std::bad_alloc &)
       {
-	delete object->index;
+	shmem_delete (SHMEM_ID_QUERY_MGR, object->index);
 	object->index = NULL;
       }
   }
@@ -784,13 +782,23 @@ trace_json_dumps (const trace_json_t *node)
 	  return NULL;
 	}
 
-      return strdup (sb.GetString ());
+      return shmem_strdup (SHMEM_ID_PERFMON, sb.GetString ());
     }
   catch (const std::bad_alloc &)
     {
       er_clear ();
       return NULL;
     }
+}
+
+void
+trace_json_free_string (char *str)
+{
+  if (str == NULL)
+    {
+      return;
+    }
+  shmem_free (str);
 }
 
 trace_json_t *
@@ -874,9 +882,7 @@ trace_json_pack (const char *fmt, ...)
   /* Every node this walk creates or is handed goes in here, so that a format it
    * cannot follow does not leave one behind. Releasing a node the setters have
    * already taken over is a no-op, so the list can be walked unconditionally. */
-  // *INDENT-OFF*
-  std::vector<trace_json_t *> taken;
-  // *INDENT-ON*
+  cubmem::vector<trace_json_t *> taken (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
   try
     {
       /* each entry has a character of the format */

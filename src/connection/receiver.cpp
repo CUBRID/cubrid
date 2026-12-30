@@ -32,6 +32,7 @@
 #include <sys/eventfd.h>
 #include <sys/epoll.h>
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -98,7 +99,7 @@ namespace cubconn
     m_result.clear ();
     for (std::byte *ptr : m_allocated)
       {
-	delete[] ptr;
+	shmem_heap_free (ptr);
       }
     m_allocated.clear ();
 
@@ -197,7 +198,7 @@ namespace cubconn
 	assert_release (false);
       }
 
-    ptr = new std::byte[SIZE_HEADER + m_size];
+    ptr = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, SIZE_HEADER + m_size));
     if (!ptr)
       {
 	return result::Error;
@@ -282,7 +283,7 @@ namespace cubconn
 
     if (SIZE_HEADER + m_size > m_bufsize)
       {
-	ptr = new std::byte[SIZE_HEADER + m_size];
+	ptr = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, SIZE_HEADER + m_size));
 	if (!ptr)
 	  {
 	    return result::Error;
@@ -552,11 +553,11 @@ namespace cubconn
 	  }
 	m_allocated.erase (it);
 
-	delete[] (ptr - (SIZE_HEADER + SIZE_HEADER_PADDING));
+	shmem_heap_free (ptr - (SIZE_HEADER + SIZE_HEADER_PADDING));
       }
   }
 
-  std::vector<cubbase::span<std::byte>> *receiver::get_result ()
+  cubmem::vector<cubbase::span<std::byte>> *receiver::get_result ()
   {
     return &m_result;
   }

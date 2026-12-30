@@ -54,17 +54,21 @@ namespace cubconn::connection
     m_watcher (watcher),
     m_core (core),
     m_stop (false),
+    m_queue (cubmem::heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))),
     m_max_worker (max_worker),
-    m_statistics (max_worker),
-    m_contexts (max_worker),
+    m_statistics (shmem_heap_id (SHMEM_ID_CONN_TABLE), max_worker),
+    m_contexts (shmem_heap_id (SHMEM_ID_CONN_TABLE), max_worker,
+		placement::connections (shmem_heap_id (SHMEM_ID_CONN_TABLE))),
     m_streaks { 0, 0 }
   {
     std::size_t i;
 
 #if defined (ENABLE_CONTROLLER)
     /* external controller */
-    if (!m_controller.open (filesys::temp_directory_path () + "/cub_server_" + std::to_string (getpid ())
-			    + "_coordinator.sock", SOCK_NONBLOCK | SOCK_CLOEXEC))
+    char controller_path[PATH_MAX];
+    std::snprintf (controller_path, sizeof (controller_path), "%s/cub_server_%d_coordinator.sock",
+		   filesys::temp_directory_path ().c_str (), (int) getpid ());
+    if (!m_controller.open (controller_path, SOCK_NONBLOCK | SOCK_CLOEXEC))
       {
 	er_log_conn (__FILE__, __LINE__, "connection::coordinator: failed to attach controller: %s\n", strerror (errno));
 	assert_release (false);
@@ -210,7 +214,7 @@ namespace cubconn::connection
 
   bool coordinator::transfer_connection (uint64_t id, int from, int to)
   {
-    std::vector<std::unique_ptr<worker>> &workers = m_parent->get_workers ();
+    cubmem::vector<std::unique_ptr<worker>> &workers = m_parent->get_workers ();
     connection::worker::message request;
 
     assert (static_cast<std::size_t> (from) < m_max_worker);
@@ -472,14 +476,26 @@ namespace cubconn::connection
     return true;
   }
 
+  void coordinator::log_bad_alloc (const char *where) noexcept
+  {
+    constexpr uint64_t LOG_INTERVAL_NS = 1000000000ULL;
+    if (m_last_bad_alloc_log_ns == 0 || m_timens < m_last_bad_alloc_log_ns
+	|| (m_timens - m_last_bad_alloc_log_ns) >= LOG_INTERVAL_NS)
+      {
+	m_last_bad_alloc_log_ns = m_timens;
+	er_log_conn (__FILE__, __LINE__, "connection::coordinator: std::bad_alloc in %s\n", where);
+      }
+  }
+
   bool coordinator::handle_message_queue_new_client (message &item)
   {
     static uint64_t id = 1;
 
-    std::vector<std::unique_ptr<worker>> &workers = m_parent->get_workers ();
+    cubmem::vector<std::unique_ptr<worker>> &workers = m_parent->get_workers ();
     connection::worker::message request;
     std::size_t worker;
     context *ctx;
+    uint64_t new_id;
 
     ctx = m_parent->claim_context ();
     if (!ctx)
@@ -493,21 +509,40 @@ namespace cubconn::connection
       }
 
     worker = placement::choose_worker (m_contexts, m_migrating);
+    new_id = id;
 
-    assert (m_contexts[worker].find (id) == m_contexts[worker].end ());
+    assert (m_contexts[worker].find (new_id) == m_contexts[worker].end ());
 
-    m_contexts[worker].emplace (id, placement::activity { });
+    try
+      {
+	m_contexts[worker].emplace (new_id, placement::activity { });
+      }
+    catch (const std::bad_alloc &)
+      {
+	m_parent->retire_context (ctx);
+	throw;
+      }
 
     request.type = connection::worker::message_type::NEW_CLIENT;
     request.ctx = ctx;
     request.ctx->m_worker = worker;
-    request.ctx->m_id = id++;
+    request.ctx->m_id = new_id;
     request.conn = item.conn;
 
-    if (!workers[worker]->enqueue_and_notify (cubconn::connection::worker::queue_type::IMMEDIATE, std::move (request)))
+    try
       {
-	assert_release (false);
+	if (!workers[worker]->enqueue_and_notify (cubconn::connection::worker::queue_type::IMMEDIATE, std::move (request)))
+	  {
+	    assert_release (false);
+	  }
       }
+    catch (const std::bad_alloc &)
+      {
+	m_contexts[worker].erase (new_id);
+	m_parent->retire_context (ctx);
+	throw;
+      }
+    id++;
 
     return true;
   }
@@ -627,6 +662,24 @@ not_transferred:
     static_assert (static_cast<int> (message_type::TYPE_COUNT) == handler.size (), "handler table size must match");
     static_assert (static_cast<int> (message_type::TYPE_COUNT) == 6, "this must be modified");
 
+    if (m_pending_retry.has_value ())
+      {
+	try
+	  {
+	    if (! (this->*handler[static_cast <std::size_t> (m_pending_retry->type)]) (*m_pending_retry))
+	      {
+		m_pending_retry.reset ();
+		return false;
+	      }
+	    m_pending_retry.reset ();
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    this->log_bad_alloc ("pending_retry");
+	    m_retry_pending = true;
+	  }
+      }
+
     i = 0;
     size = m_queue_size.exchange (0, std::memory_order_acquire);
     while (i++ < size && m_queue.try_pop (request))
@@ -638,9 +691,33 @@ not_transferred:
 	    assert_release (false);
 	    continue;
 	  }
-	if (! (this->*handler[static_cast <std::size_t> (request.type)]) (request))
+	try
 	  {
-	    return false;
+	    if (! (this->*handler[static_cast <std::size_t> (request.type)]) (request))
+	      {
+		return false;
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    this->log_bad_alloc ("message_queue");
+	    m_retry_pending = true;
+	    try
+	      {
+		this->enqueue (std::move (request));
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		if (!m_pending_retry.has_value ())
+		  {
+		    m_pending_retry.emplace (std::move (request));
+		  }
+		else if (request.type == message_type::NEW_CLIENT && request.conn != nullptr)
+		  {
+		    css_prepare_shutdown_conn (request.conn);
+		    css_free_conn (request.conn);
+		  }
+	      }
 	  }
       }
 
@@ -772,27 +849,37 @@ not_transferred:
 
   void coordinator::finalize_resources ()
   {
-    message request;
+    auto release_message = [this] (message &request)
+    {
+      switch (request.type)
+	{
+	case message_type::NEW_CLIENT:
+	  css_free_conn (request.conn);
+	  break;
 
+	case message_type::RETURN_TO_POOL:
+	  handle_message_queue_return_to_pool (request);
+	  break;
+
+	case message_type::START:
+	case message_type::HANDOFF_REPLY:
+	case message_type::STATISTICS:
+	case message_type::SHUTDOWN:
+	case message_type::TYPE_COUNT:
+	  break;
+	}
+    };
+
+    if (m_pending_retry.has_value ())
+      {
+	release_message (*m_pending_retry);
+	m_pending_retry.reset ();
+      }
+
+    message request;
     while (m_queue.try_pop (request))
       {
-	switch (request.type)
-	  {
-	  case message_type::NEW_CLIENT:
-	    css_free_conn (request.conn);
-	    break;
-
-	  case message_type::RETURN_TO_POOL:
-	    handle_message_queue_return_to_pool (request);
-	    break;
-
-	  case message_type::START:
-	  case message_type::HANDOFF_REPLY:
-	  case message_type::STATISTICS:
-	  case message_type::SHUTDOWN:
-	  case message_type::TYPE_COUNT:
-	    break;
-	  }
+	release_message (request);
       }
   }
 
@@ -803,7 +890,8 @@ not_transferred:
 
     while (!m_stop)
       {
-	nfds = m_events.wait (events.data (), events.size (), TIMEOUT_INFINITE);
+	int wait_ms = (m_retry_pending || m_pending_retry.has_value ()) ? 100 : TIMEOUT_INFINITE;
+	nfds = m_events.wait (events.data (), events.size (), wait_ms);
 	if (nfds < 0)
 	  {
 	    if (errno == EINTR)
@@ -817,55 +905,85 @@ not_transferred:
 
 	/* criterion time to use during this loop */
 	m_timens = this->get_monotonic_ns ();
+	bool handled_queue = false;
 
 	for (i = 0; i < nfds; i++)
 	  {
 	    assert (events[i].data.fd > 0);
 
-	    if (events[i].events & EPOLLIN)
+	    try
 	      {
-		if (events[i].data.fd == m_eventfd)
+		if (events[i].events & EPOLLIN)
 		  {
-		    /* a failed read costs at most a spurious wake-up; stopping leaves new connections unassigned */
-		    if (!this->eventfd_clear (m_eventfd))
+		    if (events[i].data.fd == m_eventfd)
 		      {
-			_er_log_debug (ARG_FILE_LINE, "connection coordinator: failed to read the eventfd: %s\n",
-				       strerror (errno));
-		      }
-		    this->handle_message_queue ();
-		  }
-		else if (events[i].data.fd == m_timerfd)
-		  {
-		    for (j = 0; j < static_cast<int> (timer_type::TYPE_COUNT); j++)
-		      {
-			if (!m_timer_handler[j].valid)
+			/* a failed read costs at most a spurious wake-up; stopping leaves new connections unassigned */
+			if (!this->eventfd_clear (m_eventfd))
 			  {
-			    continue;
+			    _er_log_debug (ARG_FILE_LINE, "connection coordinator: failed to read the eventfd: %s\n",
+					   strerror (errno));
 			  }
-
-			if (m_timens - m_timer_handler[j].last_time > static_cast<uint64_t> (m_timer_handler[j].latency))
+			handled_queue = true;
+			this->handle_message_queue ();
+		      }
+		    else if (events[i].data.fd == m_timerfd)
+		      {
+			for (j = 0; j < static_cast<int> (timer_type::TYPE_COUNT); j++)
 			  {
-			    if (!m_timer_handler[j].function ())
+			    if (!m_timer_handler[j].valid)
 			      {
-				return false;
+				continue;
 			      }
 
-			    m_timer_handler[j].last_time = m_timens;
+			    if (m_timens - m_timer_handler[j].last_time > static_cast<uint64_t> (m_timer_handler[j].latency))
+			      {
+				try
+				  {
+				    if (!m_timer_handler[j].function ())
+				      {
+					return false;
+				      }
+
+				    m_timer_handler[j].last_time = m_timens;
+				  }
+				catch (const std::bad_alloc &)
+				  {
+				    this->log_bad_alloc ("timer");
+				  }
+			      }
+			  }
+
+			if (!this->eventfd_clear (m_timerfd))
+			  {
+			    _er_log_debug (ARG_FILE_LINE, "connection coordinator: failed to read the timerfd: %s\n",
+					   strerror (errno));
 			  }
 		      }
-
-		    if (!this->eventfd_clear (m_timerfd))
-		      {
-			_er_log_debug (ARG_FILE_LINE, "connection coordinator: failed to read the timerfd: %s\n",
-				       strerror (errno));
-		      }
-		  }
 #if defined (ENABLE_CONTROLLER)
-		else if (events[i].data.fd == m_ctrlfd)
-		  {
-		    this->handle_controller ();
-		  }
+		    else if (events[i].data.fd == m_ctrlfd)
+		      {
+			this->handle_controller ();
+		      }
 #endif
+		  }
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		this->log_bad_alloc ("event");
+	      }
+	  }
+
+	if (!handled_queue && (m_retry_pending || m_pending_retry.has_value ()))
+	  {
+	    m_retry_pending = false;
+	    try
+	      {
+		this->handle_message_queue ();
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		this->log_bad_alloc ("retry_queue");
+		m_retry_pending = true;
 	      }
 	  }
       }

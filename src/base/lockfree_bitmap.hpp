@@ -24,6 +24,7 @@
 #define _LOCKFREE_BITMAP_HPP_
 
 #include <atomic>
+#include <cstdint>
 
 namespace lockfree
 {
@@ -43,7 +44,7 @@ namespace lockfree
       bitmap ();
       ~bitmap ();
 
-      void init (chunking_style style, int entries_count, float usage_ratio);
+      bool init (chunking_style style, int entries_count, float usage_ratio, std::uintptr_t heap_id = 0);
       void destroy ();
 
       int get_entry ();
@@ -69,6 +70,9 @@ namespace lockfree
 
       /* the start chunk index for round-robin */
       std::atomic<unsigned int> start_idx;
+
+      /* owner heap id for bitfield (0 = default operator new[]) */
+      std::uintptr_t m_heap_id;
   };
 } // namespace lockfree
 

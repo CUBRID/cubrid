@@ -35,6 +35,39 @@
 #include "intl_support.h"
 #include "uca_support.h"
 #include "unicode_support.h"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
+
+static inline void *
+uca_rt_malloc (size_t sz)
+{
+  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void *
+uca_rt_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc (SHMEM_ID_BOOT_CONFIG, n, sz);
+}
+
+static inline void *
+uca_rt_realloc (void *p, size_t sz)
+{
+  return shmem_realloc (SHMEM_ID_BOOT_CONFIG, p, sz);
+}
+
+static inline char *
+uca_rt_strdup (const char *s)
+{
+  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+}
+
+static inline void
+uca_rt_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -152,7 +185,7 @@ struct uca_ce_prefix_index
 {
   int num;
   int lvl;
-  std::unordered_map<std::string, int> key_count;
+  cubmem::unordered_map<cubmem::string, int> key_count;
 };
 /* *INDENT-ON* */
 
@@ -176,7 +209,8 @@ static UCA_WEIGHT_KEY_LIST *weight_key_list;
 
 /* prefix indexes of the weight_key_list entries, by L1 weight. An index is built at its first search */
 /* *INDENT-OFF* */
-static std::unordered_map<UCA_W, std::vector<UCA_CE_PREFIX_INDEX>> ce_prefix_indexes;
+static cubmem::unordered_map<UCA_W, cubmem::vector<UCA_CE_PREFIX_INDEX>>
+  ce_prefix_indexes (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
 /* *INDENT-ON* */
 
 static int logical_pos_cp[MAX_LOGICAL_POS];
@@ -210,7 +244,7 @@ static int apply_tailoring_rule_w_dir (TAILOR_DIR dir, UCA_COLL_KEY * anchor_key
 				       UCA_COLL_KEY * ref_key, T_LEVEL lvl);
 
 /* *INDENT-OFF* */
-static std::string make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl);
+static cubmem::string make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl);
 /* *INDENT-ON* */
 static void update_ce_prefix_indexes (const UCA_COLL_CE_LIST * ce_list, const int diff);
 static void set_ce_list (UCA_COLL_CE_LIST * ce_list, const UCA_COLL_CE_LIST * new_ce_list);
@@ -278,7 +312,7 @@ load_ducet (const char *file_path, const int sett_contr_policy)
 
   uca_free_data ();
 
-  temp_ducet = (UCA_COLL_CE_LIST *) malloc ((MAX_UCA_CODEPOINT + 1) * sizeof (UCA_COLL_CE_LIST));
+  temp_ducet = (UCA_COLL_CE_LIST *) uca_rt_malloc ((MAX_UCA_CODEPOINT + 1) * sizeof (UCA_COLL_CE_LIST));
   if (temp_ducet == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -606,7 +640,7 @@ init_uca_instance (LOCALE_COLLATION * lc)
 
   assert (lc != NULL);
 
-  uca_cp = (UCA_COLL_CE_LIST *) malloc ((MAX_UCA_CODEPOINT + 1) * sizeof (UCA_COLL_CE_LIST));
+  uca_cp = (UCA_COLL_CE_LIST *) uca_rt_malloc ((MAX_UCA_CODEPOINT + 1) * sizeof (UCA_COLL_CE_LIST));
   if (uca_cp == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -659,7 +693,7 @@ init_uca_instance (LOCALE_COLLATION * lc)
 
   for (i = 0; i < MAX_WEIGHT_LEVELS; i++)
     {
-      w_occurences[i] = (UCA_W *) malloc ((MAX_UCA_WEIGHT + 1) * sizeof (UCA_W));
+      w_occurences[i] = (UCA_W *) uca_rt_malloc ((MAX_UCA_WEIGHT + 1) * sizeof (UCA_W));
 
       if (w_occurences[i] == NULL)
 	{
@@ -671,7 +705,7 @@ init_uca_instance (LOCALE_COLLATION * lc)
       memset (w_occurences[i], 0, (MAX_UCA_WEIGHT + 1) * sizeof (UCA_W));
     }
 
-  weight_key_list = (UCA_WEIGHT_KEY_LIST *) malloc ((MAX_UCA_WEIGHT + 1) * sizeof (UCA_WEIGHT_KEY_LIST));
+  weight_key_list = (UCA_WEIGHT_KEY_LIST *) uca_rt_malloc ((MAX_UCA_WEIGHT + 1) * sizeof (UCA_WEIGHT_KEY_LIST));
   if (weight_key_list == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -695,7 +729,7 @@ destroy_uca_instance (void)
 
   if (curr_uca.coll_cp != NULL)
     {
-      free (curr_uca.coll_cp);
+      uca_rt_free (curr_uca.coll_cp);
       curr_uca.coll_cp = NULL;
     }
 
@@ -703,7 +737,7 @@ destroy_uca_instance (void)
     {
       assert (curr_uca.max_contr > 0);
 
-      free (curr_uca.coll_contr);
+      uca_rt_free (curr_uca.coll_contr);
       curr_uca.coll_contr = NULL;
       curr_uca.max_contr = 0;
       curr_uca.count_contr = 0;
@@ -713,7 +747,7 @@ destroy_uca_instance (void)
     {
       assert (curr_uca.max_exp > 0);
 
-      free (curr_uca.coll_exp);
+      uca_rt_free (curr_uca.coll_exp);
       curr_uca.coll_exp = NULL;
       curr_uca.max_exp = 0;
       curr_uca.count_exp = 0;
@@ -723,7 +757,7 @@ destroy_uca_instance (void)
     {
       if (w_occurences[i] != NULL)
 	{
-	  free (w_occurences[i]);
+	  uca_rt_free (w_occurences[i]);
 	  w_occurences[i] = NULL;
 	}
     }
@@ -736,11 +770,11 @@ destroy_uca_instance (void)
 	{
 	  if (weight_key_list[i].key_list != NULL)
 	    {
-	      free (weight_key_list[i].key_list);
+	      uca_rt_free (weight_key_list[i].key_list);
 	      weight_key_list[i].key_list = NULL;
 	    }
 	}
-      free (weight_key_list);
+      uca_rt_free (weight_key_list);
       weight_key_list = NULL;
     }
 
@@ -1345,7 +1379,7 @@ compact_weight_values (const int level, const UCA_W max_weight)
 
   assert (level >= 0 && level <= 3);
 
-  w_filter = (UCA_W *) malloc ((max_weight + 1) * sizeof (UCA_W));
+  w_filter = (UCA_W *) uca_rt_malloc ((max_weight + 1) * sizeof (UCA_W));
   if (w_filter == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -1393,7 +1427,7 @@ compact_weight_values (const int level, const UCA_W max_weight)
 exit:
   if (w_filter != NULL)
     {
-      free (w_filter);
+      uca_rt_free (w_filter);
       w_filter = NULL;
     }
 
@@ -1454,7 +1488,7 @@ build_key_list_groups (LOCALE_COLLATION * lc)
 	}
       else
 	{
-	  weight_key_list[wv].key_list = (UCA_COLL_KEY *) malloc (w_occurences[0][wv] * sizeof (UCA_COLL_KEY));
+	  weight_key_list[wv].key_list = (UCA_COLL_KEY *) uca_rt_malloc (w_occurences[0][wv] * sizeof (UCA_COLL_KEY));
 
 	  if (weight_key_list[wv].key_list == NULL)
 	    {
@@ -1663,7 +1697,7 @@ create_opt_weights (LOCALE_COLLATION * lc)
 
   assert (lc->tail_coll.sett_max_cp <= MAX_UCA_CODEPOINT + 1 && lc->tail_coll.sett_max_cp > 0);
 
-  equal_key_list = (UCA_COLL_KEY *) malloc ((MAX_UCA_CODEPOINT + 1) * sizeof (UCA_COLL_KEY));
+  equal_key_list = (UCA_COLL_KEY *) uca_rt_malloc ((MAX_UCA_CODEPOINT + 1) * sizeof (UCA_COLL_KEY));
   if (equal_key_list == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -1671,7 +1705,7 @@ create_opt_weights (LOCALE_COLLATION * lc)
       goto exit;
     }
 
-  lc->opt_coll.weights = (unsigned int *) malloc ((MAX_UCA_CODEPOINT + 1) * sizeof (unsigned int));
+  lc->opt_coll.weights = (unsigned int *) uca_rt_malloc ((MAX_UCA_CODEPOINT + 1) * sizeof (unsigned int));
   if (lc->opt_coll.weights == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -1679,7 +1713,7 @@ create_opt_weights (LOCALE_COLLATION * lc)
       goto exit;
     }
 
-  lc->opt_coll.next_cp = (unsigned int *) malloc ((MAX_UCA_CODEPOINT + 1) * sizeof (unsigned int));
+  lc->opt_coll.next_cp = (unsigned int *) uca_rt_malloc ((MAX_UCA_CODEPOINT + 1) * sizeof (unsigned int));
   if (lc->opt_coll.next_cp == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -1804,7 +1838,7 @@ create_opt_weights (LOCALE_COLLATION * lc)
 exit:
   if (equal_key_list != NULL)
     {
-      free (equal_key_list);
+      uca_rt_free (equal_key_list);
       equal_key_list = NULL;
     }
 
@@ -1830,7 +1864,7 @@ optimize_coll_contractions (LOCALE_COLLATION * lc)
   assert (lc != NULL);
   assert (lc->opt_coll.count_contr > 0);
 
-  initial_coll_tag = (UCA_COLL_CONTR_ID *) malloc (lc->opt_coll.count_contr * sizeof (UCA_COLL_CONTR_ID));
+  initial_coll_tag = (UCA_COLL_CONTR_ID *) uca_rt_malloc (lc->opt_coll.count_contr * sizeof (UCA_COLL_CONTR_ID));
   if (initial_coll_tag == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -1932,7 +1966,7 @@ optimize_coll_contractions (LOCALE_COLLATION * lc)
     }
 
   /* first contraction index array */
-  lc->opt_coll.cp_first_contr_array = (int *) malloc (lc->opt_coll.w_count * sizeof (int));
+  lc->opt_coll.cp_first_contr_array = (int *) uca_rt_malloc (lc->opt_coll.w_count * sizeof (int));
   if (lc->opt_coll.cp_first_contr_array == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -2004,7 +2038,7 @@ optimize_coll_contractions (LOCALE_COLLATION * lc)
 exit:
   if (initial_coll_tag != NULL)
     {
-      free (initial_coll_tag);
+      uca_rt_free (initial_coll_tag);
       initial_coll_tag = NULL;
     }
 
@@ -2083,7 +2117,8 @@ add_opt_coll_contraction (LOCALE_COLLATION * lc, const UCA_COLL_KEY * contr_key,
   uca_contr = &(curr_uca.coll_contr[contr_key->val.contr_id]);
 
   lc->opt_coll.contr_list =
-    (COLL_CONTRACTION *) realloc (lc->opt_coll.contr_list, (lc->opt_coll.count_contr + 1) * sizeof (COLL_CONTRACTION));
+    (COLL_CONTRACTION *) uca_rt_realloc (lc->opt_coll.contr_list,
+					 (lc->opt_coll.count_contr + 1) * sizeof (COLL_CONTRACTION));
 
   if (lc->opt_coll.contr_list == NULL)
     {
@@ -2152,13 +2187,13 @@ uca_free_data (void)
 {
   if (ducet.coll_cp != NULL)
     {
-      free (ducet.coll_cp);
+      uca_rt_free (ducet.coll_cp);
       ducet.coll_cp = NULL;
     }
 
   if (ducet.coll_contr)
     {
-      free (ducet.coll_contr);
+      uca_rt_free (ducet.coll_contr);
       ducet.coll_contr = NULL;
     }
 
@@ -2441,10 +2476,10 @@ exit:
  *   num(in): number of collation elements
  *   lvl(in): number of levels
  */
-static std::string
+static cubmem::string
 make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl)
 {
-  std::string prefix;
+  cubmem::string prefix (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
   int ce_index, level_index;
 
   assert (num >= 0 && num <= MAX_UCA_EXP_CE);
@@ -2531,7 +2566,13 @@ has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
   weight_index = GET_UCA_WEIGHT (uca_item, 0, 0);
 
   /* Step 1: find the prefix index for uca_item->num and lvl */
-  std::vector<UCA_CE_PREFIX_INDEX> &indexes = ce_prefix_indexes[weight_index];
+  auto it = ce_prefix_indexes.find (weight_index);
+  if (it == ce_prefix_indexes.end ())
+    {
+      it = ce_prefix_indexes.emplace (weight_index,
+				      cubmem::vector<UCA_CE_PREFIX_INDEX> (shmem_heap_id (SHMEM_ID_BOOT_CONFIG))).first;
+    }
+  cubmem::vector<UCA_CE_PREFIX_INDEX> &indexes = it->second;
 
   for (UCA_CE_PREFIX_INDEX &candidate : indexes)
     {
@@ -2545,7 +2586,8 @@ has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
   /* Step 2: build the index at its first search */
   if (index == NULL)
     {
-      indexes.push_back ({uca_item->num, lvl, {}});
+      indexes.push_back ({uca_item->num, lvl,
+			  cubmem::unordered_map<cubmem::string, int> (shmem_heap_id (SHMEM_ID_BOOT_CONFIG))});
       index = &indexes.back ();
 
       for (i = 0; i < weight_key_list[weight_index].list_count; i++)
@@ -2978,8 +3020,8 @@ add_key_to_weight_stats_list (const UCA_COLL_KEY * key, UCA_W wv)
   assert (key != NULL);
 
   if ((weight_key_list[wv].key_list =
-       (UCA_COLL_KEY *) realloc (weight_key_list[wv].key_list,
-				 (weight_key_list[wv].list_count + 1) * sizeof (UCA_COLL_KEY))) == NULL)
+       (UCA_COLL_KEY *) uca_rt_realloc (weight_key_list[wv].key_list,
+					(weight_key_list[wv].list_count + 1) * sizeof (UCA_COLL_KEY))) == NULL)
     {
       err_status = ER_LOC_GEN;
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -3098,8 +3140,8 @@ new_contraction (UCA_STORAGE * storage)
   if (storage->count_contr >= storage->max_contr)
     {
       storage->coll_contr =
-	(UCA_CONTRACTION *) realloc (storage->coll_contr,
-				     sizeof (UCA_CONTRACTION) * (storage->max_contr + UCA_CONTR_EXP_CNT_GROW));
+	(UCA_CONTRACTION *) uca_rt_realloc (storage->coll_contr,
+					    sizeof (UCA_CONTRACTION) * (storage->max_contr + UCA_CONTR_EXP_CNT_GROW));
 
       if (storage->coll_contr == NULL)
 	{
@@ -3136,8 +3178,8 @@ new_expansion (UCA_STORAGE * storage)
   if (storage->count_exp >= storage->max_exp)
     {
       storage->coll_exp =
-	(UCA_EXPANSION *) realloc (storage->coll_exp,
-				   sizeof (UCA_EXPANSION) * (storage->max_exp + UCA_CONTR_EXP_CNT_GROW));
+	(UCA_EXPANSION *) uca_rt_realloc (storage->coll_exp,
+					  sizeof (UCA_EXPANSION) * (storage->max_exp + UCA_CONTR_EXP_CNT_GROW));
 
       if (storage->coll_exp == NULL)
 	{
@@ -3409,7 +3451,8 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
   };
   UCA_OPTIONS *saved_uca_opt = NULL;
 
-  coll_key_list = (unsigned int *) malloc ((curr_uca.count_contr + lc->tail_coll.sett_max_cp) * sizeof (unsigned int));
+  coll_key_list =
+    (unsigned int *) uca_rt_malloc ((curr_uca.count_contr + lc->tail_coll.sett_max_cp) * sizeof (unsigned int));
   if (coll_key_list == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -3429,8 +3472,8 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
 
   uca_w_array_size_l13 = lc->tail_coll.sett_max_cp * max_num * sizeof (UCA_L13_W);
   uca_w_array_size_l4 = lc->tail_coll.sett_max_cp * max_num * sizeof (UCA_L4_W);
-  uca_w_l13 = (UCA_L13_W *) malloc (uca_w_array_size_l13);
-  uca_exp_num = (char *) malloc (lc->tail_coll.sett_max_cp);
+  uca_w_l13 = (UCA_L13_W *) uca_rt_malloc (uca_w_array_size_l13);
+  uca_exp_num = (char *) uca_rt_malloc (lc->tail_coll.sett_max_cp);
 
   if (uca_w_l13 == NULL || uca_exp_num == NULL)
     {
@@ -3445,7 +3488,7 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
   /* do not generate L4 if tailoring level doesn't require it */
   if (use_level_4)
     {
-      uca_w_l4 = (UCA_L4_W *) malloc (uca_w_array_size_l4);
+      uca_w_l4 = (UCA_L4_W *) uca_rt_malloc (uca_w_array_size_l4);
       if (uca_w_l4 == NULL)
 	{
 	  err_status = ER_LOC_GEN;
@@ -3456,7 +3499,7 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
       memset (uca_w_l4, 0, uca_w_array_size_l4);
     }
 
-  lc->opt_coll.next_cp = (unsigned int *) malloc (lc->tail_coll.sett_max_cp * sizeof (unsigned int));
+  lc->opt_coll.next_cp = (unsigned int *) uca_rt_malloc (lc->tail_coll.sett_max_cp * sizeof (unsigned int));
   if (lc->opt_coll.next_cp == NULL)
     {
       err_status = ER_LOC_GEN;
@@ -3557,7 +3600,7 @@ create_opt_ce_w_exp (LOCALE_COLLATION * lc)
 exit:
   if (coll_key_list != NULL)
     {
-      free (coll_key_list);
+      uca_rt_free (coll_key_list);
     }
 
   return err_status;

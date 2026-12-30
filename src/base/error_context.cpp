@@ -25,6 +25,7 @@
 #include "error_code.h"
 #include "error_manager.h"
 #include "memory_alloc.h"
+#include "memory_segment.h"
 #if defined (SERVER_MODE)
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
@@ -73,6 +74,11 @@ namespace cuberr
 
   void er_message::swap (er_message &other)
   {
+    if (this == &other)
+      {
+	return;
+      }
+
     ERMSG_LOG ("before_swap", *this);
     ERMSG_LOG ("before_swap", other);
 
@@ -167,7 +173,11 @@ namespace cuberr
   {
     if (msg_area != msg_buffer)
       {
+#if defined (SERVER_MODE)
+	shmem_heap_free (msg_area);
+#else
 	delete [] msg_area;
+#endif
 
 	msg_area = msg_buffer;
 	msg_area_size = sizeof (msg_buffer);
@@ -179,7 +189,7 @@ namespace cuberr
   {
     if (args != NULL)
       {
-	free_and_init (args);
+	shmem_free_and_init (args);
       }
     nargs = 0;
   }
@@ -203,6 +213,9 @@ namespace cuberr
     clear_message_area ();
 
     char *new_area = NULL;
+#if defined (SERVER_MODE)
+    new_area = (char *) shmem_heap_alloc (SHMEM_ID_ERROR_MGR, new_size);
+#else
     try
       {
 	new_area = new char[new_size];
@@ -211,6 +224,7 @@ namespace cuberr
       {
 	// the operator new of the server returns NULL instead
       }
+#endif
     if (new_area == NULL)
       {
 	return;
@@ -223,7 +237,7 @@ namespace cuberr
 
   context::context (bool automatic_registration, bool logging)
     : m_base_level (m_logging)
-    , m_stack ()
+    , m_stack (shmem_heap_id (SHMEM_ID_ERROR_MGR))
     , m_spare_level (m_logging)
     , m_spare_depth (0)
     , m_automatic_registration (automatic_registration)
@@ -364,7 +378,7 @@ namespace cuberr
   context::clear_stack (void)
   {
     // clear stack by swapping; I hope this works
-    std::stack<er_message> ().swap (m_stack);
+    er_stack_type (shmem_heap_id (SHMEM_ID_ERROR_MGR)).swap (m_stack);
     m_spare_level.clear_error ();
     m_spare_level.clear_message_area ();
     m_spare_depth = 0;

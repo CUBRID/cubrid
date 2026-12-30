@@ -27,6 +27,8 @@
 #ifndef _STREAM_HANDLE_HPP_
 #define _STREAM_HANDLE_HPP_
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 #include "stream_session.hpp"
 
 #include <atomic>
@@ -45,8 +47,13 @@ using stream_holder_stuck_fn = bool (*) (THREAD_ENTRY *holder, int tran_index);
 class stream_handle_table
 {
   public:
-    stream_handle_table ();
+    explicit stream_handle_table (cubmem::heap_id heap_id);
     ~stream_handle_table ();
+
+    cubmem::heap_id get_heap_id () const noexcept
+    {
+      return m_heap_id;
+    }
 
     stream_handle_table (const stream_handle_table &) = delete;
     stream_handle_table &operator= (const stream_handle_table &) = delete;
@@ -95,7 +102,8 @@ class stream_handle_table
       stream_source *source;
     };
 
-    using entry_map = std::map<std::int64_t, entry>;
+    using entry_map = cubmem::map<std::int64_t, entry>;
+    using close_vec = cubmem::vector<stream_source *>;
 
     /* an open (handle 0) or a read in progress */
     struct request
@@ -110,13 +118,14 @@ class stream_handle_table
     bool must_wait_locked (int tran_index, bool any_tran, THREAD_ENTRY *thread_p,
 			   stream_holder_stuck_fn holder_is_stuck) const;
     void uncount (entry &e);
-    void release_locked (entry_map::iterator it, std::vector<stream_source *> &to_close);
-    static void close_all (THREAD_ENTRY *thread_p, std::vector<stream_source *> &to_close);
+    void release_locked (entry_map::iterator it, close_vec &to_close);
+    static void close_all (THREAD_ENTRY *thread_p, close_vec &to_close);
 
     std::mutex m_mutex;
+    cubmem::heap_id m_heap_id;
     entry_map m_entries;
-    std::map<int, int> m_tran_counts;
-    std::vector<request> m_requests;
+    cubmem::map<int, int> m_tran_counts;
+    cubmem::vector<request> m_requests;
     std::condition_variable m_requests_done;
 
     /* readable without m_mutex, so a transaction end with nothing here -- the usual case -- takes no lock */

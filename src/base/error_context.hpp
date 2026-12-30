@@ -23,8 +23,11 @@
 #ifndef _ERROR_CONTEXT_HPP_
 #define _ERROR_CONTEXT_HPP_
 
-#include <cstddef>
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 
+#include <cstddef>
+#include <deque>
 #include <stack>
 
 namespace cuberr
@@ -108,7 +111,8 @@ namespace cuberr
       void clear_stack (void);
 
       er_message m_base_level;
-      std::stack<er_message> m_stack;
+      using er_stack_type = cubmem::stack<er_message>;
+      er_stack_type m_stack;
       er_message m_spare_level;                     // the levels that find no memory: the error may be that there is none
       std::size_t m_spare_depth;                    // how many levels are in m_spare_level
       bool m_automatic_registration;

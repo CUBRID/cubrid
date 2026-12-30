@@ -28,6 +28,7 @@
 
 #include "thread_entry.hpp"
 #include "thread_daemon.hpp"
+#include "memory_private_allocator.hpp"
 
 #include <atomic>
 #include <map>
@@ -48,6 +49,15 @@ namespace cubthread
   //    over all active subscribers.
   //
   class concurrency_slot_publisher;
+
+  template <typename T>
+  using thr_sh_vec = cubmem::vector<T>;
+  template <typename T>
+  using thr_sh_list = cubmem::list<T>;
+  template <typename T>
+  using thr_sh_deque = cubmem::deque<T>;
+  template <typename T>
+  using thr_sh_queue = cubmem::queue<T>;
 
   class concurrency_slot_subscriber
   {
@@ -78,7 +88,8 @@ namespace cubthread
       void subscribe (void *identifier, concurrency_slot_subscriber *sub);
       void unsubscribe (void *identifier, concurrency_slot_subscriber *sub);
 
-      std::map<void *, std::vector<concurrency_slot_subscriber *>> m_subscribers;
+      using sub_vec = thr_sh_vec<concurrency_slot_subscriber *>;
+      cubmem::map<void *, sub_vec> m_subscribers { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
       std::mutex m_mutex;
   };
 
@@ -92,6 +103,8 @@ namespace cubthread
   class concurrency_slot
   {
       friend class concurrency_slot_pool;
+      template <typename T, typename... Args>
+      friend T *cubmem::alloc_new (HL_HEAPID heap_id, Args &&... args);
 
     public:
       ~concurrency_slot ();
@@ -153,7 +166,7 @@ namespace cubthread
       // ends a slot of this pool when the pool has more than its target, and returns any other slot
       std::unique_ptr<concurrency_slot> drop_surplus_slot (std::unique_ptr<concurrency_slot> slot);
 
-      std::vector<std::unique_ptr<concurrency_slot>>
+      thr_sh_vec<std::unique_ptr<concurrency_slot>>
 	  borrow_surplus_slots (const std::chrono::time_point<std::chrono::steady_clock> &now);
 
       std::size_t slot_demand ();
@@ -183,7 +196,7 @@ namespace cubthread
 
       const void *m_parent;
 
-      std::queue<std::unique_ptr<concurrency_slot>> m_available_slots;
+      thr_sh_queue<std::unique_ptr<concurrency_slot>> m_available_slots;
 
       bool m_surplus;
       std::chrono::time_point<std::chrono::steady_clock> m_surplus_since;
@@ -191,7 +204,7 @@ namespace cubthread
       std::size_t m_slot_count;
       std::size_t m_target_count;
 
-      std::list<entry *> m_wait_queue; // list of entries waiting to acquire a slot
+      thr_sh_list<entry *> m_wait_queue; // list of entries waiting to acquire a slot
 
       // changed under the lock of the waiting entry, not the core mutex
       std::atomic<std::size_t> m_slotless_wait_count;

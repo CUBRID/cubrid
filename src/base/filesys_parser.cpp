@@ -26,44 +26,44 @@
 
 namespace os::parser
 {
-  std::vector<std::string> string_to_vector (std::string str, char separator)
+  cubmem::vector<cubmem::string> string_to_vector (const std::string_view view, const char separator)
   {
-    std::vector<std::string> vec;
-    std::string_view view (str);
+    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    cubmem::vector<cubmem::string> vec (hid);
     std::size_t pos, end;
 
     pos = 0;
     while (pos < view.length ())
       {
 	end = view.find (separator, pos);
-	if (end == std::string::npos)
+	if (end == std::string_view::npos)
 	  {
-	    vec.emplace_back (view.substr (pos));
+	    vec.emplace_back (hid, view.substr (pos));
 	    break;
 	  }
-	vec.emplace_back (view.substr (pos, end - pos));
+	vec.emplace_back (hid, view.substr (pos, end - pos));
 	pos = end + 1;
       }
 
     return vec;
   }
 
-  std::vector<std::string> string_to_vector (std::string str, std::string separator)
+  cubmem::vector<cubmem::string> string_to_vector (const std::string_view view, const std::string_view separator)
   {
-    std::vector<std::string> vec;
-    std::string_view view (str);
+    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    cubmem::vector<cubmem::string> vec (hid);
     std::size_t pos, end;
 
     pos = 0;
     while (pos < view.length ())
       {
 	end = view.find (separator, pos);
-	if (end == std::string::npos)
+	if (end == std::string_view::npos)
 	  {
-	    vec.emplace_back (view.substr (pos));
+	    vec.emplace_back (hid, view.substr (pos));
 	    break;
 	  }
-	vec.emplace_back (view.substr (pos, end - pos));
+	vec.emplace_back (hid, view.substr (pos, end - pos));
 	pos = end + separator.length ();
       }
 

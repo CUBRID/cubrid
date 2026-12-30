@@ -46,6 +46,7 @@
 #include "resources.hpp"
 
 #include <cassert>
+#include "memory_private_allocator.hpp"
 #include <limits>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -57,8 +58,8 @@ namespace cubthread
   manager::manager (void)
     : m_max_threads (0)
     , m_entries_mutex ()
-    , m_worker_pools ()
-    , m_daemons ()
+    , m_worker_pools (shmem_heap_id (SHMEM_ID_THREAD_MGR))
+    , m_daemons (shmem_heap_id (SHMEM_ID_THREAD_MGR))
     , m_all_entries (NULL)
     , m_entry_dispatcher (NULL)
     , m_available_entries_count (0)
@@ -74,9 +75,9 @@ namespace cubthread
     // make sure that we stop and free all
     check_all_killed ();
 
-    delete m_entry_dispatcher;
-    delete [] m_all_entries;
-    delete m_lf_tran_sys;
+    shmem_delete (SHMEM_ID_THREAD_MGR, m_entry_dispatcher);
+    shmem_delete_array (SHMEM_ID_THREAD_MGR, m_all_entries);
+    shmem_delete (SHMEM_ID_THREAD_MGR, m_lf_tran_sys);
   }
 
   void
@@ -94,8 +95,22 @@ namespace cubthread
 
     // entry::index is an int. The cast tells GCC 14 that the array size cannot overflow (-Walloc-size-larger-than)
     assert (m_max_threads < (std::size_t) std::numeric_limits<int>::max ());
-    m_all_entries = new entry[static_cast<unsigned int> (m_max_threads)];
-    m_entry_dispatcher = new entry_dispatcher (m_all_entries, m_max_threads);
+    m_all_entries =
+	    cubmem::alloc_new_array<entry> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR),
+					    static_cast<unsigned int> (m_max_threads));
+    if (m_all_entries == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+    m_entry_dispatcher =
+	    cubmem::alloc_new<entry_dispatcher> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR),
+		shmem_heap_id (SHMEM_ID_THREAD_MGR), m_all_entries, m_max_threads);
+    if (m_entry_dispatcher == nullptr)
+      {
+	shmem_delete_array (SHMEM_ID_THREAD_MGR, m_all_entries);
+	m_all_entries = nullptr;
+	throw std::bad_alloc ();
+      }
 #endif // not SA_MODE = SERVER_MODE
   }
 
@@ -119,7 +134,12 @@ namespace cubthread
   {
 #if defined (SERVER_MODE)
     // threads + main
-    m_lf_tran_sys = new lockfree::tran::system (m_max_threads + 1);
+    m_lf_tran_sys = cubmem::alloc_new<lockfree::tran::system> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR),
+		    m_max_threads + 1, shmem_get_heap_id (SHMEM_ID_THREAD_MGR));
+    if (m_lf_tran_sys == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
 #else // !SERVER_MODE = SA_MODE
     m_lf_tran_sys = new lockfree::tran::system (1);   // a single thread = main
 #endif // !SERVER_MODE = SA_MODE
@@ -131,6 +151,10 @@ namespace cubthread
   {
 #if defined (SERVER_MODE)
     assert (m_daemons.size () <= daemon_registry_t::count ());
+    if (exec_p == NULL)
+      {
+	return NULL;
+      }
 
     if (entry_mgr == NULL)
       {
@@ -148,6 +172,10 @@ namespace cubthread
   manager::create_daemon_without_entry (const looper &looper_arg, task_without_context *exec_p, const char *daemon_name)
   {
 #if defined (SERVER_MODE)
+    if (exec_p == NULL)
+      {
+	return NULL;
+      }
     // reserve no entry and add to m_daemons_without_entries
     return create_and_track_resource<daemon> (m_daemons_without_entries, 0, looper_arg, exec_p, daemon_name);
 #else // not SERVER_MODE = SA_MODE
@@ -159,6 +187,7 @@ namespace cubthread
   void
   manager::push_task (worker_pool *worker_pool_arg, entry_task *exec_p, task_submission_options options)
   {
+    assert (exec_p != NULL);
     if (worker_pool_arg == NULL)
       {
 	// execute on this thread
@@ -184,6 +213,7 @@ namespace cubthread
   manager::push_task_on_core (worker_pool *worker_pool_arg, entry_task *exec_p, std::size_t core_hash,
 			      task_submission_options options)
   {
+    assert (exec_p != NULL);
     if (worker_pool_arg == NULL)
       {
 	// execute on this thread
@@ -333,12 +363,12 @@ namespace cubthread
     assert (Manager == NULL);
     if (Manager == NULL)
       {
-	Manager = new manager ();
+	Manager = shmem_new (SHMEM_ID_THREAD_MGR, manager);
       }
 
     // init main entry
     assert (Main_entry_p == NULL);
-    Main_entry_p = new entry ();
+    Main_entry_p = shmem_new (SHMEM_ID_THREAD_MGR, entry);
     Main_entry_p->type = TT_MASTER;
     Main_entry_p->index = 0;
     Main_entry_p->register_id ();
@@ -376,11 +406,11 @@ namespace cubthread
       }
 #endif // SERVER_MODE
 
-    delete Main_entry_p;
+    shmem_delete (SHMEM_ID_THREAD_MGR, Main_entry_p);
     Main_entry_p = NULL;
     tl_Entry_p = NULL;
 
-    delete Manager;
+    shmem_delete (SHMEM_ID_THREAD_MGR, Manager);
     Manager = NULL;
   }
 
@@ -417,7 +447,15 @@ namespace cubthread
 	ASSERT_ERROR ();
 	return error_code;
       }
-    Manager->init_lockfree_system ();
+    try
+      {
+	Manager->init_lockfree_system ();
+      }
+    catch (const std::bad_alloc &)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (lockfree::tran::system));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
 
     if (with_lock_free)
       {

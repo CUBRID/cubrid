@@ -29,6 +29,10 @@
 #include <string.h>
 #include <stdlib.h>
 #include "mprec.h"
+#if defined (SERVER_MODE)
+#include "memory_alloc.h"
+#include "memory_segment.h"
+#endif
 #include <stdlib.h>
 #ifdef DEBUG
 #include <stdio.h>
@@ -838,16 +842,27 @@ ret1:
   return s0;
 }
 
-void
-free_Bigints (struct _Jv_Bigint *p)
+static void
+free_Bigints_on_heap (struct _Jv_Bigint *p, void *workmem_heap)
 {
   struct _Jv_Bigint *l = p;
   while (l)
     {
       struct _Jv_Bigint *next = l->_next;
+#if defined (SERVER_MODE)
+      memseg_free ((UINTPTR) workmem_heap, l);
+#else
+      (void) workmem_heap;
       free (l);
+#endif
       l = next;
     }
+}
+
+void
+free_Bigints (struct _Jv_Bigint *p)
+{
+  free_Bigints_on_heap (p, NULL);
 }
 
 _VOID
@@ -860,23 +875,35 @@ _DEFUN (_dtoa, (_d, mode, ndigits, decpt, sign, rve, buf, float_type),
   int i;
 
   memset (&reent, 0, sizeof reent);
+#if defined (SERVER_MODE)
+  reent._workmem_heap =
+    (void *) (memseg_is_request_thread ()? db_get_request_heap () : shmem_get_heap_id (SHMEM_ID_ERROR_MGR));
+#endif
 
   p = _dtoa_r (&reent, _d, mode, ndigits, decpt, sign, rve, float_type);
   strcpy (buf, p);
 
   for (i = 0; i < reent._max_k; ++i)
     {
-      free_Bigints (reent._freelist[i]);
+      free_Bigints_on_heap (reent._freelist[i], reent._workmem_heap);
     }
   if (reent._freelist)
     {
+#if defined (SERVER_MODE)
+      memseg_free ((UINTPTR) reent._workmem_heap, reent._freelist);
+#else
       free (reent._freelist);
+#endif
     }
 
   if (reent._result)
     {
+#if defined (SERVER_MODE)
+      memseg_free ((UINTPTR) reent._workmem_heap, reent._result);
+#else
       free (reent._result);
+#endif
     }
 
-  free_Bigints (reent._p5s);
+  free_Bigints_on_heap (reent._p5s, reent._workmem_heap);
 }

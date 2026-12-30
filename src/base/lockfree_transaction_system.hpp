@@ -65,6 +65,7 @@
 #include "lockfree_bitmap.hpp"
 #include "lockfree_transaction_def.hpp"
 
+#include <cstdint>
 #include <limits>
 
 namespace lockfree
@@ -77,16 +78,18 @@ namespace lockfree
     {
       public:
 	system () = delete;
-	system (size_t max_tran_count);
+	system (size_t max_tran_count, std::uintptr_t heap_id = 0);
 	~system () = default;
 
 	index assign_index ();
 	void free_index (index idx);
 	size_t get_max_transaction_count () const;
+	std::uintptr_t get_heap_id () const;
 
       private:
 	size_t m_max_tran_per_table;
 	bitmap m_tran_idx_map;
+	std::uintptr_t m_heap_id;
     };
   }
 } // namespace lockfree

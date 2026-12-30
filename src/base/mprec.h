@@ -37,14 +37,14 @@
  */
 /* #include "config-int.h" */
 #ifdef _MSC_VER
-# if _MSC_VER < 1600		/* Visual C++ versions previous to Visual Studio 2010 */
+#if _MSC_VER < 1600		/* Visual C++ versions previous to Visual Studio 2010 */
 typedef __int32 int32_t;
 typedef unsigned __int32 uint32_t;
-# else
-#  include <stdint.h>
-# endif
 #else
-# include <stdint.h>
+#include <stdint.h>
+#endif
+#else
+#include <stdint.h>
 #endif
 
 #include "ieeefp.h"
@@ -333,6 +333,7 @@ extern "C"
 
     struct _Jv_Bigint **_freelist;
     int _max_k;
+    void *_workmem_heap;
   };
 
 

@@ -97,6 +97,38 @@
 #if !defined (SERVER_MODE)
 #include "network_interface_cl.h"
 #endif /* !defined (SERVER_MODE) */
+#include "memory_segment.h"
+
+static inline void *
+pmon_rt_malloc (size_t sz)
+{
+  return shmem_alloc (SHMEM_ID_PERFMON, sz);
+}
+
+static inline void *
+pmon_rt_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc (SHMEM_ID_PERFMON, n, sz);
+}
+
+static inline void *
+pmon_rt_realloc (void *p, size_t sz)
+{
+  return shmem_realloc (SHMEM_ID_PERFMON, p, sz);
+}
+
+static inline char *
+pmon_rt_strdup (const char *s)
+{
+  return shmem_strdup (SHMEM_ID_PERFMON, s);
+}
+
+static inline void
+pmon_rt_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -620,6 +652,9 @@ PSTAT_METADATA pstat_Metadata[] = {
   PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_REGU_NUM_IOREADS, "Num_regu_ioreads"),
   PSTAT_METADATA_INIT_SINGLE_ACC (PSTAT_REGU_NUM_CALL_EVALS, "Num_regu_call_evals"),
 
+  /* Shared memory eviction wait statistics */
+  PSTAT_METADATA_INIT_COUNTER_TIMER (PSTAT_SHMEM_EVICT_WAIT, "Shmem_evict_wait"),
+
   /* Array type statistics */
   PSTAT_METADATA_INIT_COMPLEX (PSTAT_PBX_FIX_COUNTERS, "Num_data_page_fix_ext", &f_dump_in_file_Num_data_page_fix_ext,
 			       &f_dump_in_buffer_Num_data_page_fix_ext, &f_load_Num_data_page_fix_ext),
@@ -795,20 +830,40 @@ perfmon_stop_stats (void)
 
   if (perfmon_Stat_info.old_global_stats != NULL)
     {
-      free_and_init (perfmon_Stat_info.old_global_stats);
+      do
+	{
+	  pmon_rt_free (perfmon_Stat_info.old_global_stats);
+	  (perfmon_Stat_info.old_global_stats) = NULL;
+	}
+      while (0);
     }
   if (perfmon_Stat_info.current_global_stats != NULL)
     {
-      free_and_init (perfmon_Stat_info.current_global_stats);
+      do
+	{
+	  pmon_rt_free (perfmon_Stat_info.current_global_stats);
+	  (perfmon_Stat_info.current_global_stats) = NULL;
+	}
+      while (0);
     }
   if (perfmon_Stat_info.base_server_stats != NULL)
     {
-      free_and_init (perfmon_Stat_info.base_server_stats);
+      do
+	{
+	  pmon_rt_free (perfmon_Stat_info.base_server_stats);
+	  (perfmon_Stat_info.base_server_stats) = NULL;
+	}
+      while (0);
     }
 
   if (perfmon_Stat_info.current_server_stats != NULL)
     {
-      free_and_init (perfmon_Stat_info.current_server_stats);
+      do
+	{
+	  pmon_rt_free (perfmon_Stat_info.current_server_stats);
+	  (perfmon_Stat_info.current_server_stats) = NULL;
+	}
+      while (0);
     }
 
   return err;
@@ -941,7 +996,12 @@ perfmon_print_stats (FILE * stream)
 exit:
   if (diff_result != NULL)
     {
-      free_and_init (diff_result);
+      do
+	{
+	  pmon_rt_free (diff_result);
+	  (diff_result) = NULL;
+	}
+      while (0);
     }
   return err;
 }
@@ -995,7 +1055,12 @@ perfmon_print_global_stats (FILE * stream, bool cumulative, const char *substr)
 exit:
   if (diff_result != NULL)
     {
-      free_and_init (diff_result);
+      do
+	{
+	  pmon_rt_free (diff_result);
+	  (diff_result) = NULL;
+	}
+      while (0);
     }
   return err;
 }
@@ -3302,7 +3367,7 @@ perfmon_initialize (int num_trans)
 #endif /* !HAVE_ATOMIC_BUILTINS */
 
   /* Allocate global stats. */
-  pstat_Global.global_stats = (UINT64 *) malloc (PERFMON_VALUES_MEMSIZE);
+  pstat_Global.global_stats = (UINT64 *) pmon_rt_malloc (PERFMON_VALUES_MEMSIZE);
   if (pstat_Global.global_stats == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, PERFMON_VALUES_MEMSIZE);
@@ -3314,7 +3379,7 @@ perfmon_initialize (int num_trans)
 
   pstat_Global.n_trans = num_trans + 1;	/* 1 more for easier indexing with tran_index */
   memsize = pstat_Global.n_trans * sizeof (UINT64 *);
-  pstat_Global.tran_stats = (UINT64 **) malloc (memsize);
+  pstat_Global.tran_stats = (UINT64 **) pmon_rt_malloc (memsize);
   if (pstat_Global.tran_stats == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
@@ -3323,7 +3388,7 @@ perfmon_initialize (int num_trans)
   memsize = pstat_Global.n_trans * PERFMON_VALUES_MEMSIZE;
   /* calloc, not a memset: only a transaction index someone watches or traces writes its values, and the zero pages
    * of the others take no memory */
-  pstat_Global.tran_stats[0] = (UINT64 *) calloc (1, memsize);
+  pstat_Global.tran_stats[0] = (UINT64 *) pmon_rt_calloc (1, memsize);
   if (pstat_Global.tran_stats[0] == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
@@ -3333,7 +3398,7 @@ perfmon_initialize (int num_trans)
   perfmon_layout_tran_stats (pstat_Global.tran_stats, pstat_Global.tran_stats[0], pstat_Global.n_trans);
 
   memsize = pstat_Global.n_trans * sizeof (bool);
-  pstat_Global.is_watching = (bool *) malloc (memsize);
+  pstat_Global.is_watching = (bool *) pmon_rt_malloc (memsize);
   if (pstat_Global.is_watching == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
@@ -3384,14 +3449,14 @@ perfmon_expand_tran_stats (int num_trans)
     }
 
   memsize = new_n_trans * sizeof (UINT64 *);
-  new_tran_stats = (UINT64 **) malloc (memsize);
+  new_tran_stats = (UINT64 **) pmon_rt_malloc (memsize);
   if (new_tran_stats == NULL)
     {
       goto error;
     }
 
   memsize = new_n_trans * PERFMON_VALUES_MEMSIZE;
-  new_values = (UINT64 *) malloc (memsize);
+  new_values = (UINT64 *) pmon_rt_malloc (memsize);
   if (new_values == NULL)
     {
       goto error;
@@ -3400,7 +3465,7 @@ perfmon_expand_tran_stats (int num_trans)
   memcpy (new_values, pstat_Global.tran_stats[0], pstat_Global.n_trans * PERFMON_VALUES_MEMSIZE);
 
   memsize = new_n_trans * sizeof (bool);
-  new_is_watching = (bool *) malloc (memsize);
+  new_is_watching = (bool *) pmon_rt_malloc (memsize);
   if (new_is_watching == NULL)
     {
       goto error;
@@ -3412,7 +3477,7 @@ perfmon_expand_tran_stats (int num_trans)
 
   /* Keep the old blocks until perfmon_finalize (): a daemon may have read the old pointers and still use them. */
   memsize = (perfmon_Num_retired_blocks + 3) * sizeof (void *);
-  retired_blocks = (void **) realloc (perfmon_Retired_blocks, memsize);
+  retired_blocks = (void **) pmon_rt_realloc (perfmon_Retired_blocks, memsize);
   if (retired_blocks == NULL)
     {
       goto error;
@@ -3434,15 +3499,30 @@ error:
   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
   if (new_tran_stats != NULL)
     {
-      free_and_init (new_tran_stats);
+      do
+	{
+	  pmon_rt_free (new_tran_stats);
+	  (new_tran_stats) = NULL;
+	}
+      while (0);
     }
   if (new_values != NULL)
     {
-      free_and_init (new_values);
+      do
+	{
+	  pmon_rt_free (new_values);
+	  (new_values) = NULL;
+	}
+      while (0);
     }
   if (new_is_watching != NULL)
     {
-      free_and_init (new_is_watching);
+      do
+	{
+	  pmon_rt_free (new_is_watching);
+	  (new_is_watching) = NULL;
+	}
+      while (0);
     }
   return ER_OUT_OF_VIRTUAL_MEMORY;
 #else /* SERVER_MODE || SA_MODE */
@@ -3463,17 +3543,37 @@ perfmon_finalize (void)
     {
       if (pstat_Global.tran_stats[0] != NULL)
 	{
-	  free_and_init (pstat_Global.tran_stats[0]);
+	  do
+	    {
+	      pmon_rt_free (pstat_Global.tran_stats[0]);
+	      (pstat_Global.tran_stats[0]) = NULL;
+	    }
+	  while (0);
 	}
-      free_and_init (pstat_Global.tran_stats);
+      do
+	{
+	  pmon_rt_free (pstat_Global.tran_stats);
+	  (pstat_Global.tran_stats) = NULL;
+	}
+      while (0);
     }
   if (pstat_Global.is_watching != NULL)
     {
-      free_and_init (pstat_Global.is_watching);
+      do
+	{
+	  pmon_rt_free (pstat_Global.is_watching);
+	  (pstat_Global.is_watching) = NULL;
+	}
+      while (0);
     }
   if (pstat_Global.global_stats != NULL)
     {
-      free_and_init (pstat_Global.global_stats);
+      do
+	{
+	  pmon_rt_free (pstat_Global.global_stats);
+	  (pstat_Global.global_stats) = NULL;
+	}
+      while (0);
     }
 #if defined (SERVER_MODE) || defined (SA_MODE)
   /* the arrays perfmon_expand_tran_stats () replaced */
@@ -3481,9 +3581,14 @@ perfmon_finalize (void)
     {
       for (int i = 0; i < perfmon_Num_retired_blocks; i++)
 	{
-	  free (perfmon_Retired_blocks[i]);
+	  pmon_rt_free (perfmon_Retired_blocks[i]);
 	}
-      free_and_init (perfmon_Retired_blocks);
+      do
+	{
+	  pmon_rt_free (perfmon_Retired_blocks);
+	  (perfmon_Retired_blocks) = NULL;
+	}
+      while (0);
       perfmon_Num_retired_blocks = 0;
     }
 #endif /* SERVER_MODE || SA_MODE */
@@ -3584,7 +3689,7 @@ perfmon_initialize_parallel_stats (THREAD_ENTRY * thread_p)
    */
   if (thread_p->m_px_stats == NULL)
     {
-      thread_p->m_px_stats = (UINT64 *) calloc (1, PERFMON_VALUES_MEMSIZE);
+      thread_p->m_px_stats = (UINT64 *) pmon_rt_calloc (1, PERFMON_VALUES_MEMSIZE);
       if (thread_p->m_px_stats == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, PERFMON_VALUES_MEMSIZE);
@@ -3603,7 +3708,12 @@ perfmon_destroy_parallel_stats (THREAD_ENTRY * thread_p)
 {
   if (thread_p->m_px_stats != NULL)
     {
-      free_and_init (thread_p->m_px_stats);
+      do
+	{
+	  pmon_rt_free (thread_p->m_px_stats);
+	  (thread_p->m_px_stats) = NULL;
+	}
+      while (0);
       thread_p->m_uses_px_stats = false;
     }
   assert (thread_p->m_uses_px_stats == false);
@@ -4223,7 +4333,7 @@ perfmon_allocate_values (void)
 {
   UINT64 *vals;
 
-  vals = (UINT64 *) malloc (PERFMON_VALUES_MEMSIZE);
+  vals = (UINT64 *) pmon_rt_malloc (PERFMON_VALUES_MEMSIZE);
   if (vals == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, PERFMON_VALUES_MEMSIZE);
@@ -4241,7 +4351,7 @@ perfmon_allocate_packed_values_buffer (void)
 {
   char *buf;
 
-  buf = (char *) malloc (PERFMON_VALUES_MEMSIZE);
+  buf = (char *) pmon_rt_malloc (PERFMON_VALUES_MEMSIZE);
   if (buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, PERFMON_VALUES_MEMSIZE);
@@ -4249,6 +4359,18 @@ perfmon_allocate_packed_values_buffer (void)
   ASSERT_ALIGN (buf, MAX_ALIGNMENT);
 
   return buf;
+}
+
+void
+perfmon_free_values (UINT64 * vals)
+{
+  pmon_rt_free (vals);
+}
+
+void
+perfmon_free_packed_values_buffer (char *buf)
+{
+  pmon_rt_free (buf);
 }
 
 /*
@@ -4792,14 +4914,18 @@ perfmon_er_log_current_stats (THREAD_ENTRY * thread_p)
   xperfmon_server_copy_global_stats (stats);
 
   const size_t STATS_DUMP_MAX_SIZE = ONE_M;     // a mega-byte
-  char *strbuf = new char[STATS_DUMP_MAX_SIZE];
+  char *strbuf = (char *) shmem_alloc (SHMEM_ID_PERFMON, STATS_DUMP_MAX_SIZE);
+  if (strbuf == NULL)
+    {
+      return;
+    }
   strbuf[0] = '\0';
 
   perfmon_server_dump_stats_to_buffer (stats, strbuf, STATS_DUMP_MAX_SIZE, NULL);
 
   _er_log_debug (ARG_FILE_LINE, "%s\n", strbuf);
 
-  delete[] strbuf;
+  shmem_free_and_init (strbuf);
 }
 #endif // SERVER_MODE || SA_MODE
 // *INDENT-ON*

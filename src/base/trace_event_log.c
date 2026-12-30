@@ -44,6 +44,19 @@
 #include "porting.h"
 #include "system_parameter.h"
 #include "xasl_cache.h"
+#include "memory_segment.h"
+
+static inline char *
+trace_log_strdup (const char *s)
+{
+  return shmem_strdup (SHMEM_ID_ERROR_MGR, s);
+}
+
+static inline void
+trace_log_free (void *p)
+{
+  shmem_free (p);
+}
 
 #include <assert.h>
 
@@ -174,7 +187,7 @@ trace_event_file_open (const char *path, char log_type)
 
   assert (path != NULL);
 
-  tpath = strdup (path);
+  tpath = trace_log_strdup (path);
   if (tpath == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) strlen (path));
@@ -187,9 +200,10 @@ trace_event_file_open (const char *path, char log_type)
 	{
 	  if (mkdir (dir, 0777) < 0 && errno == ENOENT)
 	    {
-	      free_and_init (tpath);
+	      trace_log_free (tpath);
+	      tpath = NULL;
 
-	      tpath = strdup (dir);
+	      tpath = trace_log_strdup (dir);
 	      if (tpath == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) strlen (dir));
@@ -203,7 +217,8 @@ trace_event_file_open (const char *path, char log_type)
       break;
     }
 
-  free_and_init (tpath);
+  trace_log_free (tpath);
+  tpath = NULL;
 
   fp = fopen (path, "r+");
   if (fp != NULL)

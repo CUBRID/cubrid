@@ -30,6 +30,7 @@
 #include <assert.h>
 #include "heap_file.h"
 #include "monitor_vacuum_ovfp_threshold.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -84,7 +85,7 @@ ovfp_threshold::clear (INDEX_OVFP_INFO *root)
     {
       pt = root;
       root = pt->next;
-      free (pt);
+      shmem_free (pt);
     }
 }
 
@@ -160,7 +161,7 @@ ovfp_threshold::alloc_info_mem()
     }
   else
     {
-      pt = (INDEX_OVFP_INFO *) malloc (sizeof (INDEX_OVFP_INFO));
+      pt = (INDEX_OVFP_INFO *) shmem_alloc (SHMEM_ID_PERFMON, sizeof (INDEX_OVFP_INFO));
       assert (pt != NULL);
     }
   return pt;
@@ -443,11 +444,11 @@ ovfp_threshold_mgr::get_class_name_index_name (THREAD_ENTRY *thread_p, BTID *bti
 
   if (*class_name != NULL)
     {
-      free_and_init (*class_name);
+      shmem_free_and_init (*class_name);
     }
   if (*index_name != NULL)
     {
-      free_and_init (*index_name);
+      shmem_free_and_init (*index_name);
     }
 
   if (heap_get_class_name (thread_p, class_oid, class_name) == NO_ERROR)
@@ -456,15 +457,15 @@ ovfp_threshold_mgr::get_class_name_index_name (THREAD_ENTRY *thread_p, BTID *bti
       if (heap_get_indexinfo_of_btid (thread_p, class_oid, btid, NULL, NULL, NULL, NULL, index_name, NULL) != NO_ERROR)
 	{
 	  sprintf (tmp, "(%d, %d|%d)", btid->root_pageid, btid->vfid.volid, btid->vfid.fileid /* BTID_AS_ARGS(btid) */);
-	  *index_name = strdup (tmp);
+	  *index_name = shmem_strdup (SHMEM_ID_VACUUM, tmp);
 	}
     }
   else
     {
       sprintf (tmp, "(%d|%d|%d)", class_oid->volid, class_oid->pageid, class_oid->slotid/* OID_AS_ARGS(class_oid) */);
-      *class_name = strdup (tmp);
+      *class_name = shmem_strdup (SHMEM_ID_VACUUM, tmp);
       sprintf (tmp, "(%d, %d|%d)", btid->root_pageid,  btid->vfid.volid, btid->vfid.fileid/* BTID_AS_ARGS(btid) */);
-      *index_name = strdup (tmp);
+      *index_name = shmem_strdup (SHMEM_ID_VACUUM, tmp);
     }
 }
 
@@ -522,12 +523,12 @@ ovfp_threshold_mgr::print (THREAD_ENTRY *thread_p, FILE *outfp, const INDEX_OVFP
       if (class_name)
 	{
 	  fprintf (outfp, "  %-*s", MAX (attr_lengths[0], (int)strlen (class_name)), class_name);
-	  free_and_init (class_name);
+	  shmem_free_and_init (class_name);
 	}
       if (index_name)
 	{
 	  fprintf (outfp, "  %-*s", MAX (attr_lengths[1], (int)strlen (index_name)), index_name);
-	  free_and_init (index_name);
+	  shmem_free_and_init (index_name);
 	}
 
       fprintf (outfp, "  %*lld", attr_lengths[2], (long long) pt->hit_cnt);
@@ -546,11 +547,11 @@ ovfp_threshold_mgr::print (THREAD_ENTRY *thread_p, FILE *outfp, const INDEX_OVFP
 
   if (class_name)
     {
-      free_and_init (class_name);
+      shmem_free_and_init (class_name);
     }
   if (index_name)
     {
-      free_and_init (index_name);
+      shmem_free_and_init (index_name);
     }
 }
 

@@ -74,6 +74,7 @@ typedef enum
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
   FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL = 100103,	/* fail the allocation of the last backup read task */
   FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL = 100104,	/* fail the backup of the keys file after its header */
+  FI_TEST_QEXEC_GBY_PX_TASK_ALLOC_FAIL = 100105,	/* fail the allocation of the last parallel GROUP BY task */
 
   /* PAGE BUFFER (100200 ~ 100299) */
   FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
@@ -116,12 +117,14 @@ typedef enum
   FI_TEST_DBLINK_2PC_CRASH_BETWEEN_6_7 = 600004,	/* after (6) send decision, before (7) DELETE row */
   FI_TEST_DBLINK_2PC_PREPARE_LOCAL_FAIL = 600005,	/* PREPARE TO COMMIT fails locally after the participants prepared */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_ABORT_DELIVERY = 600006,	/* rollback of a prepared tran: abort logged, not delivered */
+  FI_TEST_DBLINK_2PC_WORKER_TASK_ALLOC_FAIL = 600007,	/* fail the allocation of the dblink 2PC worker task */
 
   /* CONNECTION WORKER: each fires once per worker, the first time the worker reaches it after the code is set */
   FI_TEST_CONNECTION_WORKER_NEW_CLIENT_REGISTER_FAIL = 700000,	/* epoll registration of a new connection */
   FI_TEST_CONNECTION_WORKER_TAKEOVER_REGISTER_FAIL = 700001,	/* epoll registration of a connection moved in */
   FI_TEST_CONNECTION_WORKER_QUEUE_TIMER_STOP_FAIL = 700002,	/* disarming the queue timer */
   FI_TEST_CONNECTION_WORKER_CLOSE_HOLD = 700003,	/* hold a close before it drains the worker's queue */
+  FI_TEST_CONNECTION_WORKER_EVENT_BAD_ALLOC = 700004,	/* throw std::bad_alloc once on a client EPOLLIN event */
 
   /* SERIAL */
   FI_TEST_SERIAL_DDL_UNDO_HOLD_AFTER_CLR = 700010,	/* flush the compensation of a serial row undo, then hold */

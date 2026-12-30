@@ -49,6 +49,8 @@
 #include "fault_injection.h"
 #include "perf_monitor.h"
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -76,6 +78,27 @@ namespace cubconn::connection
 
   /* how long a waiting sender goes without re-checking its connection and the interrupt flag */
   static constexpr std::chrono::milliseconds SEND_QUEUE_ROOM_WAIT_TURN (100);
+
+  struct scoped_conn_entry
+  {
+    cubthread::entry *entry;
+    css_conn_entry *prev;
+    scoped_conn_entry (cubthread::entry *e, css_conn_entry *c) noexcept
+      : entry (e), prev (e != nullptr ? e->conn_entry : nullptr)
+    {
+      if (entry != nullptr)
+	{
+	  entry->conn_entry = c;
+	}
+    }
+    ~scoped_conn_entry () noexcept
+    {
+      if (entry != nullptr)
+	{
+	  entry->conn_entry = prev;
+	}
+    }
+  };
 
   /* runs a fault injection at most once per thread entry; true if it failed the caller */
   static bool fi_test_once (cubthread::entry *thread_p, FI_TEST_CODE code)
@@ -263,7 +286,7 @@ namespace cubconn::connection
     {
       for (std::size_t allocation = 0; allocation < allocated_count; allocation++)
 	{
-	  delete [] allocated[allocation];
+	  shmem_heap_free (allocated[allocation]);
 	}
       allocated_count = 0;
     };
@@ -383,7 +406,10 @@ namespace cubconn::connection
 	      continue;
 	    }
 
-	  copy = new std::byte[available];
+	  {
+	    scoped_conn_entry bind_conn (cubthread::tl_Entry_p, conn);
+	    copy = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, available));
+	  }
 	  if (copy == nullptr)
 	    {
 	      release_allocated ();
@@ -445,7 +471,10 @@ namespace cubconn::connection
 	pending_count = 0;
 	retain_deleter = false;
 
-	coalesced = new std::byte[pending_size];
+	{
+	  scoped_conn_entry bind_conn (cubthread::tl_Entry_p, conn);
+	  coalesced = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, pending_size));
+	}
 	if (coalesced == nullptr)
 	  {
 	    r = rmutex_unlock (NULL, &conn->cmutex);
@@ -491,7 +520,7 @@ namespace cubconn::connection
 	std::byte *copy = allocated[index];
 	ctx->m_send.m_transmitter.push_for_deleter ([copy] ()
 	{
-	  delete [] copy;
+	  shmem_heap_free (copy);
 	});
       }
     if (retain_deleter)
@@ -653,7 +682,9 @@ namespace cubconn::connection
     m_stop (false),
     m_entry (nullptr),
     m_index (index),
-    m_notified (false)
+    m_notified (false),
+    m_queue { message_queue (cubmem::heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))),
+	      message_queue (cubmem::heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))) }
   {
     std::size_t i;
 
@@ -729,9 +760,10 @@ namespace cubconn::connection
 	    /* m_conn is not a real connection entry. see eventfd_register (). */
 	    if (m_eventfd_contexts[i]->m_conn)
 	      {
-		delete reinterpret_cast<int *> (m_eventfd_contexts[i]->m_conn);
+		cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE),
+				      reinterpret_cast<int *> (m_eventfd_contexts[i]->m_conn));
 	      }
-	    delete m_eventfd_contexts[i];
+	    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), m_eventfd_contexts[i]);
 	  }
       }
 
@@ -906,12 +938,53 @@ namespace cubconn::connection
       }
 
     /* push new task into worker pool */
-    css_push_server_task (*ctx->m_conn, options);
+    {
+      scoped_conn_entry bind_conn (m_entry, ctx->m_conn);
+      css_push_server_task (*ctx->m_conn, options);
+    }
     ctx->m_recv.m_command_flags = 0;
+  }
+
+  void worker::log_bad_alloc (const char *where) noexcept
+  {
+    constexpr uint64_t LOG_INTERVAL_NS = 1000000000ULL;
+    if (m_last_bad_alloc_log_ns == 0 || m_timens < m_last_bad_alloc_log_ns
+	|| (m_timens - m_last_bad_alloc_log_ns) >= LOG_INTERVAL_NS)
+      {
+	m_last_bad_alloc_log_ns = m_timens;
+	er_log_conn (__FILE__, __LINE__, "connection::worker %zu: std::bad_alloc in %s\n", m_index, where);
+      }
+  }
+
+  void worker::close_on_bad_alloc (context *ctx) noexcept
+  {
+    try
+      {
+	ctx->m_ignore = ignore_level::IGNORE_ALL;
+	this->handle_connection_close (ctx);
+      }
+    catch (const std::bad_alloc &)
+      {
+	this->log_bad_alloc ("close");
+	if (ctx->m_conn != nullptr && !IS_INVALID_SOCKET (ctx->m_conn->fd))
+	  {
+	    (void) ::shutdown (ctx->m_conn->fd, SHUT_RDWR);
+	  }
+	(void) this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
+	{
+	  this->handle_message_queue ();
+	  return true;
+	});
+      }
   }
 
   void worker::purge_stale_contexts ()
   {
+    if (m_removed_context.empty ())
+      {
+	return;
+      }
+
     coordinator::message message;
 
     message.type = coordinator::message_type::RETURN_TO_POOL;
@@ -927,9 +1000,10 @@ namespace cubconn::connection
 	  }
 	m_exhausted.erase (ctx->m_id);
       }
-    m_removed_context.clear ();
 
+    /* clear only after enqueue succeeds so a bad_alloc retries the same contexts next round */
     m_coordinator->enqueue (std::move (message));
+    m_removed_context.clear ();
     if (!m_coordinator->notify ())
       {
 	assert_release (false);
@@ -1354,7 +1428,7 @@ retry:
     context *ctx;
     css_conn_entry *conn;
 
-    ctx = new context ();
+    ctx = cubmem::alloc_new<context> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE));
     if (!ctx)
       {
 	er_log_conn (__FILE__, __LINE__, "connection::worker->eventfd_register: failed to allocate memory\n");
@@ -1364,11 +1438,12 @@ retry:
     /* the eventfd has no connection entry. keep the descriptor itself in m_conn so that
      * ctx->m_conn->fd reads back the eventfd (fd is the first member of css_conn_entry).
      */
-    conn = reinterpret_cast<css_conn_entry *> (new int { fd });
+    conn = reinterpret_cast<css_conn_entry *> (cubmem::alloc_new<int> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE),
+	   fd));
     if (!conn)
       {
 	er_log_conn (__FILE__, __LINE__, "connection::worker->eventfd_register: failed to allocate memory\n");
-	delete ctx;
+	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), ctx);
 	return false;
       }
     ctx->m_conn = conn;
@@ -1377,8 +1452,8 @@ retry:
       {
 	er_log_conn (__FILE__, __LINE__, "connection::worker->eventfd_register: add_descriptor failed\n");
 
-	delete reinterpret_cast<int *> (conn);
-	delete ctx;
+	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), reinterpret_cast<int *> (conn));
+	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), ctx);
 	return false;
       }
 
@@ -1546,7 +1621,19 @@ retry:
 
 	/* RMW closes the StoreLoad window */
 	m_notified.exchange (false, std::memory_order_acq_rel);
-	this->handle_message_queue ();
+	try
+	  {
+	    this->handle_message_queue ();
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    this->log_bad_alloc ("eventfd");
+	    (void) this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
+	    {
+	      this->handle_message_queue ();
+	      return true;
+	    });
+	  }
 
 	m_timer_handler[static_cast<std::size_t> (timer_type::QUEUE)].last_time = m_timens;
       }
@@ -1565,12 +1652,19 @@ retry:
 
 	    if (m_timens - m_timer_handler[i].last_time > static_cast<uint64_t> (m_timer_handler[i].latency))
 	      {
-		if (!m_timer_handler[i].function ())
+		try
 		  {
-		    return false;
-		  }
+		    if (!m_timer_handler[i].function ())
+		      {
+			return false;
+		      }
 
-		m_timer_handler[i].last_time = m_timens;
+		    m_timer_handler[i].last_time = m_timens;
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    this->log_bad_alloc ("timer");
+		  }
 	      }
 	  }
 
@@ -1580,8 +1674,9 @@ retry:
 			   strerror (errno));
 	  }
 
-	/* a close retry waits in the LAZY queue with no wake-up but this timer */
-	if (m_queue_size[static_cast<std::size_t> (queue_type::LAZY)].load (std::memory_order_acquire) == 0)
+	/* a close retry or deferred purge waits with no wake-up but this timer */
+	if (m_queue_size[static_cast<std::size_t> (queue_type::LAZY)].load (std::memory_order_acquire) == 0
+	    && m_removed_context.empty ())
 	  {
 	    if (!this->eventfd_removetimer (timer_type::QUEUE))
 	      {
@@ -1736,7 +1831,21 @@ retry:
 	return;
       }
     ctx->m_epoll_registered = true;
-    if (!m_context.insert (ctx).second)
+    bool inserted = false;
+    try
+      {
+	inserted = m_context.insert (ctx).second;
+      }
+    catch (const std::bad_alloc &)
+      {
+	m_events.remove_descriptor (ctx->m_conn->fd);
+	ctx->m_conn->worker = nullptr;
+	ctx->m_conn->context = nullptr;
+	ctx->m_epoll_registered = false;
+	rmutex_unlock (NULL, &ctx->m_conn->cmutex);
+	throw;
+      }
+    if (!inserted)
       {
 	ctx->m_conn->worker = nullptr;
 	ctx->m_conn->context = nullptr;
@@ -1868,7 +1977,19 @@ respond:
 	return;
       }
     ctx->m_epoll_registered = true;
-    if (!m_context.insert (ctx).second)
+    bool inserted = false;
+    try
+      {
+	inserted = m_context.insert (ctx).second;
+      }
+    catch (const std::bad_alloc &)
+      {
+	m_events.remove_descriptor (ctx->m_conn->fd);
+	ctx->m_epoll_registered = false;
+	rmutex_unlock (NULL, &ctx->m_conn->cmutex);
+	throw;
+      }
+    if (!inserted)
       {
 	ctx->m_conn->worker = nullptr;
 	ctx->m_conn->context = nullptr;
@@ -2000,12 +2121,63 @@ respond:
 	    continue;
 	  }
 
-	(this->*handler[static_cast <std::size_t> (request.type)].first) (request);
-	if (handler[static_cast <std::size_t> (request.type)].second != statistics::worker::NA)
+	try
 	  {
-	    m_stats.add (handler[static_cast <std::size_t> (request.type)].second, 1);
+	    (this->*handler[static_cast <std::size_t> (request.type)].first) (request);
+	    if (handler[static_cast <std::size_t> (request.type)].second != statistics::worker::NA)
+	      {
+		m_stats.add (handler[static_cast <std::size_t> (request.type)].second, 1);
+	      }
+	    m_stats.add (statistics::worker::MQ_COMPLETED, 1);
 	  }
-	m_stats.add (statistics::worker::MQ_COMPLETED, 1);
+	catch (const std::bad_alloc &)
+	  {
+	    this->log_bad_alloc ("message_queue");
+	    try
+	      {
+		this->enqueue (queue_type::LAZY, std::move (request));
+		(void) this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
+		{
+		  this->handle_message_queue ();
+		  return true;
+		});
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		if (request.type == message_type::NEW_CLIENT)
+		  {
+		    if (request.conn != nullptr)
+		      {
+			css_prepare_shutdown_conn (request.conn);
+			css_free_conn (request.conn);
+		      }
+		    if (request.ctx != nullptr)
+		      {
+			m_parent->retire_context (request.ctx);
+		      }
+		  }
+		else if (request.type == message_type::TAKEOVER_CLIENT && request.ctx != nullptr)
+		  {
+		    if (request.ctx->m_conn != nullptr && !IS_INVALID_SOCKET (request.ctx->m_conn->fd))
+		      {
+			(void) ::shutdown (request.ctx->m_conn->fd, SHUT_RDWR);
+		      }
+		    this->wakeup_blocked_worker (std::move (request.ctx->m_send.m_blocker));
+		    this->wakeup_blocked_worker (std::move (request.ctx->m_send.m_room));
+		    css_prepare_shutdown_conn (request.ctx->m_conn);
+		    css_free_conn (request.ctx->m_conn);
+		    m_parent->retire_context (request.ctx);
+		  }
+		else if (request.type == message_type::SHUTDOWN_CLIENT)
+		  {
+		    if (request.conn != nullptr && !IS_INVALID_SOCKET (request.conn->fd))
+		      {
+			(void) ::shutdown (request.conn->fd, SHUT_RDWR);
+		      }
+		    this->wakeup_blocked_worker (request.waiter_handle);
+		  }
+	      }
+	  }
       }
   }
 
@@ -2347,7 +2519,7 @@ respond:
     std::chrono::time_point<std::chrono::steady_clock> start, end;
     std::shared_ptr<message_blocker> transmission_blocker;
     std::shared_ptr<message_blocker> room;
-    std::vector<cubbase::span<std::byte>> *packets;
+    cubmem::vector<cubbase::span<std::byte>> *packets;
     result status, io_status;
     int mtx;
 
@@ -2360,7 +2532,10 @@ respond:
       }
     rmutex_unlock (m_entry, &ctx->m_conn->rmutex);
 
-    io_status = ctx->m_recv.m_receiver.drain (ctx->m_conn->fd, m_recv_budget);
+    {
+      scoped_conn_entry bind_conn (m_entry, ctx->m_conn);
+      io_status = ctx->m_recv.m_receiver.drain (ctx->m_conn->fd, m_recv_budget);
+    }
     if (io_status == result::PeerReset || io_status == result::Error)
       {
 	er_log_conn (__FILE__, __LINE__, "connection::worker->handle_reception: status = %d\n", io_status);
@@ -2397,43 +2572,57 @@ respond:
       {
 	return result::Error;
       }
+    bool rmutex_held = true;
 
     end = std::chrono::steady_clock::now ();
     m_stats.add (statistics::worker::BLOCKED_RMUTEX,
 		 std::chrono::duration_cast<std::chrono::microseconds> (end - start).count ());
 
-    /* received at least one packet */
-    packets = ctx->m_recv.m_receiver.get_result ();
-    for (auto &packet : *packets)
+    try
       {
-	status = this->handle_packet (ctx, packet);
+	/* received at least one packet */
+	packets = ctx->m_recv.m_receiver.get_result ();
+	for (auto &packet : *packets)
+	  {
+	    status = this->handle_packet (ctx, packet);
 
-	if (status == result::Skewed)
-	  {
-	    /* the packet must be ignored */
-	    ctx->m_recv.m_receiver.release (packet.data ());
-	  }
-	else if (status == result::ClosedConnection)
-	  {
-	    er_log_conn (__FILE__, __LINE__, "connection::worker->handle_reception: requested to close the connection\n");
-	    mtx = rmutex_unlock (m_entry, &ctx->m_conn->rmutex);
-	    if (mtx != NO_ERROR)
+	    if (status == result::Skewed)
 	      {
-		return result::Error;
+		/* the packet must be ignored */
+		ctx->m_recv.m_receiver.release (packet.data ());
 	      }
-	    this->handle_connection_close (ctx);
-	    return status;
+	    else if (status == result::ClosedConnection)
+	      {
+		er_log_conn (__FILE__, __LINE__, "connection::worker->handle_reception: requested to close the connection\n");
+		rmutex_held = false;
+		mtx = rmutex_unlock (m_entry, &ctx->m_conn->rmutex);
+		if (mtx != NO_ERROR)
+		  {
+		    return result::Error;
+		  }
+		this->handle_connection_close (ctx);
+		return status;
+	      }
 	  }
-      }
 
-    /* release m_conn */
-    mtx = rmutex_unlock (m_entry, &ctx->m_conn->rmutex);
-    if (mtx != NO_ERROR)
+	/* release m_conn */
+	rmutex_held = false;
+	mtx = rmutex_unlock (m_entry, &ctx->m_conn->rmutex);
+	if (mtx != NO_ERROR)
+	  {
+	    return result::Error;
+	  }
+
+	packets->clear ();
+      }
+    catch (...)
       {
-	return result::Error;
+	if (rmutex_held)
+	  {
+	    (void) rmutex_unlock (m_entry, &ctx->m_conn->rmutex);
+	  }
+	throw;
       }
-
-    packets->clear ();
 
     return io_status;
   }
@@ -2481,7 +2670,15 @@ respond:
       {
 	return result::Pending;
       }
-    status = this->handle_reception (ctx, in_exhausted);
+    try
+      {
+	status = this->handle_reception (ctx, in_exhausted);
+      }
+    catch (...)
+      {
+	this->release_reading (ctx);
+	throw;
+      }
     this->release_reading (ctx);
 
     return status;
@@ -2534,7 +2731,7 @@ respond:
   result worker::eager_drain (context *ctx, cubthread::entry *entry,
 			      statistics::metrics<statistics::context> &recv_stats, int &count_out, bool &more_data_out)
   {
-    std::vector<cubbase::span<std::byte>> *packets;
+    cubmem::vector<cubbase::span<std::byte>> *packets;
     result status, io_status;
     int r;
 
@@ -2631,7 +2828,10 @@ respond:
     for (int i = 0; i < ctx->m_recv.m_eager_counted; i++)
       {
 	ctx->m_conn->start_request ();
-	css_push_server_task (*ctx->m_conn, cubthread::task_submission_options ());
+	{
+	  scoped_conn_entry bind_conn (cubthread::tl_Entry_p, ctx->m_conn);
+	  css_push_server_task (*ctx->m_conn, cubthread::task_submission_options ());
+	}
       }
     ctx->m_recv.m_eager_counted = 0;
   }
@@ -2816,71 +3016,81 @@ respond:
 	ctx = it->second.ctx;
 	ctx->m_stats.set (statistics::context::LAST_ACTIVE_NS, m_timens);
 
-	if (it->second.events & EPOLLIN)
+	try
 	  {
-	    er_log_conn (__FILE__, __LINE__,
-			 "connection::worker->handle_exhausted: try to receive from fd = %d\n", ctx->m_conn->fd);
-
-	    status = this->receive_if_free (ctx, true);
-	    if (status == result::ClosedConnection || status == result::PeerReset)
-	      {
-		it = m_exhausted.erase (it);
-		continue;
-	      }
-	    if (status == result::Error)
-	      {
-		er_log_conn (__FILE__, __LINE__, "connection::worker->handle_exhausted: handle_reception failed");
-		return false;
-	      }
-	    if (status == result::Pending)
+	    if (it->second.events & EPOLLIN)
 	      {
 		er_log_conn (__FILE__, __LINE__,
-			     "connection::worker->handle_exhausted: complete the reception: fd = %d\n", ctx->m_conn->fd);
+			     "connection::worker->handle_exhausted: try to receive from fd = %d\n", ctx->m_conn->fd);
 
-		assert (it->second.events & EPOLLIN);
-
-		it->second.events &= ~EPOLLIN;
-		if (!it->second.events)
+		status = this->receive_if_free (ctx, true);
+		if (status == result::ClosedConnection || status == result::PeerReset)
 		  {
 		    it = m_exhausted.erase (it);
-		    er_log_conn (__FILE__, __LINE__,
-				 "connection::worker->handle_exhausted: remove context from exhausted list: fd = %d\n", ctx->m_conn->fd);
 		    continue;
+		  }
+		if (status == result::Error)
+		  {
+		    er_log_conn (__FILE__, __LINE__, "connection::worker->handle_exhausted: handle_reception failed");
+		    return false;
+		  }
+		if (status == result::Pending)
+		  {
+		    er_log_conn (__FILE__, __LINE__,
+				 "connection::worker->handle_exhausted: complete the reception: fd = %d\n", ctx->m_conn->fd);
+
+		    assert (it->second.events & EPOLLIN);
+
+		    it->second.events &= ~EPOLLIN;
+		    if (!it->second.events)
+		      {
+			it = m_exhausted.erase (it);
+			er_log_conn (__FILE__, __LINE__,
+				     "connection::worker->handle_exhausted: remove context from exhausted list: fd = %d\n", ctx->m_conn->fd);
+			continue;
+		      }
+		  }
+	      }
+	    if (it->second.events & EPOLLOUT)
+	      {
+		er_log_conn (__FILE__, __LINE__,
+			     "connection::worker->handle_exhausted: try to send to fd = %d\n", ctx->m_conn->fd);
+
+		status = this->handle_transmission (ctx, true);
+		if (status == result::ClosedConnection || status == result::PeerReset)
+		  {
+		    it = m_exhausted.erase (it);
+		    continue;
+		  }
+		if (status == result::Error)
+		  {
+		    er_log_conn (__FILE__, __LINE__, "connection::worker->handle_exhausted: handle_transmission failed");
+		    return false;
+		  }
+		if (status == result::Ok || status == result::Pending)
+		  {
+		    er_log_conn (__FILE__, __LINE__,
+				 "connection::worker->handle_exhausted: complete the transmission: fd = %d\n", ctx->m_conn->fd);
+
+		    assert (it->second.events & EPOLLOUT);
+
+		    it->second.events &= ~EPOLLOUT;
+		    if (!it->second.events)
+		      {
+			it = m_exhausted.erase (it);
+			er_log_conn (__FILE__, __LINE__,
+				     "connection::worker->handle_exhausted: remove context from exhausted list: fd = %d\n", ctx->m_conn->fd);
+			continue;
+		      }
 		  }
 	      }
 	  }
-	if (it->second.events & EPOLLOUT)
+	catch (const std::bad_alloc &)
 	  {
-	    er_log_conn (__FILE__, __LINE__,
-			 "connection::worker->handle_exhausted: try to send to fd = %d\n", ctx->m_conn->fd);
-
-	    status = this->handle_transmission (ctx, true);
-	    if (status == result::ClosedConnection || status == result::PeerReset)
-	      {
-		it = m_exhausted.erase (it);
-		continue;
-	      }
-	    if (status == result::Error)
-	      {
-		er_log_conn (__FILE__, __LINE__, "connection::worker->handle_exhausted: handle_transmission failed");
-		return false;
-	      }
-	    if (status == result::Ok || status == result::Pending)
-	      {
-		er_log_conn (__FILE__, __LINE__,
-			     "connection::worker->handle_exhausted: complete the transmission: fd = %d\n", ctx->m_conn->fd);
-
-		assert (it->second.events & EPOLLOUT);
-
-		it->second.events &= ~EPOLLOUT;
-		if (!it->second.events)
-		  {
-		    it = m_exhausted.erase (it);
-		    er_log_conn (__FILE__, __LINE__,
-				 "connection::worker->handle_exhausted: remove context from exhausted list: fd = %d\n", ctx->m_conn->fd);
-		    continue;
-		  }
-	      }
+	    this->log_bad_alloc ("exhausted");
+	    m_exhausted.erase (it);
+	    this->close_on_bad_alloc (ctx);
+	    break;
 	  }
 	it++;
       }
@@ -3025,53 +3235,69 @@ respond:
 	/* criterion time to use during this loop */
 	m_timens = this->get_time_ns (CLOCK_MONOTONIC);
 
+	/* catch per event so a bad_alloc on one EPOLLET socket never drops later events in this round */
 	for (i = 0; i < nfds; i++)
 	  {
 	    assert (events[i].data.ptr);
 
 	    ctx = reinterpret_cast<context *> (events[i].data.ptr);
-	    if ((events[i].events & (EPOLLHUP | EPOLLRDHUP | EPOLLERR)) &&
-		ctx->m_conn->fd != m_eventfd &&
-		ctx->m_conn->fd != m_timerfd)
+	    try
 	      {
-		this->handle_hangup_or_error (ctx, events[i].events & EPOLLERR);
-		continue;
+		if ((events[i].events & (EPOLLHUP | EPOLLRDHUP | EPOLLERR)) &&
+		    ctx->m_conn->fd != m_eventfd &&
+		    ctx->m_conn->fd != m_timerfd)
+		  {
+		    this->handle_hangup_or_error (ctx, events[i].events & EPOLLERR);
+		    continue;
+		  }
+		ctx->m_stats.set (statistics::context::LAST_ACTIVE_NS, m_timens);
+		if (events[i].events & EPOLLIN)
+		  {
+		    if (ctx->m_conn->fd == m_eventfd)
+		      {
+			eventfds[0] = true;
+			continue;
+		      }
+		    else if (ctx->m_conn->fd == m_timerfd)
+		      {
+			eventfds[1] = true;
+			continue;
+		      }
+		    if (fi_test_once (m_entry, FI_TEST_CONNECTION_WORKER_EVENT_BAD_ALLOC))
+		      {
+			throw std::bad_alloc ();
+		      }
+		    status = this->receive_if_free (ctx, false);
+		    if (status == result::ClosedConnection || status == result::PeerReset)
+		      {
+			continue;
+		      }
+		    if (status == result::Error)
+		      {
+			er_log_conn (__FILE__, __LINE__, "connection::worker->run: handle_reception failed");
+			return false;
+		      }
+		  }
+		if (events[i].events & EPOLLOUT)
+		  {
+		    status = this->handle_transmission (ctx, false);
+		    if (status == result::ClosedConnection || status == result::PeerReset)
+		      {
+			continue;
+		      }
+		    if (status == result::Error)
+		      {
+			er_log_conn (__FILE__, __LINE__, "connection::worker->run: handle_transmission failed");
+			return false;
+		      }
+		  }
 	      }
-	    ctx->m_stats.set (statistics::context::LAST_ACTIVE_NS, m_timens);
-	    if (events[i].events & EPOLLIN)
+	    catch (const std::bad_alloc &)
 	      {
-		if (ctx->m_conn->fd == m_eventfd)
+		this->log_bad_alloc ("event");
+		if (ctx->m_conn != nullptr && ctx->m_conn->fd != m_eventfd && ctx->m_conn->fd != m_timerfd)
 		  {
-		    eventfds[0] = true;
-		    continue;
-		  }
-		else if (ctx->m_conn->fd == m_timerfd)
-		  {
-		    eventfds[1] = true;
-		    continue;
-		  }
-		status = this->receive_if_free (ctx, false);
-		if (status == result::ClosedConnection || status == result::PeerReset)
-		  {
-		    continue;
-		  }
-		if (status == result::Error)
-		  {
-		    er_log_conn (__FILE__, __LINE__, "connection::worker->run: handle_reception failed");
-		    return false;
-		  }
-	      }
-	    if (events[i].events & EPOLLOUT)
-	      {
-		status = this->handle_transmission (ctx, false);
-		if (status == result::ClosedConnection || status == result::PeerReset)
-		  {
-		    continue;
-		  }
-		if (status == result::Error)
-		  {
-		    er_log_conn (__FILE__, __LINE__, "connection::worker->run: handle_transmission failed");
-		    return false;
+		    this->close_on_bad_alloc (ctx);
 		  }
 	      }
 	  }
@@ -3079,20 +3305,39 @@ respond:
 	/* exhausted */
 	if (m_exhausted.size () > 0)
 	  {
-	    if (!this->handle_exhausted ())
+	    try
 	      {
-		er_log_conn (__FILE__, __LINE__, "connection::worker->run: handle_exhausted failed");
-		return false;
+		if (!this->handle_exhausted ())
+		  {
+		    er_log_conn (__FILE__, __LINE__, "connection::worker->run: handle_exhausted failed");
+		    return false;
+		  }
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		this->log_bad_alloc ("exhausted");
 	      }
 	  }
 
 	/* lazy handling */
 	if (eventfds[0] || eventfds[1])
 	  {
-	    if (!this->eventfd_handler (eventfds))
+	    try
 	      {
-		er_log_conn (__FILE__, __LINE__, "connection::worker->run: eventfd_handler failed");
-		return false;
+		if (!this->eventfd_handler (eventfds))
+		  {
+		    er_log_conn (__FILE__, __LINE__, "connection::worker->run: eventfd_handler failed");
+		    return false;
+		  }
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		this->log_bad_alloc ("eventfd");
+		(void) this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
+		{
+		  this->handle_message_queue ();
+		  return true;
+		});
 	      }
 	  }
 
@@ -3101,7 +3346,19 @@ respond:
 	 * and the session never expires. Release it here, after this round no longer refers to the context. */
 	if (!m_removed_context.empty ())
 	  {
-	    this->purge_stale_contexts ();
+	    try
+	      {
+		this->purge_stale_contexts ();
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		this->log_bad_alloc ("purge");
+		(void) this->eventfd_addtimer (timer_type::QUEUE, timer_latency::LOW_LATENCY, [this] ()
+		{
+		  this->handle_message_queue ();
+		  return true;
+		});
+	      }
 	  }
       }
 

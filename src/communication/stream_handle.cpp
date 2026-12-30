@@ -28,6 +28,8 @@
 #include <chrono>
 #include <cstdint>
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -64,7 +66,7 @@ namespace
   close_source (THREAD_ENTRY *thread_p, stream_source *source)
   {
     source->close (thread_p);
-    delete source;
+    shmem_delete (SHMEM_ID_SESSION_TABLE, source);
   }
 
   const char *const TOO_MANY_HANDLES = "too many stream handles open in this transaction";
@@ -94,11 +96,12 @@ namespace
   };
 }
 
-stream_handle_table::stream_handle_table ()
+stream_handle_table::stream_handle_table (cubmem::heap_id heap_id)
   : m_mutex ()
-  , m_entries ()
-  , m_tran_counts ()
-  , m_requests ()
+  , m_heap_id (heap_id)
+  , m_entries (heap_id)
+  , m_tran_counts (heap_id)
+  , m_requests (heap_id)
   , m_requests_done ()
   , m_size (0)
   , m_request_count (0)
@@ -168,7 +171,7 @@ bool
 stream_handle_table::begin_open (THREAD_ENTRY *thread_p, int tran_index, int *error_code)
 {
   std::lock_guard<std::mutex> lock (m_mutex);
-  std::map<int, int>::const_iterator count = m_tran_counts.find (tran_index);
+  cubmem::map<int, int>::const_iterator count = m_tran_counts.find (tran_index);
 
   /* a request that found the table before its session ended */
   if (m_closed)
@@ -223,7 +226,7 @@ stream_handle_table::get_source (THREAD_ENTRY *thread_p, std::int64_t handle, in
 void
 stream_handle_table::put (THREAD_ENTRY *thread_p, std::int64_t handle)
 {
-  std::vector<stream_source *> to_close;
+  close_vec to_close (m_heap_id);
 
   {
     std::lock_guard<std::mutex> lock (m_mutex);
@@ -249,7 +252,7 @@ stream_handle_table::put (THREAD_ENTRY *thread_p, std::int64_t handle)
 void
 stream_handle_table::release (THREAD_ENTRY *thread_p, std::int64_t handle, int tran_index)
 {
-  std::vector<stream_source *> to_close;
+  close_vec to_close (m_heap_id);
 
   {
     std::lock_guard<std::mutex> lock (m_mutex);
@@ -268,7 +271,7 @@ stream_handle_table::release (THREAD_ENTRY *thread_p, std::int64_t handle, int t
 void
 stream_handle_table::end_tran (THREAD_ENTRY *thread_p, int tran_index, stream_holder_stuck_fn holder_is_stuck)
 {
-  std::vector<stream_source *> to_close;
+  close_vec to_close (m_heap_id);
 
   if (m_size.load () == 0 && m_request_count.load () == 0)
     {
@@ -302,7 +305,7 @@ stream_handle_table::end_tran (THREAD_ENTRY *thread_p, int tran_index, stream_ho
 void
 stream_handle_table::end_client (THREAD_ENTRY *thread_p, int client_id)
 {
-  std::vector<stream_source *> to_close;
+  close_vec to_close (m_heap_id);
 
   if (m_size.load () == 0)
     {
@@ -331,7 +334,7 @@ stream_handle_table::end_client (THREAD_ENTRY *thread_p, int client_id)
 void
 stream_handle_table::clear (THREAD_ENTRY *thread_p, stream_holder_stuck_fn holder_is_stuck)
 {
-  std::vector<stream_source *> to_close;
+  close_vec to_close (m_heap_id);
 
   {
     std::unique_lock<std::mutex> lock (m_mutex);
@@ -377,7 +380,7 @@ stream_handle_table::add_request_locked (int tran_index, THREAD_ENTRY *thread_p,
 void
 stream_handle_table::remove_request_locked (THREAD_ENTRY *thread_p, std::int64_t handle)
 {
-  for (std::vector<request>::iterator it = m_requests.begin (); it != m_requests.end (); ++it)
+  for (cubmem::vector<request>::iterator it = m_requests.begin (); it != m_requests.end (); ++it)
     {
       if (it->thread_p == thread_p && it->handle == handle)
 	{
@@ -422,7 +425,7 @@ stream_handle_table::uncount (entry &e)
     }
   e.counted = false;
 
-  std::map<int, int>::iterator count = m_tran_counts.find (e.tran_index);
+  cubmem::map<int, int>::iterator count = m_tran_counts.find (e.tran_index);
 
   if (count != m_tran_counts.end () && --count->second <= 0)
     {
@@ -432,7 +435,7 @@ stream_handle_table::uncount (entry &e)
 
 /* the caller holds m_mutex; the source is closed by the caller after it lets the mutex go */
 void
-stream_handle_table::release_locked (entry_map::iterator it, std::vector<stream_source *> &to_close)
+stream_handle_table::release_locked (entry_map::iterator it, close_vec &to_close)
 {
   /* off the limits at once, so that a reused tran_index is never charged for it */
   uncount (it->second);
@@ -450,7 +453,7 @@ stream_handle_table::release_locked (entry_map::iterator it, std::vector<stream_
 
 /* outside the mutex: a consumer's close may take as long as it needs */
 void
-stream_handle_table::close_all (THREAD_ENTRY *thread_p, std::vector<stream_source *> &to_close)
+stream_handle_table::close_all (THREAD_ENTRY *thread_p, close_vec &to_close)
 {
   for (stream_source *source : to_close)
     {

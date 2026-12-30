@@ -23,32 +23,32 @@
 #define _FILESYS_PARSER_HPP_
 
 #include <filesystem>
-#include <string>
-#include <vector>
-#include <set>
+#include <string_view>
 #include <algorithm>
 #include <charconv>
 #include <limits>
 
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 namespace os::parser
 {
-  std::vector<std::string> string_to_vector (const std::string str, const char separator);
-  std::vector<std::string> string_to_vector (const std::string str, const std::string separator);
+  cubmem::vector<cubmem::string> string_to_vector (const std::string_view str, const char separator);
+  cubmem::vector<cubmem::string> string_to_vector (const std::string_view str, const std::string_view separator);
 
-  /* e.g., 0 to std::set { 0 }		*/
-  /*	   0-2 to std::set { 0, 1, 2 }	*/
+  /* e.g., 0 to set { 0 }		*/
+  /*	   0-2 to set { 0, 1, 2 }	*/
   template <typename V>
-  std::set<V> range_to_set (const std::string_view chunk)
+  cubmem::set<V> range_to_set (const std::string_view chunk)
   {
-    std::set<V> set;
+    cubmem::set<V> set (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
     std::size_t delimiter;
     V start, end;
     V i;
 
     delimiter = chunk.find ('-');
-    if (delimiter == std::string::npos)
+    if (delimiter == std::string_view::npos)
       {
 	auto [ptr, er] = std::from_chars (chunk.data (), chunk.data () + chunk.size (), i);
 	if (er == std::errc ())
@@ -74,16 +74,16 @@ namespace os::parser
     return set;
   }
 
-  /* e.g., 0,4-6 to std::set { 0, 4, 5, 6 }	*/
+  /* e.g., 0,4-6 to set { 0, 4, 5, 6 }	*/
   template <typename V>
-  std::set<V> range_set_to_set (const std::string_view line)
+  cubmem::set<V> range_set_to_set (const std::string_view line)
   {
     std::string_view item;
-    std::set<V> set;
+    cubmem::set<V> set (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
     V pos, end;
 
     pos = 0;
-    while ((end = line.find (',', pos)) != std::string::npos)
+    while ((end = line.find (',', pos)) != std::string_view::npos)
       {
 	item = line.substr (pos, end - pos);
 	pos = end + 1;
@@ -97,9 +97,9 @@ namespace os::parser
   }
 
   template <typename V>
-  std::set<V> intersection (std::set<V> &a, std::set<V> &b)
+  cubmem::set<V> intersection (cubmem::set<V> &a, cubmem::set<V> &b)
   {
-    std::set<V> set;
+    cubmem::set<V> set (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
 
     if (a.empty () || b.empty ())
       {

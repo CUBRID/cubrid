@@ -21,6 +21,7 @@
 #include "lockfree_bitmap.hpp"
 #include "lockfree_transaction_descriptor.hpp"
 #include "lockfree_transaction_system.hpp"
+#include "memory_private_allocator.hpp"
 
 #include <cassert>
 #include <new>
@@ -36,7 +37,11 @@ namespace lockfree
     //
     table::table (system &sys, reclaimable_owner &owner)
       : m_sys (sys)
+#if defined (SERVER_MODE)
+      , m_all (cubmem::alloc_new_array<descriptor> ((HL_HEAPID) m_sys.get_heap_id (), m_sys.get_max_transaction_count ()))
+#else
       , m_all (new descriptor[m_sys.get_max_transaction_count ()] ())
+#endif
       , m_global_tranid { 0 }
       , m_min_active_tranid { 0 }
       , m_owner (owner)
@@ -60,7 +65,11 @@ namespace lockfree
 
     table::~table ()
     {
+#if defined (SERVER_MODE)
+      cubmem::alloc_delete_array ((HL_HEAPID) m_sys.get_heap_id (), m_all);
+#else
       delete [] m_all;
+#endif
     }
 
     descriptor &

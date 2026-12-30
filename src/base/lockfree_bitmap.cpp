@@ -21,6 +21,8 @@
 #include "memory_alloc.h"
 
 #include <cassert>
+#include <new>
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -29,7 +31,8 @@ namespace lockfree
   const float bitmap::FULL_USAGE_RATIO = 1.0f;
   const float bitmap::NINTETYFIVE_PERCENTILE_USAGE_RATIO = 0.95f;
 
-  static void lf_bitmap_init (LF_BITMAP *bitmap, LF_BITMAP_STYLE style, int entries_cnt, float usage_threshold);
+  static bool lf_bitmap_init (LF_BITMAP *bitmap, LF_BITMAP_STYLE style, int entries_cnt, float usage_threshold,
+			      std::uintptr_t heap_id);
   static void lf_bitmap_destroy (LF_BITMAP *bitmap);
   static int lf_bitmap_get_entry (LF_BITMAP *bitmap);
   static void lf_bitmap_free_entry (LF_BITMAP *bitmap, int entry_idx);
@@ -41,6 +44,7 @@ namespace lockfree
     , style (chunking_style::ONE_CHUNK)
     , usage_threshold (FULL_USAGE_RATIO)
     , start_idx { 0 }
+    , m_heap_id (0)
   {
   }
 
@@ -49,10 +53,10 @@ namespace lockfree
     destroy ();
   }
 
-  void
-  bitmap::init (chunking_style style_arg, int entries_count_arg, float usage_ratio_arg)
+  bool
+  bitmap::init (chunking_style style_arg, int entries_count_arg, float usage_ratio_arg, std::uintptr_t heap_id)
   {
-    lf_bitmap_init (this, style_arg, entries_count_arg, usage_ratio_arg);
+    return lf_bitmap_init (this, style_arg, entries_count_arg, usage_ratio_arg, heap_id);
   }
 
   void
@@ -79,8 +83,9 @@ namespace lockfree
     return ((float) entry_count_in_use.load ()) >= usage_threshold * entry_count;
   }
 
-  static void
-  lf_bitmap_init (LF_BITMAP *bitmap, LF_BITMAP_STYLE style, int entries_cnt, float usage_threshold)
+  static bool
+  lf_bitmap_init (LF_BITMAP *bitmap, LF_BITMAP_STYLE style, int entries_cnt, float usage_threshold,
+		  std::uintptr_t heap_id)
   {
     size_t chunk_count;
     unsigned int mask, chunk;
@@ -99,13 +104,36 @@ namespace lockfree
 	bitmap->usage_threshold = 1.0f;
       }
     bitmap->start_idx = 0;
+    bitmap->m_heap_id = heap_id;
 
     /* initialize bitfield */
     chunk_count = (size_t) CEIL_PTVDIV (entries_cnt, LF_BITFIELD_WORD_SIZE);
-    bitmap->bitfield = new std::atomic<unsigned int>[chunk_count] ();
-    for (size_t it = 0; it < chunk_count; it++)
+    if (heap_id != 0)
       {
-	bitmap->bitfield[it] = 0;
+	bitmap->bitfield = (std::atomic<unsigned int> *) db_heap_alloc ((HL_HEAPID) heap_id,
+			   chunk_count * sizeof (std::atomic<unsigned int>));
+	if (bitmap->bitfield == NULL)
+	  {
+	    bitmap->entry_count = 0;
+	    return false;
+	  }
+	for (size_t it = 0; it < chunk_count; it++)
+	  {
+	    bitmap->bitfield[it].store (0, std::memory_order_relaxed);
+	  }
+      }
+    else
+      {
+	bitmap->bitfield = shmem_new_array (SHMEM_ID_LOCK_TABLE, std::atomic<unsigned int>, chunk_count);
+	if (bitmap->bitfield == NULL)
+	  {
+	    bitmap->entry_count = 0;
+	    return false;
+	  }
+	for (size_t it = 0; it < chunk_count; it++)
+	  {
+	    bitmap->bitfield[it].store (0, std::memory_order_relaxed);
+	  }
       }
 
     /* pad out the rest bits with 1, It will simplify the code in lf_bitmap_get_entry() */
@@ -119,14 +147,26 @@ namespace lockfree
 	  }
 	bitmap->bitfield[chunk_count - 1] = chunk;
       }
+    return true;
   }
 
   static void
   lf_bitmap_destroy (LF_BITMAP *bitmap)
   {
     assert (bitmap != NULL);
-    delete [] bitmap->bitfield;
-    bitmap->bitfield = NULL;
+    if (bitmap->bitfield != NULL)
+      {
+	if (bitmap->m_heap_id != 0)
+	  {
+	    db_heap_free ((HL_HEAPID) bitmap->m_heap_id, bitmap->bitfield);
+	  }
+	else
+	  {
+	    shmem_delete_array (SHMEM_ID_LOCK_TABLE, bitmap->bitfield);
+	  }
+	bitmap->bitfield = NULL;
+      }
+    bitmap->m_heap_id = 0;
     bitmap->entry_count = 0;
     bitmap->entry_count_in_use = 0;
     bitmap->style = LF_BITMAP_ONE_CHUNK;

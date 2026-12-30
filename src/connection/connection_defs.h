@@ -522,6 +522,11 @@ struct css_conn_entry
   struct session_state *session_p;	/* session object for current request */
 
   SESSION_ID session_id;
+  bool is_emergency_dba_slot;
+  bool emergency_admission_checked;
+  bool is_dba_admin;
+  INT64 emergency_auth_deadline_ms;
+  size_t emergency_alloc_bytes;
 #else
   FILE *file;
   CSS_QUEUE_ENTRY *request_queue;	/* the header for unseen requests */

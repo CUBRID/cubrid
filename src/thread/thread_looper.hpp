@@ -184,8 +184,10 @@ namespace cubthread
 	assert (i == 0 || m_periods[i - 1] < m_periods[i]);
       }
 
-    m_setup_period = std::bind (&looper::setup_increasing_waits, std::ref (*this), std::placeholders::_1,
-				std::placeholders::_2);
+    m_setup_period = [this] (bool &is_timed_wait, delta_time &period)
+    {
+      setup_increasing_waits (is_timed_wait, period);
+    };
 
     m_wait_type = INCREASING_WAITS;
   }

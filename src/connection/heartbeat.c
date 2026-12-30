@@ -68,6 +68,7 @@
 #include "system_parameter.h"
 #include "error_manager.h"
 #include "connection_defs.h"
+#include "memory_segment.h"
 
 #if defined(CS_MODE)
 #include "client_support.h"
@@ -265,7 +266,7 @@ hb_make_set_hbp_register (int type)
   char *p, *last;
   char **argv;
 
-  hbp_register = (HBP_PROC_REGISTER *) malloc (sizeof (HBP_PROC_REGISTER));
+  hbp_register = (HBP_PROC_REGISTER *) shmem_alloc (SHMEM_ID_CONN_TABLE, sizeof (HBP_PROC_REGISTER));
   if (NULL == hbp_register)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HBP_PROC_REGISTER));
@@ -327,11 +328,11 @@ hb_register_to_master (CSS_CONN_ENTRY * conn, int type)
 	  goto error_return;
 	}
     }
-  free_and_init (hbp_register);
+  shmem_free_and_init (hbp_register);
   return (NO_ERROR);
 
 error_return:
-  free_and_init (hbp_register);
+  shmem_free_and_init (hbp_register);
   return (ER_FAILED);
 }
 

@@ -33,6 +33,7 @@
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
 #endif /* defined (SERVER_MODE) || defined (SA_MODE) */
+#include "memory_segment.h"
 
 #include <assert.h>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -78,6 +79,7 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_FILE_IO_WRITE_PARTS2, fi_handler_random_exit, FI_INIT_STATE},
   {FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL, fi_handler_fail, FI_INIT_STATE},
+  {FI_TEST_QEXEC_GBY_PX_TASK_ALLOC_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER, fi_handler_exit, FI_INIT_STATE},
   {FI_TEST_FILE_MANAGER_DESTROY_HOLD, fi_handler_hold, FI_INIT_STATE},
@@ -100,10 +102,12 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_DBLINK_2PC_CRASH_BETWEEN_6_7, fi_handler_exit, FI_INIT_STATE},
   {FI_TEST_DBLINK_2PC_PREPARE_LOCAL_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_DBLINK_2PC_CRASH_BEFORE_ABORT_DELIVERY, fi_handler_exit, FI_INIT_STATE},
+  {FI_TEST_DBLINK_2PC_WORKER_TASK_ALLOC_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_CONNECTION_WORKER_NEW_CLIENT_REGISTER_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_CONNECTION_WORKER_TAKEOVER_REGISTER_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_CONNECTION_WORKER_QUEUE_TIMER_STOP_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_CONNECTION_WORKER_CLOSE_HOLD, fi_handler_hold, FI_INIT_STATE},
+  {FI_TEST_CONNECTION_WORKER_EVENT_BAD_ALLOC, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_SERIAL_DDL_UNDO_HOLD_AFTER_CLR, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_SERIAL_REPL_APPLY_HOLD, fi_handler_hold, FI_INIT_STATE},
   {FI_TEST_SERIAL_APPLIER_DDL_WRITE_HOLD, fi_handler_hold, FI_INIT_STATE},
@@ -167,7 +171,7 @@ fi_thread_init (THREAD_ENTRY * thread_p)
 
   if (thread_p->fi_test_array == NULL)
     {
-      thread_p->fi_test_array = (FI_TEST_ITEM *) malloc (sizeof (fi_Test_array));
+      thread_p->fi_test_array = (FI_TEST_ITEM *) shmem_alloc (SHMEM_ID_THREAD_MGR, sizeof (fi_Test_array));
       if (thread_p->fi_test_array == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (fi_Test_array));
@@ -215,7 +219,7 @@ fi_thread_final (THREAD_ENTRY * thread_p)
 
   if (thread_p->fi_test_array != NULL)
     {
-      free_and_init (thread_p->fi_test_array);
+      shmem_free_and_init (thread_p->fi_test_array);
     }
 #endif
 

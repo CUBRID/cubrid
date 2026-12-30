@@ -43,7 +43,7 @@ template <typename ... Args>
 cubmem::block pack_data_block (Args &&... args)
 {
   packing_packer packer;
-  cubmem::extensible_block eb;
+  cubmem::extensible_block eb (cubmem::PL_SERVER_BLOCK_ALLOCATOR);
   packer.set_buffer_and_pack_all (eb, std::forward<Args> (args)...);
   cubmem::block b (packer.get_current_size(), eb.release_ptr());
   return b;

@@ -49,11 +49,13 @@ namespace cubconn
 {
   transmitter::transmitter (statistics::metrics<statistics::context> *stats) :
     m_buf (IOV_MAX),
+    m_deleter (shmem_heap_id (SHMEM_ID_COMM_BUF)),
     m_stats (stats)
   {
   }
 
-  transmitter::transmitter ()
+  transmitter::transmitter () :
+    m_deleter (shmem_heap_id (SHMEM_ID_COMM_BUF))
   {
   }
 

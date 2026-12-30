@@ -559,6 +559,7 @@ namespace cubpacking
     align (INT_ALIGNMENT);
   }
 
+#if !defined (SERVER_MODE)
   void
   unpacker::unpack_large_string (std::string &str)
   {
@@ -614,6 +615,7 @@ namespace cubpacking
   {
     pack_string (str);
   }
+#endif
 
   size_t
   packer::get_packed_size_overloaded (const char *value, size_t curr_offset)
@@ -627,6 +629,55 @@ namespace cubpacking
     pack_c_string (str, strlen (str));
   }
 
+  bool
+  unpacker::unpack_string_view (const char *&data, size_t &len)
+  {
+    data = nullptr;
+    len = 0;
+
+    if (check_range (m_ptr, m_end_ptr, 1) != NO_ERROR)
+      {
+	er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
+	m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	return false;
+      }
+
+    len = OR_GET_BYTE (m_ptr);
+    m_ptr++;
+
+    if (len == LARGE_STRING_CODE)
+      {
+	align (INT_ALIGNMENT);
+	if (check_range (m_ptr, m_end_ptr, OR_INT_SIZE) != NO_ERROR)
+	  {
+	    er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
+	    m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+	    return false;
+	  }
+	len = OR_GET_INT (m_ptr);
+	m_ptr += OR_INT_SIZE;
+	if (len > 0)
+	  {
+	    if (check_range (m_ptr, m_end_ptr, len) != NO_ERROR)
+	      {
+		er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERFACE_NOT_ENOUGH_DATA_SIZE, 0);
+		m_error_code = ER_INTERFACE_NOT_ENOUGH_DATA_SIZE;
+		return false;
+	      }
+	    data = m_ptr;
+	    m_ptr += len;
+	  }
+	align (INT_ALIGNMENT);
+	return true;
+      }
+
+    data = m_ptr;
+    m_ptr += len;
+    align (INT_ALIGNMENT);
+    return true;
+  }
+
+#if !defined (SERVER_MODE)
   void
   unpacker::unpack_string (std::string &str)
   {
@@ -662,6 +713,7 @@ namespace cubpacking
   {
     return unpack_string (str);
   }
+#endif
 
   size_t
   packer::get_packed_c_string_size (const char *str, const size_t str_size, const size_t curr_offset)

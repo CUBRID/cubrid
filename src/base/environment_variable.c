@@ -32,6 +32,7 @@
 #include "porting.h"
 #include "error_code.h"
 #include "environment_variable.h"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -496,14 +497,14 @@ envvar_trim_char (char *env_val, const int c)
 
   if (*env_val == c && size > 2)
     {
-      buf = (char *) malloc (1 + size);
+      buf = (char *) shmem_alloc (SHMEM_ID_BOOT_CONFIG, 1 + size);
       if (buf != NULL)
 	{
 	  strcpy (buf, env_val);
 	  strncpy (env_val, buf + 1, size - 2);
 	  env_val[size - 2] = '\0';
 
-	  free (buf);
+	  shmem_free (buf);
 	}
     }
 }

@@ -22,6 +22,9 @@
 #ifndef _CONNECTION_WORKER_HPP_
 #define _CONNECTION_WORKER_HPP_
 
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
+
 #include <atomic>
 #include <thread>
 #include <array>
@@ -221,7 +224,7 @@ namespace cubconn::connection
       bool m_stop;
 
       cubthread::entry *m_entry;
-      std::unordered_set<context *> m_context;
+      cubmem::unordered_set<context *> m_context { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
 
       std::size_t m_index;
 
@@ -248,26 +251,30 @@ namespace cubconn::connection
       /* this is a multi-producer single-consumer queue, so */
       /* data can be put into the queue from anywhere, but  */
       /* consumption must happen from only one thread.	    */
-      tbb::concurrent_queue<message> m_queue[static_cast<std::size_t> (queue_type::TYPE_COUNT)];
+      using message_queue = tbb::concurrent_queue<message, cubmem::heap_allocator<message>>;
+      message_queue m_queue[static_cast<std::size_t> (queue_type::TYPE_COUNT)];
       /* use a counter to ensure that the handler only processes	*/
       /* requests currently in the queue. this is essential to prevent	*/
       /* starvation.							*/
       std::atomic<uint64_t> m_queue_size[static_cast<std::size_t> (queue_type::TYPE_COUNT)];
 
-      std::vector<context *> m_removed_context;
+      cubmem::vector<context *> m_removed_context { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
 
       /* limiter */
       size_t m_recv_budget;
       size_t m_send_budget;
-      std::unordered_map<uint64_t, exhausted_context> m_exhausted;
+      cubmem::unordered_map<uint64_t, exhausted_context> m_exhausted { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
 
       /* statistics */
       statistics::metrics<statistics::worker> m_stats;
+      uint64_t m_last_bad_alloc_log_ns = 0;
 
       /* --------------------------------------------------------------------------- */
       /* utility								     */
       /* --------------------------------------------------------------------------- */
       uint64_t get_time_ns (clockid_t type);
+      void log_bad_alloc (const char *where) noexcept;
+      void close_on_bad_alloc (context *ctx) noexcept;
 
       void push_task_into_worker_pool (context *ctx);
       void purge_stale_contexts ();

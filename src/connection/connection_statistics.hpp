@@ -88,7 +88,8 @@ namespace cubconn::statistics
     NA
   };
 
-  inline std::pair<std::string, std::string> worker_to_string[static_cast <std::size_t> (worker::STATS_COUNT)] =
+  inline constexpr std::pair<const char *, const char *> worker_to_string[static_cast <std::size_t>
+		  (worker::STATS_COUNT)] =
   {
     { "PACKET_COUNT", "" },
     { "CLIENT_NUM", "" },

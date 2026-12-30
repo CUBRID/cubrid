@@ -60,6 +60,38 @@
 #if defined(WINDOWS)
 #include "intl_support.h"
 #endif
+#include "memory_segment.h"
+
+static inline void *
+msgcat_rt_malloc (size_t sz)
+{
+  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void *
+msgcat_rt_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc (SHMEM_ID_BOOT_CONFIG, n, sz);
+}
+
+static inline void *
+msgcat_rt_realloc (void *p, size_t sz)
+{
+  return shmem_realloc (SHMEM_ID_BOOT_CONFIG, p, sz);
+}
+
+static inline char *
+msgcat_rt_strdup (const char *s)
+{
+  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+}
+
+static inline void
+msgcat_rt_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -167,7 +199,7 @@ cub_catopen (const char *name, int type)
       lang = (char *) "C";
     }
 
-  plang = cptr1 = strdup (lang);
+  plang = cptr1 = msgcat_rt_strdup (lang);
   if (cptr1 == NULL)
     {
       return NULL;
@@ -200,11 +232,11 @@ cub_catopen (const char *name, int type)
       nlspath = (char *) DEFAULT_NLS_PATH;
     }
 
-  base = cptr = strdup (nlspath);
+  base = cptr = msgcat_rt_strdup (nlspath);
   if (cptr == NULL)
     {
       saverr = errno;
-      free (plang);
+      msgcat_rt_free (plang);
       errno = saverr;
       return NULL;
     }
@@ -253,8 +285,8 @@ cub_catopen (const char *name, int type)
 		  if (strlcpy (pathP, tmpptr, spcleft) >= (size_t) spcleft)
 		    {
 		    too_long:
-		      free (plang);
-		      free (base);
+		      msgcat_rt_free (plang);
+		      msgcat_rt_free (base);
 		      errno = ENAMETOOLONG;
 		      return NULL;
 		    }
@@ -272,8 +304,8 @@ cub_catopen (const char *name, int type)
 	  *pathP = '\0';
 	  if (stat (path, &sbuf) == 0)
 	    {
-	      free (plang);
-	      free (base);
+	      msgcat_rt_free (plang);
+	      msgcat_rt_free (base);
 	      return load_msgcat (path);
 	    }
 	}
@@ -285,8 +317,8 @@ cub_catopen (const char *name, int type)
 	}
     }
 
-  free (plang);
-  free (base);
+  msgcat_rt_free (plang);
+  msgcat_rt_free (base);
   errno = ENOENT;
 
   return NULL;
@@ -381,7 +413,7 @@ cub_catclose (cub_nl_catd catd)
 #else
   munmap (catd->_data, (size_t) catd->_size);
 #endif
-  free (catd);
+  msgcat_rt_free (catd);
   return (0);
 }
 
@@ -460,7 +492,7 @@ load_msgcat (const char *path)
       return NULL;
     }
 
-  catd = (cub_nl_catd) malloc (sizeof (*catd));
+  catd = (cub_nl_catd) msgcat_rt_malloc (sizeof (*catd));
   if (catd == NULL)
     {
 #if defined(WINDOWS)
@@ -679,7 +711,7 @@ msgcat_open (const char *name)
 	}
     }
 
-  msg_catd = (MSG_CATD) malloc (sizeof (*msg_catd));
+  msg_catd = (MSG_CATD) msgcat_rt_malloc (sizeof (*msg_catd));
   if (msg_catd == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*msg_catd));
@@ -687,7 +719,7 @@ msgcat_open (const char *name)
       return NULL;
     }
 
-  msg_catd->file = strdup (path);
+  msg_catd->file = msgcat_rt_strdup (path);
   msg_catd->catd = (void *) catd;
 
   return msg_catd;
@@ -739,8 +771,8 @@ msgcat_close (MSG_CATD msg_catd)
   cub_nl_catd catd;
 
   catd = (cub_nl_catd) msg_catd->catd;
-  free ((void *) msg_catd->file);
-  free (msg_catd);
+  msgcat_rt_free ((void *) msg_catd->file);
+  msgcat_rt_free (msg_catd);
   if (cub_catclose (catd) < 0)
     {
       return ER_FAILED;

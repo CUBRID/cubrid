@@ -43,6 +43,26 @@
 #include "utility.h"
 #include "system_parameter.h"
 #include "environment_variable.h"
+#include "memory_segment.h"
+
+static inline char *
+util_func_strdup (const char *s)
+{
+  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+}
+
+static inline void *
+util_func_realloc (void *p, size_t sz)
+{
+  return shmem_realloc (SHMEM_ID_BOOT_CONFIG, p, sz);
+}
+
+static inline void
+util_func_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -258,7 +278,7 @@ util_split_string (const char *str, const char *delim)
       return NULL;
     }
 
-  o = strdup (str);
+  o = util_func_strdup (str);
   if (o == NULL)
     {
       return NULL;
@@ -271,22 +291,22 @@ util_split_string (const char *str, const char *delim)
 	{
 	  break;
 	}
-      char **const realloc_r = (char **) realloc (r, sizeof (char *) * (count + 1));
+      char **const realloc_r = (char **) util_func_realloc (r, sizeof (char *) * (count + 1));
       if (realloc_r == NULL)
 	{
-	  free (o);
+	  util_func_free (o);
 	  return NULL;
 	}
       else
 	{
 	  r = realloc_r;
 	}
-      r[count - 1] = strdup (v);
+      r[count - 1] = util_func_strdup (v);
       r[count] = NULL;
       count++;
     }
 
-  free (o);
+  util_func_free (o);
   return r;
 }
 
@@ -297,9 +317,9 @@ util_free_string_array (char **array)
 
   for (i = 0; array[i] != NULL; i++)
     {
-      free (array[i]);
+      util_func_free (array[i]);
     }
-  free (array);
+  util_func_free (array);
 }
 
 /*
@@ -323,7 +343,7 @@ util_str_to_time_since_epoch (char *str)
       return 0;
     }
 
-  date_string = strdup (str);
+  date_string = util_func_strdup (str);
   if (date_string == NULL)
     {
       return 0;
@@ -385,7 +405,7 @@ util_str_to_time_since_epoch (char *str)
     }
   time_data.tm_isdst = -1;
 
-  free (date_string);
+  util_func_free (date_string);
 
   if (date_index != 6 || status != NO_ERROR)
     {

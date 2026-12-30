@@ -41,6 +41,7 @@
 
 #include <stdio.h>
 #include <assert.h>
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -657,6 +658,7 @@ csect_enter_critical_section (THREAD_ENTRY * thread_p, SYNC_CRITICAL_SECTION * c
 		    (long) csect->stats->total_elapsed.tv_usec);
     }
 
+  thread_p->inc_csect_hold_count ();
   thread_p->get_csect_tracker ().on_enter_as_writer (csect->cs_index);
   return NO_ERROR;
 }
@@ -876,6 +878,7 @@ csect_enter_critical_section_as_reader (THREAD_ENTRY * thread_p, SYNC_CRITICAL_S
 		    (long long) csect->stats->total_elapsed.tv_sec, (long) csect->stats->total_elapsed.tv_usec);
     }
 
+  thread_p->inc_csect_hold_count ();
   thread_p->get_csect_tracker ().on_enter_as_reader (csect->cs_index);
   return NO_ERROR;
 }
@@ -1407,6 +1410,7 @@ csect_exit_critical_section (THREAD_ENTRY * thread_p, SYNC_CRITICAL_SECTION * cs
 	      assert (0);
 	      return ER_CSS_PTHREAD_MUTEX_UNLOCK;
 	    }
+	  thread_p->dec_csect_hold_count ();
 	  thread_p->get_csect_tracker ().on_exit (csect->cs_index);
 	  return NO_ERROR;
 	}
@@ -1488,6 +1492,7 @@ csect_exit_critical_section (THREAD_ENTRY * thread_p, SYNC_CRITICAL_SECTION * cs
       return ER_CSS_PTHREAD_MUTEX_UNLOCK;
     }
 
+  thread_p->dec_csect_hold_count ();
   thread_p->get_csect_tracker ().on_exit (csect->cs_index);
   return NO_ERROR;
 }
@@ -2309,7 +2314,7 @@ sync_finalize_sync_stats (void)
       next = p->next;
 
       /* may require assertions on the chunk entry here. */
-      free_and_init (p);
+      shmem_free_and_init (p);
     }
 
   /* clear the head entry */
@@ -2335,7 +2340,7 @@ sync_allocate_sync_stats_chunk (void)
 {
   SYNC_STATS_CHUNK *p;
 
-  p = (SYNC_STATS_CHUNK *) malloc (sizeof (SYNC_STATS_CHUNK));
+  p = (SYNC_STATS_CHUNK *) shmem_alloc (SHMEM_ID_THREAD_MGR, sizeof (SYNC_STATS_CHUNK));
   if (p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SYNC_STATS_CHUNK));

@@ -23,7 +23,9 @@
 #ifndef _PERF_HPP_
 #define _PERF_HPP_
 
+#include "memory_private_allocator.hpp"
 #include "perf_def.hpp"
+#include "memory_segment.h"
 
 #include <string>
 #include <type_traits>
@@ -113,6 +115,7 @@ namespace cubperf
 	COUNTER_AND_TIMER
       };
 
+      stat_definition (void);
       inline constexpr stat_definition (const stat_id id, type stat_type,
 					const char *first_name, const char *second_name = nullptr);
       stat_definition (const stat_definition &other);
@@ -123,8 +126,6 @@ namespace cubperf
 
     private:
       friend class statset_definition; // statset_definition will process private content
-
-      stat_definition (void);
 
       // make sure this is updated if more values are possible
       static const std::size_t MAX_VALUE_COUNT = 2;
@@ -160,6 +161,9 @@ namespace cubperf
       statset *create_statset (void) const;
       // create (construct) an atomic set of values
       atomic_statset *create_atomic_statset (void) const;
+      // destroy a statset created by create_statset / create_atomic_statset
+      static void destroy_statset (statset *s);
+      static void destroy_atomic_statset (atomic_statset *s);
 
       // increment counter statistic
       inline void increment (statset &statsetr, stat_id id, stat_value incr = 1) const;
@@ -237,7 +241,7 @@ namespace cubperf
       std::size_t m_stat_count;
       std::size_t m_value_count;
       stat_definition *m_stat_defs;     // vector with statistics definitions
-      std::string *m_value_names;      // vector with names for each value in the set
+      cubmem::vector<cubmem::string> m_value_names;      // vector with names for each value in the set
   };
 
   //////////////////////////////////////////////////////////////////////////
@@ -480,7 +484,12 @@ namespace cubperf
   template<bool IsAtomic>
   generic_statset<IsAtomic>::generic_statset (std::size_t value_count)
     : m_value_count (value_count)
+#if defined (SERVER_MODE)
+    , m_values (static_cast<generic_value<IsAtomic> *> (shmem_heap_calloc (SHMEM_ID_PERFMON, m_value_count,
+		sizeof (generic_value<IsAtomic>))))
+#else
     , m_values (new generic_value<IsAtomic>[m_value_count])
+#endif
     , m_timept (clock::now ())
   {
     std::fill (m_values, m_values + m_value_count, 0LL);
@@ -489,7 +498,11 @@ namespace cubperf
   template<bool IsAtomic>
   generic_statset<IsAtomic>::~generic_statset (void)
   {
+#if defined (SERVER_MODE)
+    shmem_heap_free (m_values);
+#else
     delete [] m_values;
+#endif
   }
 
   //////////////////////////////////////////////////////////////////////////

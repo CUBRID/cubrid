@@ -25,9 +25,10 @@
 #include "connection_statistics.hpp"
 #include "buffer.hpp"
 #include "packet_buffer.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 
 #include <functional>
-#include <deque>
 #include <cstring>
 #include <sys/socket.h>
 #include <sys/epoll.h>
@@ -62,7 +63,7 @@ namespace cubconn
       };
 
       cubbase::packet_buffer m_buf;
-      std::deque<deleter_entry> m_deleter;
+      cubmem::deque<deleter_entry> m_deleter;
       std::size_t m_appended_iov_count = 0;
 
       statistics::metrics<statistics::context> *m_stats;

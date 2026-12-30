@@ -24,7 +24,10 @@
 #include "thread_daemon.hpp"
 
 // module headers
+#include "thread_entry.hpp"
 #include "thread_task.hpp"
+
+#include <new>
 
 // cubrid headers
 #include "perf.hpp"
@@ -77,7 +80,7 @@ namespace cubthread
     // thread must be stopped
     stop_execution ();
 
-    delete &m_stats;
+    cubperf::statset_definition::destroy_statset (&m_stats);
   }
 
   void
@@ -210,9 +213,11 @@ namespace cubthread
 			     entry_task *exec_arg, const char *name)
   {
     // its purpose is to help visualize daemon thread stacks
-    if (!std::string (name).empty ())
+    if (name != nullptr && name[0] != '\0')
       {
-	pthread_setname_np (pthread_self (), std::string (name).substr (0, TASK_COMM_LEN - 1).c_str ());
+	char comm[TASK_COMM_LEN];
+	std::snprintf (comm, sizeof (comm), "%s", name);
+	pthread_setname_np (pthread_self (), comm);
       }
     else
       {
@@ -227,7 +232,14 @@ namespace cubthread
     while (!daemon_arg->m_looper.is_stopped ())
       {
 	// execute task
-	exec_arg->execute (context);
+	try
+	  {
+	    exec_arg->execute (context);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    on_bad_alloc_in_worker (&context, name, true);
+	  }
 	daemon_arg->register_stat_execute ();
 
 	// take a break
@@ -248,9 +260,11 @@ namespace cubthread
   daemon::loop_without_context (daemon *daemon_arg, task_without_context *exec_arg, const char *name)
   {
     // its purpose is to help visualize daemon thread stacks
-    if (!std::string (name).empty ())
+    if (name != nullptr && name[0] != '\0')
       {
-	pthread_setname_np (pthread_self (), std::string (name).substr (0, TASK_COMM_LEN - 1).c_str ());
+	char comm[TASK_COMM_LEN];
+	std::snprintf (comm, sizeof (comm), "%s", name);
+	pthread_setname_np (pthread_self (), comm);
       }
     else
       {
@@ -262,7 +276,14 @@ namespace cubthread
     while (!daemon_arg->m_looper.is_stopped ())
       {
 	// execute task
-	exec_arg->execute ();
+	try
+	  {
+	    exec_arg->execute ();
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    on_bad_alloc_in_worker (nullptr, name, true);
+	  }
 	daemon_arg->register_stat_execute ();
 
 	// take a break

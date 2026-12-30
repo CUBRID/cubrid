@@ -29,6 +29,8 @@
 #include "buffer.hpp"
 #include "epoll.hpp"
 #include "span.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 #include "porting.h"
 
 #include <sys/socket.h>
@@ -58,7 +60,7 @@ namespace cubconn::master
 
       bool attach (cubthread::entry &entry) noexcept;
       bool attach (connection::pool &pool) noexcept;
-      bool run (int port, std::string &server_name) noexcept;
+      bool run (int port, cubmem::string &server_name) noexcept;
 
     private:
       bool m_stop;
@@ -77,12 +79,12 @@ namespace cubconn::master
       context m_context;
 
       /* to open unix domain socket */
-      std::string m_unixpath;
+      cubmem::string m_unixpath { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
       SOCKET m_unixsocket;
 
       /* to reestablish the connection with master */
       master_state m_master_state;
-      std::string m_server_name;
+      cubmem::string m_server_name { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
       int m_master_port;
 
       /* true once this server has been registered to master. a failure before that is a startup failure */
@@ -93,9 +95,12 @@ namespace cubconn::master
       std::chrono::steady_clock::time_point m_next_reestablish;
       /* the handshake fails if master sends nothing until this time */
       std::chrono::steady_clock::time_point m_handshake_deadline;
+      std::chrono::steady_clock::time_point m_last_bad_alloc_log {};
 
       /* dispatch */
       connection::pool *m_connection_pool;
+
+      void log_bad_alloc (const char *where) noexcept;
 
       /* socket */
       inline bool make_nonblocking (int fd) noexcept;
@@ -124,55 +129,55 @@ namespace cubconn::master
       /* packet prepare								     */
       /* --------------------------------------------------------------------------- */
       /* communication with master */
-      inline void set_registrant (css_server_proc_register *proc, std::string &server_name) noexcept;
-      inline bool prepare_handshake (std::string &server_name) noexcept;
-      inline bool prepare_switch_to_unix_socket (context *ctx) noexcept;
+      inline void set_registrant (css_server_proc_register *proc, cubmem::string &server_name) noexcept;
+      inline bool prepare_handshake (cubmem::string &server_name);
+      inline bool prepare_switch_to_unix_socket (context *ctx);
 
       /* communication with client */
-      inline bool prepare_reply (context *ctx, int reason) noexcept;
-      inline bool prepare_reply_refuse_connection (context *ctx, int reason) noexcept;
+      inline bool prepare_reply (context *ctx, int reason);
+      inline bool prepare_reply_refuse_connection (context *ctx, int reason);
 
       /* HB (communication with master) */
-      inline bool prepare_heartbeat_send_request (context *ctx, CSS_SERVER_REQUEST command) noexcept;
+      inline bool prepare_heartbeat_send_request (context *ctx, CSS_SERVER_REQUEST command);
       inline bool prepare_heartbeat_send_request_with_data (context *ctx, CSS_SERVER_REQUEST command, std::byte *data,
-	  std::size_t size) noexcept;
+	  std::size_t size);
 
-      inline bool prepare_heartbeat_register (context *ctx) noexcept;
+      inline bool prepare_heartbeat_register (context *ctx);
 
-      inline bool prepare_heartbeat_ha_mode (context *ctx) noexcept;
-      inline bool prepare_heartbeat_log_eof (context *ctx) noexcept;
+      inline bool prepare_heartbeat_ha_mode (context *ctx);
+      inline bool prepare_heartbeat_log_eof (context *ctx);
 
       /* --------------------------------------------------------------------------- */
       /* reception								     */
       /* --------------------------------------------------------------------------- */
       /* handshake */
-      inline result handshake_from_master (context *ctx) noexcept;
+      inline result handshake_from_master (context *ctx);
 
       /* request */
-      inline result request_new_client (context *ctx) noexcept;
+      inline result request_new_client (context *ctx);
 
       /* request handler */
-      inline result handle_request (context *ctx) noexcept;
+      inline result handle_request (context *ctx);
 
       /* HA */
-      inline result change_ha_mode (context *ctx) noexcept;
+      inline result change_ha_mode (context *ctx);
 
-      inline bool handle_master_reception (context *ctx) noexcept;
+      inline bool handle_master_reception (context *ctx);
 
       /* --------------------------------------------------------------------------- */
       /* transmission								     */
       /* --------------------------------------------------------------------------- */
-      inline bool switch_to_unix_socket (context *ctx) noexcept;
+      inline bool switch_to_unix_socket (context *ctx);
 
-      inline void sent_reply_to_client (context *ctx) noexcept;
+      inline void sent_reply_to_client (context *ctx);
 
-      inline bool handle_master_transmission (context *ctx) noexcept;
+      inline bool handle_master_transmission (context *ctx);
 
       /* --------------------------------------------------------------------------- */
       /* re-establish								     */
       /* --------------------------------------------------------------------------- */
       inline bool dispose_master_connection () noexcept;
-      inline bool try_to_reestablish_with_master () noexcept;
+      inline bool try_to_reestablish_with_master ();
       inline int get_wait_timeout () const noexcept;
 
       /* --------------------------------------------------------------------------- */

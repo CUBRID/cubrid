@@ -327,7 +327,8 @@ er_dump_call_stack_internal (print_output & output)
 	}
 
       output ("%s(%p): %s", dl_info.dli_fname, func_addr_p, func_name_p);
-      free_and_init (resolved_name);
+      cub_sys_free (resolved_name, "cxa_demangle result");
+      resolved_name = NULL;
 
       next_frame_pointer_addr = PEEK_DATA (frame_pointer_addr);
       nargs = (next_frame_pointer_addr - frame_pointer_addr - 8) / 4;
@@ -418,7 +419,8 @@ er_dump_call_stack_internal (print_output & output)
 	  output ("[%.02d] %.016p: %s at %s\n", trace_count - i, return_addr[i],
 		  (dl_info[i].dli_sname == NULL ? "unknown function" : dl_info[i].dli_sname), dl_info[i].dli_fname);
 	}
-      free_and_init (func_name[i]);
+      cub_sys_free (func_name[i], "crash stack dump");
+      func_name[i] = NULL;
     }
 
   output.flush ();
@@ -468,7 +470,7 @@ er_resolve_function_names (int count, const Dl_info * dl_info, const void *const
 	  data = (const char *) mht_get (fname_table, key);
 	  if (data != NULL)
 	    {
-	      func_name[i] = strdup (data);
+	      func_name[i] = cub_sys_strdup (data, "crash stack dump");
 	    }
 	}
     }
@@ -485,7 +487,7 @@ er_resolve_function_names (int count, const Dl_info * dl_info, const void *const
 	      if (func_name[k] == NULL && dl_info[k].dli_fname != NULL
 		  && strcmp (dl_info[k].dli_fname, dl_info[i].dli_fname) == 0)
 		{
-		  func_name[k] = strdup ("");
+		  func_name[k] = cub_sys_strdup ("", "crash stack dump");
 		}
 	    }
 	}
@@ -562,17 +564,19 @@ er_addr2line (int first, int count, const Dl_info * dl_info, const void *const *
 	  if (func_name[i] == NULL && func_addr[i] == address && dl_info[i].dli_fname != NULL
 	      && strcmp (dl_info[i].dli_fname, module) == 0)
 	    {
-	      func_name[i] = strdup (line);
+	      func_name[i] = cub_sys_strdup (line, "crash stack dump");
 	    }
 	}
 
       snprintf (key, sizeof (key), "%p%s", address, module);
-      key_copy = strdup (key);
-      data = strdup (line);
+      key_copy = cub_sys_strdup (key, "crash stack dump");
+      data = cub_sys_strdup (line, "crash stack dump");
       if (key_copy == NULL || data == NULL || mht_put_if_not_exists (fname_table, key_copy, data) != data)
 	{
-	  free_and_init (key_copy);
-	  free_and_init (data);
+	  cub_sys_free (key_copy, "crash stack dump");
+	  key_copy = NULL;
+	  cub_sys_free (data, "crash stack dump");
+	  data = NULL;
 	}
     }
 
@@ -610,7 +614,7 @@ er_dump_call_stack_to_string (void)
       er_dump_call_stack_internal (output);
       if (output.get_buffer () != NULL)
 	{
-	  ptr = strdup (output.get_buffer ());
+	  ptr = cub_sys_strdup (output.get_buffer (), "crash stack dump");
 	}
     }
   catch (const std::bad_alloc &)

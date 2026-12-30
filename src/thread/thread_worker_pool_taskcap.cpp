@@ -20,6 +20,7 @@
 //
 
 #include "thread_worker_pool_taskcap.hpp"
+#include "memory_private_allocator.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -58,6 +59,7 @@ namespace cubthread
   void
   worker_pool_task_capper::push_task (task<entry> *task)
   {
+    assert (task != nullptr);
     std::unique_lock<std::mutex> ulock (m_mutex);
 
     auto pred = [&] () -> bool { return (m_tasks_available > 0); };
@@ -75,8 +77,18 @@ namespace cubthread
     // Safeguard.
     assert (m_tasks_available > 0);
 
+    capped_task *wrapped = shmem_new (SHMEM_ID_THREAD_MGR, capped_task, *this, task);
+    if (wrapped == nullptr)
+      {
+	if (task != nullptr)
+	  {
+	    task->retire ();
+	  }
+	return;
+      }
+
     m_tasks_available--;
-    m_worker_pool->execute (new capped_task (*this, task));
+    m_worker_pool->execute (wrapped);
   }
 
   void worker_pool_task_capper::end_task ()

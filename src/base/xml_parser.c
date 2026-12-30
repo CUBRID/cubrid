@@ -31,6 +31,20 @@
 
 #include "xml_parser.h"
 #include "utility.h"
+#include "memory_segment.h"
+
+static inline void *
+xml_malloc (size_t sz)
+{
+  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void
+xml_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -96,7 +110,7 @@ xml_init_schema_tree (const XML_ELEMENT_DEF ** element_array, const int count)
   int i;
   XML_ELEMENT *xml_parse_tree = NULL;
 
-  xml_parse_tree = (XML_ELEMENT *) malloc (sizeof (XML_ELEMENT));
+  xml_parse_tree = (XML_ELEMENT *) xml_malloc (sizeof (XML_ELEMENT));
   if (xml_parse_tree == NULL)
     {
       return NULL;
@@ -144,7 +158,7 @@ xml_destroy_schema_tree (XML_ELEMENT * pt)
   pt->parent = NULL;
   pt->prev = NULL;
   assert (pt->short_name != NULL);
-  free (pt);
+  xml_free (pt);
 }
 
 /*
@@ -168,7 +182,7 @@ xml_clone_node (XML_ELEMENT * schema_src, XML_ELEMENT * parent, XML_ELEMENT * pr
       return NULL;
     }
 
-  xml_parse_tree = (XML_ELEMENT *) malloc (sizeof (XML_ELEMENT));
+  xml_parse_tree = (XML_ELEMENT *) xml_malloc (sizeof (XML_ELEMENT));
   if (xml_parse_tree == NULL)
     {
       *has_error = true;
@@ -226,7 +240,7 @@ xml_copy_schema_tree (XML_ELEMENT * src, XML_ELEMENT ** dest)
 static XML_ELEMENT *
 create_xml_node (const XML_ELEMENT_DEF * new_elem)
 {
-  XML_ELEMENT *xml_node = (XML_ELEMENT *) malloc (sizeof (XML_ELEMENT));
+  XML_ELEMENT *xml_node = (XML_ELEMENT *) xml_malloc (sizeof (XML_ELEMENT));
 
   if (xml_node == NULL)
     {
@@ -911,7 +925,7 @@ xml_init_parser_common (void *data, const char *xml_file, const char *encoding)
     }
 
   /* input buffer */
-  pd->buf = (char *) malloc (XML_READ_BUFFSIZE);
+  pd->buf = (char *) xml_malloc (XML_READ_BUFFSIZE);
   if (pd->buf == NULL)
     {
       pd->xml_error = XML_CUB_OUT_OF_MEMORY;
@@ -986,7 +1000,7 @@ xml_destroy_parser (void *data)
     {
       pd->next = cpd->next;
       xml_destroy_parser_data (cpd);
-      free (cpd);
+      xml_free (cpd);
       cpd = pd->next;
     }
   xml_destroy_parser_data (pd);
@@ -1015,7 +1029,7 @@ xml_create_subparser (XML_PARSER_DATA * pd, char *new_file)
       return NULL;
     }
 
-  new_pd = (XML_PARSER_DATA *) malloc (sizeof (XML_PARSER_DATA));
+  new_pd = (XML_PARSER_DATA *) xml_malloc (sizeof (XML_PARSER_DATA));
   if (new_pd == NULL)
     {
       pd->xml_error = XML_CUB_OUT_OF_MEMORY;
@@ -1054,7 +1068,7 @@ xml_create_subparser (XML_PARSER_DATA * pd, char *new_file)
 
 error:
   xml_destroy_parser_data (new_pd);
-  free (new_pd);
+  xml_free (new_pd);
 
   return NULL;
 }
@@ -1087,7 +1101,7 @@ xml_destroy_parser_data (void *data)
 
   if (pd->buf != NULL)
     {
-      free (pd->buf);
+      xml_free (pd->buf);
     }
 
   memset (pd, 0, sizeof (XML_PARSER_DATA));

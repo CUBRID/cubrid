@@ -58,6 +58,9 @@
 #include <sys/types.h>
 #include <string.h>
 #endif
+#if defined (SERVER_MODE) && defined (__linux__)
+#include "memory_segment.h"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -2060,10 +2063,177 @@ timeval_to_timespec (struct timespec *to, const struct timeval *from)
  *         so you should ensure that stream size is not too huge
  *         before you use this.
  */
+#if defined (SERVER_MODE) && defined (__linux__)
+typedef struct shmem_memstream_cookie
+{
+  char **ptr_out;
+  size_t *size_out;
+  char *buf;
+  size_t cap;
+  size_t len;
+  size_t pos;
+} SHMEM_MEMSTREAM_COOKIE;
+
+static int
+shmem_memstream_reserve (SHMEM_MEMSTREAM_COOKIE * c, size_t need)
+{
+  if (need <= c->cap)
+    {
+      return 0;
+    }
+  size_t new_cap = (c->cap >= 256) ? c->cap : 256;
+  while (new_cap < need)
+    {
+      if (new_cap > SIZE_MAX / 2)
+	{
+	  new_cap = need;
+	  break;
+	}
+      new_cap *= 2;
+    }
+  char *new_buf = (char *) shmem_heap_realloc (SHMEM_ID_COMM_BUF, c->buf, new_cap);
+  if (new_buf == NULL)
+    {
+      errno = ENOMEM;
+      return -1;
+    }
+  c->buf = new_buf;
+  c->cap = new_cap;
+  return 0;
+}
+
+static ssize_t
+shmem_memstream_write (void *cookie, const char *data, size_t size)
+{
+  SHMEM_MEMSTREAM_COOKIE *c = (SHMEM_MEMSTREAM_COOKIE *) cookie;
+  if (size > SIZE_MAX - 1 || c->pos > SIZE_MAX - 1 - size)
+    {
+      errno = ENOMEM;
+      return -1;
+    }
+  if (shmem_memstream_reserve (c, c->pos + size + 1) != 0)
+    {
+      return -1;
+    }
+  if (c->pos > c->len)
+    {
+      memset (c->buf + c->len, 0, c->pos - c->len);
+    }
+  if (size > 0)
+    {
+      memcpy (c->buf + c->pos, data, size);
+      c->pos += size;
+    }
+  if (c->pos > c->len)
+    {
+      c->len = c->pos;
+    }
+  c->buf[c->pos] = '\0';
+  *c->ptr_out = c->buf;
+  *c->size_out = c->pos;
+  return (ssize_t) size;
+}
+
+static int
+shmem_memstream_seek (void *cookie, off64_t * offset, int whence)
+{
+  SHMEM_MEMSTREAM_COOKIE *c = (SHMEM_MEMSTREAM_COOKIE *) cookie;
+  off64_t base;
+
+  if (whence == SEEK_SET)
+    {
+      base = 0;
+    }
+  else if (whence == SEEK_CUR)
+    {
+      base = (off64_t) c->pos;
+    }
+  else if (whence == SEEK_END)
+    {
+      base = (off64_t) c->len;
+    }
+  else
+    {
+      errno = EINVAL;
+      return -1;
+    }
+  if (*offset < -base)
+    {
+      errno = EINVAL;
+      return -1;
+    }
+  off64_t next = base + *offset;
+  c->pos = (size_t) next;
+  *offset = next;
+  return 0;
+}
+
+static int
+shmem_memstream_close (void *cookie)
+{
+  SHMEM_MEMSTREAM_COOKIE *c = (SHMEM_MEMSTREAM_COOKIE *) cookie;
+  int rc = 0;
+
+  if (c->buf == NULL || c->pos + 1 > c->cap)
+    {
+      if (c->pos > SIZE_MAX - 1 || shmem_memstream_reserve (c, (c->pos == 0) ? 1 : (c->pos + 1)) != 0)
+	{
+	  rc = -1;
+	}
+    }
+  if (c->buf != NULL)
+    {
+      if (c->pos > c->len)
+	{
+	  memset (c->buf + c->len, 0, c->pos - c->len);
+	  c->len = c->pos;
+	}
+      c->buf[c->pos] = '\0';
+    }
+  *c->ptr_out = c->buf;
+  *c->size_out = c->pos;
+  shmem_heap_free (c);
+  return rc;
+}
+
+static FILE *
+shmem_open_memstream (char **ptr, size_t * sizeloc)
+{
+  static const cookie_io_functions_t io_funcs = {
+    NULL,
+    shmem_memstream_write,
+    shmem_memstream_seek,
+    shmem_memstream_close
+  };
+  SHMEM_MEMSTREAM_COOKIE *c =
+    (SHMEM_MEMSTREAM_COOKIE *) shmem_heap_calloc (SHMEM_ID_COMM_BUF, 1, sizeof (SHMEM_MEMSTREAM_COOKIE));
+  if (c == NULL)
+    {
+      *ptr = NULL;
+      *sizeloc = 0;
+      errno = ENOMEM;
+      return NULL;
+    }
+  c->ptr_out = ptr;
+  c->size_out = sizeloc;
+  *ptr = NULL;
+  *sizeloc = 0;
+  FILE *fp = fopencookie (c, "w", io_funcs);
+  if (fp == NULL)
+    {
+      shmem_heap_free (c);
+      return NULL;
+    }
+  return fp;
+}
+#endif
+
 FILE *
 port_open_memstream (char **ptr, size_t * sizeloc)
 {
-#ifdef HAVE_OPEN_MEMSTREAM
+#if defined (SERVER_MODE) && defined (__linux__)
+  return shmem_open_memstream (ptr, sizeloc);
+#elif defined (HAVE_OPEN_MEMSTREAM)
   return open_memstream (ptr, sizeloc);
 #else
   *ptr = tempnam (NULL, "cubrid_");
@@ -2085,11 +2255,10 @@ port_open_memstream (char **ptr, size_t * sizeloc)
 void
 port_close_memstream (FILE * fp, char **ptr, size_t * sizeloc)
 {
-  fflush (fp);
-
   if (fp)
     {
-#ifdef HAVE_OPEN_MEMSTREAM
+      fflush (fp);
+#if (defined (SERVER_MODE) && defined (__linux__)) || defined (HAVE_OPEN_MEMSTREAM)
       fclose (fp);
 #else
       char *buff = NULL;
@@ -2120,6 +2289,19 @@ port_close_memstream (FILE * fp, char **ptr, size_t * sizeloc)
       *ptr = buff;
 #endif
     }
+}
+
+/*
+ * port_free_memstream - free buffer returned by port_open_memstream
+ */
+void
+port_free_memstream (char *ptr)
+{
+#if defined (SERVER_MODE) && defined (__linux__)
+  shmem_heap_free (ptr);
+#else
+  free (ptr);
+#endif
 }
 
 int

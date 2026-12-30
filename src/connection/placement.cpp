@@ -23,6 +23,8 @@
 #include <cassert>
 
 #include "placement.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -46,7 +48,7 @@ namespace cubconn::connection::placement
   }
 
   /* the connection whose move narrows the gap most, the most recently active on a tie */
-  static std::uint64_t pick_active (const connections &conns, const std::unordered_set<std::uint64_t> &migrating)
+  static std::uint64_t pick_active (const connections &conns, const migrating_set &migrating)
   {
     std::uint64_t id, newest, best, s;
 
@@ -70,7 +72,7 @@ namespace cubconn::connection::placement
     return id;
   }
 
-  static std::uint64_t pick_idle (const connections &conns, const std::unordered_set<std::uint64_t> &migrating)
+  static std::uint64_t pick_idle (const connections &conns, const migrating_set &migrating)
   {
     std::uint64_t id, oldest;
 
@@ -115,7 +117,7 @@ namespace cubconn::connection::placement
     return std::bitset<TICKS> (act.events).count () * (SHARE_UNIT / act.ticks);
   }
 
-  load measure (const connections &conns, const std::unordered_set<std::uint64_t> &migrating)
+  load measure (const connections &conns, const migrating_set &migrating)
   {
     load l = { 0, 0 };
 
@@ -130,8 +132,8 @@ namespace cubconn::connection::placement
     return l;
   }
 
-  std::size_t choose_worker (const std::vector<connections> &workers,
-			     const std::unordered_set<std::uint64_t> &migrating)
+  std::size_t choose_worker (const worker_connections_vec &workers,
+			     const migrating_set &migrating)
   {
     std::size_t best, i;
     load l, l_best;
@@ -152,10 +154,10 @@ namespace cubconn::connection::placement
     return best;
   }
 
-  move rebalance (const std::vector<connections> &workers, const std::unordered_set<std::uint64_t> &migrating,
+  move rebalance (const worker_connections_vec &workers, const migrating_set &migrating,
 		  streaks &streaks)
   {
-    std::vector<load> loads;
+    cubmem::vector<load> loads (shmem_heap_id (SHMEM_ID_CONN_TABLE));
     std::size_t lo, hi, n_lo, n_hi, i;
     std::uint64_t id;
 

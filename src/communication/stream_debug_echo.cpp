@@ -44,6 +44,8 @@
 #include <cstdio>
 #include <thread>
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -180,7 +182,14 @@ namespace
 	*error_code = echo_refuse (ER_STREAM_SESSION_ERROR, "debug echo: delay out of range");
 	return NULL;
       }
-    return new echo_session (echo_get_be (config + 4, 8), (int) delay_ms);
+    echo_session *session =
+	    shmem_new (SHMEM_ID_SESSION_TABLE, echo_session, echo_get_be (config + 4, 8), (int) delay_ms);
+    if (session == NULL)
+      {
+	*error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (echo_session));
+      }
+    return session;
   }
 
   stream_source *
@@ -199,7 +208,14 @@ namespace
 	*error_code = echo_refuse (ER_STREAM_SESSION_ERROR, "debug echo: negative length");
 	return NULL;
       }
-    return new echo_source (length, (int) echo_get_be (config + 12, 4));
+    echo_source *source =
+	    shmem_new (SHMEM_ID_SESSION_TABLE, echo_source, length, (int) echo_get_be (config + 12, 4));
+    if (source == NULL)
+      {
+	*error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (echo_source));
+      }
+    return source;
   }
 
 #endif /* !CS_MODE */

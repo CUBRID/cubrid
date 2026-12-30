@@ -26,6 +26,8 @@
 #include "span.hpp"
 #include "buffer.hpp"
 #include "DMRBMemoryPool.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 
 #include <cstring>
 #include <mutex>
@@ -62,7 +64,7 @@ namespace cubconn
       bool try_release (std::byte *ptr);
       void release (std::byte *ptr);
 
-      std::vector<cubbase::span<std::byte>> *get_result ();
+      cubmem::vector<cubbase::span<std::byte>> *get_result ();
 
     private:
       statistics::metrics<statistics::context> *m_stats;
@@ -80,10 +82,10 @@ namespace cubconn
       int m_tmpsize;
 
       /* allocated from heap */
-      std::vector<std::byte *> m_allocated;
+      cubmem::vector<std::byte *> m_allocated { shmem_heap_id (SHMEM_ID_COMM_BUF) };
 
       /* output */
-      std::vector<cubbase::span<std::byte>> m_result;
+      cubmem::vector<cubbase::span<std::byte>> m_result { shmem_heap_id (SHMEM_ID_COMM_BUF) };
 
       result to_result (ssize_t bytes, int errid);
 

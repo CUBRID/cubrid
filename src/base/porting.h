@@ -1041,6 +1041,7 @@ extern int timeval_to_timespec (struct timespec *to, const struct timeval *from)
 extern FILE *port_open_memstream (char **ptr, size_t * sizeloc);
 
 extern void port_close_memstream (FILE * fp, char **ptr, size_t * sizeloc);
+extern void port_free_memstream (char *ptr);
 
 extern int parse_bigint (INT64 * ret_p, const char *str_p, int base);
 extern int parse_ubigint (UINT64 * ret_p, const char *str_p, int base);

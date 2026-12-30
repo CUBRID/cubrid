@@ -26,6 +26,7 @@
 #include "system_parameter.h"
 
 #include <cassert>
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -53,7 +54,11 @@ namespace cubmonitor
 	std::size_t tran_count = NUM_NORMAL_TRANS;
 
 	// all transaction start with invalid sheets
-	s_transaction_sheets = new transaction_sheet[tran_count];
+	s_transaction_sheets = shmem_new_array (SHMEM_ID_PERFMON, transaction_sheet, tran_count);
+	if (s_transaction_sheets == NULL)
+	  {
+	    return;
+	  }
 
 	for (std::size_t it = 0; it < tran_count; it++)
 	  {
@@ -74,6 +79,10 @@ namespace cubmonitor
 
     // make sure it is initialized
     static_init ();
+    if (s_transaction_sheets == NULL)
+      {
+	return false;
+      }
 
     // get current transaction
     int transaction = logtb_get_current_tran_index ();
@@ -131,6 +140,10 @@ namespace cubmonitor
 
     // make sure it is initialized
     static_init ();
+    if (s_transaction_sheets == NULL)
+      {
+	return;
+      }
 
     // get current transaction
     int transaction = logtb_get_current_tran_index ();
