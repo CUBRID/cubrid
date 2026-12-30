@@ -490,6 +490,8 @@ static PT_NODE *pt_find_cte_ref_pre (PARSER_CONTEXT * parser, PT_NODE * node, vo
 static XASL_NODE *pt_to_uncorr_subquery_list (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_corr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static XASL_NODE *pt_to_corr_subquery_list (PARSER_CONTEXT * parser, PT_NODE * node, UINTPTR id);
+static PT_NODE *pt_having_corr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static XASL_NODE *pt_to_having_corr_subquery_list (PARSER_CONTEXT * parser, PT_NODE * having);
 static SELUPD_LIST *pt_link_regu_to_selupd_list (PARSER_CONTEXT * parser, REGU_VARIABLE_LIST regulist,
 						 SELUPD_LIST * selupd_list, DB_OBJECT * target_class);
 static void pt_to_fetch_proc_list_recurse (PARSER_CONTEXT * parser, PT_NODE * spec, XASL_NODE * root);
@@ -19568,6 +19570,48 @@ pt_to_corr_subquery_list (PARSER_CONTEXT * parser, PT_NODE * node, UINTPTR id)
 }
 
 /*
+ * pt_having_corr_pre () - pt_corr_pre () that does not look into the arguments of an aggregate function
+ *   return:
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): CORR_INFO
+ *   continue_walk(in/out):
+ */
+static PT_NODE *
+pt_having_corr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (pt_is_aggregate_function (parser, node))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+
+  return pt_corr_pre (parser, node, arg, continue_walk);
+}
+
+/*
+ * pt_to_having_corr_subquery_list () - gather the correlated subqueries of HAVING that run once for each group
+ *   return:
+ *   parser(in):
+ *   having(in):
+ *
+ * Note: a subquery in the argument of an aggregate function runs for each row of the scan, as the argument does. The end
+ *	 of a group must not run it again: its list file still has the rows of the last run.
+ */
+static XASL_NODE *
+pt_to_having_corr_subquery_list (PARSER_CONTEXT * parser, PT_NODE * having)
+{
+  CORR_INFO info;
+
+  info.xasl_head = NULL;
+  info.id = 0;
+
+  (void) parser_walk_tree (parser, having, pt_having_corr_pre, &info, pt_continue_walk, NULL);
+
+  return info.xasl_head;
+}
+
+/*
  * pt_link_regu_to_selupd_list () - Link update related regu list from outlist
  *                                  into selupd list of XASL tree
  *   return:
@@ -23698,7 +23742,7 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	    pt_to_after_groupby (parser, select_node->info.query.q.select.group_by, select_node);
 
 	  /* This is a having subquery list. If it has correlated subqueries, they must be run each group */
-	  buildlist->eptr_list = pt_to_corr_subquery_list (parser, select_node->info.query.q.select.having, 0);
+	  buildlist->eptr_list = pt_to_having_corr_subquery_list (parser, select_node->info.query.q.select.having);
 
 	  /* otherwise should be run once, at beginning. these have already been put on the aptr list above */
 	  groupby_ok = (buildlist->groupby_list && buildlist->g_outptr_list
