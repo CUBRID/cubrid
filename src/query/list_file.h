@@ -200,6 +200,7 @@ extern int qfile_sort_rec_nk_from (const SORTKEY_INFO * key_info_p, const char *
 				   int *key_start, unsigned char *dest, int cap);
 extern bool qfile_sort_rec_same_keys (const SORTKEY_INFO * key_info_p, const char *rec1, const char *rec2);
 extern int qfile_sort_rec_cmp_from (SORTKEY_INFO * key_info_p, const char *rec0, const char *rec1, int start);
+extern int qfile_sort_rec_cmp_all_from (SORTKEY_INFO * key_info_p, const char *rec0, const char *rec1, int start);
 extern SORTKEY_INFO *qfile_sort_nk_key_info (SORT_CMP_FUNC * cmp_fn, void *cmp_arg);
 extern void qfile_sort_nk_limit (SORTKEY_INFO * key_info_p, int nkeys);
 extern int qfile_sort_nk_max_len (const SORTKEY_INFO * key_info_p);

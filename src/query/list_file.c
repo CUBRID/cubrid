@@ -5450,6 +5450,43 @@ qfile_compare_partial_sort_record_general (SORTKEY_INFO * key_info_p, SORT_REC *
   return order;
 }
 
+/*
+ * qfile_sort_rec_cmp_all_from () - qfile_compare_all_sort_record () of two sort records whose keys before start are
+ *   known to be equal (their normalized keys are equal and hold those keys whole): the keys from start on
+ *   key_info_p(in): without use_original (A_sort_key)
+ *   start(in): the first key compared
+ */
+int
+qfile_sort_rec_cmp_all_from (SORTKEY_INFO * key_info_p, const char *rec0, const char *rec1, int start)
+{
+  const SORT_REC *k0 = (const SORT_REC *) rec0;
+  const SORT_REC *k1 = (const SORT_REC *) rec1;
+  int i, n = key_info_p->nkeys, order = 0, o0, o1;
+
+  assert (!key_info_p->use_original && start >= 0 && start <= n);
+
+  for (i = start; i < n; i++)
+    {
+      o0 = k0->s.offset[i];
+      o1 = k1->s.offset[i];
+      if (o0 && o1)
+	{
+	  order = (*key_info_p->key[i].sort_f) ((char *) k0 + o0, (char *) k1 + o1, key_info_p->key[i].col_dom, 0, 1,
+						NULL);
+	  order = key_info_p->key[i].is_desc ? -order : order;
+	}
+      else
+	{
+	  order = qfile_compare_with_null_value (o0, o1, key_info_p->key[i]);
+	}
+      if (order != 0)
+	{
+	  break;
+	}
+    }
+  return order;
+}
+
 int
 qfile_compare_all_sort_record (const void *pk0, const void *pk1, void *arg)
 {

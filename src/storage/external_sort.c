@@ -154,7 +154,9 @@ struct sort_param
   FILE_CONTENTS file_contents[SORT_MAX_TOT_FILES];	/* Contents of each temporary file */
 
   bool tde_encrypted;		/* whether related temp files are encrypted (TDE) or not */
-  bool nk_off;			/* the normalized key ordered almost nothing of a run: the later runs sort without it */
+  bool nk_off;			/* the normalized keys cannot order the records of the last run (sort_nk_survey ()): the
+				 * comparator sorted it, and the next one is given no slots for the normalized key sort */
+  bool nk_room;			/* the slots of the run to sort have the share of the normalized key sort */
   /* the records of the runs carry offset-value codes (SORT_OVC) in place of their next links, and the merges pick the
    * next record with them: the sort has a normalized key */
   bool ovc_on;
@@ -1564,7 +1566,6 @@ struct sort_nk_ctx
   void *cmp_arg;
   bool complete;		/* the normalized key holds every key: equal normalized keys are equal keys */
   SORT_NK_WIDE *wide;
-  long *n_cmp_only;		/* entries ordered with the comparator alone, their normalized keys equal as far as read */
   unsigned char *arena;		/* when not NULL: the normalized key of each slot built once, acap bytes per slot */
   UINT8 *alen;			/* the length of the normalized key of each slot in arena, SORT_NK_LEN_LONGER past acap */
   QFILE_SORT_NK_RESUME *ares;	/* where the build of the normalized key of each slot in arena goes on from (only
@@ -2176,7 +2177,8 @@ sort_nk_cmp_recs (const SORT_NK_CTX * ctx, int from, INT32 a, INT32 b)
     {
       return (*ctx->cmp_fn) (&ctx->base[a], &ctx->base[b], ctx->cmp_arg);
     }
-  c = qfile_sort_rec_cmp_from (ctx->key_info, ctx->base[a], ctx->base[b], from);
+  c = (ctx->key_info->use_original) ? qfile_sort_rec_cmp_from (ctx->key_info, ctx->base[a], ctx->base[b], from)
+    : qfile_sort_rec_cmp_all_from (ctx->key_info, ctx->base[a], ctx->base[b], from);
 #if !defined(NDEBUG)
   {
     int f = (*ctx->cmp_fn) (&ctx->base[a], &ctx->base[b], ctx->cmp_arg);
@@ -2395,12 +2397,10 @@ sort_nk_cmp_range (const SORT_NK_CTX * ctx, SORT_NK_ENT * e, long m)
       memcpy (area + j * sizeof (UINT64), &v, sizeof (UINT64));
     }
   /* a normalized key that ends here holds its keys whole: equal ones, so the comparator starts past them */
-  from = (h.len != SORT_NK_LEN_LONGER && ctx->key_info->use_original
-	  && ctx->cmp_fn == &qfile_compare_partial_sort_record) ? ctx->key_info->nk_nkeys : 0;
-  if (h.len == SORT_NK_LEN_LONGER)
-    {
-      *ctx->n_cmp_only += m;
-    }
+  from = (h.len != SORT_NK_LEN_LONGER
+	  && ((ctx->key_info->use_original && ctx->cmp_fn == &qfile_compare_partial_sort_record)
+	      || (!ctx->key_info->use_original && ctx->cmp_fn == &qfile_compare_all_sort_record)))
+    ? ctx->key_info->nk_nkeys : 0;
   sort_nk_merge_sort (ctx, from, p, p + m, m);
   /* backwards: entry j takes items 2j and 2j + 1, not read any more */
   for (j = m - 1; j >= 0; j--)
@@ -3550,6 +3550,32 @@ sort_nk_survey (THREAD_ENTRY * thread_p, const SORT_NK_CTX * ctx, long n, bool *
 }
 
 /*
+ * sort_nk_useless () - sort_nk_survey () of the slots of a run that has no room for the normalized key sort
+ *   return: the normalized keys cannot order its records
+ */
+static bool
+sort_nk_useless (THREAD_ENTRY * thread_p, SORTKEY_INFO * key_info_p, char **base, long n)
+{
+  SORT_NK_CTX ctx;
+  bool useless = false;
+  int need;
+
+  if (n < SORT_NK_RADIX_MIN)
+    {
+      return false;
+    }
+  memset (&ctx, 0, sizeof (ctx));
+  ctx.key_info = key_info_p;
+  ctx.base = base;
+  ctx.complete = (key_info_p->nk_nkeys == key_info_p->nkeys);
+  if (sort_nk_survey (thread_p, &ctx, n, &useless, &need) != NO_ERROR)
+    {
+      return false;
+    }
+  return useless;
+}
+
+/*
  * sort_nk_runs_collapse () - keep the first entry of each run of entries marked SORT_NK_EQ_PREV in a row, in slot
  *   order at the front, with the number of records of the run (at most SORT_NK_RUN_MAX, a longer run is split)
  *   return: the number of entries kept
@@ -3844,7 +3870,7 @@ sort_nk_sort_slots (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_IN
   SORT_NK_CTX ctx;
   SORT_NK_WIDE wide;
   SORT_NK_ENT *ents;
-  long n = limit, i, s, t, m, k, n_cmp = 0, n_cmp_eq = 0, first, n_cmp_only = 0, n_eq = 0;
+  long n = limit, i, s, t, m, k, n_cmp = 0, n_cmp_eq = 0, first, n_eq = 0;
   bool asc = true, desc = true, reversed_groups, codes_on = false;
   char *head, *tail;
   int c, error, acap;
@@ -3866,7 +3892,6 @@ sort_nk_sort_slots (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_IN
   wide.tmp = NULL;
   wide.room = 0;
   ctx.wide = &wide;
-  ctx.n_cmp_only = &n_cmp_only;
   ctx.arena = NULL;
   ctx.alen = NULL;
   ctx.ares = NULL;
@@ -3946,7 +3971,9 @@ sort_nk_sort_slots (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_IN
 	}
       if (useless)
 	{
+	  /* (the run has no codes: the merges pick with the loser tree) */
 	  sort_param->nk_off = true;
+	  sort_param->ovc_tree = true;
 	  *declined = true;
 	  return NULL;
 	}
@@ -4055,12 +4082,6 @@ in_order:
       if (error != NO_ERROR)
 	{
 	  goto fail;
-	}
-      if (k >= SORT_NK_RADIX_MIN && n_cmp_only * 10 >= k * 9)
-	{
-	  /* the normalized keys were equal as far as they are read (a common prefix longer than that, for one) and only
-	   * cost: the later runs of the sort sort without them, as before */
-	  sort_param->nk_off = true;
 	}
       sort_nk_runs_expand (ents, k, n);
       if (sort_param->ovc_on && sort_param->ovc_want)
@@ -4273,7 +4294,8 @@ sort_nk_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORTKEY_INFO
  *       its first bytes once, as the normalized key sort builds them, and coded against the one before it.
  */
 static void
-sort_nk_run_codes (SORT_PARAM * sort_param, const SORTKEY_INFO * key_info_p, char **slots, long m)
+sort_nk_run_codes (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, const SORTKEY_INFO * key_info_p, char **slots,
+		   long m)
 {
   unsigned char buf[2][SORT_NK_CODE_CAP + 8];
   static const unsigned char empty[1] = { 0 };
@@ -4283,7 +4305,7 @@ sort_nk_run_codes (SORT_PARAM * sort_param, const SORTKEY_INFO * key_info_p, cha
 
   if (sort_param->ovc_cap < m)
     {
-      UINT64 *codes = (UINT64 *) realloc (sort_param->ovc_codes, m * sizeof (UINT64));
+      UINT64 *codes = (UINT64 *) db_private_realloc (thread_p, sort_param->ovc_codes, m * sizeof (UINT64));
 
       if (codes == NULL)
 	{
@@ -4411,8 +4433,13 @@ sort_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, char **base, lo
    * already sorted slots are sorted with the others */
   {
     nk_key_info = qfile_sort_nk_key_info (sort_param->cmp_fn, sort_param->cmp_arg);
-
-    if (nk_key_info != NULL && !sort_param->nk_off)
+    if (nk_key_info != NULL && !sort_param->nk_room)
+      {
+	/* no slots for the normalized key sort (the run before this one had no use for it): the comparator sorts this
+	 * run, and its survey tells whether the next one is given them */
+	sort_param->nk_off = sort_nk_useless (thread_p, nk_key_info, base, limit + sort_numrecs);
+      }
+    else if (nk_key_info != NULL)
       {
 	bool declined = false;
 
@@ -4442,7 +4469,7 @@ sort_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, char **base, lo
 		&& sort_param->ovc_coded)
 	      {
 		/* (the slots were in order as they came) */
-		sort_nk_run_codes (sort_param, nk_key_info, result, *srun_limit);
+		sort_nk_run_codes (thread_p, sort_param, nk_key_info, result, *srun_limit);
 	      }
 	    return result;
 	  }
@@ -4597,7 +4624,7 @@ sort_run_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, char **base, lo
   if (result != NULL && nk_key_info != NULL && !sort_param->nk_off && sort_param->ovc_on && sort_param->ovc_want
       && sort_param->ovc_coded)
     {
-      sort_nk_run_codes (sort_param, nk_key_info, result, *srun_limit);
+      sort_nk_run_codes (thread_p, sort_param, nk_key_info, result, *srun_limit);
     }
 
   return result;
@@ -5259,8 +5286,8 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
   int error = NO_ERROR;
   /* pointer slots set aside per record for the normalized key sort of sort_run_sort () (CBRD-28358), so its entries
    * stay in the sort buffer: index_buff is always index_area - 1 - numrecs * (1 + nk_slots) */
-  int nk_slots = (qfile_sort_nk_key_info (sort_param->cmp_fn, sort_param->cmp_arg) != NULL
-		  && !sort_param->nk_off) ? SORT_NK_RESERVED_SLOTS : 0;
+  bool nk_on = (qfile_sort_nk_key_info (sort_param->cmp_fn, sort_param->cmp_arg) != NULL);
+  int nk_slots = (nk_on && !sort_param->nk_off) ? SORT_NK_RESERVED_SLOTS : 0;
 
 #if defined (SERVER_MODE)
   int rv = NO_ERROR;
@@ -5360,6 +5387,7 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
 	      index_area++;
 
 	      sort_param->ovc_want = SORT_OVC_WANT (sort_param);
+	      sort_param->nk_room = (nk_slots > 0);
 	      index_area =
 		sort_run_sort (thread_p, sort_param, index_area, numrecs, sort_numrecs, index_buff, &numrecs);
 	      *total_numrecs += numrecs;
@@ -5424,11 +5452,9 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
 		  item_ptr = sort_param->internal_memory + SORT_RECORD_LENGTH_SIZE;
 		  index_area = (char **) (output_buffer - sizeof (char *));
 		  index_buff = index_area - 1;
-		  if (sort_param->nk_off)
-		    {
-		      /* the next runs sort without the normalized key: their records need no share for it */
-		      nk_slots = 0;
-		    }
+		  /* a run the normalized keys could not order: the next one needs no share for their sort (and is
+		   * surveyed for the one after it) */
+		  nk_slots = (nk_on && !sort_param->nk_off) ? SORT_NK_RESERVED_SLOTS : 0;
 		  temp_recdes.area_size = SORT_MAXREC_LENGTH;
 
 		  /* Switch to the next Temp file */
@@ -5587,6 +5613,7 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
       /* the records of a sort that produced no run go to put_fn () as they are: no codes for them */
       sort_param->ovc_want = ((sort_param->tot_runs > 0 || SORT_IS_PARALLEL (sort_param))
 			      && SORT_OVC_WANT (sort_param));
+      sort_param->nk_room = (nk_slots > 0);
       index_area = sort_run_sort (thread_p, sort_param, index_area, numrecs, sort_numrecs, index_buff, &numrecs);
       *total_numrecs += numrecs;
 
