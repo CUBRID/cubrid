@@ -605,9 +605,9 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
  *   return: the format of the condition, which takes the column name, or NULL when '=' finds the value
  *   text(in): the value in the log info
  *
- * NOTE: SQL has no literal for an object, and a collection with a NULL element is not equal even to itself, nor is the
- *       JSON null. Except for the JSON null, the condition tells only that the column is not NULL: the other columns
- *       find the row, and the comment in the statement tells the user so.
+ * NOTE: SQL has no literal for an object, and the JSON null and a collection with a NULL or JSON null element are not
+ *       equal even to themselves. Except for the JSON null, the condition tells only that the column is not NULL: the
+ *       other columns find the row, and the comment in the statement tells the user so.
  */
 static const char *
 flashback_get_incomparable_condition (DB_TYPE type, const char *text)
@@ -622,7 +622,9 @@ flashback_get_incomparable_condition (DB_TYPE type, const char *text)
       return "json_type ([%s]) = 'JSON_NULL'";
     }
 
-  if (flashback_has_object (type, text) || (TP_IS_SET_TYPE (type) && flashback_find_in_collection (text, "NULL")))
+  if (flashback_has_object (type, text)
+      || (TP_IS_SET_TYPE (type) && (flashback_find_in_collection (text, "NULL")
+				    || flashback_find_in_collection (text, "json 'null'"))))
     {
       return "[%s] is not null /* the value cannot be compared */";
     }

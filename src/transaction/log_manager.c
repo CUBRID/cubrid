@@ -14599,7 +14599,8 @@ cdc_print_collection (DB_COLLECTION * collection, string_buffer & text)
 	  text (", ");
 	}
 
-      const bool is_json = DB_VALUE_TYPE (&element) == DB_TYPE_JSON;
+      const DB_TYPE type = DB_VALUE_TYPE (&element);
+      const bool is_json = type == DB_TYPE_JSON;
 
       if (is_json)
 	{
@@ -14617,6 +14618,19 @@ cdc_print_collection (DB_COLLECTION * collection, string_buffer & text)
 	    {
 	      cdc_escape_json (json.get_buffer (), text);
 	    }
+	}
+      else if ((type == DB_TYPE_BIT || type == DB_TYPE_VARBIT) && db_get_string_length (&element) % 4 != 0)
+	{
+	  /* the printer gives a hexadecimal literal, which holds a multiple of 4 bits */
+	  const unsigned char *bits = (const unsigned char *) db_get_string (&element);
+	  const int bit_length = db_get_string_length (&element);
+
+	  text ("B'");
+	  for (int bit = 0; bit < bit_length; bit++)
+	    {
+	      text += (bits[bit / 8] & (0x80 >> (bit % 8))) ? '1' : '0';
+	    }
+	  text += '\'';
 	}
       else
 	{
