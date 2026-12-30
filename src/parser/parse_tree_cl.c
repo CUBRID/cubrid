@@ -2286,14 +2286,16 @@ pt_top (PARSER_CONTEXT * parser)
 static PT_NODE **
 pt_run_parser_main (PARSER_CONTEXT * parser)
 {
+  PARSER_MAIN_SAVE save;
+
   // *INDENT-OFF*
   try
     {
-      return parser_main (parser);
+      return parser_main (parser, &save);
     }
   catch (const std::bad_alloc &)
     {
-      parser_main_abort (parser);
+      parser_main_abort (parser, &save);
       throw;
     }
   // *INDENT-ON*

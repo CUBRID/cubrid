@@ -41,18 +41,7 @@
  * The default YYLTYPE structure is extended so that locations can hold
  * context information
  */
-typedef struct YYLTYPE
-{
-
-  int first_line;
-  int first_column;
-  int last_line;
-  int last_column;
-  int buffer_pos; /* position in the buffer being parsed */
-  int start_line; /* line of the first token in the symbol, 0 if the symbol is empty */
-  int buffer_pos_start; /* position in the buffer being parsed where the first token starts, buffer_pos if empty */
-
-} YYLTYPE;
+typedef PARSER_LOCATION YYLTYPE;
 #define YYLTYPE_IS_DECLARED 1
 
 typedef struct
@@ -24911,28 +24900,9 @@ parser_init_yydebug (void)
 }
 #endif
 
-/* The action of a SHOW statement parses the query that it makes, so parser_main () can run once inside itself. */
-#define PARSER_MAIN_MAX_DEPTH 2
-
-/* what each running parser_main () changes and gives back at its end */
-static struct parser_main_save
-{
-  int yybuffer_pos;
-  int yyline_start_pos;
-  int yylineno_prev;
-  int yylineno;
-  int yytoken_start_line;
-  int yytoken_start_column;
-  YYLTYPE yylloc;
-  PARSER_CONTEXT *this_parser;
-} parser_main_saves[PARSER_MAIN_MAX_DEPTH];
-static int parser_main_depth = 0;
-
 static void
-parser_main_restore_position (void)
+parser_main_restore_position (const PARSER_MAIN_SAVE * save)
 {
-  const struct parser_main_save *save = &parser_main_saves[parser_main_depth - 1];
-
   // parser_main can be reentered while executing statements loaded by loaddb -s.
   // During the loaddb -s, the yybuffer_pos must not be currupted.
   yybuffer_pos = save->yybuffer_pos;
@@ -24944,23 +24914,25 @@ parser_main_restore_position (void)
   yytoken_start_column = save->yytoken_start_column;
 }
 
+/*
+ * parser_main () - parse the input of a parser
+ *   return: the statements, or NULL
+ *   parser(in/out): the parser context
+ *   save(out): what this call changes and gives back at its end
+ *
+ * Note: the action of a SHOW statement parses the query that it makes, and that parse can read the next SHOW statement
+ *       of the input, so each running call needs its own save. The caller has it, because parser_main_abort () reads it
+ *       after an exception left this function.
+ */
 PT_NODE **
-parser_main (PARSER_CONTEXT * parser)
+parser_main (PARSER_CONTEXT * parser, PARSER_MAIN_SAVE * save)
 {
   long desc_index = 0;
   long i, top;
   int rv;
-  struct parser_main_save *save;
 
   if (!parser)
     return 0;
-
-  if (parser_main_depth >= PARSER_MAIN_MAX_DEPTH)
-    {
-      assert (false);
-      return 0;
-    }
-  save = &parser_main_saves[parser_main_depth++];
 
   parser_output_host_index = parser_input_host_index = desc_index = 0;
 
@@ -24996,7 +24968,7 @@ parser_main (PARSER_CONTEXT * parser)
 #endif
   rv = yyparse ();
 
-  parser_main_restore_position ();
+  parser_main_restore_position (save);
 
   pt_cleanup_hint (parser, parser_hint_table);
 
@@ -25067,7 +25039,6 @@ parser_main (PARSER_CONTEXT * parser)
 
 end:
   this_parser = save->this_parser;
-  parser_main_depth--;
   return parser->statements;
 }
 
@@ -25075,16 +25046,17 @@ end:
  * parser_main_abort () - give back the state of the lexer and the parser after an exception left parser_main ()
  *   return: none
  *   parser(in): parser context of that parser_main ()
+ *   save(in): what that parser_main () saved
  *
  * Note: the state is global. Without this, the next statement would begin in the rest of this one.
  */
 void
-parser_main_abort (PARSER_CONTEXT * parser)
+parser_main_abort (PARSER_CONTEXT * parser, const PARSER_MAIN_SAVE * save)
 {
   csql_yyreset ();
-  parser_main_restore_position ();
+  parser_main_restore_position (save);
   pt_cleanup_hint (parser, parser_hint_table);
-  this_parser = parser_main_saves[--parser_main_depth].this_parser;
+  this_parser = save->this_parser;
 }
 
 

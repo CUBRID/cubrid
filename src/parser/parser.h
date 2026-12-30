@@ -61,13 +61,40 @@ extern "C"
     HIDDEN_CLASSOID_NAME
   } VIEW_HANDLING;
 
+  /* position of a token or a symbol in the input of the SQL grammar */
+  typedef struct parser_location PARSER_LOCATION;
+  struct parser_location
+  {
+    int first_line;
+    int first_column;
+    int last_line;
+    int last_column;
+    int buffer_pos;		/* position in the buffer being parsed */
+    int start_line;		/* line of the first token in the symbol, 0 if the symbol is empty */
+    int buffer_pos_start;	/* position in the buffer being parsed where the first token starts, buffer_pos if empty */
+  };
+
+  /* what a running parser_main () changes and gives back at its end */
+  typedef struct parser_main_save PARSER_MAIN_SAVE;
+  struct parser_main_save
+  {
+    int yybuffer_pos;
+    int yyline_start_pos;
+    int yylineno_prev;
+    int yylineno;
+    int yytoken_start_line;
+    int yytoken_start_column;
+    PARSER_LOCATION yylloc;
+    PARSER_CONTEXT *this_parser;
+  };
+
   extern void csql_yyset_lineno (int line_number);
   extern int csql_yyget_lineno (void);
   extern void csql_yyreset (void);
   extern size_t json_table_column_count;
 
-  extern PT_NODE **parser_main (PARSER_CONTEXT * p);
-  extern void parser_main_abort (PARSER_CONTEXT * parser);
+  extern PT_NODE **parser_main (PARSER_CONTEXT * p, PARSER_MAIN_SAVE * save);
+  extern void parser_main_abort (PARSER_CONTEXT * parser, const PARSER_MAIN_SAVE * save);
   extern void parser_final (void);
 
   extern void parser_init_func_vectors (void);
