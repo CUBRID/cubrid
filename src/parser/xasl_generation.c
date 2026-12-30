@@ -943,14 +943,15 @@ pt_make_connect_by_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NO
 			     &select_xasl->ordbynum_val);
   where = parser_copy_tree_list (parser, select_node->info.query.q.select.after_cb_filter);
 
-  pt_split_if_instnum (parser, where, &if_part, &instnum_part);
+  /* first set 'etc' field for pseudo-columns, operators and function nodes, to support them in after_connect_by_pred and in
+   * instnum_pred */
+  pt_set_level_node_etc (parser, where, &select_xasl->level_val);
+  pt_set_isleaf_node_etc (parser, where, &select_xasl->isleaf_val);
+  pt_set_iscycle_node_etc (parser, where, &select_xasl->iscycle_val);
+  pt_set_connect_by_operator_node_etc (parser, where, select_xasl);
+  pt_set_qprior_node_etc (parser, where, select_xasl);
 
-  /* first set 'etc' field for pseudo-columns, operators and function nodes, to support them in after_connect_by_pred */
-  pt_set_level_node_etc (parser, if_part, &select_xasl->level_val);
-  pt_set_isleaf_node_etc (parser, if_part, &select_xasl->isleaf_val);
-  pt_set_iscycle_node_etc (parser, if_part, &select_xasl->iscycle_val);
-  pt_set_connect_by_operator_node_etc (parser, if_part, select_xasl);
-  pt_set_qprior_node_etc (parser, if_part, select_xasl);
+  pt_split_if_instnum (parser, where, &if_part, &instnum_part);
 
   while (from)
     {
@@ -38388,7 +38389,8 @@ pt_fix_buildlist_aggregate_cume_dist_percent_rank (PARSER_CONTEXT * parser, PT_N
  *   continue_walk(out):
  *
  * Note: a number in the condition of CASE, DECODE or IF counts too, as in rownum <= case when rownum < 5 then 10 else 3 end:
- *	 the bound changes with the row, and qo_validate_regu_var_for_limit () does not look into the condition.
+ *	 the bound changes with the row, and qo_validate_regu_var_for_limit () does not look into the condition. So do LEVEL
+ *	 and the other values of a hierarchical query.
  *	 A subquery is searched too, as it can read the block. A column of an outer block is constant while the block runs.
  */
 static PT_NODE *
@@ -38397,7 +38399,8 @@ pt_find_block_column_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
   if ((node->node_type == PT_NAME && node->info.name.spec_id != 0
        && pt_find_table_info (node->info.name.spec_id, parser->symbols->table_info) != NULL)
       || ((PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_CASE) || PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_DECODE)
-	   || PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_IF)) && pt_term_has_inst_num (parser, node)))
+	   || PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_IF)) && pt_term_has_inst_num (parser, node))
+      || (PT_IS_EXPR_NODE (node) && PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op)))
     {
       *(bool *) arg = true;
       *continue_walk = PT_STOP_WALK;
