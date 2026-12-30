@@ -20,8 +20,10 @@ set -euo pipefail
 
 # Post-build gate for libcubrid.so (SERVER_MODE):
 # Checks every .o file under OBJ_DIR with a single `nm -u -A` pass + `awk` for
-# forbidden libc/C++ allocation symbols, and rejects unused allowlist rows.
-# Only exact object paths listed in ALLOWLIST are permitted for the listed group.
+# forbidden libc malloc-family allocation symbols. Unused allowlist rows warn
+# without failing the build so compiler/optimization differences never break a build.
+# Global operator new/delete are intercepted in memory_wrapper.cpp instead.
+# Compatible with CentOS 6 bash 4.1.2 and gawk 3.1.7.
 
 OBJ_DIR="${1:?OBJ_DIR required}"
 ALLOWLIST="${2:?ALLOWLIST required}"
@@ -58,7 +60,6 @@ fi
 AWK_SCRIPT='
 BEGIN {
   malloc_re = "^(malloc|calloc|realloc|strdup|strndup|free|posix_memalign|aligned_alloc|valloc|memalign|asprintf|vasprintf|getline|getdelim|open_memstream|scandir|get_current_dir_name|cub_alloc|cub_calloc|cub_realloc|cub_strdup|cub_free|cub_aligned_alloc)$"
-  new_re = "^(_Znwm|_Znam|_ZnwmSt11align_val_t|_ZnamSt11align_val_t|_ZnwmRKSt9nothrow_t|_ZnamRKSt9nothrow_t|_ZnwmSt11align_val_tRKSt9nothrow_t|_ZnamSt11align_val_tRKSt9nothrow_t)$"
   abort_exit = 0
   bad_count = 0
 }
@@ -83,24 +84,9 @@ FNR == NR && FILENAME == allow_file {
   }
   if (group == "malloc") {
     allow_m[rel_obj] = 1
-  } else if (group == "new") {
-    allow_n[rel_obj] = 1
-  } else if (group == "both") {
-    allow_m[rel_obj] = 1
-    allow_n[rel_obj] = 1
-  } else if (group == "debug_new") {
-    if (is_debug) {
-      allow_n[rel_obj] = 1
-    }
-  } else if (group == "debug_both") {
+  } else if (group == "debug_malloc") {
     if (is_debug) {
       allow_m[rel_obj] = 1
-      allow_n[rel_obj] = 1
-    }
-  } else if (group == "malloc+debug_new") {
-    allow_m[rel_obj] = 1
-    if (is_debug) {
-      allow_n[rel_obj] = 1
     }
   } else {
     print "ERROR: unknown allowlist group \x27" group "\x27 for " rel_obj > "/dev/stderr"
@@ -127,23 +113,10 @@ FNR == NR && FILENAME == allow_file {
   if (sym ~ malloc_re) {
     seen_m[rel] = 1
     if (!(rel in allow_m)) {
-      key = rel SUBSEP "m" SUBSEP sym
+      key = rel SUBSEP sym
       if (!(key in bad_seen)) {
         bad_seen[key] = 1
         bad_m[rel] = (rel in bad_m) ? (bad_m[rel] "," sym) : sym
-        if (!(rel in bad_objs)) {
-          bad_objs[rel] = 1
-          bad_list[++bad_count] = rel
-        }
-      }
-    }
-  } else if (sym ~ new_re) {
-    seen_n[rel] = 1
-    if (!(rel in allow_n)) {
-      key = rel SUBSEP "n" SUBSEP sym
-      if (!(key in bad_seen)) {
-        bad_seen[key] = 1
-        bad_n[rel] = (rel in bad_n) ? (bad_n[rel] "," sym) : sym
         if (!(rel in bad_objs)) {
           bad_objs[rel] = 1
           bad_list[++bad_count] = rel
@@ -162,12 +135,7 @@ END {
     for (i = 1; i <= bad_count; i++) {
       rel = bad_list[i]
       print "ERROR: forbidden allocation symbol(s) in server object: " rel > "/dev/stderr"
-      if (rel in bad_m) {
-        print "  malloc-family: " bad_m[rel] > "/dev/stderr"
-      }
-      if (rel in bad_n) {
-        print "  operator-new:  " bad_n[rel] > "/dev/stderr"
-      }
+      print "  malloc-family: " bad_m[rel] > "/dev/stderr"
     }
     print "HINT: Use an owner allocator instead:" > "/dev/stderr"
     print "  - thread/request: db_private_alloc/realloc/free" > "/dev/stderr"
@@ -182,24 +150,8 @@ END {
     obj = allow_order[i]
     grp = allow_grp[obj]
     m = (obj in seen_m) ? 1 : 0
-    n = (obj in seen_n) ? 1 : 0
-    unused = 0
-    if (grp == "malloc" && !m) {
-      unused = 1
-    } else if (grp == "new" && !n) {
-      unused = 1
-    } else if (grp == "both" && (!m || !n)) {
-      unused = 1
-    } else if (grp == "debug_new" && is_debug && !n) {
-      unused = 1
-    } else if (grp == "debug_both" && is_debug && (!m || !n)) {
-      unused = 1
-    } else if (grp == "malloc+debug_new" && (!m || (is_debug && !n))) {
-      unused = 1
-    }
-    if (unused) {
-      fail = 1
-      print "ERROR: unused allowlist row (" mode_name "): " obj " (group=" grp ", seen_malloc=" m ", seen_new=" n ")" > "/dev/stderr"
+    if ((grp == "malloc" && !m) || (grp == "debug_malloc" && is_debug && !m)) {
+      print "WARNING: unused allowlist row (" mode_name "): " obj " (group=" grp ", seen_malloc=" m ")" > "/dev/stderr"
     }
   }
   if (fail) {

@@ -808,29 +808,28 @@ if(UNIX)
   # or of cascci do not take them over with a different operator new and delete
   target_link_options(cubrid PRIVATE "LINKER:-Bsymbolic-functions")
 
+  file(GENERATE
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/server_sources.txt"
+    CONTENT "$<JOIN:${CUBRID_LIB_SOURCES},\n>\n"
+    )
+  add_custom_target(check_server_wrapper_include
+    COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/check_server_wrapper_include.sh"
+      "${CMAKE_SOURCE_DIR}"
+      "${CMAKE_CURRENT_BINARY_DIR}/server_sources.txt"
+    COMMENT "Checking server sources for last memory_wrapper.hpp include"
+    VERBATIM
+    )
+  add_dependencies(cubrid check_server_wrapper_include)
+
   if(NOT AT_LEAST_ONE_UNIT_TEST)
-    string(TOLOWER "${CMAKE_BUILD_TYPE}" _cubrid_build_type_lower)
-    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
-        AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "8.3.0"
-        AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS "8.4.0"
-        AND (_cubrid_build_type_lower STREQUAL "relwithdebinfo"
-             OR _cubrid_build_type_lower STREQUAL "release"
-             OR _cubrid_build_type_lower STREQUAL "optdebug"))
-      add_custom_command(TARGET cubrid POST_BUILD
-        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/check_server_alloc_symbols.sh"
-          "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/cubrid.dir"
-          "${CMAKE_CURRENT_SOURCE_DIR}/server_alloc_allowlist.txt"
-          "${CMAKE_BUILD_TYPE}"
-        COMMENT "Checking server object files for forbidden allocation symbols"
-        VERBATIM
-        )
-    else()
-      add_custom_command(TARGET cubrid POST_BUILD
-        COMMAND "${CMAKE_COMMAND}" -E echo
-          "server_alloc_symbols: skipped (enforced on GCC 8.3.x RelWithDebInfo/Release/OptDebug; current: ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_BUILD_TYPE})"
-        VERBATIM
-        )
-    endif()
+    add_custom_command(TARGET cubrid POST_BUILD
+      COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/check_server_alloc_symbols.sh"
+        "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/cubrid.dir"
+        "${CMAKE_CURRENT_SOURCE_DIR}/server_alloc_allowlist.txt"
+        "${CMAKE_BUILD_TYPE}"
+      COMMENT "Checking server object files for forbidden malloc-family symbols"
+      VERBATIM
+      )
   endif()
 else(UNIX)
   target_link_libraries(cubrid LINK_PRIVATE ${EP_LIBS})
