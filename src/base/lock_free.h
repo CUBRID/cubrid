@@ -178,13 +178,17 @@ struct lf_tran_system
 
   /* entry descriptor */
   LF_ENTRY_DESCRIPTOR *entry_desc;
+
+  /* owner heap id (0 = default libc) */
+  HL_HEAPID heap_id;
 };
 
 #define LF_TRAN_SYSTEM_INITIALIZER \
-  { NULL, 0, {}, 0, 0, 100, 0, NULL }
+  { NULL, 0, {}, 0, 0, 100, 0, NULL, 0 }
 
 #define LF_TRAN_CLEANUP_NECESSARY(e) ((e)->tran_system->min_active_transaction_id > (e)->last_cleanup_id)
 
+extern int lf_tran_system_init_on_heap (LF_TRAN_SYSTEM * sys, int max_threads, HL_HEAPID heap_id);
 extern int lf_tran_system_init (LF_TRAN_SYSTEM * sys, int max_threads);
 extern void lf_tran_system_destroy (LF_TRAN_SYSTEM * sys);
 

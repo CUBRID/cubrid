@@ -29,13 +29,15 @@
 
 namespace cubbase
 {
-  DMRBMemoryPool::DMRBMemoryPool (std::size_t capacity) :
-    DMRB<false> (capacity)
+  DMRBMemoryPool::DMRBMemoryPool (std::size_t capacity)
+    : DMRB<false> (capacity)
+    , m_free (shmem_heap_id (SHMEM_ID_COMM_BUF))
   {
   }
 
-  DMRBMemoryPool::DMRBMemoryPool () :
-    DMRB<false> ()
+  DMRBMemoryPool::DMRBMemoryPool ()
+    : DMRB<false> ()
+    , m_free (shmem_heap_id (SHMEM_ID_COMM_BUF))
   {
   }
 
@@ -63,7 +65,7 @@ namespace cubbase
   void DMRBMemoryPool::restore (cubbase::span<std::byte> &mem)
   {
     std::uint64_t order, size;
-    std::map<std::uint64_t, std::uint64_t>::iterator it, prev;
+    free_map_type::iterator it, prev;
 
     order = m_tail + ((m_size - (m_tail & m_mask) + ((reinterpret_cast<std::uintptr_t> (mem.data ()) -
 		       reinterpret_cast<std::uintptr_t> (m_base)) & m_mask)) & m_mask);

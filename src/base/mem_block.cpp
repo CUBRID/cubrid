@@ -22,6 +22,12 @@
 
 #include "mem_block.hpp"
 
+#if defined (SERVER_MODE)
+#include "memory_alloc.h"
+#include "memory_segment.h"
+#include "thread_manager.hpp"
+#endif
+
 #include <functional>
 #include <cstring>
 #include <new>
@@ -37,7 +43,16 @@ namespace cubmem
   new_chars (size_t size)
   {
     char *ptr = NULL;
-
+#if defined (SERVER_MODE)
+    if (memseg_is_request_thread () && db_get_request_heap () != 0)
+      {
+	ptr = (char *) db_private_alloc (cubthread::tl_Entry_p, size);
+      }
+    else
+      {
+	ptr = (char *) shmem_heap_alloc (SHMEM_ID_CPP_RUNTIME, size);
+      }
+#else
     try
       {
 	ptr = new char[size];
@@ -46,11 +61,46 @@ namespace cubmem
       {
 	ptr = NULL;
       }
+#endif
     if (ptr == NULL)
       {
 	throw bad_block_alloc (size);
       }
     return ptr;
+  }
+
+  static void
+  delete_chars (char *ptr)
+  {
+    if (ptr == NULL)
+      {
+	return;
+      }
+#if defined (SERVER_MODE)
+    if (memseg_try_free (ptr))
+      {
+	return;
+      }
+    if (memseg_is_request_thread () && cubthread::tl_Entry_p != NULL
+	&& !shmem_is_arena_heap_id (cubthread::tl_Entry_p->private_heap_id))
+      {
+	db_private_free (cubthread::tl_Entry_p, ptr);
+      }
+    else
+      {
+	shmem_heap_free (ptr);
+      }
+#else
+    delete[] ptr;
+#endif
+  }
+
+  void
+  free_default_block (block &b)
+  {
+    delete_chars (b.ptr);
+    b.ptr = NULL;
+    b.dim = 0;
   }
 
   void
@@ -70,7 +120,7 @@ namespace cubmem
 	char *new_ptr = new_chars (size);
 	std::memcpy (new_ptr, b.ptr, b.dim);
 
-	delete[] b.ptr;
+	delete_chars (b.ptr);
 
 	b.ptr = new_ptr;
 	b.dim = size;
@@ -80,7 +130,7 @@ namespace cubmem
   void
   standard_dealloc (block &b)
   {
-    delete [] b.ptr;
+    delete_chars (b.ptr);
     b.ptr = NULL;
     b.dim = 0;
   }
@@ -109,7 +159,7 @@ namespace cubmem
 	char *new_ptr = new_chars (new_size);
 	std::memcpy (new_ptr, b.ptr, b.dim);
 
-	delete[] b.ptr;
+	delete_chars (b.ptr);
 
 	b.ptr = new_ptr;
 	b.dim = new_size;
@@ -118,13 +168,28 @@ namespace cubmem
 
   const block_allocator EXPONENTIAL_STANDARD_BLOCK_ALLOCATOR
   {
-    std::bind (exponential_standard_alloc, std::placeholders::_1, std::placeholders::_2),
-    std::bind (standard_dealloc, std::placeholders::_1)
+    exponential_standard_alloc,
+    standard_dealloc
   };
 
   void
   cstyle_alloc (block &b, size_t size)
   {
+#if defined (SERVER_MODE)
+    if (b.ptr == NULL)
+      {
+	b.ptr = new_chars (size);
+	b.dim = size;
+      }
+    else if (size > b.dim)
+      {
+	char *new_ptr = new_chars (size);
+	std::memcpy (new_ptr, b.ptr, b.dim);
+	delete_chars (b.ptr);
+	b.ptr = new_ptr;
+	b.dim = size;
+      }
+#else
     if (b.ptr == NULL)
       {
 	b.ptr = (char *) malloc (size);
@@ -137,6 +202,7 @@ namespace cubmem
 	b.dim = size;
 	assert (b.ptr != NULL);
       }
+#endif
   }
 
   void
@@ -144,13 +210,65 @@ namespace cubmem
   {
     if (b.ptr != NULL)
       {
+#if defined (SERVER_MODE)
+	delete_chars (b.ptr);
+#else
 	free (b.ptr);
+#endif
       }
     b.ptr = NULL;
     b.dim = 0;
   }
 
   const block_allocator CSTYLE_BLOCK_ALLOCATOR { cstyle_alloc, cstyle_dealloc };
+
+#if defined (SERVER_MODE)
+  static void
+  pl_server_alloc (block &b, size_t size)
+  {
+    if (b.ptr == NULL || b.dim == 0)
+      {
+	char *ptr = (char *) shmem_heap_alloc (SHMEM_ID_PL_SERVER, size);
+	if (ptr == NULL)
+	  {
+	    throw bad_block_alloc (size);
+	  }
+	b.ptr = ptr;
+	b.dim = size;
+      }
+    else if (size <= b.dim)
+      {
+	// do not reduce
+      }
+    else
+      {
+	char *new_ptr = (char *) shmem_heap_alloc (SHMEM_ID_PL_SERVER, size);
+	if (new_ptr == NULL)
+	  {
+	    throw bad_block_alloc (size);
+	  }
+	std::memcpy (new_ptr, b.ptr, b.dim);
+	shmem_heap_free (b.ptr);
+	b.ptr = new_ptr;
+	b.dim = size;
+      }
+  }
+
+  static void
+  pl_server_dealloc (block &b)
+  {
+    if (b.ptr != NULL)
+      {
+	shmem_heap_free (b.ptr);
+      }
+    b.ptr = NULL;
+    b.dim = 0;
+  }
+
+  const block_allocator PL_SERVER_BLOCK_ALLOCATOR { pl_server_alloc, pl_server_dealloc };
+#else
+  const block_allocator PL_SERVER_BLOCK_ALLOCATOR { standard_alloc, standard_dealloc };
+#endif
 
   //
   // block_allocator

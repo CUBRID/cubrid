@@ -89,6 +89,7 @@ struct area
   size_t n_frees;		/* total free element count */
 
   void (*failure_function) (void);
+  HL_HEAPID parent_heap_id;
 };
 
 #ifdef __cplusplus
@@ -101,6 +102,8 @@ extern "C"
   extern void area_final (void);
 
 /* area definition */
+  extern AREA *area_create_on_heap (HL_HEAPID parent_heap_id, const char *name, size_t element_size,
+				    size_t alloc_count);
   extern AREA *area_create (const char *name, size_t element_size, size_t alloc_count);
   extern void area_destroy (AREA * area);
 

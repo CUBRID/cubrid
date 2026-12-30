@@ -120,6 +120,8 @@ namespace cubmem
   EXPORT_IMPORT extern const block_allocator STANDARD_BLOCK_ALLOCATOR;
   EXPORT_IMPORT extern const block_allocator EXPONENTIAL_STANDARD_BLOCK_ALLOCATOR;
   EXPORT_IMPORT extern const block_allocator CSTYLE_BLOCK_ALLOCATOR;
+  EXPORT_IMPORT extern const block_allocator PL_SERVER_BLOCK_ALLOCATOR;
+  EXPORT_IMPORT void free_default_block (block &b);
 
   // bad_block_alloc - thrown by the two standard block allocators when they cannot allocate; requested () is the size
   //                   they asked for, for the error the caller reports
@@ -307,9 +309,13 @@ namespace cubmem
   {
     if (is_valid ())
       {
+#if defined (SERVER_MODE)
+	free_default_block (*this);
+#else
 	delete[] ptr;
 	dim = 0;
 	ptr = NULL;
+#endif
       }
   }
 
@@ -394,6 +400,10 @@ namespace cubmem
   void
   extensible_block::extend_by (size_t additional_bytes)
   {
+    if (additional_bytes == 0)
+      {
+	return;
+      }
     m_allocator->m_alloc_f (m_block, m_block.dim + additional_bytes);
   }
 

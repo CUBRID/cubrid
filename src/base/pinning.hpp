@@ -25,10 +25,13 @@
 
 #ident "$Id$"
 
+#include <functional>
 #include <set>
 #include <assert.h>
 #include <cstddef>
 #include "error_code.h"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 namespace cubbase
 {
@@ -37,6 +40,11 @@ namespace cubbase
   class pinner
   {
     public:
+      pinner ()
+	: references (shmem_heap_id (SHMEM_ID_TRAN_TABLE))
+      {
+      }
+
       int pin (pinnable *reference);
       int unpin (pinnable *reference);
 
@@ -53,12 +61,17 @@ namespace cubbase
       };
 
     private:
-      std::set <pinnable *> references;
+      cubmem::set<pinnable *> references;
   };
 
   class pinnable
   {
     public:
+      pinnable ()
+	: pinners (shmem_heap_id (SHMEM_ID_TRAN_TABLE))
+      {
+      }
+
       int add_pinner (pinner *referencer)
       {
 	pinners.insert (referencer);
@@ -82,7 +95,7 @@ namespace cubbase
       }
 
     private:
-      std::set <pinner *> pinners;
+      cubmem::set<pinner *> pinners;
   };
 
 } /* namespace cubbase */

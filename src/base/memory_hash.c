@@ -115,9 +115,6 @@ STATIC_INLINE UINT64 mht_hash_multiset (const DB_VALUE * val) __attribute__ ((AL
 STATIC_INLINE UINT64 mht_hash_sequence (const DB_VALUE * val) __attribute__ ((ALWAYS_INLINE));
 static UINT64 mht_hash_element (const DB_VALUE * val);
 
-static MHT_TABLE *mht_create_on_heap (HL_HEAPID parent_heap_id, const char *name, int est_size,
-				      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
-				      int (*cmp_func) (const void *key1, const void *key2));
 static int mht_rehash (MHT_TABLE * ht);
 
 static const void *mht_put_internal (MHT_TABLE * ht, const void *key, void *data, MHT_PUT_OPT opt);
@@ -1273,10 +1270,17 @@ MHT_TABLE *
 mht_create_private (const char *name, int est_size, unsigned int (*hash_func) (const void *key, unsigned int ht_size),
 		    int (*cmp_func) (const void *key1, const void *key2))
 {
-  return mht_create_on_heap (db_get_request_heap (), name, est_size, hash_func, cmp_func);
+  HL_HEAPID parent = db_get_request_heap ();
+#if defined (SERVER_MODE)
+  if (parent == 0)
+    {
+      parent = shmem_heap_id (SHMEM_ID_QUERY_MGR);
+    }
+#endif
+  return mht_create_on_heap (parent, name, est_size, hash_func, cmp_func);
 }
 
-static MHT_TABLE *
+MHT_TABLE *
 mht_create_on_heap (HL_HEAPID parent_heap_id, const char *name, int est_size,
 		    unsigned int (*hash_func) (const void *key, unsigned int ht_size),
 		    int (*cmp_func) (const void *key1, const void *key2))
@@ -1361,8 +1365,9 @@ mht_create_on_heap (HL_HEAPID parent_heap_id, const char *name, int est_size,
  *       key comparison is performed in executor.
  */
 MHT_HLS_TABLE *
-mht_create_hls (const char *name, int est_size, unsigned int (*hash_func) (const void *key, unsigned int ht_size),
-		int (*cmp_func) (const void *key1, const void *key2))
+mht_create_hls_on_heap (HL_HEAPID parent_heap_id, const char *name, int est_size,
+			unsigned int (*hash_func) (const void *key, unsigned int ht_size),
+			int (*cmp_func) (const void *key1, const void *key2))
 {
   MHT_HLS_TABLE *ht;
   unsigned int ht_estsize;
@@ -1371,35 +1376,33 @@ mht_create_hls (const char *name, int est_size, unsigned int (*hash_func) (const
   ht_estsize = mht_hls_slot_count (est_size);
 
   /* Allocate the header information for hash table */
-  ht = (MHT_HLS_TABLE *) malloc (DB_SIZEOF (MHT_HLS_TABLE));
+  ht = (MHT_HLS_TABLE *) db_heap_alloc (parent_heap_id, DB_SIZEOF (MHT_HLS_TABLE));
   if (ht == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, DB_SIZEOF (MHT_HLS_TABLE));
       return NULL;
     }
+  ht->parent_heap_id = parent_heap_id;
 
   /* obstack (arena) for variable-size entry payloads (tuple copy / position).
    * The payloads are freed all at once in mht_destroy_hls, instead of one by one. */
-  ht->heap_id = db_create_ostk_heap (HASH_LIST_SCAN_DATA_CHUNK_SIZE);
+  ht->heap_id = db_create_child_ostk_heap (parent_heap_id, HASH_LIST_SCAN_DATA_CHUNK_SIZE, 0);
   if (ht->heap_id == 0)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, HASH_LIST_SCAN_DATA_CHUNK_SIZE);
-      free_and_init (ht);
+      db_heap_free (parent_heap_id, ht);
       return NULL;
     }
 
   /* Allocate the open-addressing slot array.
-   * calloc zeroes every slot, so entry == NULL marks each slot empty. */
-  ht->table = (MHT_HLS_SLOT *) calloc (ht_estsize, sizeof (MHT_HLS_SLOT));
+   * Zero every slot, so entry == NULL marks each slot empty. */
+  size_t slot_bytes = (size_t) ht_estsize * sizeof (MHT_HLS_SLOT);
+  ht->table = (MHT_HLS_SLOT *) db_heap_alloc (parent_heap_id, slot_bytes);
   if (ht->table == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) ht_estsize * sizeof (MHT_HLS_SLOT));
-
       db_destroy_ostk_heap (ht->heap_id);
-      free_and_init (ht);
+      db_heap_free (parent_heap_id, ht);
       return NULL;
     }
+  memset (ht->table, 0, slot_bytes);
 
   ht->hash_func = hash_func;
   ht->cmp_func = cmp_func;
@@ -1410,6 +1413,13 @@ mht_create_hls (const char *name, int est_size, unsigned int (*hash_func) (const
   ht->build_lru_list = false;
 
   return ht;
+}
+
+MHT_HLS_TABLE *
+mht_create_hls (const char *name, int est_size, unsigned int (*hash_func) (const void *key, unsigned int ht_size),
+		int (*cmp_func) (const void *key1, const void *key2))
+{
+  return mht_create_hls_on_heap (0, name, est_size, hash_func, cmp_func);
 }
 
 /*
@@ -1523,13 +1533,15 @@ void
 mht_destroy_hls (MHT_HLS_TABLE * ht)
 {
   assert (ht != NULL);
+  HL_HEAPID parent = ht->parent_heap_id;
 
-  free_and_init (ht->table);
+  db_heap_free (parent, ht->table);
+  ht->table = NULL;
 
   /* free all payloads at once */
   db_destroy_ostk_heap (ht->heap_id);
 
-  free_and_init (ht);
+  db_heap_free (parent, ht);
 }
 
 /*

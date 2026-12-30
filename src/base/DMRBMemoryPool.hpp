@@ -25,8 +25,10 @@
 #ident "$Id$"
 
 #include "DMRB.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
-#include <map>
+#include <functional>
 #include <cstring>
 #include <cstddef>
 
@@ -52,7 +54,8 @@ namespace cubbase
       cubbase::span<const std::byte> peek () const;
 
     private:
-      std::map<std::uint64_t, std::uint64_t> m_free;
+      using free_map_type = cubmem::map<std::uint64_t, std::uint64_t>;
+      free_map_type m_free;
   };
 }
 

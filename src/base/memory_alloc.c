@@ -38,7 +38,7 @@
 #include "intl_support.h"
 #include "resource_tracker.hpp"
 #if !defined (CS_MODE)
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #endif /* !CS_MODE */
 #if !defined (SERVER_MODE)
 #include "quick_fit.h"
@@ -254,6 +254,9 @@ db_align_to (int n, int alignment)
   return (n + alignment - 1) & ~(alignment - 1);
 }
 
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+#undef db_heap_alloc
+#endif
 #if defined (SERVER_MODE) && !defined (NDEBUG)
 /* the functions themselves; other files call them through the macros that name their caller */
 #undef db_create_ostk_heap
@@ -279,18 +282,42 @@ db_heap_alloc (HL_HEAPID parent_heap_id, size_t size)
   return ptr;
 #else /* CS_MODE */
 #if defined (SERVER_MODE) && !defined (NDEBUG)
-  void *ptr = rtmem_alloc (parent_heap_id, size);
-  if (ptr != NULL && rtmem_ptr_is_thread_local (parent_heap_id, ptr))
+  void *ptr = memseg_alloc (parent_heap_id, size);
+  if (ptr != NULL && workmem_ptr_is_thread_local (parent_heap_id, ptr))
     {
-      thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size,
-								       "thread heap", ptr);
+      THREAD_ENTRY *cur_thr = cubthread::tl_Entry_p;
+      if (cur_thr != NULL)
+	{
+	  cur_thr->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size, "thread heap", ptr);
+	}
     }
   return ptr;
 #else /* SERVER_MODE && !NDEBUG */
-  return rtmem_alloc (parent_heap_id, size);
+  return memseg_alloc (parent_heap_id, size);
 #endif /* !SERVER_MODE || NDEBUG */
 #endif /* !CS_MODE */
 }
+
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+void *
+db_heap_alloc_mmon (HL_HEAPID parent_heap_id, size_t size, const char *file, int line)
+{
+#if !defined (NDEBUG)
+  void *ptr = memseg_alloc_mmon (parent_heap_id, size, file, line);
+  if (ptr != NULL && workmem_ptr_is_thread_local (parent_heap_id, ptr))
+    {
+      THREAD_ENTRY *cur_thr = cubthread::tl_Entry_p;
+      if (cur_thr != NULL)
+	{
+	  cur_thr->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size, "thread heap", ptr);
+	}
+    }
+  return ptr;
+#else /* !NDEBUG */
+  return memseg_alloc_mmon (parent_heap_id, size, file, line);
+#endif /* NDEBUG */
+}
+#endif /* SERVER_MODE && !WINDOWS */
 
 /*
  * db_heap_free () - free what db_heap_alloc () returned
@@ -304,12 +331,16 @@ db_heap_free (HL_HEAPID parent_heap_id, void *ptr)
 #if defined (CS_MODE)
   free (ptr);
 #elif defined (SERVER_MODE) && !defined (NDEBUG)
-  if (rtmem_free (parent_heap_id, ptr))
+  if (memseg_free (parent_heap_id, ptr))
     {
-      thread_get_thread_entry_info ()->get_alloc_tracker ().decrement (ptr);
+      THREAD_ENTRY *cur_thr = cubthread::tl_Entry_p;
+      if (cur_thr != NULL)
+	{
+	  cur_thr->get_alloc_tracker ().decrement (ptr);
+	}
     }
 #else /* SERVER_MODE && !NDEBUG */
-  (void) rtmem_free (parent_heap_id, ptr);
+  (void) memseg_free (parent_heap_id, ptr);
 #endif /* !CS_MODE */
 }
 
@@ -348,10 +379,15 @@ db_get_request_heap (void)
   HL_HEAPID parent_heap_id = 0;
 
 #if defined (SERVER_MODE)
-  THREAD_ENTRY *thread_p = NULL;
+  THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
+  if (thread_p == NULL)
+    {
+      return 0;
+    }
 
-  parent_heap_id = db_private_get_heapid_from_thread (thread_p);
-  if (rtmem_is_qctx_heap_id (parent_heap_id) || rtmem_is_arena_heap_id (parent_heap_id))
+  parent_heap_id = thread_p->private_heap_id;
+  if (workmem_is_qctx_heap_id (parent_heap_id) || shmem_is_arena_heap_id (parent_heap_id)
+      || memseg_is_ext_heap_id (parent_heap_id))
     {
       parent_heap_id = 0;
     }
@@ -369,7 +405,14 @@ db_get_request_heap (void)
 HL_HEAPID
 db_create_ostk_heap (int chunk_size)
 {
-  return ostk_create (db_get_request_heap (), chunk_size, 0);
+  HL_HEAPID parent = db_get_request_heap ();
+#if defined (SERVER_MODE)
+  if (parent == 0)
+    {
+      parent = shmem_heap_id (SHMEM_ID_QUERY_MGR);
+    }
+#endif
+  return ostk_create (parent, chunk_size, 0);
 }
 
 /*
@@ -426,9 +469,13 @@ db_ostk_alloc (HL_HEAPID heap_id, size_t size)
   size_t aligned_size, data_size;
   char *ptr;
 
-  if (heap == NULL || size == 0)
+  if (heap == NULL)
     {
       return NULL;
+    }
+  if (size == 0)
+    {
+      size = 1;
     }
 
   aligned_size = DB_ALIGN (size, OSTK_ALIGNMENT);
@@ -472,7 +519,7 @@ db_create_private_heap (void)
       return 0;
     }
 #endif /* SA_MODE */
-  return rtmem_heap_create ();
+  return workmem_heap_create ();
 }
 
 /*
@@ -494,7 +541,7 @@ db_clear_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id)
 
   if (heap_id)
     {
-      rtmem_heap_clear (heap_id);
+      workmem_heap_clear (heap_id);
     }
 }
 
@@ -539,7 +586,7 @@ db_destroy_private_heap (THREAD_ENTRY * thread_p, HL_HEAPID heap_id)
 
   if (heap_id)
     {
-      rtmem_heap_destroy (heap_id);
+      workmem_heap_destroy (heap_id);
     }
 }
 #endif /* !CS_MODE */
@@ -591,38 +638,35 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 #endif /* !NDEBUG */
 #endif
 
-  assert (size > 0);
-
 #if defined (CS_MODE)
   return db_ws_alloc (size);
 #elif defined (SERVER_MODE)
-  if (size <= 0)
-    {
-      return NULL;
-    }
-
   heap_id = db_private_get_heapid_from_thread (thrd);
 
-  if (heap_id)
+  if (heap_id != MEMSEG_EMERGENCY_SYS_HEAP_ID)
     {
-      ptr = rtmem_alloc (heap_id, size);
+      ptr = memseg_alloc (heap_id, size);
     }
   else
     {
-      ptr = malloc (size);
+      ptr = cub_sys_malloc (size > 0 ? size : 1, "emergency sys heap");
       if (ptr == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size > 0 ? size : 1);
 	}
     }
 
 #if !defined (NDEBUG)
-  if (rc_track && heap_id != 0 && !rtmem_is_qctx_heap_id (heap_id) && !rtmem_is_arena_heap_id (heap_id))
+  if (rc_track && heap_id != 0 && heap_id != MEMSEG_EMERGENCY_SYS_HEAP_ID && !workmem_is_qctx_heap_id (heap_id)
+      && !shmem_is_arena_heap_id (heap_id) && !memseg_is_ext_heap_id (heap_id))
     {
       if (ptr != NULL)
 	{
-	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size,
-									   "thread heap", ptr);
+	  THREAD_ENTRY *cur_thr = cubthread::tl_Entry_p;
+	  if (cur_thr != NULL)
+	    {
+	      cur_thr->get_alloc_tracker ().increment (cubbase::restrack_caller::get (), size, "thread heap", ptr);
+	    }
 	}
     }
 #endif /* !NDEBUG */
@@ -632,10 +676,10 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 
   if (db_is_utility_thread ())
     {
-      ptr = malloc (size);
+      ptr = malloc (size > 0 ? size : 1);
       if (ptr == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size > 0 ? size : 1);
 	}
       return ptr;
     }
@@ -646,18 +690,13 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
     }
   else
     {
-      if (size <= 0)
-	{
-	  return NULL;
-	}
-
       if (private_heap_id)
 	{
 	  PRIVATE_MALLOC_HEADER *h = NULL;
 	  size_t req_sz;
 
-	  req_sz = private_request_size (size);
-	  h = (PRIVATE_MALLOC_HEADER *) rtmem_alloc (private_heap_id, req_sz);
+	  req_sz = private_request_size (size > 0 ? size : 1);
+	  h = (PRIVATE_MALLOC_HEADER *) memseg_alloc (private_heap_id, req_sz);
 
 	  if (h != NULL)
 	    {
@@ -672,10 +711,10 @@ db_private_alloc_release (THREAD_ENTRY * thrd, size_t size, bool rc_track)
 	}
       else
 	{
-	  ptr = malloc (size);
+	  ptr = malloc (size > 0 ? size : 1);
 	  if (ptr == NULL)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size > 0 ? size : 1);
 	    }
 	  return ptr;
 	}
@@ -732,29 +771,37 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 #if defined (CS_MODE)
   return db_ws_realloc (ptr, size);
 #elif defined (SERVER_MODE)
-  if (size <= 0)
+  if (ptr == NULL)
     {
-      return NULL;
+#if !defined (NDEBUG)
+      return db_private_alloc_debug (thrd, size, rc_track, caller_file, caller_line, caller_func, purpose);
+#else
+      return db_private_alloc_release (thrd, size, rc_track);
+#endif
+    }
+  if (size == 0)
+    {
+      size = 1;
     }
 
   heap_id = db_private_get_heapid_from_thread (thrd);
 
 #if !defined (NDEBUG)
   bool tracked = false;
-  if (rc_track && heap_id != 0)
+  if (rc_track && heap_id != 0 && heap_id != MEMSEG_EMERGENCY_SYS_HEAP_ID)
     {
-      tracked = (ptr != NULL) ? rtmem_ptr_is_thread_local (heap_id, ptr)
-	: (!rtmem_is_qctx_heap_id (heap_id) && !rtmem_is_arena_heap_id (heap_id));
+      tracked = (ptr != NULL) ? workmem_ptr_is_thread_local (heap_id, ptr)
+	: (!workmem_is_qctx_heap_id (heap_id) && !shmem_is_arena_heap_id (heap_id) && !memseg_is_ext_heap_id (heap_id));
     }
 #endif /* !NDEBUG */
 
-  if (heap_id)
+  if (heap_id != MEMSEG_EMERGENCY_SYS_HEAP_ID)
     {
-      new_ptr = rtmem_realloc (heap_id, ptr, size);
+      new_ptr = memseg_realloc (heap_id, ptr, size);
     }
   else
     {
-      new_ptr = realloc (ptr, size);
+      new_ptr = cub_sys_realloc (ptr, size, "emergency sys heap");
       if (new_ptr == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
@@ -764,14 +811,18 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 #if !defined (NDEBUG)
   if (tracked && new_ptr != NULL)
     {
-      cubbase::alloc_tracker & tracker = thread_get_thread_entry_info ()->get_alloc_tracker ();
-      if (ptr != NULL)
+      THREAD_ENTRY *cur_thr = cubthread::tl_Entry_p;
+      if (cur_thr != NULL)
 	{
-	  tracker.move (ptr, new_ptr, cubbase::restrack_caller::get (), size);
-	}
-      else
-	{
-	  tracker.increment (cubbase::restrack_caller::get (), size, "thread heap", new_ptr);
+	  cubbase::alloc_tracker & tracker = cur_thr->get_alloc_tracker ();
+	  if (ptr != NULL)
+	    {
+	      tracker.move (ptr, new_ptr, cubbase::restrack_caller::get (), size);
+	    }
+	  else
+	    {
+	      tracker.increment (cubbase::restrack_caller::get (), size, "thread heap", new_ptr);
+	    }
 	}
     }
 #endif /* !NDEBUG */
@@ -781,6 +832,10 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
   if (ptr == NULL)
     {
       return db_private_alloc (thrd, size);
+    }
+  if (size == 0)
+    {
+      size = 1;
     }
 
   if (db_is_utility_thread ())
@@ -815,7 +870,7 @@ db_private_realloc_release (THREAD_ENTRY * thrd, void *ptr, size_t size, bool rc
 	      size_t req_sz;
 
 	      req_sz = private_request_size (size);
-	      new_h = (PRIVATE_MALLOC_HEADER *) rtmem_realloc (private_heap_id, h, req_sz);
+	      new_h = (PRIVATE_MALLOC_HEADER *) memseg_realloc (private_heap_id, h, req_sz);
 	      if (new_h == NULL)
 		{
 		  return NULL;
@@ -974,13 +1029,13 @@ db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
 
   bool freed_thread_local = false;
 
-  if (heap_id)
+  if (heap_id != MEMSEG_EMERGENCY_SYS_HEAP_ID)
     {
-      freed_thread_local = rtmem_free (heap_id, ptr);
+      freed_thread_local = memseg_free (heap_id, ptr);
     }
   else
     {
-      free (ptr);
+      cub_sys_free (ptr, "emergency sys heap");
     }
 
 #if !defined (NDEBUG)
@@ -1025,7 +1080,7 @@ db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
 
       if (h->alloc_type == PRIVATE_ALLOC_TYPE_HEAP)
 	{
-	  (void) rtmem_free (private_heap_id, h);
+	  (void) memseg_free (private_heap_id, h);
 	}
       else if (h->alloc_type == PRIVATE_ALLOC_TYPE_WS)
 	{
@@ -1074,112 +1129,6 @@ db_private_realloc_external (THREAD_ENTRY * thrd, void *ptr, size_t size)
 
 #if defined (SERVER_MODE)
 /*
- * os_malloc () -
- *   return: allocated memory pointer
- *   size(in): size to allocate
- */
-#if !defined(NDEBUG)
-void *
-os_malloc_debug (size_t size, bool rc_track, const char *caller_file, int caller_line, const char *caller_func,
-		 const char *purpose)
-#else /* NDEBUG */
-void *
-os_malloc_release (size_t size, bool rc_track)
-#endif				/* NDEBUG */
-{
-  void *ptr = NULL;
-
-  assert (size > 0);
-
-  ptr = malloc (size);
-  if (ptr == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-    }
-
-#if !defined (NDEBUG)
-  if (rc_track)
-    {
-      if (ptr != NULL)
-	{
-	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::resource_origin
-									   (caller_file, caller_line, caller_func,
-									    purpose), size, "malloc", ptr);
-	}
-    }
-#endif /* !NDEBUG */
-
-  return ptr;
-}
-
-
-/*
- * os_calloc () -
- *   return: allocated memory pointer
- *   size(in): size to allocate
- */
-#if !defined(NDEBUG)
-void *
-os_calloc_debug (size_t n, size_t size, bool rc_track, const char *caller_file, int caller_line,
-		 const char *caller_func, const char *purpose)
-#else /* NDEBUG */
-void *
-os_calloc_release (size_t n, size_t size, bool rc_track)
-#endif				/* NDEBUG */
-{
-  void *ptr = NULL;
-
-  assert (size > 0);
-
-  ptr = calloc (n, size);
-  if (ptr == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
-    }
-
-#if !defined (NDEBUG)
-  if (rc_track)
-    {
-      if (ptr != NULL)
-	{
-	  thread_get_thread_entry_info ()->get_alloc_tracker ().increment (cubbase::resource_origin
-									   (caller_file, caller_line, caller_func,
-									    purpose), size, "malloc", ptr);
-	}
-    }
-#endif /* !NDEBUG */
-
-  return ptr;
-}
-
-/*
- * os_free () -
- *   return:
- *   ptr(in): memory pointer to free
- */
-#if !defined(NDEBUG)
-void
-os_free_debug (void *ptr, bool rc_track, const char *caller_file, int caller_line)
-#else /* NDEBUG */
-void
-os_free_release (void *ptr, bool rc_track)
-#endif				/* NDEBUG */
-{
-  free (ptr);
-
-#if !defined (NDEBUG)
-  if (rc_track)
-    {
-      if (ptr != NULL)
-	{
-	  thread_get_thread_entry_info ()->get_alloc_tracker ().decrement (ptr);
-	}
-    }
-#endif /* !NDEBUG */
-}
-
-#if defined (SERVER_MODE)
-/*
  * db_private_get_heapid_from_thread () -
  *   return: heap id
  *   thread_p(in/out): thread local entry; output is never nil
@@ -1220,5 +1169,3 @@ db_private_set_heapid_to_thread (THREAD_ENTRY * thread_p, HL_HEAPID heap_id)
   return old_heap_id;
 }
 #endif // SERVER_MODE
-
-#endif

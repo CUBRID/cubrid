@@ -24,24 +24,37 @@
 #define _RESOURCE_SHARED_POOL_HPP_
 
 #include <mutex>
+#include <new>
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 template <class T>
 class resource_shared_pool
 {
   public:
-    resource_shared_pool (size_t size, bool allow_claimed_on_destruction = false)
-      : m_size (size)
+    resource_shared_pool (HL_HEAPID heap_id, size_t size, bool allow_claimed_on_destruction = false)
+      : m_heap_id (heap_id)
+      , m_size (size)
       , m_free_stack_size (size)
       , m_mutex ()
       , m_allow_claimed_on_destruction (allow_claimed_on_destruction)
     {
-      m_resources = new T [size];
+#if defined (SERVER_MODE)
+      m_resources = cubmem::alloc_new_array<T> (m_heap_id, size);
+#else
+      m_resources = new T[size];
+#endif
+      if (m_resources == nullptr && size > 0)
+	{
+	  throw std::bad_alloc ();
+	}
       m_own_resources = m_resources;
       populate_free_stack ();
     }
 
-    resource_shared_pool (T *resources, size_t size, bool allow_claimed_on_destruction = false)
-      : m_size (size)
+    resource_shared_pool (HL_HEAPID heap_id, T *resources, size_t size, bool allow_claimed_on_destruction = false)
+      : m_heap_id (heap_id)
+      , m_size (size)
       , m_free_stack_size (size)
       , m_mutex ()
       , m_resources (resources)
@@ -55,8 +68,13 @@ class resource_shared_pool
     ~resource_shared_pool ()
     {
       assert (m_allow_claimed_on_destruction || m_free_stack_size == m_size);
-      delete [] m_free_stack;
-      delete [] m_own_resources;
+#if defined (SERVER_MODE)
+      cubmem::alloc_delete_array (m_heap_id, m_free_stack);
+      cubmem::alloc_delete_array (m_heap_id, m_own_resources);
+#else
+      delete[] m_free_stack;
+      delete[] m_own_resources;
+#endif
     }
 
     inline T *claim (void)
@@ -87,13 +105,29 @@ class resource_shared_pool
 
     void populate_free_stack ()
     {
-      m_free_stack = new T* [m_size];
+#if defined (SERVER_MODE)
+      m_free_stack = cubmem::alloc_new_array<T *> (m_heap_id, m_size);
+#else
+      m_free_stack = new T *[m_size];
+#endif
+      if (m_free_stack == nullptr && m_size > 0)
+	{
+#if defined (SERVER_MODE)
+	  cubmem::alloc_delete_array (m_heap_id, m_own_resources);
+#else
+	  delete[] m_own_resources;
+#endif
+	  m_own_resources = nullptr;
+	  m_resources = nullptr;
+	  throw std::bad_alloc ();
+	}
       for (size_t i = 0; i < m_free_stack_size; i++)
 	{
 	  m_free_stack[i] = &m_resources[i];
 	}
     }
 
+    HL_HEAPID m_heap_id;
     size_t m_size;
     size_t m_free_stack_size;
     std::mutex m_mutex;

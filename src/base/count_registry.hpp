@@ -68,16 +68,16 @@ namespace cubbase
       }
 
     public:
-      count_registry (std::string name, std::function<int ()> getter) :
-	m_name (std::move (name)),
+      count_registry (const char *name, std::function<int ()> getter) :
+	m_name (name),
 	m_getter (std::move (getter)),
 	m_next (m_head)
       {
 	m_head = this;
       }
 
-      count_registry (std::string name, int count) :
-	m_name (std::move (name)),
+      count_registry (const char *name, int count) :
+	m_name (name),
 	m_getter (count),
 	m_next (m_head)
       {
@@ -111,7 +111,7 @@ namespace cubbase
       }
 
     private:
-      std::string m_name;
+      const char *m_name;
       std::variant<std::function<int ()>, int> m_getter;
       count_registry *m_next;
   };

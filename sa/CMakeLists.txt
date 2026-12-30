@@ -76,7 +76,7 @@ set(BASE_SOURCES
   ${BASE_DIR}/mem_block.cpp
   ${BASE_DIR}/memory_private_allocator.cpp
   ${BASE_DIR}/memory_alloc.c
-  ${BASE_DIR}/runtime_memory.c
+  ${BASE_DIR}/memory_segment.c
   ${BASE_DIR}/work_memory.c
   ${BASE_DIR}/databases_file.c
   ${BASE_DIR}/encryption.c

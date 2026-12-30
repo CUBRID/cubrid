@@ -30,6 +30,7 @@
 #include "error_manager.h"
 #include "error_code.h"
 #include "memory_alloc.h"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -192,22 +193,25 @@ lf_callback_vpid_copy (void *src, void *dest)
  *   max_threads(in): maximum number of threads that will use this system
  */
 int
-lf_tran_system_init (LF_TRAN_SYSTEM * sys, int max_threads)
+lf_tran_system_init_on_heap (LF_TRAN_SYSTEM * sys, int max_threads, HL_HEAPID heap_id)
 {
   int i;
   int error = NO_ERROR;
 
   assert (sys != NULL);
 
+  sys->heap_id = heap_id;
   sys->entry_count = LF_BITMAP_COUNT_ALIGN (max_threads);
-  sys->lf_bitmap.init (LF_BITMAP_ONE_CHUNK, sys->entry_count, LF_BITMAP_FULL_USAGE_RATIO);
+  if (!sys->lf_bitmap.init (LF_BITMAP_ONE_CHUNK, sys->entry_count, LF_BITMAP_FULL_USAGE_RATIO, (std::uintptr_t) heap_id))
+    {
+      sys->entry_count = 0;
+      return ER_FAILED;
+    }
 
   /* initialize entry array */
-  sys->entries = (LF_TRAN_ENTRY *) malloc (sizeof (LF_TRAN_ENTRY) * sys->entry_count);
+  sys->entries = (LF_TRAN_ENTRY *) db_heap_alloc (heap_id, sizeof (LF_TRAN_ENTRY) * sys->entry_count);
   if (sys->entries == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LF_TRAN_ENTRY) * sys->entry_count);
-
       sys->entry_count = 0;
       sys->lf_bitmap.destroy ();
       return ER_FAILED;
@@ -265,12 +269,19 @@ lf_tran_system_destroy (LF_TRAN_SYSTEM * sys)
 
   if (sys->entries != NULL)
     {
-      free_and_init (sys->entries);
+      db_heap_free (sys->heap_id, sys->entries);
+      sys->entries = NULL;
     }
 
   sys->lf_bitmap.destroy ();
 
   return;
+}
+
+int
+lf_tran_system_init (LF_TRAN_SYSTEM * sys, int max_threads)
+{
+  return lf_tran_system_init_on_heap (sys, max_threads, 0);
 }
 
 /*
@@ -464,6 +475,67 @@ lf_initialize_transaction_systems (int max_threads)
       /* reinitialize */
     }
 
+#if defined (SERVER_MODE)
+  if (lf_tran_system_init_on_heap (&spage_saving_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_PGBUF_CTRL)) !=
+      NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&obj_lock_res_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)) !=
+      NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&obj_lock_ent_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)) !=
+      NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&catalog_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_CATALOG_REPR)) !=
+      NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&sessions_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_SESSION_TABLE)) !=
+      NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&free_sort_list_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_LIST_CACHE))
+      != NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&global_unique_stats_Ts, max_threads,
+				   shmem_get_heap_id (SHMEM_ID_TRAN_TABLE)) != NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&hfid_table_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_HEAP_CACHE)) !=
+      NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&xcache_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_XCACHE_META)) !=
+      NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&fpcache_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_FPCACHE_META)) !=
+      NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&dwb_slots_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_DWB_CTRL)) != NO_ERROR)
+    {
+      goto error;
+    }
+  if (lf_tran_system_init_on_heap (&serial_Cache_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_CATALOG_REPR))
+      != NO_ERROR)
+    {
+      goto error;
+    }
+#else
   if (lf_tran_system_init (&spage_saving_Ts, max_threads) != NO_ERROR)
     {
       goto error;
@@ -520,6 +592,7 @@ lf_initialize_transaction_systems (int max_threads)
     {
       goto error;
     }
+#endif
 
   tran_systems_initialized = true;
   return NO_ERROR;
@@ -1939,10 +2012,10 @@ lf_hash_init (LF_HASH_TABLE * table, LF_FREELIST * freelist, unsigned int hash_s
   table->entry_desc = edesc;
 
   /* allocate bucket space */
-  table->buckets = (void **) malloc (sizeof (void *) * hash_size);
+  HL_HEAPID heap_id = (freelist->tran_system != NULL) ? freelist->tran_system->heap_id : 0;
+  table->buckets = (void **) db_heap_alloc (heap_id, sizeof (void *) * hash_size);
   if (table->buckets == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (void *) * hash_size);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   else
@@ -1952,11 +2025,11 @@ lf_hash_init (LF_HASH_TABLE * table, LF_FREELIST * freelist, unsigned int hash_s
     }
 
   /* allocate backbuffer */
-  table->backbuffer = (void **) malloc (sizeof (void *) * hash_size);
+  table->backbuffer = (void **) db_heap_alloc (heap_id, sizeof (void *) * hash_size);
   if (table->backbuffer == NULL)
     {
-      free_and_init (table->buckets);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (void *) * hash_size);
+      db_heap_free (heap_id, table->buckets);
+      table->buckets = NULL;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   else
@@ -2013,14 +2086,18 @@ lf_hash_destroy (LF_HASH_TABLE * table)
 	}
 
       /* free memory */
-      free (table->buckets);
+      HL_HEAPID heap_id = (table->freelist != NULL && table->freelist->tran_system != NULL)
+	? table->freelist->tran_system->heap_id : 0;
+      db_heap_free (heap_id, table->buckets);
       table->buckets = NULL;
     }
 
   pthread_mutex_destroy (&table->backbuffer_mutex);
   if (table->backbuffer)
     {
-      free (table->backbuffer);
+      HL_HEAPID heap_id = (table->freelist != NULL && table->freelist->tran_system != NULL)
+	? table->freelist->tran_system->heap_id : 0;
+      db_heap_free (heap_id, table->backbuffer);
       table->backbuffer = NULL;
     }
 

@@ -45,6 +45,7 @@
 #endif /* !defined (SERVER_MODE) */
 #if defined (SERVER_MODE) && !defined (NDEBUG)
 #include "resource_tracker.hpp"
+#include "thread_entry.hpp"
 #include "thread_manager.hpp"
 #endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -129,8 +130,9 @@ area_final (void)
   for (area = area_List, next = NULL; area != NULL; area = next)
     {
       next = area->next;
+      HL_HEAPID parent = area->parent_heap_id;
       area_flush (area);
-      free_and_init (area);
+      db_heap_free (parent, area);
     }
   area_List = NULL;
   pthread_mutex_unlock (&area_List_lock);
@@ -153,18 +155,18 @@ area_final (void)
  * Note:
  */
 AREA *
-area_create (const char *name, size_t element_size, size_t alloc_count)
+area_create_on_heap (HL_HEAPID parent_heap_id, const char *name, size_t element_size, size_t alloc_count)
 {
   AREA *area;
   size_t adjust;
   int rv;
 
-  area = (AREA *) malloc (sizeof (AREA));
+  area = (AREA *) db_heap_alloc (parent_heap_id, sizeof (AREA));
   if (area == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (AREA));
       return NULL;
     }
+  area->parent_heap_id = parent_heap_id;
   area->blockset_list = NULL;
 
   if (name == NULL)
@@ -173,12 +175,13 @@ area_create (const char *name, size_t element_size, size_t alloc_count)
     }
   else
     {
-      area->name = strdup (name);
+      size_t name_len = strlen (name) + 1;
+      area->name = (char *) db_heap_alloc (parent_heap_id, name_len);
       if (area->name == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (strlen (name) + 1));
 	  goto error;
 	}
+      memcpy (area->name, name, name_len);
     }
 
 #if !defined (NDEBUG)
@@ -233,17 +236,25 @@ error:
 
   if (area->name)
     {
-      free_and_init (area->name);
+      db_heap_free (parent_heap_id, area->name);
+      area->name = NULL;
     }
 
   if (area->blockset_list != NULL)
     {
-      free_and_init (area->blockset_list);
+      db_heap_free (parent_heap_id, area->blockset_list);
+      area->blockset_list = NULL;
     }
 
-  free_and_init (area);
+  db_heap_free (parent_heap_id, area);
 
   return NULL;
+}
+
+AREA *
+area_create (const char *name, size_t element_size, size_t alloc_count)
+{
+  return area_create_on_heap (0, name, element_size, alloc_count);
 }
 
 /*
@@ -280,9 +291,10 @@ area_destroy (AREA * area)
 
   pthread_mutex_unlock (&area_List_lock);
 
+  HL_HEAPID parent = area->parent_heap_id;
   area_flush (area);
 
-  free_and_init (area);
+  db_heap_free (parent, area);
 }
 
 /*
@@ -303,10 +315,9 @@ area_alloc_block (AREA * area)
 
   total = area->block_size + sizeof (AREA_BLOCK);
 
-  new_block = (AREA_BLOCK *) malloc (total);
+  new_block = (AREA_BLOCK *) db_heap_alloc (area->parent_heap_id, total);
   if (new_block == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, total);
       if (area->failure_function != NULL)
 	{
 	  (*(area->failure_function)) ();
@@ -315,7 +326,16 @@ area_alloc_block (AREA * area)
       return NULL;
     }
 
-  new_block->bitmap.init (LF_BITMAP_LIST_OF_CHUNKS, (int) area->alloc_count, LF_AREA_BITMAP_USAGE_RATIO);
+  if (!new_block->bitmap.init (LF_BITMAP_LIST_OF_CHUNKS, (int) area->alloc_count, LF_AREA_BITMAP_USAGE_RATIO,
+			       (std::uintptr_t) area->parent_heap_id))
+    {
+      db_heap_free (area->parent_heap_id, new_block);
+      if (area->failure_function != NULL)
+	{
+	  (*(area->failure_function)) ();
+	}
+      return NULL;
+    }
   assert ((int) area->alloc_count == new_block->bitmap.entry_count);
 
   new_block->data = ((char *) new_block) + sizeof (AREA_BLOCK);
@@ -334,10 +354,9 @@ area_alloc_blockset (AREA * area)
 {
   AREA_BLOCKSET_LIST *new_blockset;
 
-  new_blockset = (AREA_BLOCKSET_LIST *) malloc (sizeof (AREA_BLOCKSET_LIST));
+  new_blockset = (AREA_BLOCKSET_LIST *) db_heap_alloc (area->parent_heap_id, sizeof (AREA_BLOCKSET_LIST));
   if (new_blockset == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (AREA_BLOCKSET_LIST));
       if (area->failure_function != NULL)
 	{
 	  (*(area->failure_function)) ();
@@ -363,7 +382,7 @@ area_alloc_blockset (AREA * area)
 static void
 area_track (AREA * area, const void *ptr)
 {
-  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
 
   if (thread_p == NULL || thread_p->private_heap_id == 0 || thread_p->private_heap_id != thread_p->own_heap_id)
     {
@@ -377,7 +396,7 @@ area_track (AREA * area, const void *ptr)
 void
 area_forget (const void *ptr)
 {
-  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
 
   if (thread_p != NULL)
     {
@@ -475,7 +494,7 @@ area_alloc (AREA * area)
   if (area_insert_block (area, block) != NO_ERROR)
     {
       block->bitmap.destroy ();
-      free_and_init (block);
+      db_heap_free (area->parent_heap_id, block);
 
       pthread_mutex_unlock (&area->area_mutex);
       /* error has been set */
@@ -656,11 +675,11 @@ area_flush (AREA * area)
 	  block = blockset->items[i];
 
 	  block->bitmap.destroy ();
-	  free_and_init (block);
+	  db_heap_free (area->parent_heap_id, block);
 	  blockset->items[i] = NULL;
 	}
 
-      free_and_init (blockset);
+      db_heap_free (area->parent_heap_id, blockset);
     }
   area->blockset_list = NULL;
 
@@ -668,7 +687,8 @@ area_flush (AREA * area)
 
   if (area->name != NULL)
     {
-      free_and_init (area->name);
+      db_heap_free (area->parent_heap_id, area->name);
+      area->name = NULL;
     }
 
 }

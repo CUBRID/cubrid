@@ -182,31 +182,17 @@ extern HL_HEAPID private_heap_id;
 
 #else /* SERVER_MODE */
 
-#if !defined(NDEBUG)
-#define os_malloc(size) \
-        os_malloc_debug(size, true, __FILE__, __LINE__, __func__, #size)
-extern void *os_malloc_debug (size_t size, bool rc_track, const char *caller_file, int caller_line,
-			      const char *caller_func, const char *purpose);
-#define os_calloc(n, size) \
-        os_calloc_debug(n, size, true, __FILE__, __LINE__, __func__, #n " * " #size)
-extern void *os_calloc_debug (size_t n, size_t size, bool rc_track, const char *caller_file, int caller_line,
-			      const char *caller_func, const char *purpose);
-#define os_free(ptr) \
-        os_free_debug(ptr, true, __FILE__, __LINE__)
-extern void os_free_debug (void *ptr, bool rc_track, const char *caller_file, int caller_line);
-#define os_realloc(ptr, size) (realloc ((ptr), (size)))
-#else /* NDEBUG */
-#define os_malloc(size) \
-        os_malloc_release(size, false)
-extern void *os_malloc_release (size_t size, bool rc_track);
-#define os_calloc(n, size) \
-        os_calloc_release(n, size, false)
-extern void *os_calloc_release (size_t n, size_t size, bool rc_track);
-#define os_free(ptr) \
-        os_free_release(ptr, false)
-extern void os_free_release (void *ptr, bool rc_track);
-#define os_realloc(ptr, size) (realloc ((ptr), (size)))
-#endif /* NDEBUG */
+/* Server code must not bypass the allocator guard via os_malloc/os_calloc/os_realloc/os_free. */
+/* *INDENT-OFF* */
+void *cub_server_os_malloc_forbidden (size_t) = delete; /* Use db_private_alloc, workmem_qctx_alloc, workmem_session_alloc, shmem_alloc, or cub_sys_malloc with a reason. */
+void *cub_server_os_calloc_forbidden (size_t, size_t) = delete; /* Use db_private_alloc + memset, shmem_calloc, or cub_sys_calloc with a reason. */
+void *cub_server_os_realloc_forbidden (void *, size_t) = delete; /* Use db_private_realloc, memseg_realloc, shmem_realloc, or cub_sys_realloc with a reason. */
+void cub_server_os_free_forbidden (void *) = delete; /* Use db_private_free, memseg_free, shmem_free, or cub_sys_free with a reason. */
+/* *INDENT-ON* */
+#define os_malloc(size) cub_server_os_malloc_forbidden (size)
+#define os_calloc(n, size) cub_server_os_calloc_forbidden (n, size)
+#define os_realloc(ptr, size) cub_server_os_realloc_forbidden (ptr, size)
+#define os_free(ptr) cub_server_os_free_forbidden (ptr)
 
 #endif /* SERVER_MODE */
 
@@ -225,6 +211,12 @@ extern int db_align_to (int n, int alignment);
 
 extern HL_HEAPID db_get_request_heap (void);
 extern void *db_heap_alloc (HL_HEAPID heap_id, size_t size);
+#if defined (SERVER_MODE) && !defined (WINDOWS)
+extern void *db_heap_alloc_mmon (HL_HEAPID heap_id, size_t size, const char *file, int line);
+#define db_heap_alloc(heap_id, size) \
+  (__builtin_expect (mmon_disabled, 1) ? (db_heap_alloc) ((heap_id), (size)) \
+   : db_heap_alloc_mmon ((heap_id), (size), __FILE__, __LINE__))
+#endif /* SERVER_MODE && !WINDOWS */
 extern void db_heap_free (HL_HEAPID heap_id, void *ptr);
 extern HL_HEAPID db_create_ostk_heap (int chunk_size);
 extern HL_HEAPID db_create_child_ostk_heap (HL_HEAPID parent_heap_id, int chunk_size, int max_chunk_size);
