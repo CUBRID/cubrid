@@ -106,6 +106,7 @@ extern bool boot_Enabled_flush_daemons;
 #endif /* SERVER_MODE */
 
 extern void boot_server_status (BOOT_SERVER_STATUS status);
+extern bool boot_is_init_server_canceled (void);
 
 /* structure for passing arguments into boot_restart_server et. al. */
 typedef struct bo_restart_arg BO_RESTART_ARG;

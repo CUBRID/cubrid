@@ -1173,10 +1173,12 @@ mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE
   PT_NODE *new_from = info->new_from;
   PT_NODE *node_next, *data_type, *temp;
   PT_TYPE_ENUM type;
+  const char *alias;
   int line_no, col_no, is_hidden_column;
   int i;
 
   node_next = node->next;
+  alias = node->alias_print;
   type = node->type_enum;
   data_type = parser_copy_tree_list (parser, node->data_type);
 
@@ -1199,6 +1201,11 @@ mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE
   node->flag.is_hidden_column = is_hidden_column;
 
   mq_insert_symbol (parser, &new_from->info.spec.as_attr_list, node);
+
+  if (info->keep_alias)
+    {
+      node->alias_print = alias;
+    }
 
   return node;
 }
@@ -8978,9 +8985,11 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
  *           subquery to form accumulation on
  *   parser(in):
  *   agg_sel(in):
+ *   keep_alias(in): keep the column aliases in the select list of agg_sel, where CREATE VIEW takes the column names from.
+ *		    An alias shows in the printed query, so a caller that runs after the columns are named passes false.
  */
 PT_NODE *
-mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
+mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel, bool keep_alias)
 {
   PT_NODE *derived, *range, *spec;
   PT_AGG_REWRITE_INFO info;
@@ -9092,6 +9101,7 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
   derived->flag.cannot_prepare = agg_sel->flag.cannot_prepare;
 
   /* move spec over */
+  info.keep_alias = keep_alias;
   info.from = derived->info.query.q.select.from;
   info.derived_select = derived;
   info.select_stack = pt_pointer_stack_push (parser, NULL, derived);
@@ -9282,7 +9292,7 @@ mq_translate_select (PARSER_CONTEXT * parser, PT_NODE * select_statement)
     {
       /* we can't process analytics and aggregates in the same statement; we must build a subquery for the aggregation
        * and keep the parent statement for the analytics */
-      mq_rewrite_aggregate_as_derived (parser, select_statement);
+      mq_rewrite_aggregate_as_derived (parser, select_statement, false);
       /* LIMIT was left for the analytic functions of the parent statement */
       pt_rewrite_select_limit (parser, select_statement);
       mq_reset_ids_in_statement (parser, select_statement);
@@ -10586,7 +10596,7 @@ mq_translate_local (PARSER_CONTEXT * parser, PT_NODE * statement, void *void_arg
 	      /* We need to push class methods or correlated subqueries from the select list into the derived table
 	       * because we have no other way of generating correct XASL for correlated subqueries on aggregate
 	       * queries. */
-	      statement = mq_rewrite_aggregate_as_derived (parser, statement);
+	      statement = mq_rewrite_aggregate_as_derived (parser, statement, false);
 	      aggregate_rewrote_as_derived = true;
 	    }
 	}
