@@ -12262,7 +12262,8 @@ qo_discover_sort_limit_nodes (QO_ENV * env)
    */
   for (i = 0; i < env->nterms; i++)
     {
-      if (QO_TERM_CLASS (&env->terms[i]) == QO_TC_AFTER_JOIN || QO_TERM_CLASS (&env->terms[i]) == QO_TC_OTHER)
+      if (QO_TERM_CLASS (&env->terms[i]) == QO_TC_AFTER_JOIN || QO_TERM_CLASS (&env->terms[i]) == QO_TC_OTHER
+	  || QO_TERM_CLASS (&env->terms[i]) == QO_TC_TOTALLY_AFTER_JOIN)
 	{
 	  goto abandon_stop_limit;
 	}
