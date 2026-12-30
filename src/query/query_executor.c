@@ -4343,13 +4343,7 @@ qexec_get_xasl_list_id (xasl_node * xasl)
 	  return (QFILE_LIST_ID *) NULL;
 	}
 
-      QFILE_CLEAR_LIST_ID (list_id);
-      if (qfile_copy_list_id (list_id, xasl->list_id, true, QFILE_MOVE_DEPENDENT) != NO_ERROR)
-	{
-	  QFILE_FREE_AND_INIT_LIST_ID (list_id);
-	  return (QFILE_LIST_ID *) NULL;
-	}
-      qfile_clear_list_id (xasl->list_id);
+      qfile_take_list_id (list_id, xasl->list_id);
     }
 
   single_tuple = xasl->single_tuple;

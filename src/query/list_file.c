@@ -677,6 +677,22 @@ qfile_tpl_descr_heap_id_for_query (THREAD_ENTRY * thread_p, QUERY_ID query_id)
 #endif
 
 /*
+ * qfile_init_tpl_descr_of_copy () - give a list id that was copied from another one a tuple descriptor of its own
+ *   list_id_p(in/out): the copy; its tuple descriptor still names the memory of the source
+ */
+static void
+qfile_init_tpl_descr_of_copy (QFILE_LIST_ID * list_id_p)
+{
+  memset (&list_id_p->tpl_descr, 0, sizeof (QFILE_TUPLE_DESCRIPTOR));
+#if defined (SERVER_MODE)
+  list_id_p->tpl_descr.heap_id =
+    (list_id_p->tfile_vfid != NULL && list_id_p->tfile_vfid->qctx != NULL)
+    ? workmem_qctx_to_heap_id (list_id_p->tfile_vfid->qctx)
+    : qfile_tpl_descr_heap_id_for_query (thread_get_thread_entry_info (), list_id_p->query_id);
+#endif
+}
+
+/*
  * qfile_copy_list_id - Copy contents of source list_id into destination list_id
  *  return: NO_ERROR or ER_FAILED
  *  dest_list_id(out): destination list_id
@@ -690,13 +706,7 @@ qfile_copy_list_id (QFILE_LIST_ID * dest_list_id_p, const QFILE_LIST_ID * src_li
 {
   memcpy (dest_list_id_p, src_list_id_p, DB_SIZEOF (QFILE_LIST_ID));
   dest_list_id_p->sort_list = NULL;
-  memset (&dest_list_id_p->tpl_descr, 0, sizeof (QFILE_TUPLE_DESCRIPTOR));
-#if defined (SERVER_MODE)
-  dest_list_id_p->tpl_descr.heap_id =
-    (src_list_id_p->tfile_vfid != NULL && src_list_id_p->tfile_vfid->qctx != NULL)
-    ? workmem_qctx_to_heap_id (src_list_id_p->tfile_vfid->qctx)
-    : qfile_tpl_descr_heap_id_for_query (thread_get_thread_entry_info (), dest_list_id_p->query_id);
-#endif
+  qfile_init_tpl_descr_of_copy (dest_list_id_p);
 
   /* copy domain info of type list */
   if (qfile_type_list_copy (&dest_list_id_p->type_list, &src_list_id_p->type_list) != NO_ERROR)
@@ -795,6 +805,23 @@ exit_on_error:
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
     }
   return ER_FAILED;
+}
+
+/*
+ * qfile_take_list_id () - make a list id the owner of all that another one holds
+ *   dest_list_id_p(out): list id without memory of its own
+ *   src_list_id_p(in/out): left as qfile_clear_list_id () leaves it
+ *
+ * Note: One list stays one list, so m_qlist_count does not change.
+ */
+void
+qfile_take_list_id (QFILE_LIST_ID * dest_list_id_p, QFILE_LIST_ID * src_list_id_p)
+{
+  *dest_list_id_p = *src_list_id_p;
+  qfile_init_tpl_descr_of_copy (dest_list_id_p);
+
+  qfile_tpl_descr_free (&src_list_id_p->tpl_descr);
+  QFILE_CLEAR_LIST_ID (src_list_id_p);
 }
 
 /*

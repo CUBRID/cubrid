@@ -243,6 +243,7 @@ int qfile_end_use_of_list_cache_entry (THREAD_ENTRY * thread_p, QFILE_LIST_CACHE
 
 /* Scan related routines */
 extern int qfile_modify_type_list (QFILE_TUPLE_VALUE_TYPE_LIST * type_list, QFILE_LIST_ID * list_id);
+extern void qfile_take_list_id (QFILE_LIST_ID * dest_list_id, QFILE_LIST_ID * src_list_id);
 extern void qfile_clear_list_id (QFILE_LIST_ID * list_id);
 
 extern void qfile_load_xasl_node_header (THREAD_ENTRY * thread_p, char *xasl_stream, xasl_node_header * xasl_header_p);
