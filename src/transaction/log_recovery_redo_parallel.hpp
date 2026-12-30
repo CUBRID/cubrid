@@ -22,6 +22,7 @@
 #include "log_reader.hpp"
 #include "log_recovery_redo.hpp"
 #include "log_recovery_redo_perf.hpp"
+#include "memory_segment.h"
 
 #if defined (SERVER_MODE)
 #include "thread_manager.hpp"
@@ -132,7 +133,7 @@ namespace cublog
       {
 	public:
 	  min_unapplied_log_lsa_monitoring (bool a_do_monitor, const log_lsa &a_start_main_thread_log_lsa,
-					    const std::vector<std::unique_ptr<redo_task>> &a_redo_task);
+					    const cubmem::vector<std::unique_ptr<redo_task>> &a_redo_task);
 
 	  min_unapplied_log_lsa_monitoring (const min_unapplied_log_lsa_monitoring &) = delete;
 	  min_unapplied_log_lsa_monitoring (min_unapplied_log_lsa_monitoring &&) = delete;
@@ -169,7 +170,7 @@ namespace cublog
 	   */
 	  std::atomic<log_lsa> m_main_thread_unapplied_log_lsa;
 
-	  const std::vector<std::unique_ptr<redo_task>> &m_redo_tasks;
+	  const cubmem::vector<std::unique_ptr<redo_task>> &m_redo_tasks;
 
 	  /* following members control the pro-active calculation of the minimum not-applied log_lsa as well
 	   * as means to actually trigger and wait for the calculation asynchronously
@@ -197,7 +198,7 @@ namespace cublog
       /* tasks have owner-controlled life-time in order to be able to
        * collect post-execution perf stats from them
        */
-      std::vector<std::unique_ptr<redo_task>> m_redo_tasks;
+      cubmem::vector<std::unique_ptr<redo_task>> m_redo_tasks;
 
       std::hash<VPID> m_vpid_hash;
 
@@ -305,7 +306,7 @@ namespace cublog
    */
   class reusable_jobs_stack final
   {
-      using job_container_t = std::vector<redo_job_impl *>;
+      using job_container_t = cubmem::vector<redo_job_impl *>;
 
     public:
       reusable_jobs_stack ();
@@ -329,7 +330,7 @@ namespace cublog
 
       /* support array for initializing jobs in-place
        */
-      std::vector<redo_job_impl> m_job_pool;
+      cubmem::vector<redo_job_impl> m_job_pool;
 
       /* pop is done, unsynchronized, from this container
        * if empty, it is re-filled, synchronized, from the push container
@@ -346,7 +347,7 @@ namespace cublog
       /* each worker task (thread) pushes, unsynched on its own container from this vector
        * at configurable intervals, objects are further moved, synchronized, to the push container
        */
-      std::vector<job_container_t> m_per_task_push_jobs_vec;
+      cubmem::vector<job_container_t> m_per_task_push_jobs_vec;
   };
 #else /* SERVER_MODE */
   /* dummy implementations for SA mode
@@ -377,11 +378,11 @@ namespace cublog
  *                    regardless of other considerations
  *
  */
-template <typename T>
+template <typename T, typename Deleter>
 void
 log_rv_redo_record_sync_or_dispatch_async (
 	THREAD_ENTRY *thread_p, log_rv_redo_context &redo_context, const log_rv_redo_rec_info<T> &record_info,
-	std::unique_ptr<cublog::redo_parallel> &parallel_recovery_redo,
+	std::unique_ptr<cublog::redo_parallel, Deleter> &parallel_recovery_redo,
 	cublog::reusable_jobs_stack &a_reusable_jobs, cublog::perf_stats &a_rcv_redo_perf_stat)
 {
   const VPID rcv_vpid = log_rv_get_log_rec_vpid<T> (record_info.m_logrec);

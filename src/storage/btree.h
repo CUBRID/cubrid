@@ -37,6 +37,7 @@
 #include "oid.h"
 #include "lock_manager.h"
 #include "log_lsa.hpp"
+#include "memory_private_allocator.hpp"
 #include "mvcc.h"
 #include "query_evaluator.h"
 #include "recovery.h"
@@ -695,8 +696,9 @@ struct btree_insert_list
       KEY_NOT_AVAILABLE
     };
 
-  std::vector<key_oid> m_keys_oids;
-  std::vector<key_oid*> m_sorted_keys_oids;
+  HL_HEAPID m_heap_id;
+  cubmem::vector<key_oid> m_keys_oids;
+  cubmem::vector<key_oid *> m_sorted_keys_oids;
 
   DB_VALUE *m_curr_key;
   OID *m_curr_oid;
@@ -717,8 +719,11 @@ struct btree_insert_list
 
   btree_insert_list () = delete;
 
-  btree_insert_list (const TP_DOMAIN *&key_type)
-    : m_curr_key (NULL)
+  btree_insert_list (const TP_DOMAIN *&key_type, HL_HEAPID heap_id)
+    : m_heap_id (heap_id)
+    , m_keys_oids (cubmem::heap_id (heap_id))
+    , m_sorted_keys_oids (cubmem::heap_id (heap_id))
+    , m_curr_key (NULL)
     , m_curr_oid (NULL)
     , m_curr_pos (0)
     , m_key_type (key_type)
@@ -770,6 +775,7 @@ struct btree_key
   BTREE_KEY_MODE mode;
   char *storage;		/* BTREE_KEY_COPY only: the buffer data points into */
   int capacity;			/* BTREE_KEY_COPY only: bytes storage can hold */
+  HL_HEAPID heap_id;		/* BTREE_KEY_COPY only: owner heap (qctx or fallback); 0 uses FILE_MGR */
 };
 
 /* key_domain must not be named domain: the macro would replace the member name too. */
@@ -782,6 +788,7 @@ struct btree_key
       (key)->mode = BTREE_KEY_COPY;	\
       (key)->storage = NULL;		\
       (key)->capacity = 0;		\
+      (key)->heap_id = 0;		\
     } while (false)
 
 /* BTREE_RANGE_SCAN_PROCESS_KEY_FUNC -

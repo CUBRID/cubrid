@@ -39,6 +39,7 @@
 #include "heap_attrinfo.h"
 #include "internal_lob_file.hpp"
 #include "mem_block.hpp"
+#include "memory_private_allocator.hpp"
 #include "mvcc.h"
 #include "oos_small_vector.hpp"
 #include "page_buffer.h"
@@ -210,9 +211,8 @@ struct heap_scancache
 
   private:
 
-    void alloc_area ();
-
-    cubmem::single_block_allocator * m_area;
+    char *m_area_ptr;
+    size_t m_area_size;
 };
 // *INDENT-ON*
 
@@ -1046,8 +1046,9 @@ extern int heap_recdes_get_var_offset_pair (const RECDES * recdes, int location,
 extern int heap_recdes_get_oos_inline_stub (const RECDES * recdes, int location, char **stub_out);
 
 // *INDENT-OFF*
+using HEAP_VPID_VECTOR = cubmem::vector<VPID>;
 extern void heap_log_postpone_heap_append_pages (THREAD_ENTRY * thread_p, const HFID * hfid, const OID * class_oid,
-						 const std::vector<VPID> &heap_pages_array);
+						 const HEAP_VPID_VECTOR &heap_pages_array);
 // *INDENT-ON*
 
 // Currently heap_file.c uses GNU indent as formatting tool and it does not support C++,
@@ -1056,7 +1057,7 @@ extern void heap_log_postpone_heap_append_pages (THREAD_ENTRY * thread_p, const 
 
 // *INDENT-OFF*
 struct oos_chain_ref;		// oos_file.hpp: head OOS OID + identity stamp
-using OOS_REF_VECTOR = std::vector<oos_chain_ref>;
+using OOS_REF_VECTOR = cubmem::vector<oos_chain_ref>;
 struct heap_oos_reference
 {
   oos_chain_ref ref;		/* head OOS OID + identity stamp */
@@ -1065,7 +1066,7 @@ struct heap_oos_reference
   int variable_index;
 };
 using HEAP_OOS_REFERENCE = struct heap_oos_reference;
-using HEAP_OOS_REFERENCE_VECTOR = std::vector<HEAP_OOS_REFERENCE>;
+using HEAP_OOS_REFERENCE_VECTOR = cubmem::vector<HEAP_OOS_REFERENCE>;
 using OOS_REF_SMALL_VECTOR = oos_small_vector<oos_chain_ref, 8>;
 using HEAP_OOS_REFERENCE_SMALL_VECTOR = oos_small_vector<HEAP_OOS_REFERENCE, 8>;
 // *INDENT-ON*

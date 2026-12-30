@@ -20,6 +20,7 @@
 #define _LOG_RECOVERY_REDO_PERF_HPP_
 
 #include "error_manager.h"
+#include "memory_segment.h"
 #include "perf.hpp"
 #include "perf_monitor.h"
 
@@ -159,7 +160,7 @@ namespace cublog
   {
     if (m_stats_set != nullptr)
       {
-	delete m_stats_set;
+	cubperf::statset_definition::destroy_statset (m_stats_set);
 	m_stats_set = nullptr;
       }
   }
@@ -176,7 +177,7 @@ namespace cublog
   {
     if (m_stats_set != nullptr)
       {
-	std::vector<cubperf::stat_value> perf_stat_values;
+	cubmem::vector<cubperf::stat_value> perf_stat_values (shmem_heap_id (SHMEM_ID_LOG_RECOVERY));
 	perf_stat_values.resize (m_definition.get_value_count (), 0LL);
 	m_definition.get_stat_values_with_converted_timers<std::chrono::milliseconds> (
 		*m_stats_set, perf_stat_values.data ());

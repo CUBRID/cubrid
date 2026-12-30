@@ -74,6 +74,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -6506,7 +6507,9 @@ btree_glean_root_header_info (THREAD_ENTRY * thread_p, PAGE_PTR root_page, BTREE
   if (is_key_type)
     {
       /* this must be discovered after the Btree key_type */
+      memseg_rv_reserve_enter ();
       btid->nonleaf_key_type = btree_generate_prefix_domain (btid);
+      memseg_rv_reserve_leave ();
       if (btid->nonleaf_key_type == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (rc);
@@ -9206,7 +9209,7 @@ btree_check_by_btid (THREAD_ENTRY * thread_p, BTID * btid)
 exit_on_end:
   if (btname)
     {
-      free_and_init (btname);
+      shmem_free_and_init (btname);
     }
   assert (valid != DISK_INVALID);
 
@@ -9527,7 +9530,7 @@ btree_repair_prev_link_by_class_oid (THREAD_ENTRY * thread_p, OID * oid, BTID * 
       valid = btree_repair_prev_link_by_btid (thread_p, &curr->btid, repair, index_name);
       if (index_name)
 	{
-	  free_and_init (index_name);
+	  shmem_free_and_init (index_name);
 	}
     }
 
@@ -10517,8 +10520,7 @@ btree_capacity_run_workers (THREAD_ENTRY * thread_p, const BTREE_CAPACITY_SCAN_C
        * not (libstdc++ gates the small-object buffer on is_trivially_copyable), and would allocate
        * through the THROWING ::operator new -- the one path this function must not have. */
 /* *INDENT-OFF* */
-      task = new parallel_query::callable_task (wm, [worker_arg_p] (cubthread::entry &thread_ref)
-                                                    { btree_capacity_parallel_worker (thread_ref, worker_arg_p); });
+      task = shmem_new (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, wm, [worker_arg_p] (cubthread::entry &thread_ref) { btree_capacity_parallel_worker (thread_ref, worker_arg_p); });
 /* *INDENT-ON* */
       if (task == NULL)
 	{
@@ -10544,7 +10546,8 @@ btree_capacity_run_workers (THREAD_ENTRY * thread_p, const BTREE_CAPACITY_SCAN_C
       if (worker_args[i].px_stats != NULL)
 	{
 	  perfmon_add_values_to_local (thread_p, worker_args[i].px_stats);
-	  free_and_init (worker_args[i].px_stats);
+	  perfmon_free_values (worker_args[i].px_stats);
+	  worker_args[i].px_stats = NULL;
 	}
     }
 
@@ -10730,7 +10733,7 @@ btree_index_capacity_parallel (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CAPAC
   children = (VPID *) db_private_alloc (thread_p, sizeof (VPID) * key_cnt);
   if (children == NULL)
     {
-      /* db_private_alloc reports this itself (rtmem_alloc ()) */
+      /* db_private_alloc reports this itself (memseg_alloc ()) */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (VPID) * key_cnt);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       goto exit;
@@ -10929,12 +10932,12 @@ exit:
 
   if (class_name != NULL)
     {
-      free_and_init (class_name);
+      shmem_free_and_init (class_name);
     }
 
   if (index_name != NULL)
     {
-      free_and_init (index_name);
+      shmem_free_and_init (index_name);
     }
 
   return ret;
@@ -11023,7 +11026,7 @@ btree_dump_page (THREAD_ENTRY * thread_p, FILE * fp, const OID * class_oid_p, BT
 	       class_oid_p->slotid);
       if (class_name_p)
 	{
-	  free_and_init (class_name_p);
+	  shmem_free_and_init (class_name_p);
 	}
     }
 
@@ -23604,7 +23607,7 @@ btree_rv_noderec_dump (FILE * fp, int length, void *data)
   Node_Type = *(INT16 *) ((char *) data + OFFS1);
   rec.type = *(INT16 *) ((char *) data + OFFS2);
   rec.area_size = DB_PAGESIZE;
-  rec.data = (char *) malloc (DB_PAGESIZE);
+  rec.data = (char *) shmem_alloc (SHMEM_ID_FILE_MGR, DB_PAGESIZE);
   memcpy (rec.data, (char *) data + OFFS3, rec.length);
 
   if (Node_Type == 0)
@@ -23616,7 +23619,7 @@ btree_rv_noderec_dump (FILE * fp, int length, void *data)
       btree_rv_util_dump_nleafrec (fp, btid, &rec);
     }
 
-  free_and_init (rec.data);
+  shmem_free_and_init (rec.data);
 #endif
 }
 
@@ -24622,6 +24625,7 @@ btree_set_error (THREAD_ENTRY * thread_p, const DB_VALUE * key, const OID * obj_
   char *index_name;
   char *class_name = NULL;
   char *keyval;
+  bool in_rv = memseg_in_rv_critical_path ();
 
   assert (btid != NULL);
 
@@ -24629,8 +24633,8 @@ btree_set_error (THREAD_ENTRY * thread_p, const DB_VALUE * key, const OID * obj_
   btid_msg_buf[0] = class_oid_msg_buf[0] = oid_msg_buf[0] = 0;
   index_name = class_name = keyval = NULL;
 
-  /* fetch index name from the class representation */
-  if (class_oid != NULL && !OID_ISNULL (class_oid))
+  /* fetch index name from the class representation; skip on RV paths so error text never allocates shared memory */
+  if (!in_rv && class_oid != NULL && !OID_ISNULL (class_oid))
     {
       if (heap_get_indexinfo_of_btid (thread_p, class_oid, btid, NULL, NULL, NULL, NULL, &index_name, NULL) != NO_ERROR)
 	{
@@ -24639,7 +24643,7 @@ btree_set_error (THREAD_ENTRY * thread_p, const DB_VALUE * key, const OID * obj_
 	}
     }
 
-  if (index_name && btid)
+  if ((index_name || in_rv) && btid)
     {
       /* print valid btid */
       snprintf (btid_msg_buf, OID_MSG_BUF_SIZE, "(B+tree: %d|%d|%d)", btid->vfid.volid, btid->vfid.fileid,
@@ -24657,8 +24661,9 @@ btree_set_error (THREAD_ENTRY * thread_p, const DB_VALUE * key, const OID * obj_
        * undesirable, so we'll force no wait for latch here. if the latch fails, the notification will miss class name,
        * but it will have class OID. */
 
-      /* We don't provide classname for VACUUM operations, since it may prevent other vacuums from fixing a page. */
-      if (!VACUUM_IS_THREAD_VACUUM (thread_p))
+      /* We don't provide classname for VACUUM or RV operations, since it may prevent other vacuums from fixing a page
+       * or allocate shared memory during rollback/recovery. */
+      if (!in_rv && !VACUUM_IS_THREAD_VACUUM (thread_p))
 	{
 	  save_old_wait = logtb_set_thread_wait_msecs (thread_p, LK_FORCE_ZERO_WAIT);
 	  if (heap_get_class_name (thread_p, class_oid, &class_name) != NO_ERROR)
@@ -24689,11 +24694,11 @@ btree_set_error (THREAD_ENTRY * thread_p, const DB_VALUE * key, const OID * obj_
     }
   if (class_name)
     {
-      free_and_init (class_name);
+      shmem_free_and_init (class_name);
     }
   if (index_name)
     {
-      free_and_init (index_name);
+      shmem_free_and_init (index_name);
     }
 
   return NO_ERROR;
@@ -26402,7 +26407,11 @@ btree_get_next_node_info (THREAD_ENTRY * thread_p, BTID * btid, BTREE_NODE_SCAN 
       /* First call */
 
       /* Add root page to queue */
+#if defined (SERVER_MODE)
+      new_item = (BTREE_NODE_SCAN_QUEUE_ITEM *) db_private_alloc (thread_p, sizeof (BTREE_NODE_SCAN_QUEUE_ITEM));
+#else
       new_item = (BTREE_NODE_SCAN_QUEUE_ITEM *) malloc (sizeof (BTREE_NODE_SCAN_QUEUE_ITEM));
+#endif
       if (new_item == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (BTREE_NODE_SCAN_QUEUE_ITEM));
@@ -26440,7 +26449,11 @@ btree_get_next_node_info (THREAD_ENTRY * thread_p, BTID * btid, BTREE_NODE_SCAN 
 	      goto error;
 	    }
 	  btree_read_fixed_portion_of_non_leaf_record (&rec, &nleaf);
+#if defined (SERVER_MODE)
+	  new_item = (BTREE_NODE_SCAN_QUEUE_ITEM *) db_private_alloc (thread_p, sizeof (BTREE_NODE_SCAN_QUEUE_ITEM));
+#else
 	  new_item = (BTREE_NODE_SCAN_QUEUE_ITEM *) malloc (sizeof (BTREE_NODE_SCAN_QUEUE_ITEM));
+#endif
 	  if (new_item == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -26529,7 +26542,11 @@ end:
 
   if (crt_item != NULL)
     {
+#if defined (SERVER_MODE)
+      db_private_free_and_init (thread_p, crt_item);
+#else
       free_and_init (crt_item);
+#endif
     }
   return result;
 
@@ -26979,7 +26996,7 @@ cleanup:
 
   if (class_name != NULL)
     {
-      free_and_init (class_name);
+      shmem_free_and_init (class_name);
     }
 
   return ret;
@@ -31177,7 +31194,7 @@ btree_range_scan_descending_fix_prev_leaf (THREAD_ENTRY * thread_p, BTREE_SCAN *
 	      c_vpid.volid, c_vpid.pageid);
       if (index_name != NULL)
 	{
-	  free_and_init (index_name);
+	  shmem_free_and_init (index_name);
 	}
       return ER_BTREE_CORRUPT_PREV_LINK;
     }
@@ -31419,7 +31436,7 @@ btree_range_scan_alloc_matched_idx (BTREE_SCAN * bts)
 	}
       else
 	{
-	  bts->attid_idxs.keyflt_attid_idx = (int *) malloc (cnt * sizeof (int));
+	  bts->attid_idxs.keyflt_attid_idx = (int *) shmem_alloc (SHMEM_ID_FILE_MGR, cnt * sizeof (int));
 	  if (bts->attid_idxs.keyflt_attid_idx)
 	    {
 	      bts->attid_idxs.keyflt_attid_idx[0] = -1;
@@ -31459,7 +31476,7 @@ btree_range_scan_alloc_matched_idx (BTREE_SCAN * bts)
 	}
       else
 	{
-	  bts->attid_idxs.readval_attid_idx = (int *) malloc (cnt * sizeof (int));
+	  bts->attid_idxs.readval_attid_idx = (int *) shmem_alloc (SHMEM_ID_FILE_MGR, cnt * sizeof (int));
 	  if (bts->attid_idxs.readval_attid_idx)
 	    {
 	      bts->attid_idxs.readval_attid_idx[0] = -1;
@@ -31479,7 +31496,7 @@ btree_range_scan_free_matched_idx (BTREE_SCAN * bts)
     {
       if (bts->attid_idxs.keyflt_attid_idx != bts->attid_idxs.keyflt_attid_idx_arr)
 	{
-	  free (bts->attid_idxs.keyflt_attid_idx);
+	  shmem_free (bts->attid_idxs.keyflt_attid_idx);
 	}
       bts->attid_idxs.keyflt_attid_idx = NULL;
     }
@@ -31488,7 +31505,7 @@ btree_range_scan_free_matched_idx (BTREE_SCAN * bts)
     {
       if (bts->attid_idxs.readval_attid_idx != bts->attid_idxs.readval_attid_idx_arr)
 	{
-	  free (bts->attid_idxs.readval_attid_idx);
+	  shmem_free (bts->attid_idxs.readval_attid_idx);
 	}
       bts->attid_idxs.readval_attid_idx = NULL;
     }
@@ -35738,7 +35755,13 @@ btree_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is
 
       /* Read key type. */
       ASSERT_ALIGN (rcv_data_ptr, INT_ALIGNMENT);
+#if defined (SERVER_MODE)
+      memseg_rv_reserve_enter ();
+#endif
       rcv_data_ptr = or_unpack_domain (rcv_data_ptr, &btid_int_for_debug.key_type, NULL);
+#if defined (SERVER_MODE)
+      memseg_rv_reserve_leave ();
+#endif
       rcv_data_ptr = PTR_ALIGN (rcv_data_ptr, INT_ALIGNMENT);
     }
 
@@ -35763,9 +35786,15 @@ btree_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is
       update_record.type = REC_HOME;
 
 #if !defined (NDEBUG)
-      if (has_debug_info)
+      if (has_debug_info && btid_int_for_debug.key_type != NULL)
 	{
+#if defined (SERVER_MODE)
+	  memseg_debug_rv_guard_suspend ();
+#endif
 	  (void) btree_check_valid_record (thread_p, &btid_int_for_debug, &update_record, node_type, NULL);
+#if defined (SERVER_MODE)
+	  memseg_debug_rv_guard_resume ();
+#endif
 	}
 #endif /* NDEBUG */
 
@@ -35815,11 +35844,17 @@ btree_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is
 	  update_record.length = rcv->length - CAST_BUFLEN (rcv_data_ptr - rcv->data);
 
 #if !defined (NDEBUG)
-	  if (has_debug_info)
+	  if (has_debug_info && btid_int_for_debug.key_type != NULL)
 	    {
 	      assert (update_record.length == BTREE_OBJECT_FIXED_SIZE (&btid_int_for_debug));
+#if defined (SERVER_MODE)
+	      memseg_debug_rv_guard_suspend ();
+#endif
 	      (void) btree_check_valid_record (thread_p, &btid_int_for_debug, &update_record, BTREE_OVERFLOW_NODE,
 					       NULL);
+#if defined (SERVER_MODE)
+	      memseg_debug_rv_guard_resume ();
+#endif
 	    }
 #endif /* !NDEDBUG */
 
@@ -35833,7 +35868,7 @@ btree_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is
 
 	  if (log_btree_ops)
 	    {
-	      if (has_debug_info)
+	      if (has_debug_info && btid_int_for_debug.key_type != NULL)
 		{
 		  OID oid = OID_INITIALIZER;
 		  OID class_oid = OID_INITIALIZER;
@@ -35883,9 +35918,15 @@ btree_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is
 	  update_record.length = rcv->length - CAST_BUFLEN (rcv_data_ptr - rcv->data);
 
 #if !defined (NDEBUG)
-	  if (has_debug_info)
+	  if (has_debug_info && btid_int_for_debug.key_type != NULL)
 	    {
+#if defined (SERVER_MODE)
+	      memseg_debug_rv_guard_suspend ();
+#endif
 	      (void) btree_check_valid_record (thread_p, &btid_int_for_debug, &update_record, node_type, NULL);
+#if defined (SERVER_MODE)
+	      memseg_debug_rv_guard_resume ();
+#endif
 	    }
 #endif /* !NDEBUG */
 
@@ -35910,7 +35951,8 @@ btree_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is
 
 	  if (log_btree_ops)
 	    {
-	      if (has_debug_info && !btree_leaf_is_flaged (&update_record, BTREE_LEAF_RECORD_OVERFLOW_KEY))
+	      if (has_debug_info && btid_int_for_debug.key_type != NULL
+		  && !btree_leaf_is_flaged (&update_record, BTREE_LEAF_RECORD_OVERFLOW_KEY))
 		{
 		  OID oid = OID_INITIALIZER;
 		  OID class_oid = OID_INITIALIZER;
@@ -35976,10 +36018,16 @@ btree_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is
     }
 
 #if !defined (NDEBUG)
-  if (has_debug_info)
+  if (has_debug_info && btid_int_for_debug.key_type != NULL)
     {
       /* Check existing record is valid. */
+#if defined (SERVER_MODE)
+      memseg_debug_rv_guard_suspend ();
+#endif
       (void) btree_check_valid_record (thread_p, &btid_int_for_debug, &update_record, node_type, NULL);
+#if defined (SERVER_MODE)
+      memseg_debug_rv_guard_resume ();
+#endif
     }
 #endif /* !NDEBUG */
 
@@ -35996,10 +36044,16 @@ btree_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is
   /* Changes applied successfully. */
 
 #if !defined (NDEBUG)
-  if (has_debug_info)
+  if (has_debug_info && btid_int_for_debug.key_type != NULL)
     {
       /* Check record validity after changes. */
+#if defined (SERVER_MODE)
+      memseg_debug_rv_guard_suspend ();
+#endif
       (void) btree_check_valid_record (thread_p, &btid_int_for_debug, &update_record, node_type, NULL);
+#if defined (SERVER_MODE)
+      memseg_debug_rv_guard_resume ();
+#endif
     }
 #endif /* !NDEBUG */
 
@@ -36013,7 +36067,7 @@ btree_rv_record_modify_internal (THREAD_ENTRY * thread_p, LOG_RCV * rcv, bool is
 
   if (log_btree_ops)
     {
-      if (has_debug_info)
+      if (has_debug_info && btid_int_for_debug.key_type != NULL)
 	{
 	  LEAF_REC leaf_rec_info;
 	  int offset_after_key = 0;
@@ -42562,7 +42616,10 @@ page_key_boundary::update_boundary_gt_or_eq (THREAD_ENTRY * thread_p, BTID_INT *
 }
 
 btree_insert_list::btree_insert_list (DB_VALUE *key, OID *oid)
-  : m_curr_pos (0)
+  : m_heap_id (cubmem::req_heap_id (SHMEM_ID_INDEX_LOAD))
+  , m_keys_oids (cubmem::heap_id (m_heap_id))
+  , m_sorted_keys_oids (cubmem::heap_id (m_heap_id))
+  , m_curr_pos (0)
   , m_key_type (&tp_Null_domain)
   , m_use_page_boundary_check (false)
   , m_use_sorted_bulk_insert (false)
@@ -42584,10 +42641,19 @@ btree_insert_list::add_key (const DB_VALUE *key, const OID &oid)
 
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
 
-  /* Switch to global heapID. */
+  /* Switch to owner heap (qctx for online index builds) so workers can read and destroy copied keys. */
+#if defined (SERVER_MODE)
+  HL_HEAPID prev_id = db_change_private_heap (thread_p, m_heap_id);
+#else
   HL_HEAPID prev_id = db_change_private_heap (thread_p, 0);
+#endif
 
-  qdata_copy_db_value (&last_key, key);
+  if (!qdata_copy_db_value (&last_key, key))
+    {
+      db_change_private_heap (thread_p, prev_id);
+      m_keys_oids.pop_back ();
+      throw std::bad_alloc ();
+    }
   memsize += m_key_type->type->get_disk_size_of_value (&last_key);
 
   /* reset back to previous heapID. */
@@ -42630,9 +42696,13 @@ btree_insert_list::~btree_insert_list ()
 {
   HL_HEAPID save_id;
 
+#if defined (SERVER_MODE)
+  save_id = db_change_private_heap (NULL, m_heap_id);
+#else
   save_id = db_change_private_heap (NULL, 0);
+#endif
 
-  for (auto key_oid : m_keys_oids)
+  for (auto &key_oid : m_keys_oids)
     {
       pr_clear_value (&key_oid.m_key);
     }

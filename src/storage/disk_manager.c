@@ -64,6 +64,7 @@
 #include "thread_entry_task.hpp"
 #include "thread_manager.hpp"
 #include "double_write_buffer.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1009,7 +1010,11 @@ disk_set_creation (THREAD_ENTRY * thread_p, INT16 volid, const char *new_vol_ful
       int undo_size, redo_size;
 
       undo_size = (sizeof (*undo_recv) + (int) strlen (disk_vhdr_get_vol_fullname (vhdr)));
+#if defined (SERVER_MODE)
+      undo_recv = (DISK_RECV_CHANGE_CREATION *) db_private_alloc (thread_p, undo_size);
+#else
       undo_recv = (DISK_RECV_CHANGE_CREATION *) malloc (undo_size);
+#endif
       if (undo_recv == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, undo_size);
@@ -1017,11 +1022,19 @@ disk_set_creation (THREAD_ENTRY * thread_p, INT16 volid, const char *new_vol_ful
 	}
 
       redo_size = sizeof (*redo_recv) + (int) strlen (new_vol_fullname);
+#if defined (SERVER_MODE)
+      redo_recv = (DISK_RECV_CHANGE_CREATION *) db_private_alloc (thread_p, redo_size);
+#else
       redo_recv = (DISK_RECV_CHANGE_CREATION *) malloc (redo_size);
+#endif
       if (redo_recv == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, redo_size);
+#if defined (SERVER_MODE)
+	  db_private_free_and_init (thread_p, undo_recv);
+#else
 	  free_and_init (undo_recv);
+#endif
 	  goto error;
 	}
 
@@ -1036,8 +1049,13 @@ disk_set_creation (THREAD_ENTRY * thread_p, INT16 volid, const char *new_vol_ful
       (void) strcpy (redo_recv->vol_fullname, new_vol_fullname);
 
       log_append_undoredo_data (thread_p, RVDK_CHANGE_CREATION, &addr, undo_size, redo_size, undo_recv, redo_recv);
+#if defined (SERVER_MODE)
+      db_private_free_and_init (thread_p, undo_recv);
+      db_private_free_and_init (thread_p, redo_recv);
+#else
       free_and_init (undo_recv);
       free_and_init (redo_recv);
+#endif
     }
   else
     {
@@ -1158,7 +1176,11 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
 	}
 
       undo_size = (sizeof (*undo_recv) + (int) strlen (disk_vhdr_get_next_vol_fullname (vhdr)));
+#if defined (SERVER_MODE)
+      undo_recv = (DISK_RECV_LINK_PERM_VOLUME *) db_private_alloc (thread_p, undo_size);
+#else
       undo_recv = (DISK_RECV_LINK_PERM_VOLUME *) malloc (undo_size);
+#endif
       if (undo_recv == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, undo_size);
@@ -1166,11 +1188,19 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
 	}
 
       redo_size = sizeof (*redo_recv) + (int) strlen (next_volext_fullname);
+#if defined (SERVER_MODE)
+      redo_recv = (DISK_RECV_LINK_PERM_VOLUME *) db_private_alloc (thread_p, redo_size);
+#else
       redo_recv = (DISK_RECV_LINK_PERM_VOLUME *) malloc (redo_size);
+#endif
       if (redo_recv == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, redo_size);
+#if defined (SERVER_MODE)
+	  db_private_free_and_init (thread_p, undo_recv);
+#else
 	  free_and_init (undo_recv);
+#endif
 	  goto error;
 	}
 
@@ -1182,8 +1212,13 @@ disk_set_link (THREAD_ENTRY * thread_p, INT16 volid, INT16 next_volid, const cha
 
       log_append_undoredo_data (thread_p, RVDK_LINK_PERM_VOLEXT, &addr, undo_size, redo_size, undo_recv, redo_recv);
 
+#if defined (SERVER_MODE)
+      db_private_free_and_init (thread_p, undo_recv);
+      db_private_free_and_init (thread_p, redo_recv);
+#else
       free_and_init (undo_recv);
       free_and_init (redo_recv);
+#endif
     }
   else
     {
@@ -2954,7 +2989,7 @@ disk_cache_init (void)
 
   assert (disk_Cache == NULL);
 
-  disk_Cache = (DISK_CACHE *) malloc (sizeof (DISK_CACHE));
+  disk_Cache = (DISK_CACHE *) shmem_alloc (SHMEM_ID_DISK_MGR, sizeof (DISK_CACHE));
   if (disk_Cache == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DISK_CACHE));
@@ -3033,7 +3068,7 @@ disk_cache_final (void)
   pthread_mutex_destroy (&disk_Cache->temp_purpose_info.extend_info.mutex_reserve);
   pthread_mutex_destroy (&disk_Cache->mutex_extend);
 
-  free_and_init (disk_Cache);
+  shmem_free_and_init (disk_Cache);
 }
 
 /* *INDENT-OFF* */
@@ -3047,9 +3082,9 @@ disk_stab_cache_final (void)
   {
     if (snap->units != NULL)
       {
-	free_and_init (snap->units);
+	shmem_free_and_init (snap->units);
       }
-    free_and_init (snap);
+    shmem_free_and_init (snap);
   };
 
   for (int i = 0; i <= LOG_MAX_DBVOLID; i++)
@@ -3132,17 +3167,22 @@ disk_stab_cache_init_vol (VOLID volid, PAGEID sys_lastpage, DKNSECTS nsect_total
     }
 
   n_units = CEIL_PTVDIV (nsect_max, DISK_STAB_UNIT_BIT_COUNT);
-  snap = (DISK_STAB_SNAPSHOT *) malloc (sizeof (DISK_STAB_SNAPSHOT));
-  units = (std::atomic<DISK_STAB_UNIT> *) malloc ((size_t) n_units * sizeof (std::atomic<DISK_STAB_UNIT>));
+  er_stack_push ();
+  memseg_rv_optional_enter ();
+  snap = (DISK_STAB_SNAPSHOT *) shmem_alloc (SHMEM_ID_DISK_MGR, sizeof (DISK_STAB_SNAPSHOT));
+  units = (std::atomic<DISK_STAB_UNIT> *) shmem_alloc (SHMEM_ID_DISK_MGR,
+							  (size_t) n_units * sizeof (std::atomic<DISK_STAB_UNIT>));
+  memseg_rv_optional_leave ();
+  er_stack_pop ();
   if (snap == NULL || units == NULL)
     {
       if (units != NULL)
 	{
-	  free_and_init (units);
+	  shmem_free_and_init (units);
 	}
       if (snap != NULL)
 	{
-	  free_and_init (snap);
+	  shmem_free_and_init (snap);
 	}
       disk_stab_cache_invalidate_vol (volid);
       return;
@@ -3207,17 +3247,22 @@ disk_stab_cache_load_volume_with_header (THREAD_ENTRY * thread_p, VOLID volid, c
     }
 
   n_units = CEIL_PTVDIV (volheader->nsect_max, DISK_STAB_UNIT_BIT_COUNT);
-  snap = (DISK_STAB_SNAPSHOT *) malloc (sizeof (DISK_STAB_SNAPSHOT));
-  units = (std::atomic<DISK_STAB_UNIT> *) malloc ((size_t) n_units * sizeof (std::atomic<DISK_STAB_UNIT>));
+  er_stack_push ();
+  memseg_rv_optional_enter ();
+  snap = (DISK_STAB_SNAPSHOT *) shmem_alloc (SHMEM_ID_DISK_MGR, sizeof (DISK_STAB_SNAPSHOT));
+  units = (std::atomic<DISK_STAB_UNIT> *) shmem_alloc (SHMEM_ID_DISK_MGR,
+							  (size_t) n_units * sizeof (std::atomic<DISK_STAB_UNIT>));
+  memseg_rv_optional_leave ();
+  er_stack_pop ();
   if (snap == NULL || units == NULL)
     {
       if (units != NULL)
 	{
-	  free_and_init (units);
+	  shmem_free_and_init (units);
 	}
       if (snap != NULL)
 	{
-	  free_and_init (snap);
+	  shmem_free_and_init (snap);
 	}
       disk_stab_cache_invalidate_vol (volid);
       return NO_ERROR;
@@ -3238,8 +3283,8 @@ disk_stab_cache_load_volume_with_header (THREAD_ENTRY * thread_p, VOLID volid, c
       if (page_stab == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);
-	  free_and_init (units);
-	  free_and_init (snap);
+	  shmem_free_and_init (units);
+	  shmem_free_and_init (snap);
 	  disk_stab_cache_invalidate_vol (volid);
 	  return error_code;
 	}
@@ -3255,8 +3300,8 @@ disk_stab_cache_load_volume_with_header (THREAD_ENTRY * thread_p, VOLID volid, c
   if (unit_idx != n_units)
     {
       assert (false);
-      free_and_init (units);
-      free_and_init (snap);
+      shmem_free_and_init (units);
+      shmem_free_and_init (snap);
       disk_stab_cache_invalidate_vol (volid);
       return NO_ERROR;
     }
@@ -5267,7 +5312,7 @@ error:
       || error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG	/* a new volume name does not fit in a volume header */
       || error_code == ER_IO_MOUNT_FAIL || error_code == ER_IO_FORMAT_OUT_OF_SPACE || error_code == ER_IO_WRITE
       || error_code == ER_IO_WRITE_OUT_OF_SPACE || error_code == ER_IO_SYNC
-      || error_code == ER_BO_CANNOT_CREATE_VOL /* IO errors */ )
+      || error_code == ER_BO_CANNOT_CREATE_VOL || error_code == ER_OUT_OF_VIRTUAL_MEMORY /* IO / OOM errors */ )
     {
       /* this is expected. */
       return error_code;
@@ -6832,7 +6877,7 @@ xdisk_get_remarks (THREAD_ENTRY * thread_p, INT16 volid)
       return NULL;
     }
 
-  remarks = strdup (disk_vhdr_get_vol_remarks (vhdr));
+  remarks = shmem_strdup (SHMEM_ID_DISK_MGR, disk_vhdr_get_vol_remarks (vhdr));
 
   pgbuf_unfix_and_init (thread_p, hdr_pgptr);
 
@@ -7075,7 +7120,11 @@ disk_spacedb (THREAD_ENTRY * thread_p, SPACEDB_ALL * spaceall, SPACEDB_ONEVOL **
       /* get info on each volume */
       iter_spacevols = 0;
 
-      *spacevols = (SPACEDB_ONEVOL *) malloc (nvols_total * sizeof (SPACEDB_ONEVOL));
+#if defined (SERVER_MODE)
+      *spacevols = (SPACEDB_ONEVOL *) db_private_alloc (thread_p, nvols_total * sizeof (SPACEDB_ONEVOL));
+#else
+      *spacevols = (SPACEDB_ONEVOL *) shmem_alloc (SHMEM_ID_DISK_MGR, nvols_total * sizeof (SPACEDB_ONEVOL));
+#endif
       if (*spacevols == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nvols_total * sizeof (SPACEDB_ONEVOL));
@@ -7154,7 +7203,11 @@ exit:
   if (error_code != NO_ERROR && *spacevols != NULL)
     {
       /* free spacevols */
-      free_and_init (*spacevols);
+#if defined (SERVER_MODE)
+      db_private_free_and_init (thread_p, *spacevols);
+#else
+      shmem_free_and_init (*spacevols);
+#endif
     }
 
   return error_code;
@@ -7656,7 +7709,9 @@ disk_map_clone_create (THREAD_ENTRY * thread_p, DISK_VOLMAP_CLONE ** disk_map_cl
 
   int error_code = NO_ERROR;
 
-  *disk_map_clone = (DISK_VOLMAP_CLONE *) calloc (disk_Cache->nvols_perm, sizeof (DISK_VOLMAP_CLONE));
+  *disk_map_clone =
+    (DISK_VOLMAP_CLONE *) shmem_calloc (SHMEM_ID_DISK_MGR, disk_Cache->nvols_perm,
+					   sizeof (DISK_VOLMAP_CLONE));
   if (*disk_map_clone == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -7680,7 +7735,8 @@ disk_map_clone_create (THREAD_ENTRY * thread_p, DISK_VOLMAP_CLONE ** disk_map_cl
 	}
 
       (*disk_map_clone)[iter].size_map = volheader->nsect_total / CHAR_BIT;
-      (*disk_map_clone)[iter].map = (char *) malloc ((*disk_map_clone)[iter].size_map);
+      (*disk_map_clone)[iter].map =
+	(char *) shmem_alloc (SHMEM_ID_DISK_MGR, (*disk_map_clone)[iter].size_map);
       if ((*disk_map_clone)[iter].map == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (*disk_map_clone)[iter].size_map);
@@ -7760,9 +7816,9 @@ disk_map_clone_free (DISK_VOLMAP_CLONE ** disk_map_clone)
 
   for (iter = 0; iter < disk_Cache->nvols_perm; iter++)
     {
-      free ((*disk_map_clone)[iter].map);
+      shmem_free ((*disk_map_clone)[iter].map);
     }
-  free_and_init (*disk_map_clone);
+  shmem_free_and_init (*disk_map_clone);
 }
 
 /*

@@ -119,6 +119,9 @@
 #include "dbtype.h"
 #include "cnv.h"
 #include "flashback.h"
+#include "memory_segment.h"
+#include "work_memory.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -347,8 +350,8 @@ static LOG_PAGE *log_dump_record_supplemental_info (THREAD_ENTRY * thread_p, FIL
 						    LOG_PAGE * log_page_p);
 static LOG_PAGE *log_dump_record (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_RECTYPE record_type, LOG_LSA * lsa_p,
 				  LOG_PAGE * log_page_p, LOG_ZIP * log_zip_p);
-static bool log_rollback_wait_for_memory (int *wait_msecs);
-static char *log_rollback_alloc (size_t size);
+static bool log_rollback_wait_for_memory (int *wait_msecs, size_t size);
+static char *log_rollback_alloc (THREAD_ENTRY * thread_p, size_t size);
 static void log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_page_p,
 				 LOG_RCVINDEX rcvindex, VPID * rcv_vpid, LOG_RCV * rcv, LOG_TDES * tdes,
 				 HEAP_BSMAP_ROLLBACK_CACHE * bsmap_cache);
@@ -422,7 +425,7 @@ static const LOG_LSA cdc_Null_lsa = LSA_INITIALIZER;
 /* Whether a file the producer met in an RVOOS_INSERT is an Internal LOB file, by its volid and fileid. Only the producer
  * uses it. */
 /* *INDENT-OFF* */
-static std::unordered_map<INT64, bool> cdc_Lob_file_kinds;
+static cubmem::unordered_map<INT64, bool> cdc_Lob_file_kinds (shmem_heap_id (SHMEM_ID_CDC));
 /* *INDENT-ON* */
 static void cdc_lob_out_set_dml_logs_from (const LOG_LSA * record_lsa, const LOG_LSA * lsa);
 static void cdc_lob_out_clear (void);
@@ -1317,7 +1320,7 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
   LSA_SET_NULL (&cdc_Gl.last_bundle_start_lsa);
   LSA_SET_NULL (&cdc_Gl.last_bundle_keep_lsa);
 
-  log_Gl.loghdr_pgptr = (LOG_PAGE *) malloc (LOG_PAGESIZE);
+  log_Gl.loghdr_pgptr = (LOG_PAGE *) shmem_alloc (SHMEM_ID_LOG_MGR, LOG_PAGESIZE);
   if (log_Gl.loghdr_pgptr == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) LOG_PAGESIZE);
@@ -1614,7 +1617,13 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
       BO_ENABLE_FLUSH_DAEMONS ();
 #endif /* SERVER_MODE */
 
+#if defined (SERVER_MODE)
+      shmem_pre_recovery_init ();
+#endif
       log_Restart_chkpt_deferred = !log_recovery (thread_p, ismedia_crash, stopat);
+#if defined (SERVER_MODE)
+      shmem_post_recovery_reset ();
+#endif
     }
   else
     {
@@ -1785,7 +1794,7 @@ error:
 
   if (log_Gl.loghdr_pgptr != NULL)
     {
-      free_and_init (log_Gl.loghdr_pgptr);
+      shmem_free_and_init (log_Gl.loghdr_pgptr);
     }
 
   LOG_CS_EXIT (thread_p);
@@ -1894,7 +1903,11 @@ log_abort_all_active_transaction (THREAD_ENTRY * thread_p)
       return;
     }
 
-  abort_thread_running = (int *) malloc (sizeof (int) * log_Gl.trantable.num_total_indices);
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  abort_thread_running = (int *) db_private_alloc (thread_p, sizeof (int) * log_Gl.trantable.num_total_indices);
   if (abort_thread_running == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1920,10 +1933,27 @@ loop:
               // *INDENT-OFF*
               cubthread::entry_callable_task::exec_func_type exec_f =
                 std::bind (log_abort_task_execute, std::placeholders::_1, std::ref (*tdes));
-	      css_push_external_task (css_find_conn_by_tran_index (i), new cubthread::entry_callable_task (exec_f));
+#if defined (SERVER_MODE)
+	      cubthread::entry_callable_task *abort_task =
+		cubmem::alloc_new<cubthread::entry_callable_task> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR), exec_f);
+#else
+	      cubthread::entry_callable_task *abort_task = new cubthread::entry_callable_task (exec_f);
+#endif
               // *INDENT-ON*
-	      abort_thread_running[i] = 1;
-	      repeat_loop = true;
+	      if (abort_task != NULL && css_push_external_task (css_find_conn_by_tran_index (i), abort_task))
+		{
+		  abort_thread_running[i] = 1;
+		  repeat_loop = true;
+		}
+	      else
+		{
+		  int saved_tran_index = thread_p->tran_index;
+
+		  thread_p->tran_index = tdes->tran_index;
+		  (void) log_abort (thread_p, tdes->tran_index);
+		  thread_p->tran_index = saved_tran_index;
+		  abort_thread_running[i] = 1;
+		}
 	    }
 	}
     }
@@ -1935,7 +1965,7 @@ loop:
 	{
 	  if (abort_thread_running != NULL)
 	    {
-	      free_and_init (abort_thread_running);
+	      db_private_free_and_init (thread_p, abort_thread_running);
 	    }
 	  /* exit process after some tries */
 	  er_log_debug (ARG_FILE_LINE, "log_abort_all_active_transaction: _exit(0)\n");
@@ -1946,7 +1976,7 @@ loop:
 
   if (abort_thread_running != NULL)
     {
-      free_and_init (abort_thread_running);
+      db_private_free_and_init (thread_p, abort_thread_running);
     }
 
 #else /* SERVER_MODE */
@@ -2123,7 +2153,7 @@ log_final (THREAD_ENTRY * thread_p)
   fileio_dismount (thread_p, log_Gl.append.vdes);
   log_Gl.append.vdes = NULL_VOLDES;
 
-  free_and_init (log_Gl.loghdr_pgptr);
+  shmem_free_and_init (log_Gl.loghdr_pgptr);
 
   LOG_CS_EXIT (thread_p);
 }
@@ -3071,6 +3101,8 @@ log_append_dboutside_redo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int l
     prior_lsa_alloc_and_copy_data (thread_p, LOG_DBEXTERN_REDO_DATA, rcvindex, NULL, 0, NULL, length, (char *) data);
   if (node == NULL)
     {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "cannot allocate LOG_DBEXTERN_REDO_DATA log record");
       return;
     }
 
@@ -3133,7 +3165,9 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
       rcv.data = (char *) data;
 
       assert (RV_fun[rcvindex].redofun != NULL);
+      memseg_rv_critical_enter ();
       (void) (*RV_fun[rcvindex].redofun) (thread_p, &rcv);
+      memseg_rv_critical_leave ();
 
       LOG_FLUSH_LOGGING_HAS_BEEN_SKIPPED (thread_p);
       log_skip_logging (thread_p, addr);
@@ -3163,7 +3197,9 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
       rcv.data = (char *) data;
 
       assert (RV_fun[rcvindex].redofun != NULL);
+      memseg_rv_critical_enter ();
       (void) (*RV_fun[rcvindex].redofun) (thread_p, &rcv);
+      memseg_rv_critical_leave ();
       if (skipredo == false)
 	{
 	  log_append_redo_data (thread_p, rcvindex, addr, length, data);
@@ -3187,6 +3223,8 @@ log_append_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_AD
   node = prior_lsa_alloc_and_copy_data (thread_p, LOG_POSTPONE, rcvindex, addr, 0, NULL, length, (char *) data);
   if (node == NULL)
     {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "cannot allocate LOG_POSTPONE log record");
       ASSERT_ERROR_AND_SET (error_code);
       return error_code;
     }
@@ -3295,6 +3333,8 @@ log_append_run_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DAT
 					    0, NULL);
       if (node == NULL)
 	{
+	  logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						       "cannot allocate LOG_RUN_POSTPONE log record");
 	  return;
 	}
 
@@ -3453,6 +3493,8 @@ log_append_compensate_internal (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, 
     prior_lsa_alloc_and_copy_data (thread_p, LOG_COMPENSATE, rcvindex, NULL, length, (char *) data, 0, (char *) NULL);
   if (node == NULL)
     {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "cannot allocate LOG_COMPENSATE log record");
       return;
     }
 
@@ -3544,6 +3586,8 @@ log_append_empty_record (THREAD_ENTRY * thread_p, LOG_RECTYPE logrec_type, LOG_D
   node = prior_lsa_alloc_and_copy_data (thread_p, logrec_type, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
   if (node == NULL)
     {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "cannot allocate empty log record type=%d", (int) logrec_type);
       return;
     }
 
@@ -3575,6 +3619,8 @@ log_append_ha_server_state (THREAD_ENTRY * thread_p, int state)
   node = prior_lsa_alloc_and_copy_data (thread_p, LOG_DUMMY_HA_SERVER_STATE, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
   if (node == NULL)
     {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "cannot allocate LOG_DUMMY_HA_SERVER_STATE log record");
       return;
     }
 
@@ -3792,7 +3838,7 @@ log_append_savepoint (THREAD_ENTRY * thread_p, const char *savept_name)
 
   node =
     prior_lsa_alloc_and_copy_data (thread_p, LOG_SAVEPOINT, RV_NOT_DEFINED, NULL, length, (char *) savept_name, 0,
-				   (char *) NULL);
+				   (char *) NULL, LOG_PRIOR_WAIT_OR_FAIL);
   if (node == NULL)
     {
       return NULL;
@@ -4074,6 +4120,8 @@ log_sysop_start_atomic (THREAD_ENTRY * thread_p)
 	prior_lsa_alloc_and_copy_data (thread_p, LOG_SYSOP_ATOMIC_START, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
       if (node == NULL)
 	{
+	  logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						       "cannot allocate LOG_SYSOP_ATOMIC_START log record");
 	  return;
 	}
 
@@ -4873,6 +4921,8 @@ log_append_commit_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * 
   node = prior_lsa_alloc_and_copy_data (thread_p, LOG_COMMIT_WITH_POSTPONE, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
   if (node == NULL)
     {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "cannot allocate LOG_COMMIT_WITH_POSTPONE log record");
       return;
     }
 
@@ -4909,6 +4959,8 @@ log_append_commit_postpone_obsolete (THREAD_ENTRY * thread_p, LOG_TDES * tdes, L
     prior_lsa_alloc_and_copy_data (thread_p, LOG_COMMIT_WITH_POSTPONE_OBSOLETE, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
   if (node == NULL)
     {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "cannot allocate LOG_COMMIT_WITH_POSTPONE_OBSOLETE log record");
       return;
     }
 
@@ -4943,6 +4995,8 @@ log_append_sysop_start_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 				   0, NULL);
   if (node == NULL)
     {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "cannot allocate LOG_SYSOP_START_POSTPONE log record");
       return;
     }
 
@@ -4969,6 +5023,8 @@ log_prepare_sysop_end_node (THREAD_ENTRY * thread_p, LOG_REC_SYSOP_END * sysop_e
   node = prior_lsa_alloc_and_copy_data (thread_p, LOG_SYSOP_END, RV_NOT_DEFINED, NULL, data_size, data, 0, NULL);
   if (node == NULL)
     {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "cannot allocate LOG_SYSOP_END log record");
       return NULL;
     }
   else
@@ -5560,16 +5616,14 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_T
   if (length >= log_Zip_min_size_to_compress && log_Zip_support)
     {
       zip_undo = log_append_get_zip_undo (thread_p);
-      if (zip_undo == NULL)
+      if (zip_undo != NULL)
 	{
-	  return;
+	  log_zip (zip_undo, length, data);
+	  length = zip_undo->data_length;
+	  data = zip_undo->log_data;
+
+	  is_zipped = true;
 	}
-
-      log_zip (zip_undo, length, data);
-      length = zip_undo->data_length;
-      data = zip_undo->log_data;
-
-      is_zipped = true;
     }
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
@@ -5581,6 +5635,8 @@ log_append_supplemental_info_internal (THREAD_ENTRY * thread_p, SUPPLEMENT_REC_T
 				   NULL);
   if (node == NULL)
     {
+      logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+						   "cannot allocate LOG_SUPPLEMENTAL_INFO log record");
       return;
     }
 
@@ -5683,7 +5739,7 @@ log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recd
       return error_code;
     }
 
-  char *data = (char *) malloc (length);
+  char *data = (char *) shmem_alloc (SHMEM_ID_LOG_MGR, length);
   if (data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
@@ -5695,7 +5751,7 @@ log_append_supplemental_undo_record (THREAD_ENTRY * thread_p, RECDES * undo_recd
 
   log_append_supplemental_info_internal (thread_p, LOG_SUPPLEMENT_UNDO_RECORD, length, data, tde_algo);
 
-  free_and_init (data);
+  shmem_free_and_init (data);
 
   return NO_ERROR;
 }
@@ -5739,7 +5795,7 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
 
   data_len = OR_INT_SIZE + OR_INT_SIZE + OR_OID_SIZE + OR_OID_SIZE + OR_INT_SIZE + or_packed_string_length (stmt, NULL);
 
-  supplemental_data = (char *) malloc (data_len + MAX_ALIGNMENT);
+  supplemental_data = (char *) shmem_alloc (SHMEM_ID_LOG_MGR, data_len + MAX_ALIGNMENT);
   if (supplemental_data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, data_len + MAX_ALIGNMENT);
@@ -5759,7 +5815,7 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
 
   log_append_supplemental_info (thread_p, LOG_SUPPLEMENT_DDL, data_len, (void *) supplemental_data);
 
-  free_and_init (supplemental_data);
+  shmem_free_and_init (supplemental_data);
 
   return NO_ERROR;
 }
@@ -6654,7 +6710,8 @@ log_complete_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE isco
 						       0, NULL, 0, NULL);
 		      if (node == NULL)
 			{
-			  assert (false);
+			  logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+								       "cannot allocate LOG_2PC_COMMIT_INFORM_PARTICPS log record");
 			  return state;
 			}
 
@@ -6676,7 +6733,8 @@ log_complete_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE isco
 						       NULL, 0, NULL);
 		      if (node == NULL)
 			{
-			  assert (false);
+			  logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+								       "cannot allocate LOG_2PC_ABORT_INFORM_PARTICPS log record");
 			  return state;
 			}
 
@@ -6716,14 +6774,14 @@ log_complete_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE isco
 		   * for only one the new or the old one.
 		   */
 
+		  /* new_tdes keeps its own pre-allocated topops buffer */
+		  LOG_TOPOPS_STACK saved_topops = new_tdes->topops;
 		  (*tdes).copy_to (*new_tdes);
 
 		  new_tdes->tran_index = new_tran_index;
 		  new_tdes->isloose_end = true;
-		  /* new_tdes does not inherit topops fields */
-		  new_tdes->topops.stack = NULL;
+		  new_tdes->topops = saved_topops;
 		  new_tdes->topops.last = -1;
-		  new_tdes->topops.max = 0;
 
 		  /* The old one keep the coordinator/participant information */
 		  tdes->coord = NULL;
@@ -7064,7 +7122,7 @@ log_dump_data (THREAD_ENTRY * thread_p, FILE * out_fp, int length, LOG_LSA * log
   else
     {
       /* Need to copy the data into a contiguous area */
-      ptr = (char *) malloc (length);
+      ptr = (char *) shmem_alloc (SHMEM_ID_LOG_MGR, length);
       if (ptr == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
@@ -7086,7 +7144,7 @@ log_dump_data (THREAD_ENTRY * thread_p, FILE * out_fp, int length, LOG_LSA * log
 	{
 	  (*dumpfun) (out_fp, length, ptr);
 	}
-      free_and_init (ptr);
+      shmem_free_and_init (ptr);
     }
   LOG_READ_ALIGN (thread_p, log_lsa, log_page_p);
 
@@ -8230,11 +8288,21 @@ xlog_dump (THREAD_ENTRY * thread_p, FILE * out_fp, int isforward, LOG_PAGEID sta
  *   wait_msecs(in/out): 0 before the first wait. It doubles, so that the errors of the tries do not fill the error log.
  */
 static bool
-log_rollback_wait_for_memory (int *wait_msecs)
+log_rollback_wait_for_memory (int *wait_msecs, size_t size)
 {
   if (*wait_msecs >= 4096)
     {
       return false;
+    }
+  if (*wait_msecs == 0)
+    {
+      char msg[160];
+
+      snprintf (msg, sizeof (msg),
+		"Rollback/postpone waiting for memory (%zu bytes); retrying up to 8s.", size);
+      er_stack_push ();
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_EMERGENCY_ERROR, 1, msg);
+      er_stack_pop ();
     }
   *wait_msecs = (*wait_msecs == 0) ? 1 : *wait_msecs * 2;
   thread_sleep (*wait_msecs);
@@ -8246,17 +8314,18 @@ log_rollback_wait_for_memory (int *wait_msecs)
  *
  * return: NULL when the system gives none (log_rollback_wait_for_memory ())
  *
+ *   thread_p(in): owning thread entry
  *   size(in):
  */
 static char *
-log_rollback_alloc (size_t size)
+log_rollback_alloc (THREAD_ENTRY * thread_p, size_t size)
 {
   int wait_msecs = 0;
-  char *area = (char *) malloc (size);
+  char *area = (char *) log_thread_scratch_alloc (thread_p, size);
 
-  while (area == NULL && log_rollback_wait_for_memory (&wait_msecs))
+  while (area == NULL && log_rollback_wait_for_memory (&wait_msecs, size))
     {
-      area = (char *) malloc (size);
+      area = (char *) log_thread_scratch_alloc (thread_p, size);
     }
   return area;
 }
@@ -8348,7 +8417,7 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
   else
     {
       /* Need to copy the data into a contiguous area */
-      area = (rcv->length <= (int) sizeof (area_buf)) ? area_buf : log_rollback_alloc (rcv->length);
+      area = (rcv->length <= (int) sizeof (area_buf)) ? area_buf : log_rollback_alloc (thread_p, rcv->length);
       if (area == NULL)
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rollback_record");
@@ -8374,7 +8443,10 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	}
       else
 	{
-	  unzip.log_data = log_rollback_alloc (unzip.buf_size);
+	  unzip.log_data = log_rollback_alloc (thread_p, unzip.buf_size);
+#if defined (SERVER_MODE)
+	  unzip.heap_id = thread_p->own_heap_id;
+#endif
 	}
       if (unzip.log_data != NULL && log_unzip (&unzip, rcv->length, (char *) rcv->data))
 	{
@@ -8384,13 +8456,13 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
       else
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rollback_record");
-	  if (unzip.log_data != unzip_buf)
+	  if (unzip.log_data != NULL && unzip.log_data != unzip_buf)
 	    {
-	      free (unzip.log_data);
+	      log_thread_scratch_free (thread_p, unzip.log_data);
 	    }
-	  if (area != area_buf)
+	  if (area != NULL && area != area_buf)
 	    {
-	      free (area);
+	      log_thread_scratch_free (thread_p, area);
 	    }
 	  if (rcv->pgptr != NULL)
 	    {
@@ -8414,7 +8486,13 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 	  /* this is a special case. we need to undo changes to transaction local stats. this only has an impact on
 	   * this transaction during runtime, and recovery has no interest, so we don't have to add a compensate log
 	   * record. */
+#if defined (SERVER_MODE)
+	  thread_p->inc_in_rv_critical_path ();
+#endif
 	  rv_err = (*RV_fun[rcvindex].undofun) (thread_p, rcv);
+#if defined (SERVER_MODE)
+	  thread_p->dec_in_rv_critical_path ();
+#endif
 	  assert (rv_err == NO_ERROR);
 	}
       else if (RCV_IS_NOTHING_TO_UNDO (rcvindex))
@@ -8535,13 +8613,13 @@ log_rollback_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
       assert (false);
     }
 
-  if (unzip.log_data != unzip_buf)
+  if (unzip.log_data != NULL && unzip.log_data != unzip_buf)
     {
-      free (unzip.log_data);
+      log_thread_scratch_free (thread_p, unzip.log_data);
     }
-  if (area != area_buf)
+  if (area != NULL && area != area_buf)
     {
-      free (area);
+      log_thread_scratch_free (thread_p, area);
     }
 
   /* an undone heap change frees or takes space: tell the bestspace map while the page is still latched */
@@ -8606,16 +8684,22 @@ log_rv_restartable (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_RCV * rc
 
       /* malloc can have room when the system gives no new memory to the heap of the thread */
       const bool use_malloc = is_no_memory;
-      const HL_HEAPID heap_id = use_malloc ? db_change_private_heap (thread_p, 0) : 0;
+      const HL_HEAPID heap_id = use_malloc ? db_change_private_heap (thread_p, MEMSEG_EMERGENCY_SYS_HEAP_ID) : 0;
 
+#if defined (SERVER_MODE)
+      thread_p->inc_in_rv_critical_path ();
+#endif
       error_code = is_undo ? (*RV_fun[rcvindex].undofun) (thread_p, rcv) : (*RV_fun[rcvindex].redofun) (thread_p, rcv);
+#if defined (SERVER_MODE)
+      thread_p->dec_in_rv_critical_path ();
+#endif
       if (use_malloc)
 	{
 	  (void) db_change_private_heap (thread_p, heap_id);
 	}
       is_no_memory = (error_code != NO_ERROR && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
     }
-  while ((is_no_memory && log_rollback_wait_for_memory (&wait_msecs))
+  while ((is_no_memory && log_rollback_wait_for_memory (&wait_msecs, 0))
 	 || (is_undo && ++num_retries <= LOG_REC_UNDO_MAX_ATTEMPTS
 	     && (error_code == ER_LK_PAGE_TIMEOUT || error_code == ER_LK_UNILATERALLY_ABORTED)));
 
@@ -9070,12 +9154,12 @@ log_get_next_nested_top (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * sta
 	  prev_nxtop_stack = nxtop_stack;
 
 	  nxtop_stack_size *= 2;
-	  nxtop_stack = (LOG_TOPOP_RANGE *) malloc (nxtop_stack_size * sizeof (LOG_TOPOP_RANGE));
+	  nxtop_stack = (LOG_TOPOP_RANGE *) log_rollback_alloc (thread_p, nxtop_stack_size * sizeof (LOG_TOPOP_RANGE));
 	  if (nxtop_stack == NULL)
 	    {
 	      if (prev_nxtop_stack != *out_nxtop_range_stack)
 		{
-		  free_and_init (prev_nxtop_stack);
+		  log_thread_scratch_free_and_init (thread_p, prev_nxtop_stack);
 		}
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_get_next_nested_top");
 	      return 0;
@@ -9085,7 +9169,7 @@ log_get_next_nested_top (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * sta
 
 	  if (prev_nxtop_stack != *out_nxtop_range_stack)
 	    {
-	      free_and_init (prev_nxtop_stack);
+	      log_thread_scratch_free_and_init (thread_p, prev_nxtop_stack);
 	    }
 	}
 
@@ -9095,7 +9179,7 @@ log_get_next_nested_top (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * sta
 	    {
 	      if (nxtop_stack != *out_nxtop_range_stack)
 		{
-		  free_and_init (nxtop_stack);
+		  log_thread_scratch_free_and_init (thread_p, nxtop_stack);
 		}
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_get_next_nested_top");
 	      return 0;
@@ -9144,7 +9228,7 @@ log_get_next_nested_top (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * sta
 	{
 	  if (nxtop_stack != *out_nxtop_range_stack)
 	    {
-	      free_and_init (nxtop_stack);
+	      log_thread_scratch_free_and_init (thread_p, nxtop_stack);
 	    }
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_get_next_nested_top");
 	  return 0;
@@ -9500,7 +9584,7 @@ log_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postp
 end:
   if (nxtop_stack != nxtop_array && nxtop_stack != NULL)
     {
-      free_and_init (nxtop_stack);
+      log_thread_scratch_free_and_init (thread_p, nxtop_stack);
     }
 
   return;
@@ -9538,7 +9622,7 @@ log_run_postpone_op (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
   else
     {
       /* Need to copy the data into a contiguous area */
-      area = (redo.length <= (int) sizeof (area_buf)) ? area_buf : (char *) malloc (redo.length);
+      area = (redo.length <= (int) sizeof (area_buf)) ? area_buf : log_rollback_alloc (thread_p, redo.length);
       if (area == NULL)
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_run_postpone_op");
@@ -9553,9 +9637,9 @@ log_run_postpone_op (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_
 
   (void) log_execute_run_postpone (thread_p, &ref_lsa, &redo, rcv_data);
 
-  if (area != area_buf)
+  if (area != NULL && area != area_buf)
     {
-      free (area);
+      log_thread_scratch_free (thread_p, area);
     }
 
   return NO_ERROR;
@@ -9649,7 +9733,13 @@ log_execute_run_postpone (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_REC_RE
 
       log_append_run_postpone (thread_p, rcvindex, &rvaddr, &rcv_vpid, rcv.length, rcv.data, log_lsa);
 
+#if defined (SERVER_MODE)
+      thread_p->inc_in_rv_critical_path ();
+#endif
       error_code = (*RV_fun[rcvindex].redofun) (thread_p, &rcv);
+#if defined (SERVER_MODE)
+      thread_p->dec_in_rv_critical_path ();
+#endif
       assert (error_code == NO_ERROR);
 
       if (rcvindex == RVDK_UNRESERVE_SECTORS && log_Gl.rcv_phase == LOG_RECOVERY_REDO_PHASE)
@@ -11128,7 +11218,7 @@ log_get_undo_image_from_buffer (THREAD_ENTRY * thread_p, LOG_LSA * lsa, int udat
     }
   else
     {
-      area = (char *) malloc (udata_size);
+      area = (char *) shmem_alloc (SHMEM_ID_LOG_RECOVERY, udata_size);
       if (area == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, udata_size);
@@ -11147,7 +11237,7 @@ log_get_undo_image_from_buffer (THREAD_ENTRY * thread_p, LOG_LSA * lsa, int udat
 
   if (area_was_mallocated)
     {
-      free_and_init (area);
+      shmem_free_and_init (area);
     }
 
   return is_copied;
@@ -11270,7 +11360,7 @@ log_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA pro
 	}
       else
 	{
-	  area = (char *) malloc (udata_size);
+	  area = (char *) shmem_alloc (SHMEM_ID_LOG_RECOVERY, udata_size);
 	  if (area == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, udata_size);
@@ -11290,7 +11380,7 @@ log_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA pro
 exit:
   if (area_was_mallocated)
     {
-      free (area);
+      shmem_free (area);
     }
 
   return scan;
@@ -11775,7 +11865,7 @@ log_checkpoint_daemon_init ()
   log_Checkpoint_skip_first_run = true;
 
   cubthread::looper looper = cubthread::looper (log_get_checkpoint_interval);
-  cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (log_checkpoint_execute);
+  cubthread::entry_callable_task *daemon_task = shmem_new (SHMEM_ID_THREAD_MGR, cubthread::entry_callable_task, log_checkpoint_execute);
 
   // create checkpoint daemon thread
   log_Checkpoint_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "log-checkpoint");
@@ -11793,7 +11883,7 @@ log_remove_log_archive_daemon_init ()
 {
   assert (log_Remove_log_archive_daemon == NULL);
 
-  log_remove_log_archive_daemon_task *daemon_task = new log_remove_log_archive_daemon_task ();
+  log_remove_log_archive_daemon_task *daemon_task = shmem_new (SHMEM_ID_THREAD_MGR, log_remove_log_archive_daemon_task);
   cubthread::period_function setup_period_function = std::bind (
       &log_remove_log_archive_daemon_task::get_remove_log_archives_interval,
       daemon_task,
@@ -11820,7 +11910,7 @@ log_clock_daemon_init ()
 
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (200));
   log_Clock_daemon =
-    cubthread::get_manager ()->create_daemon (looper, new cubthread::entry_callable_task (log_clock_execute), "log-clock");
+    cubthread::get_manager ()->create_daemon (looper, shmem_new (SHMEM_ID_THREAD_MGR, cubthread::entry_callable_task, log_clock_execute), "log-clock");
 }
 #endif /* SERVER_MODE */
 
@@ -11843,7 +11933,7 @@ log_check_ha_delay_info_daemon_init ()
   assert (log_Check_ha_delay_info_daemon == NULL);
 
   cubthread::looper looper = cubthread::looper (std::chrono::seconds (1));
-  cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (log_check_ha_delay_info_execute);
+  cubthread::entry_callable_task *daemon_task = shmem_new (SHMEM_ID_THREAD_MGR, cubthread::entry_callable_task, log_check_ha_delay_info_execute);
 
   log_Check_ha_delay_info_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "ha-delay-check");
 }
@@ -11875,7 +11965,8 @@ log_flush_daemon_init ()
   assert (log_Flush_daemon == NULL);
 
   cubthread::looper looper = cubthread::looper (log_get_log_group_commit_interval, log_is_flush_requested);
-  cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (log_flush_execute);
+  cubthread::entry_callable_task *daemon_task =
+    shmem_new (SHMEM_ID_THREAD_MGR, cubthread::entry_callable_task, log_flush_execute);
 
   log_Flush_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "log-flush");
 }
@@ -12063,7 +12154,7 @@ cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user)
       /* not undone then: a restart may miss the user of the transaction, as before the changes were kept */
       if (user != NULL)
         {
-          free (user);
+          shmem_free (user);
         }
     }
   /* *INDENT-ON* */
@@ -12091,7 +12182,7 @@ cdc_undo_tran_changes (const LOG_LSA * from_lsa)
             auto found = cdc_Gl.producer.tran_user.find (change.trid);
             if (found != cdc_Gl.producer.tran_user.end ())
               {
-                free (found->second);
+                shmem_free (found->second);
                 cdc_Gl.producer.tran_user.erase (found);
               }
           }
@@ -12103,7 +12194,7 @@ cdc_undo_tran_changes (const LOG_LSA * from_lsa)
             }
           else
             {
-              free (change.user);
+              shmem_free (change.user);
             }
           break;
         case CDC_TRAN_IGNORE_ADDED:
@@ -12131,7 +12222,7 @@ cdc_forget_tran_changes (const LOG_LSA * before_lsa)
     {
       if (changes.front ().user != NULL)
         {
-          free (changes.front ().user);
+          shmem_free (changes.front ().user);
         }
       changes.pop_front ();
     }
@@ -12428,7 +12519,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	  }
 
 	supplement_length = sizeof (supp_recdes.type) + supp_recdes.length;
-	supplement_data = (char *) malloc (supplement_length);
+	supplement_data = (char *) shmem_alloc (SHMEM_ID_CDC, supplement_length);
 	if (supplement_data == NULL)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, supplement_length);
@@ -12439,7 +12530,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	memcpy (supplement_data, &supp_recdes.type, sizeof (supp_recdes.type));
 	memcpy (supplement_data + sizeof (supp_recdes.type), supp_recdes.data, supp_recdes.length);
 
-	free_and_init (supp_recdes.data);
+	shmem_free_and_init (supp_recdes.data);
 
 	CDC_UPDATE_TEMP_LOGPAGE (thread_p, process_lsa, log_page_p);
 
@@ -12486,7 +12577,7 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	      }
 	    else
 	      {
-		tran_user = (char *) malloc (supplement_length + 1);
+		tran_user = (char *) shmem_alloc (SHMEM_ID_CDC, supplement_length + 1);
 		if (tran_user == NULL)
 		  {
 		    goto error;
@@ -12645,17 +12736,17 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 end:
   if (supplement_data != NULL)
     {
-      free_and_init (supplement_data);
+      shmem_free_and_init (supplement_data);
     }
 
   if (undo_recdes.data != NULL)
     {
-      free_and_init (undo_recdes.data);
+      shmem_free_and_init (undo_recdes.data);
     }
 
   if (redo_recdes.data != NULL)
     {
-      free_and_init (redo_recdes.data);
+      shmem_free_and_init (redo_recdes.data);
     }
 
   LSA_COPY (process_lsa, &next_log_rec_lsa);
@@ -12665,22 +12756,22 @@ end:
 error:
   if (supp_recdes.data != NULL)
     {
-      free_and_init (supp_recdes.data);
+      shmem_free_and_init (supp_recdes.data);
     }
 
   if (supplement_data != NULL)
     {
-      free_and_init (supplement_data);
+      shmem_free_and_init (supplement_data);
     }
 
   if (undo_recdes.data != NULL)
     {
-      free_and_init (undo_recdes.data);
+      shmem_free_and_init (undo_recdes.data);
     }
 
   if (redo_recdes.data != NULL)
     {
-      free_and_init (redo_recdes.data);
+      shmem_free_and_init (redo_recdes.data);
     }
 
   LSA_COPY (process_lsa, &cur_log_rec_lsa);
@@ -12764,13 +12855,14 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	    }
 	  else
 	    {
-	      CDC_LOGINFO_ENTRY *piece = (CDC_LOGINFO_ENTRY *) malloc (sizeof (CDC_LOGINFO_ENTRY));
+	      CDC_LOGINFO_ENTRY *piece =
+		(CDC_LOGINFO_ENTRY *) shmem_alloc (SHMEM_ID_CDC, sizeof (CDC_LOGINFO_ENTRY));
 	      if (piece == NULL || cdc_lob_out_make_piece (thread_p, piece) != NO_ERROR)
 		{
 		  /* short of memory: the piece is made later, from where it stopped */
 		  if (piece != NULL)
 		    {
-		      free_and_init (piece);
+		      shmem_free_and_init (piece);
 		    }
 		  thread_sleep (50);
 		  continue;
@@ -12909,7 +13001,8 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
       /* when refined log info is queued, update cdc_Gl */
       if (error == ER_CDC_LOGINFO_ENTRY_GENERATED)
 	{
-	  CDC_LOGINFO_ENTRY *tmp = (CDC_LOGINFO_ENTRY *) malloc (sizeof (CDC_LOGINFO_ENTRY));
+	  CDC_LOGINFO_ENTRY *tmp =
+	    (CDC_LOGINFO_ENTRY *) shmem_alloc (SHMEM_ID_CDC, sizeof (CDC_LOGINFO_ENTRY));
 	  if (tmp == NULL)
 	    {
 	      cdc_log
@@ -12917,7 +13010,7 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 		 LSA_AS_ARGS (&process_lsa));
 
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (CDC_LOGINFO_ENTRY));
-	      free_and_init (log_info_entry.log_info);
+	      shmem_free_and_init (log_info_entry.log_info);
 	      cdc_lob_out_drop_unarmed ();
 	      LSA_COPY (&process_lsa, &cur_log_rec_lsa);
 	      thread_sleep (50);
@@ -12987,7 +13080,7 @@ cdc_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa
       return S_ERROR;
     }
 
-  undo_recdes->data = (char *) malloc (ONE_K);
+  undo_recdes->data = (char *) shmem_alloc (SHMEM_ID_CDC, ONE_K);
   if (undo_recdes->data == NULL)
     {
       cdc_log ("cdc_get_undo_record : failed to allocate memory while reading from undo log lsa:(%lld | %d)",
@@ -13003,7 +13096,7 @@ cdc_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA lsa
       if (scan_code == S_DOESNT_FIT)
 	{
 	  size_t required_size = (size_t) (-undo_recdes->length);
-	  char *new_data = (char *) realloc (undo_recdes->data, required_size);
+	  char *new_data = (char *) shmem_realloc (SHMEM_ID_CDC, undo_recdes->data, required_size);
 	  if (new_data == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, required_size);
@@ -13389,7 +13482,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		  }
 		else
 		  {
-		    redo_data = (char *) malloc (redo_length);
+		    redo_data = (char *) shmem_alloc (SHMEM_ID_CDC, redo_length);
 		    if (redo_data == NULL)
 		      {
 			cdc_log ("cdc_get_recdes : failed to allocate memory for redo data on recovery index:%d",
@@ -13430,7 +13523,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 		    if (is_redo_alloced)
 		      {
-			free_and_init (redo_data);
+			shmem_free_and_init (redo_data);
 			is_redo_alloced = false;
 		      }
 
@@ -13443,7 +13536,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		tmp_ptr = (char *) redo_data + sizeof (redo_recdes->type);
 		redo_recdes->length += OR_HEADER_SIZE (tmp_ptr);
 
-		redo_recdes->data = (char *) malloc (redo_recdes->length + MAX_ALIGNMENT);
+		redo_recdes->data = (char *) shmem_alloc (SHMEM_ID_CDC, redo_recdes->length + MAX_ALIGNMENT);
 		if (redo_recdes->data == NULL)
 		  {
 		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -13480,7 +13573,9 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 			goto error;
 		      }
 
-		    undo_data = (char *) malloc (tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type));
+		    undo_data =
+		      (char *) shmem_alloc (SHMEM_ID_CDC,
+					       tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type));
 		    if (undo_data == NULL)
 		      {
 
@@ -13503,7 +13598,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		    is_zipped_redo = true;
 		  }
 
-		redo_data = (char *) malloc (redo_length);
+		redo_data = (char *) shmem_alloc (SHMEM_ID_CDC, redo_length);
 		if (redo_data == NULL)
 		  {
 		    cdc_log ("cdc_get_recdes : failed to allocate memory for redo data on recovery index:%d", rcvindex);
@@ -13543,7 +13638,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 		    if (is_redo_alloced)
 		      {
-			free_and_init (redo_data);
+			shmem_free_and_init (redo_data);
 			is_redo_alloced = false;
 		      }
 
@@ -13566,7 +13661,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		redo_recdes->type = *(INT16 *) redo_data;
 		redo_recdes->length = redo_length - sizeof (INT16);
 //              redo_recdes->data = (char *) malloc (redo_recdes->length);
-		redo_recdes->data = (char *) malloc (redo_recdes->length + MAX_ALIGNMENT);
+		redo_recdes->data = (char *) shmem_alloc (SHMEM_ID_CDC, redo_recdes->length + MAX_ALIGNMENT);
 		if (redo_recdes->data == NULL)
 		  {
 		    cdc_log ("cdc_get_recdes : failed to allocate memory for redo_recdes->data on recovery index:%d",
@@ -13622,7 +13717,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		  }
 		else
 		  {
-		    redo_data = (char *) malloc (redo_length);
+		    redo_data = (char *) shmem_alloc (SHMEM_ID_CDC, redo_length);
 		    if (redo_data == NULL)
 		      {
 			cdc_log ("cdc_get_recdes : failed to allocate memory for redo data on recovery index:%d",
@@ -13666,7 +13761,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 		    if (is_redo_alloced)
 		      {
-			free_and_init (redo_data);
+			shmem_free_and_init (redo_data);
 			is_redo_alloced = false;
 		      }
 
@@ -13675,7 +13770,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 		redo_recdes->type = *(INT16 *) redo_data;
 		redo_recdes->length = redo_length - sizeof (INT16);
-		redo_recdes->data = (char *) malloc (redo_recdes->length);
+		redo_recdes->data = (char *) shmem_alloc (SHMEM_ID_CDC, redo_recdes->length);
 		if (redo_recdes->data == NULL)
 		  {
 		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, redo_recdes->length);
@@ -13709,7 +13804,9 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 			goto error;
 		      }
 
-		    undo_data = (char *) malloc (tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type));
+		    undo_data =
+		      (char *) shmem_alloc (SHMEM_ID_CDC,
+					       tmp_undo_recdes.length + sizeof (tmp_undo_recdes.type));
 		    if (undo_data == NULL)
 		      {
 			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -13737,7 +13834,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 		  }
 		else
 		  {
-		    redo_data = (char *) malloc (redo_length);
+		    redo_data = (char *) shmem_alloc (SHMEM_ID_CDC, redo_length);
 		    if (redo_data == NULL)
 		      {
 			cdc_log ("cdc_get_recdes : failed to allocate memory for redo data on recovery index:%d",
@@ -13779,7 +13876,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 		    if (is_redo_alloced)
 		      {
-			free_and_init (redo_data);
+			shmem_free_and_init (redo_data);
 			is_redo_alloced = false;
 		      }
 
@@ -13803,7 +13900,7 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 		redo_recdes->type = *(INT16 *) redo_data;
 		redo_recdes->length = redo_length - sizeof (INT16);
-		redo_recdes->data = (char *) malloc (redo_recdes->length);
+		redo_recdes->data = (char *) shmem_alloc (SHMEM_ID_CDC, redo_recdes->length);
 
 		if (redo_recdes->data == NULL)
 		  {
@@ -13911,17 +14008,17 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
   if (redo_data != NULL && is_redo_alloced)
     {
-      free_and_init (redo_data);
+      shmem_free_and_init (redo_data);
     }
 
   if (undo_data != NULL)
     {
-      free_and_init (undo_data);
+      shmem_free_and_init (undo_data);
     }
 
   if (tmp_undo_recdes.data != NULL)
     {
-      free_and_init (tmp_undo_recdes.data);
+      shmem_free_and_init (tmp_undo_recdes.data);
     }
 
   return NO_ERROR;
@@ -13929,27 +14026,27 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 error:
   if (redo_data != NULL && is_redo_alloced)
     {
-      free_and_init (redo_data);
+      shmem_free_and_init (redo_data);
     }
 
   if (undo_data != NULL)
     {
-      free_and_init (undo_data);
+      shmem_free_and_init (undo_data);
     }
 
   if (tmp_undo_recdes.data != NULL)
     {
-      free_and_init (tmp_undo_recdes.data);
+      shmem_free_and_init (tmp_undo_recdes.data);
     }
 
   if (redo_recdes != NULL && redo_recdes->data != NULL)
     {
-      free_and_init (redo_recdes->data);
+      shmem_free_and_init (redo_recdes->data);
     }
 
   if (undo_recdes != NULL && undo_recdes->data != NULL)
     {
-      free_and_init (undo_recdes->data);
+      shmem_free_and_init (undo_recdes->data);
     }
   return error_code;
 }
@@ -14014,7 +14111,7 @@ cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p,
       is_zipped = true;
     }
 
-  data = (char *) malloc (length);
+  data = (char *) shmem_alloc (SHMEM_ID_CDC, length);
   if (data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
@@ -14042,7 +14139,7 @@ cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p,
 
 	  if (is_alloced)
 	    {
-	      free_and_init (data);
+	      shmem_free_and_init (data);
 	      is_alloced = false;
 	    }
 
@@ -14056,7 +14153,7 @@ cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p,
     }
 
   *outlength = length;
-  *outdata = (char *) malloc (length);
+  *outdata = (char *) shmem_alloc (SHMEM_ID_CDC, length);
   if (*outdata == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
@@ -14069,7 +14166,7 @@ cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p,
 end:
   if (data != NULL && is_alloced)
     {
-      free_and_init (data);
+      shmem_free_and_init (data);
     }
   if (zip_ptr != NULL)
     {
@@ -14155,7 +14252,7 @@ cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES 
 	  if (!is_redo && current_log_record->type == LOG_DUMMY_OVF_RECORD)
 	    {
 	      /*get one more */
-	      ovf_list_data = (OVF_PAGE_LIST *) malloc (DB_SIZEOF (OVF_PAGE_LIST));
+	      ovf_list_data = (OVF_PAGE_LIST *) shmem_alloc (SHMEM_ID_CDC, DB_SIZEOF (OVF_PAGE_LIST));
 	      if (ovf_list_data == NULL)
 		{
 		  cdc_log ("cdc_get_overflow_recdes : failed to allocate memory for overflow data ");
@@ -14191,10 +14288,10 @@ cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES 
 		{
 		  if (ovf_list_data->data != NULL)
 		    {
-		      free_and_init (ovf_list_data->data);
+		      shmem_free_and_init (ovf_list_data->data);
 		    }
 
-		  free_and_init (ovf_list_data);
+		  shmem_free_and_init (ovf_list_data);
 		  goto end;
 		}
 	    }
@@ -14204,7 +14301,7 @@ cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES 
       else if ((LOG_IS_REDO_RECORD_TYPE (current_log_record->type) && is_redo)
 	       || (LOG_IS_UNDO_RECORD_TYPE (current_log_record->type) && !is_redo))
 	{
-	  ovf_list_data = (OVF_PAGE_LIST *) malloc (DB_SIZEOF (OVF_PAGE_LIST));
+	  ovf_list_data = (OVF_PAGE_LIST *) shmem_alloc (SHMEM_ID_CDC, DB_SIZEOF (OVF_PAGE_LIST));
 	  if (ovf_list_data == NULL)
 	    {
 	      cdc_log ("cdc_get_overflow_recdes : failed to allocate memory for overflow data ");
@@ -14240,10 +14337,10 @@ cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES 
 	    {
 	      if (ovf_list_data->data != NULL)
 		{
-		  free_and_init (ovf_list_data->data);
+		  shmem_free_and_init (ovf_list_data->data);
 		}
 
-	      free_and_init (ovf_list_data);
+	      shmem_free_and_init (ovf_list_data);
 	      goto end;
 	    }
 	}
@@ -14262,7 +14359,7 @@ cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES 
 
   assert (recdes != NULL);
 
-  recdes->data = (char *) malloc (length);
+  recdes->data = (char *) shmem_alloc (SHMEM_ID_CDC, length);
   if (recdes->data == NULL)
     {
       cdc_log ("cdc_get_overflow_recdes : failed to allocate memory for record descriptor for overflow data");
@@ -14293,8 +14390,8 @@ cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES 
       memcpy (recdes->data + copyed_len, ovf_list_data->data + area_offset, area_len);
       copyed_len += area_len;
 
-      free_and_init (ovf_list_data->data);
-      free_and_init (ovf_list_data);
+      shmem_free_and_init (ovf_list_data->data);
+      shmem_free_and_init (ovf_list_data);
     }
 
   recdes->length = length;
@@ -14304,8 +14401,8 @@ end:
     {
       ovf_list_data = ovf_list_head;
       ovf_list_head = ovf_list_head->next;
-      free_and_init (ovf_list_data->data);
-      free_and_init (ovf_list_data);
+      shmem_free_and_init (ovf_list_data->data);
+      shmem_free_and_init (ovf_list_data);
     }
 
   return error_code;
@@ -14358,7 +14455,7 @@ cdc_find_primary_key (THREAD_ENTRY * thread_p, OID classoid, int repr_id, int *n
 	      return ER_FAILED;
 	    }
 
-	  pk_attr = (int *) malloc (sizeof (int) * num_idx_att);
+	  pk_attr = (int *) shmem_alloc (SHMEM_ID_CDC, sizeof (int) * num_idx_att);
 	  if (pk_attr == NULL)
 	    {
 	      cdc_log ("cdc_find_primary_key : failed to allocate memory for primary key attributes");
@@ -14397,7 +14494,7 @@ cdc_make_error_loginfo (int trid, char *user, CDC_DML_TYPE dml_type, OID classoi
   int error_code = NO_ERROR;
 
   /* if not able to find schema  */
-  loginfo_buf = (char *) malloc ((defalut_length * 2) + MAX_ALIGNMENT);
+  loginfo_buf = (char *) shmem_alloc (SHMEM_ID_CDC, (defalut_length * 2) + MAX_ALIGNMENT);
   if (loginfo_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, defalut_length * 2 + MAX_ALIGNMENT);
@@ -14419,7 +14516,7 @@ cdc_make_error_loginfo (int trid, char *user, CDC_DML_TYPE dml_type, OID classoi
   dml_entry->length = ptr - start_ptr;
   or_pack_int (start_ptr, dml_entry->length);
 
-  dml_entry->log_info = (char *) malloc (dml_entry->length);
+  dml_entry->log_info = (char *) shmem_alloc (SHMEM_ID_CDC, dml_entry->length);
   if (dml_entry->log_info == NULL)
     {
       cdc_log ("cdc_make_error_loginfo : failed to allocate memory for log info in dml log entry");
@@ -14430,19 +14527,24 @@ cdc_make_error_loginfo (int trid, char *user, CDC_DML_TYPE dml_type, OID classoi
 
   memcpy (dml_entry->log_info, start_ptr, dml_entry->length);
 
-  free_and_init (loginfo_buf);
+  shmem_free_and_init (loginfo_buf);
 
   return ER_CDC_LOGINFO_ENTRY_GENERATED;
 
 error:
   if (loginfo_buf != NULL)
     {
-      free_and_init (loginfo_buf);
+      shmem_free_and_init (loginfo_buf);
     }
 
   return error_code;
 }
 
+#if defined (SERVER_MODE)
+#define FLASHBACK_FREE_CLASSNAME(p) do { shmem_heap_free ((p)); (p) = NULL; } while (0)
+#else
+#define FLASHBACK_FREE_CLASSNAME(p) free_and_init ((p))
+#endif
 #define FLASHBACK_ERROR_HANDLING(is_flashback, e, classoid, classname)\
   do \
     { \
@@ -14454,7 +14556,7 @@ error:
               if (heap_get_class_name (thread_p, &(classoid), &(classname)) == NO_ERROR) \
                 { \
                   er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FLASHBACK_SCHEMA_CHANGED, 4, (classname), OID_AS_ARGS (&(classoid))); \
-                  free_and_init ((classname)); \
+                  FLASHBACK_FREE_CLASSNAME ((classname)); \
                 } \
             } \
           \
@@ -14923,7 +15025,7 @@ struct cdc_oos_value
   LOG_LSA head_log_lsa;		/* OOS_REF: the RVOOS_INSERT of the head chunk */
   INT64 total_length;		/* OOS_COPY: the value's length, and the bytes its pieces cover */
   INT64 copied_length;
-  std::vector<cdc_copy_piece> pieces;	/* OOS_COPY: in offset order once collected */
+  cubmem::vector<cdc_copy_piece> pieces = cubmem::vector<cdc_copy_piece> (shmem_heap_id (SHMEM_ID_CDC));	/* OOS_COPY: in offset order once collected */
 };
 /* *INDENT-ON* */
 
@@ -14931,11 +15033,11 @@ struct cdc_oos_value
  * cdc_read_log_data - Read the data of a log record, unzipping it when the length says it is zipped
  */
 static int
-cdc_read_log_data (cdc_log_cursor & cursor, int length, std::vector < char >&out)
+cdc_read_log_data (cdc_log_cursor & cursor, int length, cubmem::vector < char >&out)
 {
   const bool is_zip = ZIP_CHECK (length);
   const int stored_length = is_zip ? (int) GET_ZIP_LEN (length) : length;
-  std::vector < char >stored;
+  cubmem::vector < char >stored (cubmem::req_heap_id (SHMEM_ID_CDC));
 
   stored.resize (stored_length);
   int error_code = cursor.read_data (stored.data (), stored_length);
@@ -14982,7 +15084,7 @@ cdc_read_log_data (cdc_log_cursor & cursor, int length, std::vector < char >&out
  * cdc_find_oos_value - The recorded value of the chain (head OID + identity stamp), or NULL
  */
 static cdc_oos_value *
-cdc_find_oos_value (std::vector < cdc_oos_value > &values, const OID & head_oid, const LOG_LSA & identity_stamp)
+cdc_find_oos_value (cubmem::vector < cdc_oos_value > &values, const OID & head_oid, const LOG_LSA & identity_stamp)
 {
   for (std::size_t i = 0; i < values.size (); i++)
     {
@@ -15005,12 +15107,12 @@ cdc_find_oos_value (std::vector < cdc_oos_value > &values, const OID & head_oid,
  */
 static int
 cdc_collect_supplemental_oos_values (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa,
-				     std::vector < cdc_oos_value > &values)
+				     cubmem::vector < cdc_oos_value > &values)
 {
   cdc_log_cursor cursor (thread_p);
   LOG_RECORD_HEADER header;
   LOG_REC_SUPPLEMENT supplement;
-  std::vector < char >data;
+  cubmem::vector < char >data (cubmem::req_heap_id (SHMEM_ID_CDC));
   LOG_LSA lsa;
 
   int error_code = cursor.read_record_header (*dml_lsa, header);
@@ -15145,7 +15247,7 @@ cdc_collect_supplemental_oos_values (THREAD_ENTRY * thread_p, const LOG_LSA * dm
  *   data(out): the data of its OOS_COPY record; the bytes start at CDC_OOS_COPY_HEADER_SIZE
  */
 static int
-cdc_read_copy_piece (cdc_log_cursor & cursor, const cdc_copy_piece & piece, std::vector < char >&data)
+cdc_read_copy_piece (cdc_log_cursor & cursor, const cdc_copy_piece & piece, cubmem::vector < char >&data)
 {
   LOG_RECORD_HEADER header;
   LOG_REC_SUPPLEMENT supplement;
@@ -15189,10 +15291,10 @@ cdc_read_copy_piece (cdc_log_cursor & cursor, const cdc_copy_piece & piece, std:
  *   out(out): its bytes
  */
 static int
-cdc_read_copied_value (THREAD_ENTRY * thread_p, const cdc_oos_value & value, std::vector < char >&out)
+cdc_read_copied_value (THREAD_ENTRY * thread_p, const cdc_oos_value & value, heap_oos_byte_vec & out)
 {
   cdc_log_cursor cursor (thread_p);
-  std::vector < char >data;
+  cubmem::vector < char >data (cubmem::req_heap_id (SHMEM_ID_CDC));
   INT64 filled = 0;
 
   out.resize ((std::size_t) value.total_length);
@@ -15228,12 +15330,12 @@ cdc_read_copied_value (THREAD_ENTRY * thread_p, const cdc_oos_value & value, std
  */
 static int
 cdc_read_oos_value_from_log (THREAD_ENTRY * thread_p, const LOG_LSA & head_log_lsa, const oos_chain_ref & ref,
-			     DB_BIGINT length, std::vector < char >&value)
+			     DB_BIGINT length, heap_oos_byte_vec & value)
 {
   cdc_log_cursor cursor (thread_p);
   LOG_RECORD_HEADER header;
   LOG_REC_UNDOREDO undoredo;
-  std::vector < char >redo;
+  cubmem::vector < char >redo (cubmem::req_heap_id (SHMEM_ID_CDC));
   OID chunk_oid = ref.head_oid;
   LOG_LSA chunk_stamp = ref.identity_stamp;
   LOG_LSA lsa = head_log_lsa;
@@ -15352,7 +15454,7 @@ class cdc_lob_chain_reader
 
     /* append whole units of the payload to out until it holds want bytes or the chain ends. Out of memory, the reader
      * stays at the chunk it was reading, and out keeps the whole chunks appended before. */
-    int read_units (std::size_t want, std::vector<char> &out)
+    int read_units (std::size_t want, cubmem::vector<char> &out)
     {
       while (!m_done && (out.size () < want || m_unit_remaining > 0))
 	{
@@ -15366,7 +15468,7 @@ class cdc_lob_chain_reader
     }
 
   private:
-    int read_chunk (std::vector<char> &out)
+    int read_chunk (cubmem::vector<char> &out)
     {
       LOG_RECORD_HEADER header;
       LOG_REC_UNDOREDO undoredo;
@@ -15481,7 +15583,7 @@ class cdc_lob_chain_reader
     INT64 m_plain_seen = 0;		/* plain bytes of the units begun so far */
     int m_unit_remaining = 0;		/* stored bytes of the current unit still to come */
     bool m_done = false;
-    std::vector<char> m_redo;
+    cubmem::vector<char> m_redo = cubmem::vector<char> (shmem_heap_id (SHMEM_ID_CDC));
 };
 /* *INDENT-ON* */
 
@@ -15495,7 +15597,7 @@ class cdc_lob_chain_reader
  *   out(in/out): the plain bytes are appended
  */
 static int
-cdc_decode_lob_units (const char *units, std::size_t length, INT64 max_plain, std::vector < char >&out)
+cdc_decode_lob_units (const char *units, std::size_t length, INT64 max_plain, heap_oos_byte_vec & out)
 {
   std::size_t pos = 0;
   INT64 given = 0;
@@ -15539,10 +15641,10 @@ cdc_decode_lob_units (const char *units, std::size_t length, INT64 max_plain, st
  */
 static int
 cdc_read_lob_value_from_log (THREAD_ENTRY * thread_p, const LOG_LSA & head_log_lsa, const oos_chain_ref & ref,
-			     DB_BIGINT length, std::vector < char >&value)
+			     DB_BIGINT length, heap_oos_byte_vec & value)
 {
   cdc_lob_chain_reader reader (thread_p, head_log_lsa, ref, length);
-  std::vector < char >units;
+  cubmem::vector < char >units (cubmem::req_heap_id (SHMEM_ID_CDC));
 
   value.clear ();
   value.reserve ((std::size_t) length);
@@ -15578,9 +15680,9 @@ cdc_read_lob_value_from_log (THREAD_ENTRY * thread_p, const LOG_LSA & head_log_l
  *                         CDC_LOB_PIECE items (cdc_lob_out)
  */
 static int
-cdc_expand_oos_record (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa, std::vector < cdc_oos_value > &values,
+cdc_expand_oos_record (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa, cubmem::vector < cdc_oos_value > &values,
 		       bool & values_collected, RECDES ** recdes, RECDES * expanded_recdes,
-		       std::vector < char >&expanded, bool with_lob_content)
+		       heap_oos_byte_vec & expanded, bool with_lob_content)
 {
   const LOG_LSA where = (dml_lsa != NULL) ? *dml_lsa : NULL_LSA;
   int error_code;
@@ -15610,7 +15712,7 @@ cdc_expand_oos_record (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa, std::ve
           values_collected = true;
         }
 
-      const heap_oos_value_fetch fetch = [&] (const oos_chain_ref &ref, DB_BIGINT length, std::vector<char> &value)
+      const heap_oos_value_fetch fetch = [&] (const oos_chain_ref &ref, DB_BIGINT length, heap_oos_byte_vec &value)
       {
         int fetch_error = ER_CDC_OOS_VALUE_NOT_IN_LOG;
         cdc_oos_value *recorded = cdc_find_oos_value (values, ref.head_oid, ref.identity_stamp);
@@ -15643,7 +15745,7 @@ cdc_expand_oos_record (THREAD_ENTRY * thread_p, const LOG_LSA * dml_lsa, std::ve
 
       /* an Internal LOB gives its plain bytes, recorded and read back the same way */
       const heap_oos_lob_fetch lob_fetch = [&] (const oos_chain_ref &ref, DB_TYPE lob_type, DB_BIGINT length,
-                                                std::vector<char> &value)
+                                                heap_oos_byte_vec &value)
       {
         DB_BIGINT plain_length = 0;
         int fetch_error = internal_lob_physical_bytes (lob_type, length, plain_length);
@@ -15727,7 +15829,7 @@ struct cdc_lob_out_value
   DB_BIGINT logical_length;	/* bits for BLOB, bytes for CLOB */
   INT64 plain_length;
   LOG_LSA head_log_lsa;		/* FROM_CHAIN */
-  std::vector<cdc_copy_piece> pieces;	/* FROM_COPY */
+  cubmem::vector<cdc_copy_piece> pieces = cubmem::vector<cdc_copy_piece> (shmem_heap_id (SHMEM_ID_CDC));	/* FROM_COPY */
 };
 
 /*
@@ -15736,9 +15838,20 @@ struct cdc_lob_out_value
  *               producer makes one piece at a time, so the queue bounds the memory whatever the size of a value. Only
  *               the producer uses it.
  */
+#if defined (SERVER_MODE)
+template <typename T>
+struct cdc_shared_deleter
+{
+  void operator() (T *p) const noexcept
+  {
+    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CDC), p);
+  }
+};
+#endif
+
 struct cdc_lob_out
 {
-  std::deque<cdc_lob_out_value> values;	/* still to send; the first one is being sent */
+  cubmem::deque<cdc_lob_out_value> values = cubmem::deque<cdc_lob_out_value> (shmem_heap_id (SHMEM_ID_CDC));	/* still to send; the first one is being sent */
   int value_index = 0;		/* of the first one among the values the item names */
   int trid = 0;
   LOG_LSA next_lsa = NULL_LSA;	/* of the DML item, which every piece of it carries */
@@ -15748,14 +15861,22 @@ struct cdc_lob_out
   bool armed = false;		/* the DML item is queued: its pieces are next */
   bool ready = false;		/* bytes holds a whole piece, flagged ready_flags, still to be packed */
   int ready_flags = 0;
+#if defined (SERVER_MODE)
+  std::unique_ptr<cdc_lob_chain_reader, cdc_shared_deleter<cdc_lob_chain_reader>> chain;
+#else
   std::unique_ptr<cdc_lob_chain_reader> chain;
+#endif
+#if defined (SERVER_MODE)
+  std::unique_ptr<cdc_log_cursor, cdc_shared_deleter<cdc_log_cursor>> cursor;
+#else
   std::unique_ptr<cdc_log_cursor> cursor;
+#endif
   std::size_t copy_next = 0;
   INTERNAL_LOB_READER file_reader;
   bool file_opened = false;
   INT64 plain_sent = 0;
-  std::vector<char> bytes;	/* the piece being made */
-  std::vector<char> record;	/* an OOS_COPY record being read */
+  cubmem::vector<char> bytes = cubmem::vector<char> (shmem_heap_id (SHMEM_ID_CDC));	/* the piece being made */
+  cubmem::vector<char> record = cubmem::vector<char> (shmem_heap_id (SHMEM_ID_CDC));	/* an OOS_COPY record being read */
 
   void next_value ()
   {
@@ -15785,8 +15906,8 @@ struct cdc_lob_out
     plain_sent = 0;
     ready = false;
     ready_flags = 0;
-    std::vector<char> ().swap (bytes);
-    std::vector<char> ().swap (record);
+    decltype (bytes) (bytes.get_heap_id ()).swap (bytes);
+    decltype (record) (record.get_heap_id ()).swap (record);
   }
 };
 
@@ -15872,10 +15993,11 @@ cdc_lob_out_is_armed (void)
  * return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
  */
 static int
-cdc_pack_lob_piece (int trid, int value_index, int flags, const std::vector < char >&bytes, CDC_LOGINFO_ENTRY * entry)
+cdc_pack_lob_piece (int trid, int value_index, int flags, const cubmem::vector < char >&bytes,
+		    CDC_LOGINFO_ENTRY * entry)
 {
   const int size = OR_INT_SIZE * 6 + or_packed_string_length ("", NULL) + (int) bytes.size () + MAX_ALIGNMENT;
-  char *buffer = (char *) malloc (size + MAX_ALIGNMENT);
+  char *buffer = (char *) shmem_alloc (SHMEM_ID_CDC, size + MAX_ALIGNMENT);
   char *start, *ptr;
 
   if (buffer == NULL)
@@ -15934,8 +16056,12 @@ cdc_lob_out_read (THREAD_ENTRY * thread_p, cdc_lob_out_value & value, int &flags
         case CDC_LOB_FROM_CHAIN:
           if (out.chain == nullptr)
             {
-              out.chain.reset (new cdc_lob_chain_reader (thread_p, value.head_log_lsa, value.ref,
-                                                         value.plain_length));
+              out.chain.reset (shmem_new (SHMEM_ID_CDC, cdc_lob_chain_reader, thread_p, value.head_log_lsa, value.ref, value.plain_length));
+              if (out.chain == nullptr)
+                {
+                  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cdc_lob_chain_reader));
+                  return ER_OUT_OF_VIRTUAL_MEMORY;
+                }
             }
           flags |= CDC_LOB_PIECE_UNITS;
           error_code = out.chain->read_units (CDC_LOB_PIECE_SIZE, out.bytes);
@@ -15953,7 +16079,12 @@ cdc_lob_out_read (THREAD_ENTRY * thread_p, cdc_lob_out_value & value, int &flags
         case CDC_LOB_FROM_COPY:
           if (out.cursor == nullptr)
             {
-              out.cursor.reset (new cdc_log_cursor (thread_p));
+              out.cursor.reset (shmem_new (SHMEM_ID_CDC, cdc_log_cursor, thread_p));
+              if (out.cursor == nullptr)
+                {
+                  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cdc_log_cursor));
+                  return ER_OUT_OF_VIRTUAL_MEMORY;
+                }
             }
           while (error_code == NO_ERROR && out.copy_next < value.pieces.size ()
                  && out.bytes.size () < CDC_LOB_PIECE_SIZE)
@@ -16143,8 +16274,8 @@ cdc_lob_out_make_piece (THREAD_ENTRY * thread_p, CDC_LOGINFO_ENTRY * entry)
  *   lob_values(in/out): the values the item names, in order
  */
 static int
-cdc_put_lob_to_loginfo (DB_VALUE * value, char **data_ptr, std::vector < cdc_oos_value > &recorded,
-			std::deque < cdc_lob_out_value > &lob_values)
+cdc_put_lob_to_loginfo (DB_VALUE * value, char **data_ptr, cubmem::vector < cdc_oos_value > &recorded,
+			cubmem::deque < cdc_lob_out_value > &lob_values)
 {
   const DB_TYPE lob_type = DB_VALUE_TYPE (value);
   INTERNAL_LOB_LOCATOR locator;
@@ -16202,8 +16333,8 @@ cdc_put_lob_to_loginfo (DB_VALUE * value, char **data_ptr, std::vector < cdc_oos
  *                             is given, cdc_put_lob_to_loginfo () for an Internal LOB
  */
 static int
-cdc_put_column_to_loginfo (DB_VALUE * value, char **data_ptr, std::vector < cdc_oos_value > &recorded,
-			   std::deque < cdc_lob_out_value > *lob_values)
+cdc_put_column_to_loginfo (DB_VALUE * value, char **data_ptr, cubmem::vector < cdc_oos_value > &recorded,
+			   cubmem::deque < cdc_lob_out_value > *lob_values)
 {
   if (lob_values != NULL && !DB_IS_NULL (value)
       && (DB_VALUE_TYPE (value) == DB_TYPE_BLOB || DB_VALUE_TYPE (value) == DB_TYPE_CLOB))
@@ -16230,16 +16361,17 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
 		      bool is_flashback, const LOG_LSA * dml_lsa)
 {
   /* the OOS values of the row images, which are read from the log and never from the OOS file */
-  std::vector < cdc_oos_value > oos_values;
+  cubmem::vector < cdc_oos_value > oos_values (cubmem::req_heap_id (SHMEM_ID_CDC));
   bool oos_values_collected = false;
   /* With a client library that puts Internal LOB values together, the item names them and their bytes follow. Flashback
    * writes the values into SQL, so it gets their contents. A client library that does not put them together gets their
    * locators, as it always did: a value may not fit what it can take. */
   const bool lob_in_pieces = !is_flashback && cdc_Gl.producer.lob_in_pieces;
   const bool lob_content = is_flashback;
-  std::deque < cdc_lob_out_value > lob_values;
-  std::deque < cdc_lob_out_value > *lob_out = lob_in_pieces ? &lob_values : NULL;
-  std::vector < char >expanded_undo, expanded_redo;
+  cubmem::deque < cdc_lob_out_value > lob_values (shmem_heap_id (SHMEM_ID_CDC));
+  cubmem::deque < cdc_lob_out_value > *lob_out = lob_in_pieces ? &lob_values : NULL;
+  heap_oos_byte_vec expanded_undo (cubmem::req_heap_id (SHMEM_ID_CDC));
+  heap_oos_byte_vec expanded_redo (cubmem::req_heap_id (SHMEM_ID_CDC));
   RECDES expanded_undo_recdes, expanded_redo_recdes;
 
   /*this is for constructing dml data item */
@@ -16367,7 +16499,7 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
 	  goto exit;
 	}
 
-      old_values = (DB_VALUE *) malloc (sizeof (DB_VALUE) * attr_info.num_values);
+      old_values = (DB_VALUE *) shmem_alloc (SHMEM_ID_CDC, sizeof (DB_VALUE) * attr_info.num_values);
       if (old_values == NULL)
 	{
 	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -16418,7 +16550,7 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
 	  goto exit;
 	}
 
-      new_values = (DB_VALUE *) malloc (sizeof (DB_VALUE) * attr_info.num_values);
+      new_values = (DB_VALUE *) shmem_alloc (SHMEM_ID_CDC, sizeof (DB_VALUE) * attr_info.num_values);
       if (new_values == NULL)
 	{
 	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -16485,7 +16617,7 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
       goto exit;
     }
 
-  loginfo_buf = (char *) malloc ((size_t) (buffer_size + MAX_ALIGNMENT));
+  loginfo_buf = (char *) shmem_alloc (SHMEM_ID_CDC, (size_t) (buffer_size + MAX_ALIGNMENT));
   if (loginfo_buf == NULL)
     {
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -16493,7 +16625,7 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
       goto exit;
     }
 
-  changed_col_idx = (int *) malloc (sizeof (int) * attr_info.num_values);
+  changed_col_idx = (int *) shmem_alloc (SHMEM_ID_CDC, sizeof (int) * attr_info.num_values);
   if (changed_col_idx == NULL)
     {
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -16684,7 +16816,7 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
   dml_entry->length = ptr - start_ptr;
   or_pack_int (start_ptr, dml_entry->length);
 
-  dml_entry->log_info = (char *) malloc (dml_entry->length);
+  dml_entry->log_info = (char *) shmem_alloc (SHMEM_ID_CDC, dml_entry->length);
   if (dml_entry->log_info == NULL)
     {
       cdc_log ("cdc_make_dml_loginfo : failed to allocate memory for log info in dml log entry");
@@ -16713,17 +16845,17 @@ exit:
 
   if (loginfo_buf != NULL)
     {
-      free_and_init (loginfo_buf);
+      shmem_free_and_init (loginfo_buf);
     }
 
   if (changed_col_idx != NULL)
     {
-      free_and_init (changed_col_idx);
+      shmem_free_and_init (changed_col_idx);
     }
 
   if (cond_col_idx != NULL)
     {
-      free_and_init (cond_col_idx);
+      shmem_free_and_init (cond_col_idx);
     }
 
   if (old_values != NULL)
@@ -16733,12 +16865,12 @@ exit:
 	  pr_clear_value (&old_values[i]);
 	}
 
-      free_and_init (old_values);
+      shmem_free_and_init (old_values);
     }
 
   if (new_values != NULL)
     {
-      free_and_init (new_values);
+      shmem_free_and_init (new_values);
     }
 
   if (attrinfo_inited)
@@ -16804,7 +16936,7 @@ cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOG
 		    + OR_INT_SIZE
 		    + OR_INT_SIZE + OR_INT_SIZE + OR_BIGINT_SIZE + OR_BIGINT_SIZE + OR_INT_SIZE + statement_length);
 
-  loginfo_buf = (char *) malloc (loginfo_length * 2 + MAX_ALIGNMENT);
+  loginfo_buf = (char *) shmem_alloc (SHMEM_ID_CDC, loginfo_length * 2 + MAX_ALIGNMENT);
   if (loginfo_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, loginfo_length * 2 + MAX_ALIGNMENT);
@@ -16827,7 +16959,7 @@ cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOG
   ddl_entry->length = ptr - start_ptr;
   or_pack_int (start_ptr, ddl_entry->length);
 
-  ddl_entry->log_info = (char *) malloc (ddl_entry->length);
+  ddl_entry->log_info = (char *) shmem_alloc (SHMEM_ID_CDC, ddl_entry->length);
   if (ddl_entry->log_info == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, ddl_entry->length);
@@ -16837,7 +16969,7 @@ cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOG
 
   memcpy (ddl_entry->log_info, start_ptr, ddl_entry->length);
 
-  free_and_init (loginfo_buf);
+  shmem_free_and_init (loginfo_buf);
 
   cdc_log ("cdc_make_ddl_loginfo : success to generated ddl log info. length:%d", ddl_entry->length);
 
@@ -16847,7 +16979,7 @@ error:
 
   if (loginfo_buf != NULL)
     {
-      free_and_init (loginfo_buf);
+      shmem_free_and_init (loginfo_buf);
     }
 
   return error_code;
@@ -16881,7 +17013,7 @@ cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LO
   length =
     (OR_INT_SIZE + OR_INT_SIZE + or_packed_string_length (user, NULL) + OR_INT_SIZE + OR_INT_SIZE + OR_BIGINT_SIZE);
 
-  loginfo_buf = (char *) malloc (length * 2 + MAX_ALIGNMENT);
+  loginfo_buf = (char *) shmem_alloc (SHMEM_ID_CDC, length * 2 + MAX_ALIGNMENT);
   if (loginfo_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length * 2 + MAX_ALIGNMENT);
@@ -16899,7 +17031,7 @@ cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LO
   dcl_entry->length = ptr - start_ptr;
   or_pack_int (start_ptr, dcl_entry->length);
 
-  dcl_entry->log_info = (char *) malloc (dcl_entry->length);
+  dcl_entry->log_info = (char *) shmem_alloc (SHMEM_ID_CDC, dcl_entry->length);
   if (dcl_entry->log_info == NULL)
     {
       cdc_log ("cdc_make_dcl_loginfo : failed to allocate memory for log info in dcl entry (trid:%d, "
@@ -16912,7 +17044,7 @@ cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LO
 
   memcpy (dcl_entry->log_info, start_ptr, dcl_entry->length);
 
-  free_and_init (loginfo_buf);
+  shmem_free_and_init (loginfo_buf);
   cdc_log ("cdc_make_dcl_loginfo : success to generated dcl log info. length:%d", dcl_entry->length);
 
   return ER_CDC_LOGINFO_ENTRY_GENERATED;
@@ -16921,7 +17053,7 @@ error:
 
   if (loginfo_buf != NULL)
     {
-      free_and_init (loginfo_buf);
+      shmem_free_and_init (loginfo_buf);
     }
 
   return error_code;
@@ -16939,7 +17071,7 @@ cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY 
 
   int error_code = NO_ERROR;
 
-  loginfo_buf = (char *) malloc (length * 2 + MAX_ALIGNMENT);
+  loginfo_buf = (char *) shmem_alloc (SHMEM_ID_CDC, length * 2 + MAX_ALIGNMENT);
   if (loginfo_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length * 2 + MAX_ALIGNMENT);
@@ -16956,7 +17088,7 @@ cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY 
   timer_entry->length = ptr - start_ptr;
   or_pack_int (start_ptr, timer_entry->length);
 
-  timer_entry->log_info = (char *) malloc (timer_entry->length);
+  timer_entry->log_info = (char *) shmem_alloc (SHMEM_ID_CDC, timer_entry->length);
   if (timer_entry->log_info == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, timer_entry->length);
@@ -16966,7 +17098,7 @@ cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY 
 
   memcpy (timer_entry->log_info, start_ptr, timer_entry->length);
 
-  free_and_init (loginfo_buf);
+  shmem_free_and_init (loginfo_buf);
 
   cdc_log ("cdc_make_timer_loginfo : success to generated timer log info. length:%d", timer_entry->length);
 
@@ -16976,7 +17108,7 @@ error:
 
   if (loginfo_buf != NULL)
     {
-      free_and_init (loginfo_buf);
+      shmem_free_and_init (loginfo_buf);
     }
 
   return error_code;
@@ -17039,7 +17171,7 @@ cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA process_lsa, int trid, char **us
 	  supplement = (LOG_REC_SUPPLEMENT *) (log_page_p->area + process_lsa.offset);
 	  if (supplement->rec_type == LOG_SUPPLEMENT_TRAN_USER)
 	    {
-	      *user = (char *) malloc (supplement->length + 1);
+	      *user = (char *) shmem_alloc (SHMEM_ID_CDC, supplement->length + 1);
 	      if (*user == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, supplement->length + 1);
@@ -17125,7 +17257,7 @@ cdc_put_bit_string_to_loginfo (db_value * new_value, char **data_ptr)
     }
   else
     {
-      result = (char *) malloc (length);
+      result = (char *) shmem_alloc (SHMEM_ID_CDC, length);
       if (result == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, length);
@@ -17139,7 +17271,7 @@ cdc_put_bit_string_to_loginfo (db_value * new_value, char **data_ptr)
     {
       if (result != temp)
 	{
-	  free_and_init (result);
+	  shmem_free_and_init (result);
 	}
 
       return ER_FAILED;
@@ -17154,7 +17286,7 @@ cdc_put_bit_string_to_loginfo (db_value * new_value, char **data_ptr)
 
   if (result != temp)
     {
-      free_and_init (result);
+      shmem_free_and_init (result);
     }
 
   *data_ptr = ptr;
@@ -17185,7 +17317,7 @@ cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr)
     }
 
   /* B' + the bits + ' + NUL */
-  result = (char *) malloc (bit_length + 4);
+  result = (char *) shmem_alloc (SHMEM_ID_CDC, bit_length + 4);
   if (result == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, bit_length + 4);
@@ -17196,7 +17328,7 @@ cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr)
   result[1] = '\'';
   if (db_bit_string (new_value, "%B", result + 2, bit_length + 1) != NO_ERROR)
     {
-      free_and_init (result);
+      shmem_free_and_init (result);
       return ER_FAILED;
     }
   result[bit_length + 2] = '\'';
@@ -17204,7 +17336,7 @@ cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr)
 
   ptr = or_pack_int (ptr, 7);
   ptr = or_pack_string (ptr, result);
-  free_and_init (result);
+  shmem_free_and_init (result);
 
   *data_ptr = ptr;
   return NO_ERROR;
@@ -17808,7 +17940,7 @@ cdc_loginfo_producer_daemon_init ()
 
   /* *INDENT-OFF* */
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (10)); /* 주석 처리  */
-  cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (cdc_loginfo_producer_execute);
+  cubthread::entry_callable_task *daemon_task = shmem_new (SHMEM_ID_THREAD_MGR, cubthread::entry_callable_task, cdc_loginfo_producer_execute);
 
   cdc_Loginfo_producer_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "cdc-loginfo-producer"); 
   /* *INDENT-ON* */
@@ -19385,10 +19517,10 @@ cdc_reinitialize_queue (LOG_LSA * start_lsa)
 
 	  if (consume->log_info != NULL)
 	    {
-	      free_and_init (consume->log_info);
+	      shmem_free_and_init (consume->log_info);
 	    }
 
-	  free_and_init (consume);
+	  shmem_free_and_init (consume);
 	}
 
       LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &next_consume_lsa);
@@ -19405,10 +19537,10 @@ cdc_reinitialize_queue (LOG_LSA * start_lsa)
 	  // TODO: please check consume is NULL
 	  if (consume->log_info != NULL)
 	    {
-	      free_and_init (consume->log_info);
+	      shmem_free_and_init (consume->log_info);
 	    }
 
-	  free_and_init (consume);
+	  shmem_free_and_init (consume);
 	}
       cdc_Gl.producer.produced_queue_size = 0;
       cdc_Gl.consumer.consumed_queue_size = 0;
@@ -19417,8 +19549,29 @@ cdc_reinitialize_queue (LOG_LSA * start_lsa)
       cdc_lob_out_clear ();
 
           /* *INDENT-OFF* */
-    delete cdc_Gl.loginfo_queue;
+#if defined (SERVER_MODE)
+    lockfree::circular_queue<CDC_LOGINFO_ENTRY *> *new_queue = NULL;
+    try
+      {
+	new_queue = cubmem::alloc_new<lockfree::circular_queue <CDC_LOGINFO_ENTRY *>> (shmem_get_heap_id (SHMEM_ID_CDC), MAX_CDC_LOGINFO_QUEUE_ENTRY, shmem_get_heap_id (SHMEM_ID_CDC));
+      }
+    catch (const std::bad_alloc &)
+      {
+	new_queue = NULL;
+      }
+    if (new_queue != NULL)
+      {
+	shmem_delete (SHMEM_ID_CDC, cdc_Gl.loginfo_queue);
+	cdc_Gl.loginfo_queue = new_queue;
+      }
+    else
+      {
+	cdc_log ("cdc_reinitialize_queue : failed to allocate new queue; keeping existing drained queue");
+      }
+#else
+    shmem_delete (SHMEM_ID_CDC, cdc_Gl.loginfo_queue);
     cdc_Gl.loginfo_queue = new lockfree::circular_queue <CDC_LOGINFO_ENTRY *> (MAX_CDC_LOGINFO_QUEUE_ENTRY);
+#endif
           /* *INDENT-ON* */
     }
 
@@ -19889,7 +20042,9 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	{
 	  if ((int) (total_length + consume->length + MAX_ALIGNMENT) > cdc_Gl.consumer.log_info_size)
 	    {
-	      temp_log_infos = (char *) realloc (log_infos, total_length + consume->length + MAX_ALIGNMENT);
+	      temp_log_infos =
+		(char *) shmem_realloc (SHMEM_ID_CDC, log_infos,
+					   total_length + consume->length + MAX_ALIGNMENT);
 	      if (temp_log_infos == NULL)
 		{
 		  goto end;
@@ -19924,12 +20079,12 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
 	  if (consume->log_info != NULL)
 	    {
-	      free_and_init (consume->log_info);
+	      shmem_free_and_init (consume->log_info);
 	    }
 
 	  if (consume != NULL)
 	    {
-	      free_and_init (consume);
+	      shmem_free_and_init (consume);
 	    }
 
 	  /* the client returns max_log_item items at most: the call ends with the LOB value it is in */
@@ -19988,7 +20143,11 @@ cdc_initialize ()
   cdc_Gl.producer.state = CDC_PRODUCER_STATE_DEAD;
 
   /* *INDENT-OFF* */
+#if defined (SERVER_MODE)
+  cdc_Gl.loginfo_queue = cubmem::alloc_new<lockfree::circular_queue <CDC_LOGINFO_ENTRY *>> (shmem_get_heap_id (SHMEM_ID_CDC), MAX_CDC_LOGINFO_QUEUE_ENTRY, shmem_get_heap_id (SHMEM_ID_CDC));
+#else
   cdc_Gl.loginfo_queue = new lockfree::circular_queue <CDC_LOGINFO_ENTRY *> (MAX_CDC_LOGINFO_QUEUE_ENTRY);
+#endif
   /* *INDENT-ON* */
 
   cdc_Gl.consumer.consumed_queue_size = 0;
@@ -20040,16 +20199,16 @@ cdc_free_extraction_filter ()
 	{
 	  if (cdc_Gl.producer.extraction_user[i] != NULL)
 	    {
-	      free_and_init (cdc_Gl.producer.extraction_user[i]);
+	      shmem_free_and_init (cdc_Gl.producer.extraction_user[i]);
 	    }
 	}
 
-      free_and_init (cdc_Gl.producer.extraction_user);
+      shmem_free_and_init (cdc_Gl.producer.extraction_user);
     }
 
   if (cdc_Gl.producer.extraction_classoids != NULL)
     {
-      free_and_init (cdc_Gl.producer.extraction_classoids);
+      shmem_free_and_init (cdc_Gl.producer.extraction_classoids);
     }
 
   /* The counts pair with the arrays just freed. cdc_is_filtered_user() and
@@ -20088,12 +20247,12 @@ cdc_cleanup (THREAD_ENTRY * thread_p)
 
       if (tmp->log_info != NULL)
 	{
-	  free (tmp->log_info);
+	  shmem_free (tmp->log_info);
 	}
 
       if (tmp != NULL)
 	{
-	  free (tmp);
+	  shmem_free (tmp);
 	}
     }
 
@@ -20126,7 +20285,7 @@ cdc_cleanup_consumer ()
 
       if (cdc_Gl.consumer.log_info != NULL)
 	{
-	  free_and_init (cdc_Gl.consumer.log_info);
+	  shmem_free_and_init (cdc_Gl.consumer.log_info);
 	}
     }
 
@@ -20153,7 +20312,7 @@ cdc_finalize ()
     {
       if (iter.second != NULL)
       {
-        free_and_init (iter.second);
+        shmem_free_and_init (iter.second);
       }
     }
 /* *INDENT-ON* */
@@ -20170,14 +20329,14 @@ cdc_finalize ()
 	    {
 	      if (tmp->log_info != NULL)
 		{
-		  free_and_init (tmp->log_info);
+		  shmem_free_and_init (tmp->log_info);
 		}
-	      free_and_init (tmp);
+	      shmem_free_and_init (tmp);
 	    }
 	}
 
           /* *INDENT-OFF* */
-      delete cdc_Gl.loginfo_queue;
+      shmem_delete (SHMEM_ID_CDC, cdc_Gl.loginfo_queue);
           /* *INDENT-ON* */
       cdc_Gl.loginfo_queue = NULL;
     }
