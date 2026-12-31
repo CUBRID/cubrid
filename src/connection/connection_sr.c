@@ -3447,6 +3447,7 @@ css_request_release_packet (css_conn_entry * conn, void *buffer)
   r = rmutex_lock (NULL, &conn->cmutex);
   assert (r == NO_ERROR);
   bool cmutex_unlocked = false;
+  // *INDENT-OFF*
   auto cmutex_guard = make_scope_exit ([conn, &cmutex_unlocked] () noexcept
   {
     if (!cmutex_unlocked)
@@ -3455,6 +3456,7 @@ css_request_release_packet (css_conn_entry * conn, void *buffer)
 	assert (ur == NO_ERROR);
       }
   });
+  // *INDENT-ON*
 
   if (conn->worker == nullptr || conn->context == nullptr)
     {
@@ -3487,12 +3489,14 @@ css_request_release_packet (css_conn_entry * conn, void *buffer)
   request.id = ctx->m_id;
   request.packet = static_cast < std::byte * >(buffer);
 
+  // *INDENT-OFF*
   auto func = [conn, &cmutex_unlocked] () noexcept
   {
     /* unlock */
     cmutex_unlocked = true;
     rmutex_unlock (NULL, &conn->cmutex);
   };
+  // *INDENT-ON*
 
   if (!conn->worker->enqueue_and_notify (cubconn::connection::worker::queue_type::IMMEDIATE, std::move (request), func))
     {

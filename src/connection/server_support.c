@@ -688,14 +688,14 @@ css_init_internal (THREAD_ENTRY * thread_p, char *server_name, int name_length, 
       return ER_FAILED;
     }
   try
-    {
-      name.assign (server_name, name_length);
-    }
+  {
+    name.assign (server_name, name_length);
+  }
   catch (const std::bad_alloc &)
-    {
-      css_set_init_memory_error (ARG_FILE_LINE, (size_t) name_length, false);
-      return ER_FAILED;
-    }
+  {
+    css_set_init_memory_error (ARG_FILE_LINE, (size_t) name_length, false);
+    return ER_FAILED;
+  }
 
   max_request_concurrency = prm_get_integer_value (PRM_ID_MAX_REQUEST_CONCURRENCY);
   max_request_worker = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
@@ -741,13 +741,13 @@ css_init_internal (THREAD_ENTRY * thread_p, char *server_name, int name_length, 
 
   /* initialize epoll worker pool */
   try
-    {
-      pool_ok = connections.initialize (max_connections, max_connection_workers);
-    }
+  {
+    pool_ok = connections.initialize (max_connections, max_connection_workers);
+  }
   catch (const std::bad_alloc &)
-    {
-      pool_ok = false;
-    }
+  {
+    pool_ok = false;
+  }
   if (!pool_ok)
     {
       _er_log_debug (ARG_FILE_LINE, "connection::pool failed to prepare DMRB for connection contexts.\n");
@@ -846,14 +846,14 @@ int
 css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_id)
 {
   try
-    {
-      return css_init_internal (thread_p, server_name, name_length, port_id);
-    }
+  {
+    return css_init_internal (thread_p, server_name, name_length, port_id);
+  }
   catch (const std::bad_alloc &)
-    {
-      css_set_init_memory_error (ARG_FILE_LINE, 0U, false);
-      return ER_FAILED;
-    }
+  {
+    css_set_init_memory_error (ARG_FILE_LINE, 0U, false);
+    return ER_FAILED;
+  }
 }
 
 /*
