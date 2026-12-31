@@ -125,18 +125,13 @@ namespace cubmem
   void
   cstyle_alloc (block &b, size_t size)
   {
-    if (b.ptr == NULL)
+    char *new_ptr = (char *) ((b.ptr == NULL) ? malloc (size) : realloc (b.ptr, size));
+    if (new_ptr == NULL)
       {
-	b.ptr = (char *) malloc (size);
-	b.dim = size;
-	assert (b.ptr != NULL);
+	throw bad_block_alloc (size);
       }
-    else
-      {
-	b.ptr = (char *) realloc (b.ptr, size);
-	b.dim = size;
-	assert (b.ptr != NULL);
-      }
+    b.ptr = new_ptr;
+    b.dim = size;
   }
 
   void

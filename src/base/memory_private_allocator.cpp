@@ -51,7 +51,7 @@ namespace cubmem
 
     if (b.ptr == NULL || b.dim == 0)
       {
-	b.ptr = (char *) db_private_alloc (NULL, (int) size);
+	b.ptr = (char *) db_private_alloc (NULL, size);
 	b.dim = (b.ptr != NULL) ? size : 0;
       }
     else if (size <= b.dim)
@@ -65,7 +65,7 @@ namespace cubmem
 	  {
 	    new_size *= 2;
 	  }
-	char *new_ptr = (char *) db_private_realloc (NULL, b.ptr, (int) new_size);
+	char *new_ptr = (char *) db_private_realloc (NULL, b.ptr, new_size);
 	if (new_ptr != NULL)
 	  {
 	    b.ptr = new_ptr;

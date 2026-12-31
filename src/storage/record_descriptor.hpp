@@ -57,6 +57,11 @@ enum class record_get_mode
   COPY_RECORD = COPY
 };
 
+//
+//  Functions that need a larger buffer throw cubmem::bad_block_alloc when they cannot allocate it. try_resize_buffer (),
+//  for callers that an exception must not leave, sets and returns ER_OUT_OF_VIRTUAL_MEMORY instead. Either way the content
+//  of the record may be lost.
+//
 class record_descriptor : public cubpacking::packable_object
 {
   public:
@@ -126,6 +131,7 @@ class record_descriptor : public cubpacking::packable_object
 
     // resize record buffer
     void resize_buffer (std::size_t size);
+    int try_resize_buffer (std::size_t size);
     // set external buffer; record type is set to new automatically
     void set_external_buffer (char *buf, std::size_t buf_size);
     template <std::size_t S>
@@ -137,6 +143,9 @@ class record_descriptor : public cubpacking::packable_object
     // debug function to check if data changes are permitted; e.g. changes into peeked records are not permitted
     void check_changes_are_permitted (void) const;
     bool is_mutable () const;
+
+    // m_own_data.extend_to () that throws when any allocator fails
+    void extend_own_data (std::size_t size);
 
     void update_source_after_get (record_get_mode mode);
 

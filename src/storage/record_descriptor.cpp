@@ -22,7 +22,9 @@
 
 #include "record_descriptor.hpp"
 
+#include "alloc_error.hpp"
 #include "error_code.h"
+#include "fault_injection.h"
 #include "memory_alloc.h"
 #include "packer.hpp"
 #include "slotted_page.h"
@@ -43,6 +45,16 @@
 //    char *data;			/* The data */
 //  };
 //
+
+// debug fault injection: fail the buffer of a record as a block allocator without memory does
+static void
+record_buffer_bad_alloc_fi (std::size_t size)
+{
+  if (FI_TEST (NULL, FI_TEST_HEAP_RECORD_BUFFER_BAD_ALLOC, 0) != NO_ERROR)
+    {
+      throw cubmem::bad_block_alloc (size);
+    }
+}
 
 record_descriptor::record_descriptor (const cubmem::block_allocator &alloc /* = cubmem::PRIVATE_BLOCK_ALLOCATOR */)
   : m_recdes ()
@@ -88,13 +100,15 @@ record_descriptor::set_recdes (const recdes &rec)
 {
   assert (m_data_source == data_source::INVALID);
 
+  // first, because it may throw
+  extend_own_data ((std::size_t) rec.length);
+
   m_recdes.type = rec.type;
   if (rec.length != 0)
     {
       // copy content from argument
       m_recdes.area_size = rec.length;
       m_recdes.length = m_recdes.area_size;
-      m_own_data.extend_to ((std::size_t) m_recdes.area_size);
       m_recdes.data = m_own_data.get_ptr ();
       std::memcpy (m_recdes.data, rec.data, m_recdes.length);
 
@@ -132,7 +146,11 @@ record_descriptor::get (cubthread::entry *thread_p, PAGE_PTR page, PGSLOTID slot
       assert (mode == record_get_mode::COPY_RECORD);
 
       std::size_t required_size = static_cast<std::size_t> (-m_recdes.length);
-      resize_buffer (required_size);
+      int error_code = try_resize_buffer (required_size);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
 
       sc = spage_get_record (thread_p, page, slotid, &m_recdes, mode_to_int);
       if (sc == S_SUCCESS)
@@ -158,7 +176,7 @@ record_descriptor::resize_buffer (std::size_t required_size)
       return;
     }
 
-  m_own_data.extend_to (required_size);
+  extend_own_data (required_size);
 
   m_recdes.data = m_own_data.get_ptr ();
   m_recdes.area_size = (int) required_size;
@@ -166,6 +184,31 @@ record_descriptor::resize_buffer (std::size_t required_size)
   if (m_data_source == data_source::INVALID)
     {
       m_data_source = data_source::NEW;
+    }
+}
+
+int
+record_descriptor::try_resize_buffer (std::size_t required_size)
+{
+  return cubmem::catch_alloc_error ([&]
+  {
+    record_buffer_bad_alloc_fi (required_size);
+    resize_buffer (required_size);
+  });
+}
+
+void
+record_descriptor::extend_own_data (std::size_t required_size)
+{
+  m_own_data.extend_to (required_size);
+  if (m_own_data.get_size () < required_size)
+    {
+      // PRIVATE_BLOCK_ALLOCATOR does not throw; it frees the block that it cannot extend, and the content with it
+      m_recdes.data = NULL;
+      m_recdes.area_size = 0;
+      m_recdes.length = 0;
+      m_data_source = data_source::INVALID;
+      throw cubmem::bad_block_alloc (required_size);
     }
 }
 

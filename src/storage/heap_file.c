@@ -19039,7 +19039,10 @@ heap_attrinfo_transform_to_disk_internal (THREAD_ENTRY * thread_p, HEAP_CACHE_AT
   do
     {
       /* build record buffer */
-      new_recdes->resize_buffer (inline_size_after_oos);
+      if (new_recdes->try_resize_buffer (inline_size_after_oos) != NO_ERROR)
+	{
+	  return S_ERROR;
+	}
       or_init (&buf, new_recdes->get_data_for_modify (), (int) inline_size_after_oos);
 
       /* build header */
