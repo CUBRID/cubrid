@@ -146,7 +146,7 @@ static int pgbuf_latch_timeout_msecs = 300 * 1000;	/* timeout milliseconds */
   ((PGBUF_IOPAGE_BUFFER *) ((char *) (alloc_memory) + (PGBUF_IOPAGE_BUFFER_SIZE * (i))))
 
 #define PGBUF_FIND_BUFFER_GUARD(bufptr) \
-  (&bufptr->iopage_buffer->iopage.page[DB_PAGESIZE])
+  ((char *) &(bufptr)->iopage_buffer->iopage + IO_PAGESIZE)
 
 /* macros for casting pointers */
 #define CAST_PGPTR_TO_BFPTR(bufptr, pgptr) \
@@ -974,8 +974,8 @@ pgbuf_copy_buffer_alloc (void)
   buf->dummy_bcb.iopage_buffer = &buf->iopage_buf;
   VPID_SET_NULL (&buf->dummy_bcb.vpid);
 #if defined (CUBRID_DEBUG)
-  /* Init guard bytes at page[DB_PAGESIZE], matching PGBUF_FIND_BUFFER_GUARD. */
-  memcpy (&buf->iopage_buf.iopage.page[DB_PAGESIZE], pgbuf_Guard, sizeof (pgbuf_Guard));
+  /* Init guard bytes after IO_PAGESIZE, matching PGBUF_FIND_BUFFER_GUARD. */
+  memcpy (PGBUF_FIND_BUFFER_GUARD (&buf->dummy_bcb), pgbuf_Guard, sizeof (pgbuf_Guard));
 #endif /* CUBRID_DEBUG */
 
   er_log_debug (ARG_FILE_LINE, "cached scan buffer allocated");
@@ -1483,10 +1483,10 @@ STATIC_INLINE void set_latch_and_fcnt (PGBUF_ATOMIC_LATCH * latch, PGBUF_LATCH_M
 STATIC_INLINE void set_latch_and_add_fcnt (PGBUF_ATOMIC_LATCH * latch, PGBUF_LATCH_MODE latch_mode, int cnt)
   __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void set_waiter_exists (PGBUF_ATOMIC_LATCH * latch, bool waiter_exists) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE int get_fcnt (PGBUF_ATOMIC_LATCH * latch) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE bool get_waiter_exists (PGBUF_ATOMIC_LATCH * latch) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE PGBUF_LATCH_MODE get_latch (PGBUF_ATOMIC_LATCH * latch) __attribute__ ((ALWAYS_INLINE));
-STATIC_INLINE PGBUF_ATOMIC_LATCH_IMPL get_impl (PGBUF_ATOMIC_LATCH * latch) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE int get_fcnt (const PGBUF_ATOMIC_LATCH * latch) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE bool get_waiter_exists (const PGBUF_ATOMIC_LATCH * latch) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE PGBUF_LATCH_MODE get_latch (const PGBUF_ATOMIC_LATCH * latch) __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE PGBUF_ATOMIC_LATCH_IMPL get_impl (const PGBUF_ATOMIC_LATCH * latch) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE void copy_bcb (PGBUF_BCB * dest_bcb, PGBUF_BCB * src_bcb) __attribute__ ((ALWAYS_INLINE));
 
 STATIC_INLINE void
@@ -1589,7 +1589,7 @@ set_waiter_exists (PGBUF_ATOMIC_LATCH * latch, bool waiter_exists)
 }
 
 STATIC_INLINE int
-get_fcnt (PGBUF_ATOMIC_LATCH * latch)
+get_fcnt (const PGBUF_ATOMIC_LATCH * latch)
 {
   PGBUF_ATOMIC_LATCH_IMPL impl;
   impl.raw = latch->load (std::memory_order_acquire);
@@ -1597,7 +1597,7 @@ get_fcnt (PGBUF_ATOMIC_LATCH * latch)
 }
 
 STATIC_INLINE bool
-get_waiter_exists (PGBUF_ATOMIC_LATCH * latch)
+get_waiter_exists (const PGBUF_ATOMIC_LATCH * latch)
 {
   PGBUF_ATOMIC_LATCH_IMPL impl;
   impl.raw = latch->load (std::memory_order_acquire);
@@ -1605,7 +1605,7 @@ get_waiter_exists (PGBUF_ATOMIC_LATCH * latch)
 }
 
 STATIC_INLINE PGBUF_LATCH_MODE
-get_latch (PGBUF_ATOMIC_LATCH * latch)
+get_latch (const PGBUF_ATOMIC_LATCH * latch)
 {
   PGBUF_ATOMIC_LATCH_IMPL impl;
   impl.raw = latch->load (std::memory_order_acquire);
@@ -1613,7 +1613,7 @@ get_latch (PGBUF_ATOMIC_LATCH * latch)
 }
 
 STATIC_INLINE PGBUF_ATOMIC_LATCH_IMPL
-get_impl (PGBUF_ATOMIC_LATCH * latch)
+get_impl (const PGBUF_ATOMIC_LATCH * latch)
 {
   PGBUF_ATOMIC_LATCH_IMPL impl;
   impl.raw = latch->load (std::memory_order_acquire);
@@ -3340,10 +3340,6 @@ pgbuf_unfix (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
   PERF_PAGE_TYPE perf_page_type = PERF_PAGE_UNKNOWN;
   bool is_perf_tracking;
 
-#if defined(CUBRID_DEBUG)
-  LOG_LSA restart_lsa;
-#endif /* CUBRID_DEBUG */
-
   /* Get the address of the buffer from the page and free the buffer */
   CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
   assert (!VPID_ISNULL (&bufptr->vpid));
@@ -3388,13 +3384,6 @@ pgbuf_unfix (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
       er_log_debug (ARG_FILE_LINE,
 		    "pgbuf_unfix: WARNING: No logging on dirty pageid = %d of Volume = %s.\n Recovery problems"
 		    " may happen\n", bufptr->vpid.pageid, fileio_get_volume_label (bufptr->vpid.volid, PEEK));
-      /*
-       * Do not give warnings on this page any longer. Set the LSA of the
-       * buffer for this purposes
-       */
-      pgbuf_set_lsa (thread_p, pgptr, log_get_restart_lsa ());
-      pgbuf_set_lsa (thread_p, pgptr, &restart_lsa);
-      LSA_COPY (&bufptr->oldest_unflush_lsa, &bufptr->iopage_buffer->iopage.prv.lsa);
     }
 
   /* Check for over runs */
@@ -3479,8 +3468,10 @@ pgbuf_unfix (THREAD_ENTRY * thread_p, PAGE_PTR pgptr)
 	    {
 	      er_log_debug (ARG_FILE_LINE, "pgbuf_unfix: WARNING Pageid = %d|%d seems inconsistent",
 			    bufptr->vpid.volid, bufptr->vpid.pageid);
-	      /* some problems in the consistency of the given buffer page */
+	      /* some problems in the consistency of the given buffer page; release mutex because pgbuf_dump locks all BCBs */
+	      PGBUF_BCB_UNLOCK (bufptr);
 	      pgbuf_dump ();
+	      PGBUF_BCB_LOCK (bufptr);
 	    }
 	  else
 	    {
@@ -3586,7 +3577,7 @@ pgbuf_unfix_all (THREAD_ENTRY * thread_p)
 	  /* check if the content of current buffer page is consistent. */
 #if defined(CUBRID_DEBUG)
 	  consistent = pgbuf_is_consistent (bufptr, 0);
-	  consistenet_str = pgbuf_consistent_str (consistent);
+	  consistent_str = pgbuf_consistent_str (consistent);
 #else /* CUBRID_DEBUG */
 	  consistent_str = "UNKNOWN";
 #endif /* CUBRID_DEBUG */
@@ -12958,8 +12949,16 @@ pgbuf_dump_if_any_fixed (void)
   PGBUF_BCB *bufptr;
   int bufid;
   int consistent = PGBUF_CONTENT_GOOD;
-#if defined(SERVER_MODE)
-  int rv;
+
+  if (pgbuf_Pool.BCB_table == NULL)
+    {
+      return;
+    }
+#if defined (SERVER_MODE)
+  if (pgbuf_Monitor_locks && pgbuf_Pool.monitor.bcb_locks == NULL)
+    {
+      return;
+    }
 #endif /* SERVER_MODE */
 
   /* Make sure that each buffer is unfixed and consistent */
@@ -13001,39 +13000,16 @@ static void
 pgbuf_dump (void)
 {
   PGBUF_BCB *bufptr;
-  int bufid, i;
+  int bufid;
   int consistent;
   int nfetched = 0;
   int ndirty = 0;
   const char *latch_mode_str, *zone_str, *consistent_str;
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
 
   (void) fflush (stderr);
   (void) fflush (stdout);
   (void) fprintf (stdout, "\n\n");
   (void) fprintf (stdout, "Num buffers = %d\n", pgbuf_Pool.num_buffers);
-
-  /* Dump info cached about perm and tmp volume identifiers */
-  rv = pthread_mutex_lock (&pgbuf_Pool.volinfo_mutex);
-  (void) fprintf (stdout, "Lastperm volid = %d, Num permvols of tmparea = %d\n", pgbuf_Pool.last_perm_volid,
-		  pgbuf_Pool.num_permvols_tmparea);
-
-  if (pgbuf_Pool.permvols_tmparea_volids != NULL)
-    {
-      (void) fprintf (stdout, "Permanent volumes with tmp area: ");
-      for (i = 0; i < pgbuf_Pool.num_permvols_tmparea; i++)
-	{
-	  if (i != 0)
-	    {
-	      (void) fprintf (stdout, ", ");
-	    }
-	  (void) fprintf (stdout, "%d", pgbuf_Pool.permvols_tmparea_volids[i]);
-	}
-      (void) fprintf (stdout, "\n");
-    }
-  pthread_mutex_unlock (&pgbuf_Pool.volinfo_mutex);
 
   /* Now, dump all buffer pages */
   (void) fprintf (stdout,
@@ -13044,7 +13020,7 @@ pgbuf_dump (void)
       bufptr = PGBUF_FIND_BCB_PTR (bufid);
       PGBUF_BCB_LOCK (bufptr);
 
-      if (bufptr->fcnt > 0)
+      if (get_fcnt (&bufptr->atomic_latch) > 0)
 	{
 	  nfetched++;
 	}
@@ -13064,12 +13040,12 @@ pgbuf_dump (void)
       else
 	{
 	  latch_mode_str = pgbuf_latch_mode_str (get_latch (&bufptr->atomic_latch));
-	  zone_str = pgbuf_latch_mode_str (bufptr->zone);
-	  consistenet_str = pgbuf_consistent_str (consistent);
+	  zone_str = pgbuf_zone_str (pgbuf_bcb_get_zone (bufptr));
+	  consistent_str = pgbuf_consistent_str (consistent);
 
 	  fprintf (stdout, "%4d %5d %6d %4d %9s %1d %1d %1d %11s %lld|%4d %10s %p %p-%p\n",
 		   pgbuf_bcb_get_pool_index (bufptr), VPID_AS_ARGS (&bufptr->vpid), get_fcnt (&bufptr->atomic_latch),
-		   latch_mode_str, pgbuf_bcb_is_dirty (bufptr), (int) pgbuf_bcb_is_flushing (bufptr),
+		   latch_mode_str, (int) pgbuf_bcb_is_dirty (bufptr), (int) pgbuf_bcb_is_flushing (bufptr),
 		   (int) pgbuf_bcb_is_async_flush_request (bufptr), zone_str,
 		   LSA_AS_ARGS (&bufptr->iopage_buffer->iopage.prv.lsa), consistent_str, (void *) bufptr,
 		   (void *) (&bufptr->iopage_buffer->iopage.page[0]),
@@ -17392,7 +17368,6 @@ int
 pgbuf_rv_dealloc_undo_compensate (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 {
   PGBUF_DEALLOC_UNDO_DATA *udata = (PGBUF_DEALLOC_UNDO_DATA *) rcv->data;
-  VPID vpid;
   FILEIO_PAGE *iopage;
 
   assert (rcv->pgptr != NULL);
@@ -17407,7 +17382,10 @@ pgbuf_rv_dealloc_undo_compensate (THREAD_ENTRY * thread_p, LOG_RCV * rcv)
 #if !defined(NDEBUG)
   if (iopage->prv.pflag & FILEIO_PAGE_FLAG_ENCRYPTED_MASK)
     {
-      tde_er_log ("pgbuf_rv_dealloc_page(): reset tde bit in pflag, VPID = %d|%d, tde_algorithm = %s\n",
+      VPID vpid;
+
+      pgbuf_get_vpid (rcv->pgptr, &vpid);
+      tde_er_log ("pgbuf_rv_dealloc_undo_compensate(): reset tde bit in pflag, VPID = %d|%d, tde_algorithm = %s\n",
 		  VPID_AS_ARGS (&vpid), tde_get_algorithm_name (pgbuf_get_tde_algorithm (rcv->pgptr)));
     }
 #endif /* !NDEBUG */
@@ -19798,5 +19776,23 @@ pgbuf_test_read_fails (const VPID * vpid)
 	}
     }
   return false;
+}
+
+/*
+ * pgbuf_test_set_copy_buffer_vpid () - assign a page VPID to a copy buffer and zero its IO_PAGESIZE payload
+ *
+ * return      : void
+ * handle (in) : copy buffer handle
+ * vpid (in)   : page identifier to assign
+ */
+void
+pgbuf_test_set_copy_buffer_vpid (PGBUF_COPY_BUFFER_HANDLE handle, const VPID * vpid)
+{
+  assert (handle != NULL && vpid != NULL);
+
+  memset (&handle->iopage_buf.iopage, 0, IO_PAGESIZE);
+  handle->dummy_bcb.vpid = *vpid;
+  handle->iopage_buf.iopage.prv.volid = vpid->volid;
+  handle->iopage_buf.iopage.prv.pageid = vpid->pageid;
 }
 #endif /* CUBRID_UNIT_TEST_ENABLED */
