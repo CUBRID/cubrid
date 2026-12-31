@@ -226,7 +226,7 @@ stream_handle_table::get_source (THREAD_ENTRY *thread_p, std::int64_t handle, in
 void
 stream_handle_table::put (THREAD_ENTRY *thread_p, std::int64_t handle)
 {
-  close_vec to_close (m_heap_id);
+  stream_source *to_close = NULL;
 
   {
     std::lock_guard<std::mutex> lock (m_mutex);
@@ -241,18 +241,21 @@ stream_handle_table::put (THREAD_ENTRY *thread_p, std::int64_t handle)
 
     if (--it->second.pins == 0 && it->second.release_pending)
       {
-	release_locked (it, to_close);
+	to_close = release_locked (it);
       }
     remove_request_locked (thread_p, handle);
   }
 
-  close_all (thread_p, to_close);
+  if (to_close != NULL)
+    {
+      close_source (thread_p, to_close);
+    }
 }
 
 void
 stream_handle_table::release (THREAD_ENTRY *thread_p, std::int64_t handle, int tran_index)
 {
-  close_vec to_close (m_heap_id);
+  stream_source *to_close = NULL;
 
   {
     std::lock_guard<std::mutex> lock (m_mutex);
@@ -261,18 +264,19 @@ stream_handle_table::release (THREAD_ENTRY *thread_p, std::int64_t handle, int t
     /* as get_source (): another connection or transaction of the session cannot end a download it did not open */
     if (it != m_entries.end () && it->second.tran_index == tran_index)
       {
-	release_locked (it, to_close);
+	to_close = release_locked (it);
       }
   }
 
-  close_all (thread_p, to_close);
+  if (to_close != NULL)
+    {
+      close_source (thread_p, to_close);
+    }
 }
 
 void
 stream_handle_table::end_tran (THREAD_ENTRY *thread_p, int tran_index, stream_holder_stuck_fn holder_is_stuck)
 {
-  close_vec to_close (m_heap_id);
-
   if (m_size.load () == 0 && m_request_count.load () == 0)
     {
       return;
@@ -286,56 +290,82 @@ stream_handle_table::end_tran (THREAD_ENTRY *thread_p, int tran_index, stream_ho
       {
 	(void) m_requests_done.wait_for (lock, END_TRAN_WAIT_SLICE);
       }
-
-    for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
-      {
-	entry_map::iterator next = std::next (it);
-
-	if (it->second.tran_index == tran_index)
-	  {
-	    release_locked (it, to_close);
-	  }
-	it = next;
-      }
   }
 
-  close_all (thread_p, to_close);
+  while (true)
+    {
+      stream_source *to_close = NULL;
+
+      {
+	std::lock_guard<std::mutex> lock (m_mutex);
+
+	for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
+	  {
+	    entry_map::iterator next = std::next (it);
+
+	    if (it->second.tran_index == tran_index && !it->second.release_pending)
+	      {
+		to_close = release_locked (it);
+		if (to_close != NULL)
+		  {
+		    break;
+		  }
+	      }
+	    it = next;
+	  }
+      }
+
+      if (to_close == NULL)
+	{
+	  break;
+	}
+      close_source (thread_p, to_close);
+    }
 }
 
 void
 stream_handle_table::end_client (THREAD_ENTRY *thread_p, int client_id)
 {
-  close_vec to_close (m_heap_id);
-
   if (m_size.load () == 0)
     {
       return;
     }
 
-  {
-    std::lock_guard<std::mutex> lock (m_mutex);
+  while (true)
+    {
+      stream_source *to_close = NULL;
 
-    for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
       {
-	entry_map::iterator next = std::next (it);
+	std::lock_guard<std::mutex> lock (m_mutex);
 
-	/* by connection, not by tran_index: a late close must not reach a handle of a reused index */
-	if (it->second.client_id == client_id)
+	for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
 	  {
-	    release_locked (it, to_close);
-	  }
-	it = next;
-      }
-  }
+	    entry_map::iterator next = std::next (it);
 
-  close_all (thread_p, to_close);
+	    /* by connection, not by tran_index: a late close must not reach a handle of a reused index */
+	    if (it->second.client_id == client_id && !it->second.release_pending)
+	      {
+		to_close = release_locked (it);
+		if (to_close != NULL)
+		  {
+		    break;
+		  }
+	      }
+	    it = next;
+	  }
+      }
+
+      if (to_close == NULL)
+	{
+	  break;
+	}
+      close_source (thread_p, to_close);
+    }
 }
 
 void
 stream_handle_table::clear (THREAD_ENTRY *thread_p, stream_holder_stuck_fn holder_is_stuck)
 {
-  close_vec to_close (m_heap_id);
-
   {
     std::unique_lock<std::mutex> lock (m_mutex);
 
@@ -345,17 +375,37 @@ stream_handle_table::clear (THREAD_ENTRY *thread_p, stream_holder_stuck_fn holde
 	(void) m_requests_done.wait_for (lock, END_TRAN_WAIT_SLICE);
       }
     m_closed = true;
-
-    for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
-      {
-	entry_map::iterator next = std::next (it);
-
-	release_locked (it, to_close);
-	it = next;
-      }
   }
 
-  close_all (thread_p, to_close);
+  while (true)
+    {
+      stream_source *to_close = NULL;
+
+      {
+	std::lock_guard<std::mutex> lock (m_mutex);
+
+	for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
+	  {
+	    entry_map::iterator next = std::next (it);
+
+	    if (!it->second.release_pending)
+	      {
+		to_close = release_locked (it);
+		if (to_close != NULL)
+		  {
+		    break;
+		  }
+	      }
+	    it = next;
+	  }
+      }
+
+      if (to_close == NULL)
+	{
+	  break;
+	}
+      close_source (thread_p, to_close);
+    }
 }
 
 void
@@ -434,8 +484,8 @@ stream_handle_table::uncount (entry &e)
 }
 
 /* the caller holds m_mutex; the source is closed by the caller after it lets the mutex go */
-void
-stream_handle_table::release_locked (entry_map::iterator it, close_vec &to_close)
+stream_source *
+stream_handle_table::release_locked (entry_map::iterator it)
 {
   /* off the limits at once, so that a reused tran_index is never charged for it */
   uncount (it->second);
@@ -443,22 +493,13 @@ stream_handle_table::release_locked (entry_map::iterator it, close_vec &to_close
   if (it->second.pins > 0)
     {
       it->second.release_pending = true;
-      return;
+      return NULL;
     }
 
-  to_close.push_back (it->second.source);
+  stream_source *source = it->second.source;
   m_entries.erase (it);
   m_size--;
-}
-
-/* outside the mutex: a consumer's close may take as long as it needs */
-void
-stream_handle_table::close_all (THREAD_ENTRY *thread_p, close_vec &to_close)
-{
-  for (stream_source *source : to_close)
-    {
-      close_source (thread_p, source);
-    }
+  return source;
 }
 
 int

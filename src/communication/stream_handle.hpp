@@ -103,7 +103,6 @@ class stream_handle_table
     };
 
     using entry_map = cubmem::map<std::int64_t, entry>;
-    using close_vec = cubmem::vector<stream_source *>;
 
     /* an open (handle 0) or a read in progress */
     struct request
@@ -118,8 +117,7 @@ class stream_handle_table
     bool must_wait_locked (int tran_index, bool any_tran, THREAD_ENTRY *thread_p,
 			   stream_holder_stuck_fn holder_is_stuck) const;
     void uncount (entry &e);
-    void release_locked (entry_map::iterator it, close_vec &to_close);
-    static void close_all (THREAD_ENTRY *thread_p, close_vec &to_close);
+    stream_source *release_locked (entry_map::iterator it);
 
     std::mutex m_mutex;
     cubmem::heap_id m_heap_id;

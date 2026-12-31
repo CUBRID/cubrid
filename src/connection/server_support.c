@@ -511,7 +511,14 @@ css_shutdown_all_conn_except_log_writer (void)
 	    {
 	      css_request_shutdown_conn (conn, (uint8_t) cubconn::connection::ignore_level::IGNORE_ALL, false,
 					 0 /* no wait */ );
-	      requested.insert (conn);
+	      try
+		{
+		  requested.insert (conn);
+		}
+	      catch (const std::bad_alloc &)
+		{
+		  /* Shutdown must proceed under a full limit; css_request_shutdown_conn () is idempotent. */
+		}
 	    }
 	}
 
