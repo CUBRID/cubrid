@@ -93,6 +93,8 @@ static int rv;
 /* Values up to this size are not checked against work_memory_limit: all variables of a session together stay below
  * the 4 MiB a session must hold to be chosen. */
 #define SESSION_VARIABLE_UNCHECKED_BYTES ((size_t) (64 * 1024))
+/* A shorter string takes over a buffer up to this size; a larger one only if it fills half of it. */
+#define SESSION_VARIABLE_KEEP_BYTES ((size_t) 1024)
 #define MAX_PREPARED_STATEMENTS_COUNT 20
 
 typedef struct session_info SESSION_INFO;
@@ -271,6 +273,8 @@ static int update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new
 
 static DB_VALUE *db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes,
 					  workmem_session_heap_t * sheap, workmem_query_account_t * acc);
+
+static bool session_put_string (DB_VALUE * dest, const DB_VALUE * src, char *str, int length);
 
 static int session_dump_session (SESSION_STATE * session);
 static void session_dump_variable (SESSION_VARIABLE * var);
@@ -1962,6 +1966,46 @@ error:
 }
 
 /*
+ * session_put_string () - make a string value of a session variable in a buffer of the variable
+ * return : false for a type that is not a string
+ * dest (out)  : the value; it takes str
+ * src (in)    : the string to copy, may be in str or be dest
+ * str (in)    : the buffer, large enough
+ * length (in) : db_get_string_size () of src
+ */
+static bool
+session_put_string (DB_VALUE * dest, const DB_VALUE * src, char *str, int length)
+{
+  const DB_TYPE type = DB_VALUE_DOMAIN_TYPE (src);
+  const char *src_str = db_get_string (src);
+  const int precision = db_value_precision (src);
+
+  if (src_str != NULL)
+    {
+      memmove (str, src_str, length);
+    }
+
+  switch (type)
+    {
+    case DB_TYPE_CHAR:
+      db_make_char (dest, precision, str, length, db_get_string_codeset (src), db_get_string_collation (src));
+      return true;
+    case DB_TYPE_VARCHAR:
+      db_make_varchar (dest, precision, str, length, db_get_string_codeset (src), db_get_string_collation (src));
+      return true;
+    case DB_TYPE_BIT:
+      db_make_bit (dest, precision, str, length);
+      return true;
+    case DB_TYPE_VARBIT:
+      db_make_varbit (dest, precision, str, length);
+      return true;
+    default:
+      assert (false);
+      return false;
+    }
+}
+
+/*
  * db_value_alloc_and_copy () - create a DB_VALUE on the heap
  * return   : DB_VALUE or NULL
  * src (in) : value to copy
@@ -1975,10 +2019,9 @@ db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, workmem
   DB_TYPE src_dbtype;
   DB_VALUE *dest = NULL;
   DB_VALUE conv;
-  int length = 0, precision = 0, scale = 0;
+  int length = 0;
   size_t alloc_bytes = 0;
   char *str = NULL;
-  const char *src_str;
   size_t replaced_bytes = 0;
 
   if (accounted_bytes != NULL)
@@ -2055,7 +2098,6 @@ db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, workmem
     }
 
   length = db_get_string_size (src);
-  scale = 0;
   alloc_bytes = (size_t) length + 1U;
   /* SET runs no query on the server, so no abort of a query would stop a session chosen by Stage 2 from growing. */
   if (alloc_bytes > MAX (replaced_bytes, SESSION_VARIABLE_UNCHECKED_BYTES)
@@ -2094,31 +2136,8 @@ db_value_alloc_and_copy (const DB_VALUE * src, size_t * accounted_bytes, workmem
       *accounted_bytes = alloc_bytes;
     }
 
-  src_str = db_get_string (src);
-  if (src_str != NULL)
+  if (!session_put_string (dest, src, str, length))
     {
-      memcpy (str, src_str, length);
-    }
-
-  precision = db_value_precision (src);
-  db_value_domain_init (dest, src_dbtype, precision, scale);
-  dest->need_clear = true;
-  switch (src_dbtype)
-    {
-    case DB_TYPE_CHAR:
-      db_make_char (dest, precision, str, length, db_get_string_codeset (src), db_get_string_collation (src));
-      break;
-    case DB_TYPE_VARCHAR:
-      db_make_varchar (dest, precision, str, length, db_get_string_codeset (src), db_get_string_collation (src));
-      break;
-    case DB_TYPE_BIT:
-      db_make_bit (dest, precision, str, length);
-      break;
-    case DB_TYPE_VARBIT:
-      db_make_varbit (dest, precision, str, length);
-      break;
-    default:
-      assert (false);
 #if !defined (SERVER_MODE)
       workmem_account_add_external_untunable (acc, -((int64_t) alloc_bytes));
 #endif
@@ -2154,6 +2173,33 @@ update_session_variable (SESSION_VARIABLE * var, const DB_VALUE * new_value, wor
 			 workmem_query_account_t * acc)
 {
   size_t new_accounted = var->accounted_bytes;
+
+  /* A statement may assign once for each row, so a value that fits takes the place of the old one: a number in place of
+   * a number, a string in the buffer of a string. Nothing can fail there. Readers have copies (session_get_variable). */
+  if (var->value != NULL && !DB_IS_NULL (new_value))
+    {
+      const DB_TYPE new_type = DB_VALUE_DOMAIN_TYPE (new_value);
+
+      if (TP_IS_NUMERIC_TYPE (new_type) && var->accounted_bytes == 0)
+	{
+	  pr_clone_value (new_value, var->value);
+	  return NO_ERROR;
+	}
+      if (QSTR_IS_ANY_CHAR_OR_BIT (new_type) && var->accounted_bytes > 0)
+	{
+	  const int length = db_get_string_size (new_value);
+	  const size_t need_bytes = (size_t) length + 1U;
+
+	  /* accounted_bytes stays the size of the buffer */
+	  if (need_bytes <= var->accounted_bytes
+	      && (var->accounted_bytes <= SESSION_VARIABLE_KEEP_BYTES || need_bytes >= var->accounted_bytes / 2))
+	    {
+	      char *buf = const_cast < char *>(var->value->data.ch.medium.buf);
+	      return session_put_string (var->value, new_value, buf, length) ? NO_ERROR : ER_FAILED;
+	    }
+	}
+    }
+
   DB_VALUE *value = db_value_alloc_and_copy (new_value, &new_accounted, sheap, acc);
   if (value == NULL)
     {
