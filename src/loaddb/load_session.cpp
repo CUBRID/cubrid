@@ -29,6 +29,7 @@
 #include "load_internal_lob.hpp"
 #include "load_server_loader.hpp"
 #include "load_worker_manager.hpp"
+#include "log_impl.h"
 #include "object_primitive.h"
 #include "resource_shared_pool.hpp"
 #include "session.h"
@@ -465,6 +466,7 @@ namespace cubload
 	// We don't need anything from the driver anymore.
 	driver->clear ();
 
+	bool did_commit = false;
 	try
 	  {
 	    if (m_session.is_failed () || error_code != NO_ERROR
@@ -491,7 +493,11 @@ namespace cubload
 		    /* a check-only batch stores no row, so the payload chains it wrote must not stay either */
 		    xtran_server_abort (&thread_ref);
 		  }
-		else if (xtran_server_commit (&thread_ref, false) != TRAN_UNACTIVE_COMMITTED)
+		else if (xtran_server_commit (&thread_ref, false) == TRAN_UNACTIVE_COMMITTED)
+		  {
+		    did_commit = true;
+		  }
+		else
 		  {
 		    /* rolled back instead: the session fails, so the next batch does not commit */
 		    is_done = false;
@@ -530,8 +536,15 @@ namespace cubload
 	catch (const std::bad_alloc &)
 	  {
 	    cubmem::ensure_out_of_memory_error ();
-	    report_failure ("Commit");
 	    m_session.fail ();
+	    if (!did_commit)
+	      {
+		report_failure ("Commit");
+		if (logtb_is_current_active (&thread_ref))
+		  {
+		    (void) xtran_server_abort (&thread_ref);
+		  }
+	      }
 	  }
 
 	// notify session that batch is done; the clientids stay in the slot after the index is freed, and the next
