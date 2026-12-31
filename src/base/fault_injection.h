@@ -115,6 +115,8 @@ typedef enum
 						 * the seconds */
   FI_TEST_DBLINK_2PC_COMMIT_PREPARED_HOLD = 600009,	/* hold the commit of a prepared transaction before anything of
 							 * the commit is logged; arg is the seconds */
+  FI_TEST_DBLINK_2PC_ABORT_PREPARED_HOLD = 600010,	/* hold the rollback of a prepared transaction after it ended,
+							 * before the flush of log_abort (); arg is the seconds */
 
   /* CONNECTION WORKER: each fires once per worker, the first time the worker reaches it after the code is set */
   FI_TEST_CONNECTION_WORKER_NEW_CLIENT_REGISTER_FAIL = 700000,	/* epoll registration of a new connection */

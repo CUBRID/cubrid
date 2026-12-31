@@ -5433,6 +5433,14 @@ log_change_tran_as_completed (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECT
     {
       tdes->state = TRAN_UNACTIVE_ABORTED;
 
+      if (tdes->gtrinfo.info_data != NULL)
+	{
+	  /* The XID is cleared after this (logtb_get_new_tran_id ()), and a decision sent again then finds the branch
+	   * ended (log_2pc_is_branch_ending ()). Until the abort record is on disk, a crash brings a prepared branch back
+	   * prepared, so the record is flushed before. */
+	  logpb_flush_log_for_wal (thread_p, lsa);
+	}
+
 #if defined(SERVER_MODE)
       // [TODO] Here is an argument: committers are waiting for flush. Then, why not aborters?
       // The current fix minimizes potential impacts but it may miss some other cases.
@@ -6383,6 +6391,12 @@ log_abort (THREAD_ENTRY * thread_p, int tran_index)
 	   * that is prepared: its prepare record is on disk, so the restart brings it back prepared, holding its
 	   * locks, while whoever decided the rollback (ATTACH + ROLLBACK, the coordinator's XA rollback, killtran)
 	   * has been told it is done and does not decide it again. */
+#if !defined (NDEBUG)
+	  /* past the 30 s a DBLink coordinator waits for the answer to its decision (DBLINK_DECISION_WAIT_MSEC) */
+	  int hold_seconds = 60;
+
+	  (void) FI_TEST_ARG (thread_p, FI_TEST_DBLINK_2PC_ABORT_PREPARED_HOLD, &hold_seconds, FI_INIT_STATE);
+#endif /* !NDEBUG */
 	  logpb_force_flush_pages (thread_p);
 	}
 #if defined (CCI_XA)
