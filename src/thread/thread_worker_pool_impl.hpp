@@ -311,7 +311,7 @@ namespace cubthread
 
       // notify workers to stop; if any of core's workers are still running, returns true
       bool stop_execution (void) override;
-      virtual cubmem::deque<wrapped_task> take_queued_tasks (void);
+      virtual std::optional<wrapped_task> pop_queued_task (void);
 
       // get a task or add worker to free active list (still running, but ready to execute another task)
       std::optional<wrapped_task> get_task_or_become_available (worker &worker_arg);
@@ -803,20 +803,6 @@ namespace cubthread
 
     // all submissions admitted before the stop flag are now completely handed off or requeued. New submissions are
     // rejected before touching a core, so this is the only queue-drain pass required.
-    cubmem::deque<wrapped_task> queued_tasks (shmem_heap_id (SHMEM_ID_THREAD_MGR));
-    for (const auto &it : m_cores)
-      {
-	assert (dynamic_cast<core_impl *> (it.get ()));
-
-	cubmem::deque<wrapped_task> core_tasks =
-		static_cast<core_impl *> (it.get ())->take_queued_tasks ();
-	while (!core_tasks.empty ())
-	  {
-	    queued_tasks.push_back (std::move (core_tasks.front ()));
-	    core_tasks.pop_front ();
-	  }
-      }
-
     // publish worker stop requests before invoking arbitrary task retirement callbacks. slow callback must not delay
     // cancellation of currently running work; m_stopped already prevents every worker from dequeuing drained work.
     for (const auto &it : m_cores)
@@ -824,11 +810,16 @@ namespace cubthread
 	(void) it->stop_execution ();
       }
 
-    while (!queued_tasks.empty ())
+    // drain and retire one task at a time without allocating a temporary deque under a full limit.
+    for (const auto &it : m_cores)
       {
-	wrapped_task queued_task = std::move (queued_tasks.front ());
-	queued_tasks.pop_front ();
-	queued_task.retire ();
+	assert (dynamic_cast<core_impl *> (it.get ()));
+
+	core_impl *core = static_cast<core_impl *> (it.get ());
+	while (std::optional<wrapped_task> queued_task = core->pop_queued_task ())
+	  {
+	    queued_task->retire ();
+	  }
       }
 
 #if defined (NDEBUG)
@@ -1241,28 +1232,56 @@ namespace cubthread
   worker_pool_impl<Stats>::core_impl::stop_execution (void)
   {
     bool has_running_workers = false;
+    std::unique_lock<std::mutex> ulock (m_core_mutex);
+    ++m_workers_readers;
 
-    snapshot_guard snapshot (this);
-
-    // tell all workers to stop
-    for (const auto &it : snapshot.get_snapshot ())
+    struct readers_guard
+    {
+      const core_impl *core;
+      std::unique_lock<std::mutex> &ulock;
+      ~readers_guard ()
       {
-	has_running_workers |= it->stop_execution ();
+	if (!ulock.owns_lock ())
+	  {
+	    ulock.lock ();
+	  }
+	assert (core->m_workers_readers > 0);
+	--core->m_workers_readers;
+	const bool notify = (core->m_workers_readers == 0);
+	ulock.unlock ();
+	if (notify)
+	  {
+	    core->m_workers_readers_cv.notify_all ();
+	  }
+      }
+    } guard { this, ulock };
+
+    // tell all workers to stop without allocating a snapshot vector
+    for (std::size_t idx = 0; idx < m_workers.size (); ++idx)
+      {
+	worker *w = m_workers[idx].get ();
+	ulock.unlock ();
+	has_running_workers |= w->stop_execution ();
+	ulock.lock ();
       }
 
     return has_running_workers;
   }
 
   template <stats_t Stats>
-  cubmem::deque<typename worker_pool_impl<Stats>::wrapped_task>
-  worker_pool_impl<Stats>::core_impl::take_queued_tasks (void)
+  std::optional<typename worker_pool_impl<Stats>::wrapped_task>
+  worker_pool_impl<Stats>::core_impl::pop_queued_task (void)
   {
-    cubmem::deque<wrapped_task> queued_tasks (shmem_heap_id (SHMEM_ID_THREAD_MGR));
-
     std::lock_guard<std::mutex> lock (m_core_mutex);
 
-    queued_tasks.swap (m_task_queue);
-    return queued_tasks;
+    if (m_task_queue.empty ())
+      {
+	return std::nullopt;
+      }
+
+    wrapped_task queued_task = std::move (m_task_queue.front ());
+    m_task_queue.pop_front ();
+    return std::optional<wrapped_task> (std::in_place, std::move (queued_task));
   }
 
   template <stats_t Stats>

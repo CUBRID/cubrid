@@ -353,7 +353,7 @@ namespace cubthread
       bool has_queued_task (std::unique_lock<std::mutex> &ulock);
 
       bool stop_execution (void) override;
-      cubmem::deque<wrapped_task> take_queued_tasks (void) override;
+      std::optional<wrapped_task> pop_queued_task (void) override;
 
       // concurrency slot interface
       void release_slot (unique_slot slot);
@@ -1355,20 +1355,24 @@ namespace cubthread
   }
 
   template <stats_t Stats>
-  cubmem::deque<typename worker_pool_elastic<Stats>::wrapped_task>
-  worker_pool_elastic<Stats>::core_elastic::take_queued_tasks (void)
+  std::optional<typename worker_pool_elastic<Stats>::wrapped_task>
+  worker_pool_elastic<Stats>::core_elastic::pop_queued_task (void)
   {
-    cubmem::deque<wrapped_task> queued_tasks (shmem_heap_id (SHMEM_ID_THREAD_MGR));
-
     std::lock_guard<std::mutex> lock (this->m_core_mutex);
 
-    queued_tasks.swap (m_blocking_continuation_queue);
-    while (!this->m_task_queue.empty ())
+    if (!m_blocking_continuation_queue.empty ())
       {
-	queued_tasks.push_back (std::move (this->m_task_queue.front ()));
-	this->m_task_queue.pop_front ();
+	wrapped_task queued_task = std::move (m_blocking_continuation_queue.front ());
+	m_blocking_continuation_queue.pop_front ();
+	return std::optional<wrapped_task> (std::in_place, std::move (queued_task));
       }
-    return queued_tasks;
+    if (!this->m_task_queue.empty ())
+      {
+	wrapped_task queued_task = std::move (this->m_task_queue.front ());
+	this->m_task_queue.pop_front ();
+	return std::optional<wrapped_task> (std::in_place, std::move (queued_task));
+      }
+    return std::nullopt;
   }
 
   template <stats_t Stats>
