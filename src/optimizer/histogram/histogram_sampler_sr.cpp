@@ -2825,298 +2825,298 @@ xhistogram_build_multi_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID 
       cubmem::vector<cubsampling::hyperloglog> hll_before (qhid);
       cubmem::vector<std::int64_t> null_rows_before (qhid);
 
-  if (max_buckets < 1)
-    {
-      max_buckets = 1;
-    }
-  if (sample_size <= 0)
-    {
-      std::int64_t s = (std::int64_t) HISTOGRAM_SAMPLE_ROWS_PER_BUCKET * max_buckets;
-      if (s < HISTOGRAM_MIN_SAMPLE_ROWS)
+      if (max_buckets < 1)
 	{
-	  s = HISTOGRAM_MIN_SAMPLE_ROWS;
+	  max_buckets = 1;
 	}
-      if (s > HISTOGRAM_MAX_SAMPLE_ROWS)
+      if (sample_size <= 0)
 	{
-	  s = HISTOGRAM_MAX_SAMPLE_ROWS;
+	  std::int64_t s = (std::int64_t) HISTOGRAM_SAMPLE_ROWS_PER_BUCKET * max_buckets;
+	  if (s < HISTOGRAM_MIN_SAMPLE_ROWS)
+	    {
+	      s = HISTOGRAM_MIN_SAMPLE_ROWS;
+	    }
+	  if (s > HISTOGRAM_MAX_SAMPLE_ROWS)
+	    {
+	      s = HISTOGRAM_MAX_SAMPLE_ROWS;
+	    }
+	  sample_size = (int) s;
 	}
-      sample_size = (int) s;
-    }
 
-  /* a partitioned class's rows live in the partition heaps; scan those instead of the
-   * (row-less) parent heap. One shared reservoir over the partition heaps back-to-back is a
-   * uniform sample of the whole table. */
-  error = histogram_scan_targets (thread_p, class_oid, hfid, targets);
-  if (error != NO_ERROR)
-    {
-      return error;
-    }
-
-#if defined (SERVER_MODE)
-  /* try the page-parallel single scan first; falls through to serial when not applicable.
-   * Partitioned classes (several target heaps) take the serial multi-heap loop below. */
-  if (targets.size () == 1 && OID_EQ (&targets[0].first, class_oid))
-    {
-      bool did_parallel = false;
-      int perr = parallel_build_multi (thread_p, class_oid, hfid, attr_ids, attr_types, attr_unique, attr_cnt,
-				       max_buckets, sample_size, with_fullscan, (std::uint64_t) sample_seed,
-				       qctx_scope, null_frequency, histogram_blob, blob_length, out_ndv,
-				       out_total_rows, &did_parallel, out_pages_seen, out_pages_kept);
-      if (perr != NO_ERROR)
-	{
-	  return perr;
-	}
-      if (did_parallel)
-	{
-	  return NO_ERROR;
-	}
-    }
-#endif /* SERVER_MODE */
-
-  /* serial fallback (partitioned classes, SA mode, no free workers): page-sample here too.
-   * The fraction is computed over the summed page count of every target heap and the same
-   * deterministic per-VPID predicate is applied, so a partitioned table is sampled uniformly
-   * across its partitions. The pages are pre-picked from each heap's file allocation bitmap
-   * (ftab) and only the picked pages are fixed, so the sampling saves page I/O here exactly
-   * like on the parallel path. */
-  int serial_npages = 0;
-  for (const std::pair<OID, HFID> &tgt : targets)
-    {
-      /* allocation metadata only -- see reserve_and_split (): heap_get_num_objects () would
-       * walk every page of every target heap just to refresh best-space statistics */
-      int np = 0;
-      if (file_get_num_user_pages (thread_p, &tgt.second.vfid, &np) == NO_ERROR && np > 0)
-	{
-	  /* minus each heap's header page, which the walker skips (see reserve_and_split) */
-	  serial_npages += np - 1;
-	}
-      else
-	{
-	  er_clear ();
-	}
-    }
-  const double serial_fraction = histogram_compute_sample_fraction (serial_npages, sample_size, with_fullscan);
-  const std::uint64_t serial_threshold =
-	  (serial_fraction < 1.0) ? (std::uint64_t) (serial_fraction * (double) UINT64_MAX) : UINT64_MAX;
-
-  /* one collector per column; NULL for unsupported types (their blob stays NULL). Under the
-   * engine's non-throwing operator new a failed allocation also yields NULL -- for a SUPPORTED
-   * type that is an OOM and must fail the request, not silently drop the column's statistics. */
-  memory.keep (memory.reserve (sample_set_bytes (attr_types, attr_cnt, sample_size),
-			       sample_set_bytes (attr_types, attr_cnt, sample_size)));
-  for (i = 0; i < attr_cnt; i++)
-    {
-      collectors[i] = make_col_collector (qhid, attr_ids[i], attr_types[i], (std::size_t) sample_size,
-					  (std::uint64_t) sample_seed);
-      if (collectors[i] == NULL && category_of (attr_types[i]) != value_category::unsupported)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (col_collector_t<double>));
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto cleanup;
-	}
-      if (collectors[i] != NULL && attr_unique != NULL && attr_unique[i])
-	{
-	  collectors[i]->unique = true;
-	}
-      if (collectors[i] != NULL && serial_threshold != UINT64_MAX)
-	{
-	  collectors[i]->begin_sampled_scan ();
-	}
-    }
-
-  /* the caller stores statistics for every partition too: count them here, or it would have to read every partition
-   * again. A page sample cannot tell the NDV of one partition. */
-  count_partitions = (out_parts != NULL && serial_threshold == UINT64_MAX && !targets.empty ()
-		      && !OID_EQ (&targets[0].first, class_oid));
-  if (count_partitions)
-    {
-      error = stats_alloc_partition_ndv (out_parts, (int) targets.size (), attr_cnt);
+      /* a partitioned class's rows live in the partition heaps; scan those instead of the
+       * (row-less) parent heap. One shared reservoir over the partition heaps back-to-back is a
+       * uniform sample of the whole table. */
+      error = histogram_scan_targets (thread_p, class_oid, hfid, targets);
       if (error != NO_ERROR)
 	{
-	  goto cleanup;
+	  return error;
 	}
-      try
-	{
-	  hll_before.resize (attr_cnt);
-	  null_rows_before.resize (attr_cnt, 0);
-	}
-      catch (const std::bad_alloc &)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  (size_t) attr_cnt * cubsampling::hyperloglog::M);
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto cleanup;
-	}
-    }
 
-  /* shared scan over every target heap: each row of the picked pages feeds every column's
-   * reservoir. The page set of each heap comes from its ftab, so unpicked pages are never
-   * fixed. */
-  for (const std::pair<OID, HFID> &tgt : targets)
-    {
-      const OID *tgt_oid = &tgt.first;
-      const HFID *tgt_hfid = &tgt.second;
-      std::int64_t tgt_rows = 0;
+#if defined (SERVER_MODE)
+      /* try the page-parallel single scan first; falls through to serial when not applicable.
+       * Partitioned classes (several target heaps) take the serial multi-heap loop below. */
+      if (targets.size () == 1 && OID_EQ (&targets[0].first, class_oid))
+	{
+	  bool did_parallel = false;
+	  int perr = parallel_build_multi (thread_p, class_oid, hfid, attr_ids, attr_types, attr_unique, attr_cnt,
+					   max_buckets, sample_size, with_fullscan, (std::uint64_t) sample_seed,
+					   qctx_scope, null_frequency, histogram_blob, blob_length, out_ndv,
+					   out_total_rows, &did_parallel, out_pages_seen, out_pages_kept);
+	  if (perr != NO_ERROR)
+	    {
+	      return perr;
+	    }
+	  if (did_parallel)
+	    {
+	      return NO_ERROR;
+	    }
+	}
+#endif /* SERVER_MODE */
 
+      /* serial fallback (partitioned classes, SA mode, no free workers): page-sample here too.
+       * The fraction is computed over the summed page count of every target heap and the same
+       * deterministic per-VPID predicate is applied, so a partitioned table is sampled uniformly
+       * across its partitions. The pages are pre-picked from each heap's file allocation bitmap
+       * (ftab) and only the picked pages are fixed, so the sampling saves page I/O here exactly
+       * like on the parallel path. */
+      int serial_npages = 0;
+      for (const std::pair<OID, HFID> &tgt : targets)
+	{
+	  /* allocation metadata only -- see reserve_and_split (): heap_get_num_objects () would
+	   * walk every page of every target heap just to refresh best-space statistics */
+	  int np = 0;
+	  if (file_get_num_user_pages (thread_p, &tgt.second.vfid, &np) == NO_ERROR && np > 0)
+	    {
+	      /* minus each heap's header page, which the walker skips (see reserve_and_split) */
+	      serial_npages += np - 1;
+	    }
+	  else
+	    {
+	      er_clear ();
+	    }
+	}
+      const double serial_fraction = histogram_compute_sample_fraction (serial_npages, sample_size, with_fullscan);
+      const std::uint64_t serial_threshold =
+	      (serial_fraction < 1.0) ? (std::uint64_t) (serial_fraction * (double) UINT64_MAX) : UINT64_MAX;
+
+      /* one collector per column; NULL for unsupported types (their blob stays NULL). Under the
+       * engine's non-throwing operator new a failed allocation also yields NULL -- for a SUPPORTED
+       * type that is an OOM and must fail the request, not silently drop the column's statistics. */
+      memory.keep (memory.reserve (sample_set_bytes (attr_types, attr_cnt, sample_size),
+				   sample_set_bytes (attr_types, attr_cnt, sample_size)));
+      for (i = 0; i < attr_cnt; i++)
+	{
+	  collectors[i] = make_col_collector (qhid, attr_ids[i], attr_types[i], (std::size_t) sample_size,
+					      (std::uint64_t) sample_seed);
+	  if (collectors[i] == NULL && category_of (attr_types[i]) != value_category::unsupported)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (col_collector_t<double>));
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto cleanup;
+	    }
+	  if (collectors[i] != NULL && attr_unique != NULL && attr_unique[i])
+	    {
+	      collectors[i]->unique = true;
+	    }
+	  if (collectors[i] != NULL && serial_threshold != UINT64_MAX)
+	    {
+	      collectors[i]->begin_sampled_scan ();
+	    }
+	}
+
+      /* the caller stores statistics for every partition too: count them here, or it would have to read every partition
+       * again. A page sample cannot tell the NDV of one partition. */
+      count_partitions = (out_parts != NULL && serial_threshold == UINT64_MAX && !targets.empty ()
+			  && !OID_EQ (&targets[0].first, class_oid));
       if (count_partitions)
 	{
-	  /* feed an empty sketch, to be merged with the one of the partitions before when this one is done */
+	  error = stats_alloc_partition_ndv (out_parts, (int) targets.size (), attr_cnt);
+	  if (error != NO_ERROR)
+	    {
+	      goto cleanup;
+	    }
+	  try
+	    {
+	      hll_before.resize (attr_cnt);
+	      null_rows_before.resize (attr_cnt, 0);
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      (size_t) attr_cnt * cubsampling::hyperloglog::M);
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto cleanup;
+	    }
+	}
+
+      /* shared scan over every target heap: each row of the picked pages feeds every column's
+       * reservoir. The page set of each heap comes from its ftab, so unpicked pages are never
+       * fixed. */
+      for (const std::pair<OID, HFID> &tgt : targets)
+	{
+	  const OID *tgt_oid = &tgt.first;
+	  const HFID *tgt_hfid = &tgt.second;
+	  std::int64_t tgt_rows = 0;
+
+	  if (count_partitions)
+	    {
+	      /* feed an empty sketch, to be merged with the one of the partitions before when this one is done */
+	      for (i = 0; i < attr_cnt; i++)
+		{
+		  if (collectors[i] != NULL)
+		    {
+		      std::swap (hll_before[i], collectors[i]->m_hll);
+		      collectors[i]->m_hll.clear ();
+		      null_rows_before[i] = collectors[i]->null_rows;
+		    }
+		}
+	    }
+
+	  /* on failure file_get_all_data_sectors () frees what it allocated and leaves the collector empty */
+	  FILE_FTAB_COLLECTOR ftab_collector = FILE_FTAB_COLLECTOR_INITIALIZER;
+	  if (file_get_all_data_sectors (thread_p, &tgt_hfid->vfid, &ftab_collector) != NO_ERROR)
+	    {
+	      ASSERT_ERROR_AND_SET (error);
+	      goto cleanup;
+	    }
+
+	  {
+	    struct ftab_guard
+	    {
+	      THREAD_ENTRY *thr;
+	      FILE_FTAB_COLLECTOR *collector;
+	      ~ftab_guard ()
+	      {
+		if (collector->partsect_ftab != NULL)
+		  {
+		    db_private_free_and_init (thr, collector->partsect_ftab);
+		  }
+	      }
+	    } fguard { thread_p, &ftab_collector };
+	    ftab_set tgt_ftab;
+	    tgt_ftab.convert (&ftab_collector);
+	    if (ftab_collector.partsect_ftab != NULL)
+	      {
+		db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
+	      }
+
+	    ftab_page_walker walker (std::move (tgt_ftab));
+	    walker.set_page_sample (serial_fraction, (std::uint64_t) sample_seed,
+				    histogram_scan_should_demote_pages (serial_npages));
+
+	    error = scan_ftab_partition_multi (thread_p, tgt_oid, tgt_hfid, attr_ids, attr_cnt, snapshot, walker,
+					       collectors, &tgt_rows, NULL /* abort_flag */);
+	    serial_pages_seen += walker.pages_seen ();
+	    serial_pages_kept += walker.pages_kept ();
+	  }
+	  if (error != NO_ERROR)
+	    {
+	      goto cleanup;
+	    }
+	  total_rows += tgt_rows;
+
+	  if (count_partitions)
+	    {
+	      const std::size_t part = &tgt - targets.data ();
+	      INT64 *part_values = out_parts->part_ndv + part * STATS_PARTITION_NDV_SIZE (attr_cnt);
+
+	      out_parts->part_oids[part] = *tgt_oid;
+	      part_values[0] = tgt_rows;
+	      for (i = 0; i < attr_cnt; i++)
+		{
+		  if (collectors[i] == NULL)
+		    {
+		      part_values[1 + i] = -1;	/* unsupported type */
+		      continue;
+		    }
+		  const std::int64_t part_nulls = collectors[i]->null_rows - null_rows_before[i];
+		  part_values[1 + i] = collectors[i]->estimate_ndv_of_non_null (tgt_rows - part_nulls);
+		  collectors[i]->m_hll.merge (hll_before[i]);
+		}
+	    }
+	}
+
+      if (serial_fraction < 1.0 && serial_pages_seen > 0 && serial_pages_kept == 0)
+	{
+	  /* the deterministic page filter kept no page at all: expanding an empty sample would
+	   * overwrite the real statistics with "empty table" values (rows = 0, every NDV = 0), and
+	   * retrying with the same seed is a no-op since the filter is deterministic per VPID --
+	   * so retry once as a full scan (see parallel_scan_merge_multi for the parallel twin).
+	   * The zero-kept pass fixed no data page, so the wasted work is the ftab walk only. */
+	  er_log_debug (ARG_FILE_LINE,
+			"histogram serial scan: page filter kept 0 of %lld data pages; retrying as a full scan\n",
+			(long long) serial_pages_seen);
+	  for (i = 0; i < attr_cnt; i++)
+	    {
+	      delete_col_collector (collectors[i]);
+	      collectors[i] = NULL;
+	    }
+	  memory.release ();
+	  return xhistogram_build_multi_by_fullscan_reservoir (thread_p, class_oid, hfid, attr_ids, attr_types,
+		 attr_unique, attr_cnt, max_buckets, sample_size,
+		 true /* with_fullscan */, sample_seed, null_frequency,
+		 histogram_blob, blob_length, out_ndv, out_total_rows,
+		 out_pages_seen, out_pages_kept, out_parts);
+	}
+
+      if (out_pages_seen != NULL)
+	{
+	  *out_pages_seen = serial_pages_seen;
+	}
+      if (out_pages_kept != NULL)
+	{
+	  *out_pages_kept = serial_pages_kept;
+	}
+
+      if (serial_fraction < 1.0 && serial_pages_kept > 0)
+	{
+	  /* expand the sampled counts to population estimates -- by the fraction the scan actually
+	   * realized (kept/seen pages), not the metadata estimate (see parallel_scan_merge_multi) */
+	  const double inv_fraction = (double) serial_pages_seen / (double) serial_pages_kept;
+	  total_rows = (std::int64_t) ((double) total_rows * inv_fraction + 0.5);
 	  for (i = 0; i < attr_cnt; i++)
 	    {
 	      if (collectors[i] != NULL)
 		{
-		  std::swap (hll_before[i], collectors[i]->m_hll);
-		  collectors[i]->m_hll.clear ();
-		  null_rows_before[i] = collectors[i]->null_rows;
+		  collectors[i]->apply_sample_expansion (inv_fraction);
 		}
 	    }
 	}
 
-      /* on failure file_get_all_data_sectors () frees what it allocated and leaves the collector empty */
-      FILE_FTAB_COLLECTOR ftab_collector = FILE_FTAB_COLLECTOR_INITIALIZER;
-      if (file_get_all_data_sectors (thread_p, &tgt_hfid->vfid, &ftab_collector) != NO_ERROR)
+      *out_total_rows = total_rows;
+      for (i = 0; i < attr_cnt; i++)
 	{
-	  ASSERT_ERROR_AND_SET (error);
-	  goto cleanup;
-	}
-
-      {
-	struct ftab_guard
-	{
-	  THREAD_ENTRY *thr;
-	  FILE_FTAB_COLLECTOR *collector;
-	  ~ftab_guard ()
-	  {
-	    if (collector->partsect_ftab != NULL)
-	      {
-		db_private_free_and_init (thr, collector->partsect_ftab);
-	      }
-	  }
-	} fguard { thread_p, &ftab_collector };
-	ftab_set tgt_ftab;
-	tgt_ftab.convert (&ftab_collector);
-	if (ftab_collector.partsect_ftab != NULL)
-	  {
-	    db_private_free_and_init (thread_p, ftab_collector.partsect_ftab);
-	  }
-
-	ftab_page_walker walker (std::move (tgt_ftab));
-	walker.set_page_sample (serial_fraction, (std::uint64_t) sample_seed,
-				histogram_scan_should_demote_pages (serial_npages));
-
-	error = scan_ftab_partition_multi (thread_p, tgt_oid, tgt_hfid, attr_ids, attr_cnt, snapshot, walker,
-					   collectors, &tgt_rows, NULL /* abort_flag */);
-	serial_pages_seen += walker.pages_seen ();
-	serial_pages_kept += walker.pages_kept ();
-      }
-      if (error != NO_ERROR)
-	{
-	  goto cleanup;
-	}
-      total_rows += tgt_rows;
-
-      if (count_partitions)
-	{
-	  const std::size_t part = &tgt - targets.data ();
-	  INT64 *part_values = out_parts->part_ndv + part * STATS_PARTITION_NDV_SIZE (attr_cnt);
-
-	  out_parts->part_oids[part] = *tgt_oid;
-	  part_values[0] = tgt_rows;
-	  for (i = 0; i < attr_cnt; i++)
+	  if (collectors[i] == NULL)
 	    {
-	      if (collectors[i] == NULL)
+	      continue;
+	    }
+	  histogram_blob[i] = collectors[i]->build (thread_p, max_buckets, total_rows, &blob_length[i], qhid);
+	  if (histogram_blob[i] == NULL)
+	    {
+	      /* A supported column whose histogram blob failed to build (OOM / serialization). Fail the
+	       * whole request: reporting success here lets the caller persist this column's new NDV and
+	       * null_frequency while the stale histogram_values blob remains, mixing old and new stats in
+	       * one catalog row. (An all-null column still yields a valid header-only blob, not NULL.) */
+	      error = er_errid ();
+	      if (error == NO_ERROR)
 		{
-		  part_values[1 + i] = -1;	/* unsupported type */
-		  continue;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+		  error = ER_GENERIC_ERROR;
 		}
-	      const std::int64_t part_nulls = collectors[i]->null_rows - null_rows_before[i];
-	      part_values[1 + i] = collectors[i]->estimate_ndv_of_non_null (tgt_rows - part_nulls);
-	      collectors[i]->m_hll.merge (hll_before[i]);
+	      goto cleanup;
 	    }
-	}
-    }
-
-  if (serial_fraction < 1.0 && serial_pages_seen > 0 && serial_pages_kept == 0)
-    {
-      /* the deterministic page filter kept no page at all: expanding an empty sample would
-       * overwrite the real statistics with "empty table" values (rows = 0, every NDV = 0), and
-       * retrying with the same seed is a no-op since the filter is deterministic per VPID --
-       * so retry once as a full scan (see parallel_scan_merge_multi for the parallel twin).
-       * The zero-kept pass fixed no data page, so the wasted work is the ftab walk only. */
-      er_log_debug (ARG_FILE_LINE,
-		    "histogram serial scan: page filter kept 0 of %lld data pages; retrying as a full scan\n",
-		    (long long) serial_pages_seen);
-      for (i = 0; i < attr_cnt; i++)
-	{
-	  delete_col_collector (collectors[i]);
-	  collectors[i] = NULL;
-	}
-      memory.release ();
-      return xhistogram_build_multi_by_fullscan_reservoir (thread_p, class_oid, hfid, attr_ids, attr_types,
-	     attr_unique, attr_cnt, max_buckets, sample_size,
-	     true /* with_fullscan */, sample_seed, null_frequency,
-	     histogram_blob, blob_length, out_ndv, out_total_rows,
-	     out_pages_seen, out_pages_kept, out_parts);
-    }
-
-  if (out_pages_seen != NULL)
-    {
-      *out_pages_seen = serial_pages_seen;
-    }
-  if (out_pages_kept != NULL)
-    {
-      *out_pages_kept = serial_pages_kept;
-    }
-
-  if (serial_fraction < 1.0 && serial_pages_kept > 0)
-    {
-      /* expand the sampled counts to population estimates -- by the fraction the scan actually
-       * realized (kept/seen pages), not the metadata estimate (see parallel_scan_merge_multi) */
-      const double inv_fraction = (double) serial_pages_seen / (double) serial_pages_kept;
-      total_rows = (std::int64_t) ((double) total_rows * inv_fraction + 0.5);
-      for (i = 0; i < attr_cnt; i++)
-	{
-	  if (collectors[i] != NULL)
+	  out_ndv[i] = collectors[i]->ndv;
+	  if (total_rows > 0)
 	    {
-	      collectors[i]->apply_sample_expansion (inv_fraction);
+	      null_frequency[i] = (double) collectors[i]->null_rows / (double) total_rows;
 	    }
-	}
-    }
-
-  *out_total_rows = total_rows;
-  for (i = 0; i < attr_cnt; i++)
-    {
-      if (collectors[i] == NULL)
-	{
-	  continue;
-	}
-      histogram_blob[i] = collectors[i]->build (thread_p, max_buckets, total_rows, &blob_length[i], qhid);
-      if (histogram_blob[i] == NULL)
-	{
-	  /* A supported column whose histogram blob failed to build (OOM / serialization). Fail the
-	   * whole request: reporting success here lets the caller persist this column's new NDV and
-	   * null_frequency while the stale histogram_values blob remains, mixing old and new stats in
-	   * one catalog row. (An all-null column still yields a valid header-only blob, not NULL.) */
-	  error = er_errid ();
-	  if (error == NO_ERROR)
+	  if (blob_length[i] <= 0)
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	      error = ER_GENERIC_ERROR;
+	      db_private_free_and_init (thread_p, histogram_blob[i]);
+	      histogram_blob[i] = NULL;
 	    }
-	  goto cleanup;
 	}
-      out_ndv[i] = collectors[i]->ndv;
-      if (total_rows > 0)
-	{
-	  null_frequency[i] = (double) collectors[i]->null_rows / (double) total_rows;
-	}
-      if (blob_length[i] <= 0)
-	{
-	  db_private_free_and_init (thread_p, histogram_blob[i]);
-	  histogram_blob[i] = NULL;
-	}
-    }
-  error = NO_ERROR;
+      error = NO_ERROR;
 
 cleanup:
       for (i = 0; i < attr_cnt; i++)
@@ -3353,162 +3353,162 @@ xstats_collect_ndv_by_fullscan_reservoir (THREAD_ENTRY *thread_p, const OID *cla
 #endif /* SERVER_MODE */
 
       cubmem::vector<value_category> cats (qhid, attr_cnt);
-  cubmem::vector<cubsampling::hyperloglog> hlls (qhid, attr_cnt);
-  cubmem::vector<INT64> nn (qhid, attr_cnt, 0);	/* exact non-null rows per column */
-  for (i = 0; i < attr_cnt; i++)
-    {
-      cats[i] = category_of (attr_types[i]);
-      out_ndv[i] = -1;		/* unsupported / not computed by default */
-    }
-
-  PAGEID ndv_cur_pageid = NULL_PAGEID;
-  short ndv_cur_volid = -1;
-
-  error = heap_scancache_start (thread_p, &scan_cache, hfid, class_oid, true /* cache_last_fix_page */, snapshot);
-  if (error != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return error;
-    }
-  scancache_inited = true;
-
-  error = heap_attrinfo_start (thread_p, class_oid, attr_cnt, attr_ids, &attr_info);
-  if (error != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      goto cleanup;
-    }
-  attrinfo_inited = true;
-
-  OID_SET_NULL (&inst_oid);
-  scan_class_oid = *class_oid;
-
-  while (true)
-    {
-      /* reset recdes before every fetch (mirrors the executor's heap scan): a stale PEEK
-       * pointer left by the previous row makes heap_get_visible_version_from_log () treat
-       * recdes as a caller-supplied buffer and fail with S_DOESNT_FIT when a concurrently
-       * updated row's visible version must be read from the undo log */
-      recdes.data = NULL;
-      sc =
-	      heap_next (thread_p, hfid, &scan_class_oid, &inst_oid, &recdes, &scan_cache, PEEK,
-			 HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
-      if (sc != S_SUCCESS)
+      cubmem::vector<cubsampling::hyperloglog> hlls (qhid, attr_cnt);
+      cubmem::vector<INT64> nn (qhid, attr_cnt, 0);	/* exact non-null rows per column */
+      for (i = 0; i < attr_cnt; i++)
 	{
-	  break;
+	  cats[i] = category_of (attr_types[i]);
+	  out_ndv[i] = -1;		/* unsupported / not computed by default */
 	}
-      if (inst_oid.pageid != ndv_cur_pageid || inst_oid.volid != ndv_cur_volid)
+
+      PAGEID ndv_cur_pageid = NULL_PAGEID;
+      short ndv_cur_volid = -1;
+
+      error = heap_scancache_start (thread_p, &scan_cache, hfid, class_oid, true /* cache_last_fix_page */, snapshot);
+      if (error != NO_ERROR)
 	{
-	  bool ndv_continue_checking = true;
-
-	  ndv_cur_pageid = inst_oid.pageid;
-	  ndv_cur_volid = inst_oid.volid;
-	  if (logtb_is_interrupted (thread_p, true, &ndv_continue_checking))
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-	      error = ER_INTERRUPTED;
-	      goto cleanup;
-	    }
+	  ASSERT_ERROR ();
+	  return error;
 	}
-      (*out_total_rows)++;
+      scancache_inited = true;
 
-      error = heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &recdes, &attr_info);
+      error = heap_attrinfo_start (thread_p, class_oid, attr_cnt, attr_ids, &attr_info);
       if (error != NO_ERROR)
 	{
 	  ASSERT_ERROR ();
 	  goto cleanup;
 	}
+      attrinfo_inited = true;
 
+      OID_SET_NULL (&inst_oid);
+      scan_class_oid = *class_oid;
+
+      while (true)
+	{
+	  /* reset recdes before every fetch (mirrors the executor's heap scan): a stale PEEK
+	   * pointer left by the previous row makes heap_get_visible_version_from_log () treat
+	   * recdes as a caller-supplied buffer and fail with S_DOESNT_FIT when a concurrently
+	   * updated row's visible version must be read from the undo log */
+	  recdes.data = NULL;
+	  sc =
+		  heap_next (thread_p, hfid, &scan_class_oid, &inst_oid, &recdes, &scan_cache, PEEK,
+			     HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
+	  if (sc != S_SUCCESS)
+	    {
+	      break;
+	    }
+	  if (inst_oid.pageid != ndv_cur_pageid || inst_oid.volid != ndv_cur_volid)
+	    {
+	      bool ndv_continue_checking = true;
+
+	      ndv_cur_pageid = inst_oid.pageid;
+	      ndv_cur_volid = inst_oid.volid;
+	      if (logtb_is_interrupted (thread_p, true, &ndv_continue_checking))
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+		  error = ER_INTERRUPTED;
+		  goto cleanup;
+		}
+	    }
+	  (*out_total_rows)++;
+
+	  error = heap_attrinfo_read_dbvalues (thread_p, &inst_oid, &recdes, &attr_info);
+	  if (error != NO_ERROR)
+	    {
+	      ASSERT_ERROR ();
+	      goto cleanup;
+	    }
+
+	  for (i = 0; i < attr_cnt; i++)
+	    {
+	      if (cats[i] == value_category::unsupported)
+		{
+		  continue;
+		}
+	      DB_VALUE *v = attrinfo_value_at (&attr_info, i, attr_ids[i]);
+	      if (v == NULL || DB_IS_NULL (v))
+		{
+		  continue;		/* NULLs do not feed the NDV reservoir */
+		}
+	      std::uint64_t h;
+	      if (ndv_hll_hash (v, cats[i], h))
+		{
+		  hlls[i].add_hash (h);
+		  nn[i]++;
+		}
+	    }
+	}
+
+      if (sc != S_END)
+	{
+	  /* make sure an er message exists: ER_FAILED alone reaches the client as "(null)" */
+	  if (er_errid () == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	    }
+	  ASSERT_ERROR_AND_SET (error);
+	  goto cleanup;
+	}
+
+      /* per-column NDV from the HyperLogLog sketch (frequency-blind; matches the parallel path) */
+      if (out_sketches != NULL)
+	{
+	  cubmem::heap_id skid = cubmem::req_heap_id (SHMEM_ID_CATALOG_REPR);
+#if defined (SERVER_MODE)
+	  *out_sketches = cubmem::alloc_new<stats_ndv_sketch_set> (skid, skid);
+#else
+	  *out_sketches = new stats_ndv_sketch_set (skid);
+#endif
+	  if (*out_sketches == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (stats_ndv_sketch_set));
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      goto cleanup;
+	    }
+	}
       for (i = 0; i < attr_cnt; i++)
 	{
 	  if (cats[i] == value_category::unsupported)
 	    {
 	      continue;
 	    }
-	  DB_VALUE *v = attrinfo_value_at (&attr_info, i, attr_ids[i]);
-	  if (v == NULL || DB_IS_NULL (v))
+	  INT64 n_nn = nn[i];
+	  if (n_nn == 0)
 	    {
-	      continue;		/* NULLs do not feed the NDV reservoir */
+	      out_ndv[i] = 0;       /* all-NULL column */
 	    }
-	  std::uint64_t h;
-	  if (ndv_hll_hash (v, cats[i], h))
+	  else
 	    {
-	      hlls[i].add_hash (h);
-	      nn[i]++;
+	      INT64 v = (INT64) (hlls[i].estimate () + 0.5);
+	      if (v < 1)
+		{
+		  v = 1;
+		}
+	      if (v > n_nn)
+		{
+		  v = n_nn;
+		}
+	      out_ndv[i] = v;
 	    }
-	}
-    }
-
-  if (sc != S_END)
-    {
-      /* make sure an er message exists: ER_FAILED alone reaches the client as "(null)" */
-      if (er_errid () == NO_ERROR)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	}
-      ASSERT_ERROR_AND_SET (error);
-      goto cleanup;
-    }
-
-  /* per-column NDV from the HyperLogLog sketch (frequency-blind; matches the parallel path) */
-  if (out_sketches != NULL)
-    {
-      cubmem::heap_id skid = cubmem::req_heap_id (SHMEM_ID_CATALOG_REPR);
-#if defined (SERVER_MODE)
-      *out_sketches = cubmem::alloc_new<stats_ndv_sketch_set> (skid, skid);
-#else
-      *out_sketches = new stats_ndv_sketch_set (skid);
-#endif
-      if (*out_sketches == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (stats_ndv_sketch_set));
-	  error = ER_OUT_OF_VIRTUAL_MEMORY;
-	  goto cleanup;
-	}
-    }
-  for (i = 0; i < attr_cnt; i++)
-    {
-      if (cats[i] == value_category::unsupported)
-	{
-	  continue;
-	}
-      INT64 n_nn = nn[i];
-      if (n_nn == 0)
-	{
-	  out_ndv[i] = 0;       /* all-NULL column */
-	}
-      else
-	{
-	  INT64 v = (INT64) (hlls[i].estimate () + 0.5);
-	  if (v < 1)
+	  if (out_sketches != NULL)
 	    {
-	      v = 1;
-	    }
-	  if (v > n_nn)
-	    {
-	      v = n_nn;
-	    }
-	  out_ndv[i] = v;
-	}
-      if (out_sketches != NULL)
-	{
-	  try
-	    {
-	      /* same STL-allocation exposure as the parallel path: fail this request with an
-	       * error instead of letting std::bad_alloc terminate the server */
-	      (*out_sketches)->cols.emplace_back (cubmem::heap_id ((*out_sketches)->m_heap_id), attr_ids[i], n_nn,
-						  hlls[i]);
-	    }
-	  catch (const std::bad_alloc &)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
-	      stats_ndv_sketch_set_free (*out_sketches);
-	      *out_sketches = NULL;
-	      error = ER_OUT_OF_VIRTUAL_MEMORY;
-	      goto cleanup;
+	      try
+		{
+		  /* same STL-allocation exposure as the parallel path: fail this request with an
+		   * error instead of letting std::bad_alloc terminate the server */
+		  (*out_sketches)->cols.emplace_back (cubmem::heap_id ((*out_sketches)->m_heap_id), attr_ids[i], n_nn,
+						      hlls[i]);
+		}
+	      catch (const std::bad_alloc &)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+		  stats_ndv_sketch_set_free (*out_sketches);
+		  *out_sketches = NULL;
+		  error = ER_OUT_OF_VIRTUAL_MEMORY;
+		  goto cleanup;
+		}
 	    }
 	}
-    }
 
       error = NO_ERROR;
     }

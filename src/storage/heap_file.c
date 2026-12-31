@@ -38864,22 +38864,22 @@ heap_unpack_append_pages_log_data (const LOG_RCV * recv, HFID * hfid, OID * clas
     }
 
   try
-    {
-      heap_pages_array.reserve (array_size);
-      for (size_t i = 0; i < array_size; i++)
-	{
-	  VPID vpid;
+  {
+    heap_pages_array.reserve (array_size);
+    for (size_t i = 0; i < array_size; i++)
+      {
+	VPID vpid;
 
-	  OR_GET_VPID (recv->data + offset, &vpid);
-	  offset += DISK_VPID_ALIGNED_SIZE;
-	  heap_pages_array.push_back (vpid);
-	}
-    }
+	OR_GET_VPID (recv->data + offset, &vpid);
+	offset += DISK_VPID_ALIGNED_SIZE;
+	heap_pages_array.push_back (vpid);
+      }
+  }
   catch (const std::bad_alloc &)
-    {
-      heap_pages_array.clear ();
-      return cubmem::ensure_out_of_memory_error ();
-    }
+  {
+    heap_pages_array.clear ();
+    return cubmem::ensure_out_of_memory_error ();
+  }
 
   assert (offset == recv_length);
   return NO_ERROR;

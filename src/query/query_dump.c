@@ -3335,14 +3335,14 @@ qdump_hash_build_number (const xasl_node * build_xasl)
 	}
     }
   try
-    {
-      qdump_Stats_hash_builds.push_back (build_xasl);
-    }
+  {
+    qdump_Stats_hash_builds.push_back (build_xasl);
+  }
   catch (const std::bad_alloc &)
-    {
-      /* Keep trace dumping from unwinding plain-C callers that hold private buffers. */
-      return (int) i + 1;
-    }
+  {
+    /* Keep trace dumping from unwinding plain-C callers that hold private buffers. */
+    return (int) i + 1;
+  }
   return (int) i + 1;
 }
 
