@@ -67,9 +67,10 @@ master_util_config_startup (const char *db_name, int *port_id)
  * master_util_wait_proc_terminate()
  *   return: none
  *   pid(in)
+ *   is_stop_requested(in): the wait ends early when this function returns true; can be NULL
  */
 void
-master_util_wait_proc_terminate (int pid)
+master_util_wait_proc_terminate (int pid, bool (*is_stop_requested) (void))
 {
 #if defined(WINDOWS)
   HANDLE h;
@@ -83,6 +84,8 @@ master_util_wait_proc_terminate (int pid)
   while (1)
     {
       if (kill (pid, 0) < 0)
+	break;
+      if (is_stop_requested != NULL && is_stop_requested ())
 	break;
       SLEEP_MILISEC (0, 100);
     }

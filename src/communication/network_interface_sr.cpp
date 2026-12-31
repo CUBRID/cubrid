@@ -519,7 +519,9 @@ server_capabilities (void)
     }
   if (HA_GET_MODE () == HA_MODE_REPLICA)
     {
-      assert_release (css_ha_server_state () == HA_SERVER_STATE_STANDBY);
+      /* NET_CAP_HA_REPLICA depends only on ha_mode. A replica is not always in standby state; changemode can put it
+       * into maintenance or to-be-standby. Connections in those states are decided by NET_CAP_REMOTE_DISABLED above
+       * and by css_check_ha_server_state_for_client () in xboot_register_client (). */
       capabilities |= NET_CAP_HA_REPLICA;
     }
 
@@ -11000,6 +11002,35 @@ slocator_upgrade_instances_domain (THREAD_ENTRY *thread_p, unsigned int rid, cha
     }
 
   ptr = or_pack_int (reply, success);
+  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+}
+
+/*
+ * slocator_relocate_lobs - see xlocator_relocate_lobs ()
+ *
+ * return:
+ *
+ *   rid(in):
+ *   request(in):
+ *   reqlen(in):
+ */
+void
+slocator_relocate_lobs (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
+{
+  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  OID class_oid;
+  int error;
+
+  (void) or_unpack_oid (request, &class_oid);
+
+  error = xlocator_relocate_lobs (thread_p, &class_oid);
+  if (error != NO_ERROR)
+    {
+      (void) return_error_to_client (thread_p, rid);
+    }
+
+  (void) or_pack_int (reply, error);
   css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
 }
 
