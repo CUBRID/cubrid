@@ -364,7 +364,7 @@ namespace cubload
       void end_after_exception (cubthread::entry &thread_ref)
       {
 	driver *driver = thread_ref.m_loaddb_driver;
-	LOG_WORK_START no_transaction = { NULL, NULL_TRANID, TRAN_ACTIVE, NULL_LSA, -1 };
+	LOG_WORK_START no_transaction = { NULL, NULL_TRANID, TRAN_ACTIVE, NULL_LSA, -1, 0, -1 };
 
 	if (m_was_session_notified)
 	  {
