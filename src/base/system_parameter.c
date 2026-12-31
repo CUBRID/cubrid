@@ -9828,13 +9828,13 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	}
     }
 #endif
-#if !defined (SERVER_MODE)
-  if (PRM_IS_STRING (prm) && PRM_IS_FOR_QRY_STRING (prm) && strlen (value) > PRM_QRY_STRING_VALUE_MAX_LENGTH)
+  /* sysprm_print_parameters_for_qry_string () has to print all of these values into one buffer. A client that does not
+   * set timezone takes the value of server_timezone for it, so the server must refuse what the client would refuse. */
+  if (PRM_IS_STRING (prm) && (PRM_IS_FOR_QRY_STRING (prm) || prm->id == PRM_ID_SERVER_TIMEZONE)
+      && strlen (value) > PRM_QRY_STRING_VALUE_MAX_LENGTH)
     {
-      /* sysprm_print_parameters_for_qry_string () has to print all of these values into one buffer */
       return PRM_ERR_BAD_VALUE;
     }
-#endif /* !SERVER_MODE */
 
   if (set_max || set_min)
     {
