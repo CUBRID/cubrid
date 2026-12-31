@@ -7237,8 +7237,8 @@ pt_apply_expressions_definition (PARSER_CONTEXT * parser, PT_NODE ** node)
       expr->type_enum = pt_expr_get_return_type (expr, sig);
     }
 
-  /* re-read arguments to include the wrapped-cast */
-  arg1 = expr->info.expr.arg1;
+  /* re-read arguments to include the wrapped-cast; NVL2 returns its second or third argument, never its first */
+  arg1 = (op == PT_NVL2) ? expr->info.expr.arg3 : expr->info.expr.arg1;
   arg2 = expr->info.expr.arg2;
 
   if (PT_IS_PARAMETERIZED_TYPE (expr->type_enum)
@@ -13747,8 +13747,11 @@ pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_
 	  dt->info.data_type.dec_precision = DB_DEFAULT_NUMERIC_SCALE;
 	  dt->info.data_type.units = 0;
 	}
-      else if ((arg1->type_enum != arg2->type_enum) && pt_is_op_with_forced_common_type (op))
+      else if ((arg1->type_enum != arg2->type_enum || arg1->type_enum != common_type)
+	       && pt_is_op_with_forced_common_type (op))
 	{
+	  /* the precision of another type is not a length of the common type: an INTEGER of 10 digits is up to 11
+	   * characters */
 	  dt->info.data_type.precision = TP_FLOATING_PRECISION_VALUE;
 	  dt->info.data_type.dec_precision = 0;
 	  dt->info.data_type.units = 0;
