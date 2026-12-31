@@ -8609,7 +8609,10 @@ scan_bitmap_marks::init (THREAD_ENTRY *thread_p, const VFID *heap_vfid, int nwor
 	}
       catch (const std::bad_alloc &)
 	{
-	  ASSERT_ERROR ();
+	  if (er_errid () == NO_ERROR)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	    }
 	  db_private_free_and_init (thread_p, collector.partsect_ftab);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}

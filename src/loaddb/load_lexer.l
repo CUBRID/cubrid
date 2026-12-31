@@ -34,6 +34,7 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #include "lz4.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -1320,13 +1321,23 @@ cubload::scanner::set_ldr_data_format (int data_format, int format_version, int 
 void *
 yyalloc (yy_size_t size)
 {
-  return cubload::load_alloc (cubload::load_heap_id (), size);
+  void *p = cubload::load_alloc (cubload::load_heap_id (), size);
+  if (p == nullptr && size > 0)
+    {
+      throw std::bad_alloc ();
+    }
+  return p;
 }
 
 void *
 yyrealloc (void *ptr, yy_size_t size)
 {
-  return cubload::load_realloc (cubload::load_heap_id (), ptr, size);
+  void *p = cubload::load_realloc (cubload::load_heap_id (), ptr, size);
+  if (p == nullptr && size > 0)
+    {
+      throw std::bad_alloc ();
+    }
+  return p;
 }
 
 void

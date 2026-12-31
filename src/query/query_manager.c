@@ -1406,11 +1406,15 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
 
   /* Note: qexec_execute_query() returns listid (NOT NULL) even if an error was occurred. We should check the error
    * condition and free listid. */
-  if (query_p->errid < 0)
+  if (query_p->errid < 0 || query_p->list_id == NULL)
     {				/* error has occurred */
       if (query_p->list_id)
 	{
 	  QFILE_FREE_AND_INIT_LIST_ID (query_p->list_id);
+	}
+      else if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID));
 	}
       /* error occurred during executing the query */
       goto exit_on_error;

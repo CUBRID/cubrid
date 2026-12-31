@@ -170,7 +170,19 @@ namespace cubload
     const load_str &content = batch_.get_content ();
     mem_streambuf buf (content.data (), content.size ());
     std::istream iss (&buf);
-    int parser_result = driver->parse (iss, batch_.get_line_offset ());
+    int parser_result;
+    try
+      {
+	parser_result = driver->parse (iss, batch_.get_line_offset ());
+      }
+    catch (const std::bad_alloc &)
+      {
+	if (er_errid () == NO_ERROR)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	  }
+	parser_result = -1;
+      }
 
     driver->get_object_loader ().destroy ();
 

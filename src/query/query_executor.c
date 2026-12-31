@@ -4340,6 +4340,7 @@ qexec_get_xasl_list_id (xasl_node * xasl)
       list_id = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
       if (list_id == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID));
 	  return (QFILE_LIST_ID *) NULL;
 	}
 
@@ -30326,6 +30327,11 @@ query_error:
     }
 
   list_id = qexec_get_xasl_list_id (xasl);
+  if (xasl->list_id != NULL && list_id == NULL)
+    {
+      qmgr_set_query_error (thread_p, query_id);
+      qfile_close_list (thread_p, xasl->list_id);
+    }
 
   /* set last_pgptr->next_vpid to NULL */
   if (list_id && list_id->last_pgptr != NULL)
