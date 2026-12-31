@@ -369,6 +369,7 @@ static PARSER_VARCHAR *pt_print_alter_serial (PARSER_CONTEXT * parser, PT_NODE *
 static PARSER_VARCHAR *pt_print_alter_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_alter_trigger (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_alter_user (PARSER_CONTEXT * parser, PT_NODE * p);
+static PARSER_VARCHAR *pt_print_and_operand (PARSER_CONTEXT * parser, const PT_NODE * p);
 static PARSER_VARCHAR *pt_print_attach (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_attr_def (PARSER_CONTEXT * parser, PT_NODE * p);
 static PARSER_VARCHAR *pt_print_attr_ordering (PARSER_CONTEXT * parser, PT_NODE * p);
@@ -3636,6 +3637,33 @@ parser_print_tree_list (PARSER_CONTEXT * parser, const PT_NODE * node)
 }
 
 /*
+ * pt_print_and_operand () - print an operand of AND, IS in parentheses
+ *   return:
+ *   parser(in):
+ *   p(in):
+ *
+ * Note: IS is applied after AND, so without parentheses it would take the operands before it as well
+ */
+static PARSER_VARCHAR *
+pt_print_and_operand (PARSER_CONTEXT * parser, const PT_NODE * p)
+{
+  PARSER_VARCHAR *q = NULL, *r1;
+
+  r1 = pt_print_bytes (parser, p);
+
+  if ((PT_IS_EXPR_NODE_WITH_OPERATOR (p, PT_IS) || PT_IS_EXPR_NODE_WITH_OPERATOR (p, PT_IS_NOT))
+      && !p->info.expr.paren_type && !p->or_next)
+    {
+      q = pt_append_nulstring (parser, q, "(");
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, ")");
+      return q;
+    }
+
+  return r1;
+}
+
+/*
  * pt_print_and_list() - PRINT equivalent text for CNF predicate lists
  *   return:
  *   parser(in):
@@ -3668,7 +3696,14 @@ pt_print_and_list (PARSER_CONTEXT * parser, const PT_NODE * p)
 	  continue;
 	}
 
-      r1 = pt_print_bytes (parser, n);
+      if (p->next)
+	{
+	  r1 = pt_print_and_operand (parser, n);
+	}
+      else
+	{
+	  r1 = pt_print_bytes (parser, n);
+	}
 
       if (print_buf.length > 0)
 	{
@@ -11565,10 +11600,34 @@ pt_print_expr (PARSER_CONTEXT * parser, PT_NODE * p)
       q = pt_append_nulstring (parser, q, " not ");
       q = pt_append_varchar (parser, q, r1);
       break;
+    case PT_AND:
+      r1 = pt_print_and_operand (parser, p->info.expr.arg1);
+      r2 = pt_print_and_operand (parser, p->info.expr.arg2);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, pt_show_binopcode (p->info.expr.op));
+      q = pt_append_varchar (parser, q, r2);
+      break;
     case PT_EXISTS:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);
       q = pt_append_nulstring (parser, q, " exists ");
       q = pt_append_varchar (parser, q, r1);
+      break;
+    case PT_IS:
+    case PT_IS_NOT:
+      r1 = pt_print_bytes (parser, p->info.expr.arg1);
+      q = pt_append_varchar (parser, q, r1);
+      q = pt_append_nulstring (parser, q, pt_show_binopcode (p->info.expr.op));
+      if (p->info.expr.arg2 != NULL && p->info.expr.arg2->node_type == PT_VALUE
+	  && p->info.expr.arg2->type_enum == PT_TYPE_NULL)
+	{
+	  /* UNKNOWN is a NULL value, but IS NULL is another operator */
+	  q = pt_append_nulstring (parser, q, "unknown");
+	}
+      else
+	{
+	  r2 = pt_print_bytes (parser, p->info.expr.arg2);
+	  q = pt_append_varchar (parser, q, r2);
+	}
       break;
     case PT_MODULUS:
       r1 = pt_print_bytes (parser, p->info.expr.arg1);

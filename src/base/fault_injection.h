@@ -82,6 +82,11 @@ typedef enum
 						 * it took the page's oldest unflushed LSA and before it writes */
   FI_TEST_PAGE_BUFFER_DAEMON_ALLOC_FAIL = 100240,	/* fail the start of the page flush daemon as out of memory */
 
+  /* DOUBLE WRITE BUFFER (100300 ~ 100399) */
+  FI_TEST_DWB_FLUSH_BLOCK_WRITE_FAIL = 100300,	/* (FI_INSERTED only) the first write of a block to the double write
+						 * volume after the code is set fails as an I/O error, once in
+						 * the process */
+
   /* FILE MANAGER */
   FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER = 200000,	/* unused */
   FI_TEST_FILE_MANAGER_DESTROY_HOLD = 200001,	/* hold a destroy after its pages are discarded, before its sectors are freed */
@@ -93,6 +98,7 @@ typedef enum
 								 * its log flushed */
   FI_TEST_FILE_MANAGER_TRACKER_ITEM_BAD_ALLOC = 200005,	/* throw std::bad_alloc where a file tracker walk adds an
 							 * item to its sets, the tracker pages latched */
+  FI_TEST_FILE_MANAGER_OWNER_CLASS_READ_FAIL = 200006,	/* make cleanfiledb fail to read the class record of a file */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,

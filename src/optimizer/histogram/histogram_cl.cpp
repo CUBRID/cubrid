@@ -759,7 +759,6 @@ struct bind_refresh_spec
 
 struct bind_refresh_ctx
 {
-  std::vector<UINTPTR> priced;	/* specs whose columns a fingerprint prices with a value */
   std::vector<bind_refresh_spec> specs;
   std::vector<std::pair<DB_OBJECT *, bool>> checked;	/* class, and whether its check succeeded */
   bool failed;			/* a scratch allocation failed: refresh nothing */
@@ -878,100 +877,110 @@ bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
   return ok;
 }
 
-/* collect the specs whose columns the fingerprint prices with a value: the predicates bind_term_walk ()
- * prices (histogram_split_hv_range (), histogram_split_hv_predicate ()). Only their classes are checked;
- * a statement without one is not checked at all */
-static PT_NODE *
-bind_refresh_priced_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+/* the predicates of a statement that a fingerprint prices with a value, and the specs of their columns, both in
+ * tree order */
+struct bind_priced_nodes
 {
-  bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
-  PT_NODE *name = NULL;
+  std::vector<PT_NODE *> terms;	/* what histogram_split_hv_range () or histogram_split_hv_predicate () takes */
+  std::vector<PT_NODE *> specs;	/* with a class list; only those of a priced column once the walk is over */
+  bool failed;			/* a scratch allocation failed: the lists are not complete */
+};
 
-  if (!histogram_split_hv_range (parser, node, &name) && !histogram_split_hv_predicate (parser, node, &name, NULL,
-      NULL))
-    {
-      return node;
-    }
-  if (name != NULL && name->node_type == PT_DOT_)
-    {
-      name = pt_get_end_path_node (name);
-    }
-  if (name == NULL || name->node_type != PT_NAME)
-    {
-      return node;
-    }
-  for (UINTPTR id : ctx->priced)
-    {
-      if (id == name->info.name.spec_id)
-	{
-	  return node;
-	}
-    }
+static PT_NODE *
+bind_priced_nodes_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+{
+  bind_priced_nodes *found = (bind_priced_nodes *) arg;
+
   try
     {
-      ctx->priced.push_back (name->info.name.spec_id);
+      if (node->node_type == PT_SPEC)
+	{
+	  if (node->info.spec.flat_entity_list != NULL)
+	    {
+	      found->specs.push_back (node);
+	    }
+	}
+      else if (histogram_split_hv_range (parser, node, NULL)
+	       || histogram_split_hv_predicate (parser, node, NULL, NULL, NULL))
+	{
+	  found->terms.push_back (node);
+	}
     }
   catch (const std::bad_alloc &)
     {
-      ctx->failed = true;
+      found->failed = true;
       *continue_walk = PT_STOP_WALK;
     }
   return node;
 }
 
-/* bring the class cache of every class the statement reads up to the statistics on the server, and
- * remember for each spec its class list for the name walk */
-static PT_NODE *
-bind_refresh_class_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+/* find the predicates and the specs in one walk. Only the classes of these specs are checked by the refresh; a
+ * statement without a priced predicate is not checked at all */
+static void
+bind_find_priced_nodes (PARSER_CONTEXT *parser, PT_NODE *statement, bind_priced_nodes &found)
 {
-  bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
-  bind_refresh_spec spec;
-  std::size_t i;
-
-  if (node == NULL || node->node_type != PT_SPEC || node->info.spec.flat_entity_list == NULL)
+  found.failed = false;
+  (void) parser_walk_tree (parser, statement, bind_priced_nodes_walk, &found, NULL, NULL);
+  if (found.failed)
     {
-      return node;
+      return;
     }
-  for (i = 0; i < ctx->priced.size (); i++)
+
+  std::size_t kept = 0;
+  for (PT_NODE *spec : found.specs)
     {
-      if (ctx->priced[i] == node->info.spec.id)
+      for (PT_NODE *term : found.terms)
 	{
-	  break;
+	  PT_NODE *name = NULL;
+
+	  if (!histogram_split_hv_range (parser, term, &name))
+	    {
+	      (void) histogram_split_hv_predicate (parser, term, &name, NULL, NULL);
+	    }
+	  if (name != NULL && name->info.name.spec_id == spec->info.spec.id)
+	    {
+	      found.specs[kept++] = spec;
+	      break;
+	    }
 	}
     }
-  if (i == ctx->priced.size ())
-    {
-      /* no column of this spec is priced with a value */
-      return node;
-    }
+  found.specs.resize (kept);
+}
 
-  spec.spec_id = node->info.spec.id;
-  spec.classes = node->info.spec.flat_entity_list;
-  spec.refreshed = true;
+/* bring the class cache of every class of a priced spec up to the statistics on the server, and remember for
+ * each spec its class list for the name walk */
+static void
+bind_refresh_classes (bind_refresh_ctx *ctx, PT_NODE *const *spec_nodes, int n_specs)
+{
   try
     {
-      for (PT_NODE *c = spec.classes; c != NULL; c = c->next)
+      for (int i = 0; i < n_specs; i++)
 	{
-	  if (c->node_type != PT_NAME || c->info.name.db_object == NULL
-	      || !bind_refresh_check_class (ctx, c->info.name.db_object))
+	  bind_refresh_spec spec;
+
+	  spec.spec_id = spec_nodes[i]->info.spec.id;
+	  spec.classes = spec_nodes[i]->info.spec.flat_entity_list;
+	  spec.refreshed = true;
+	  for (PT_NODE *c = spec.classes; c != NULL; c = c->next)
 	    {
-	      spec.refreshed = false;
+	      if (c->node_type != PT_NAME || c->info.name.db_object == NULL
+		  || !bind_refresh_check_class (ctx, c->info.name.db_object))
+		{
+		  spec.refreshed = false;
+		}
+	      if (ctx->aborted)
+		{
+		  return;
+		}
 	    }
-	  if (ctx->aborted)
-	    {
-	      *continue_walk = PT_STOP_WALK;
-	      return node;
-	    }
+	  ctx->specs.push_back (spec);
 	}
-      ctx->specs.push_back (spec);
     }
   catch (const std::bad_alloc &)
     {
       /* the check is optional: without memory for its bookkeeping, price with the copies as they are */
       ctx->failed = true;
-      *continue_walk = PT_STOP_WALK;
     }
-  return node;
 }
 
 /* the histogram the optimizer would attach to the column now: qo_get_attr_info () goes over the spec's
@@ -1092,16 +1101,12 @@ bind_refresh_name_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *c
  * reach the fingerprint within that time (0 checks at every fingerprint).
  */
 static void
-bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refresh_ctx &ctx, BIND_TERM_MEMO *memo)
+bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, PT_NODE *const *spec_nodes, int n_specs,
+			 bind_refresh_ctx &ctx, BIND_TERM_MEMO *memo)
 {
   ctx.failed = false;
   ctx.aborted = false;
-  (void) parser_walk_tree (parser, statement, bind_refresh_priced_walk, &ctx, NULL, NULL);
-  if (ctx.failed || ctx.priced.empty ())
-    {
-      return;
-    }
-  (void) parser_walk_tree (parser, statement, bind_refresh_class_walk, &ctx, NULL, NULL);
+  bind_refresh_classes (&ctx, spec_nodes, n_specs);
   if (ctx.failed || ctx.aborted || ctx.specs.empty ())
     {
       return;
@@ -1122,6 +1127,34 @@ bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refres
 /* the checked specs of the statement being fingerprinted, for the probes of a column the compile did
  * not annotate (histogram_init_reader_from_lhs ()); NULL outside bind_term_vector () */
 static CUB_THREAD_LOCAL_PSR const bind_refresh_ctx *bind_fp_active_refresh = NULL;
+
+/* what the statement being fingerprinted remembers of its last fingerprint; NULL outside bind_term_vector () */
+static CUB_THREAD_LOCAL_PSR BIND_TERM_MEMO *bind_fp_active_memo = NULL;
+
+/* the sums of a histogram do not move with the values: give the reader those of the last execution, or compute
+ * them now and remember them.
+ * histogram (in): the copy on the statement's column. It is never freed nor written while the statement lives, so
+ * its address tells it apart; the class cache's own blob is not such a copy */
+static void
+bind_reuse_histogram_sums (const DB_VALUE *histogram, hist::HistogramReader &reader)
+{
+  BIND_TERM_MEMO *memo = bind_fp_active_memo;
+  int i;
+
+  for (i = 0; i < BIND_WATCH_MAX_TERMS && memo->sum_histogram[i] != NULL; i++)
+    {
+      if (memo->sum_histogram[i] == histogram)
+	{
+	  reader.set_aggregates (memo->sum_nonmcv_distinct[i], memo->sum_mcv_freq[i]);
+	  return;
+	}
+    }
+  i = memo->next_sum;
+  memo->sum_histogram[i] = const_cast<DB_VALUE *> (histogram);
+  memo->sum_nonmcv_distinct[i] = reader.nonmcv_distinct ();
+  memo->sum_mcv_freq[i] = reader.mcv_total_frequency ();
+  memo->next_sum = (i + 1) % BIND_WATCH_MAX_TERMS;
+}
 
 /* the histogram of a column without an annotation, chosen as the optimizer chooses it among the classes
  * of its spec. false when the spec is not one the refresh checked: the caller then reads the class cache
@@ -1214,6 +1247,10 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
       return false;
     }
 
+  if (bind_fp_active_memo != NULL && histogram_value == lhs->info.name.histogram)
+    {
+      bind_reuse_histogram_sums (histogram_value, reader);
+    }
   return true;
 }
 
@@ -4494,7 +4531,11 @@ histogram_stmt_has_histogram_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *stat
       return false;
     }
 
-  bind_refresh_histograms (parser, statement, refresh, NULL);
+  bind_priced_nodes found;
+
+  bind_find_priced_nodes (parser, statement, found);
+  bind_refresh_histograms (parser, statement, found.specs.data (), found.failed ? 0 : (int) found.specs.size (),
+			   refresh, NULL);
   bind_refresh_last_aborted = refresh.aborted;
   if (refresh.aborted)
     {
@@ -4890,6 +4931,22 @@ bind_term_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_
   return node;
 }
 
+#if !defined (NDEBUG)
+/* are the kept predicates and specs those a walk finds now? */
+static bool
+bind_kept_nodes_hold (PARSER_CONTEXT *parser, PT_NODE *statement, const BIND_TERM_MEMO *memo)
+{
+  bind_priced_nodes found;
+
+  bind_find_priced_nodes (parser, statement, found);
+  return found.failed
+	 || (found.terms.size () == (std::size_t) memo->n_term_nodes
+	     && found.specs.size () == (std::size_t) memo->n_spec_nodes
+	     && std::equal (found.terms.begin (), found.terms.end (), memo->term_node)
+	     && std::equal (found.specs.begin (), found.specs.end (), memo->spec_node));
+}
+#endif
+
 /* price every predicate under the current values, in tree order. false = nothing priceable,
  * which the caller reads as "stop watching". */
 static bool
@@ -4902,8 +4959,42 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
   ctx->count = 0;
 
   bind_refresh_ctx refresh;
+  bind_priced_nodes found;
+  PT_NODE *const *terms, *const *specs;
+  int n_terms, n_specs;
 
-  bind_refresh_histograms (parser, statement, refresh, memo);
+  found.failed = false;
+  if (memo != NULL && memo->tree_changes != 0 && memo->tree_changes == parser_tree_change_count (parser))
+    {
+      /* the tree is the one of the last execution */
+      terms = memo->term_node;
+      n_terms = memo->n_term_nodes;
+      specs = memo->spec_node;
+      n_specs = memo->n_spec_nodes;
+      assert (bind_kept_nodes_hold (parser, statement, memo));
+    }
+  else
+    {
+      bind_find_priced_nodes (parser, statement, found);
+      terms = found.terms.data ();
+      n_terms = (int) found.terms.size ();
+      specs = found.specs.data ();
+      n_specs = found.failed ? 0 : (int) found.specs.size ();
+      if (memo != NULL)
+	{
+	  memo->tree_changes = 0;
+	  if (!found.failed && n_terms <= BIND_WATCH_MAX_TERMS && n_specs <= BIND_WATCH_MAX_TERMS)
+	    {
+	      std::copy (terms, terms + n_terms, memo->term_node);
+	      std::copy (specs, specs + n_specs, memo->spec_node);
+	      memo->n_term_nodes = n_terms;
+	      memo->n_spec_nodes = n_specs;
+	      memo->tree_changes = parser_tree_change_count (parser);
+	    }
+	}
+    }
+
+  bind_refresh_histograms (parser, statement, specs, n_specs, refresh, memo);
   bind_refresh_last_aborted = refresh.aborted;
   if (refresh.aborted)
     {
@@ -4915,12 +5006,27 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
   bind_fp_active_parser = parser;
   bind_fp_active_statement = statement;
   bind_fp_active_refresh = &refresh;
+  bind_fp_active_memo = memo;
 
-  (void) parser_walk_tree (parser, statement, bind_term_walk, ctx, NULL, NULL);
+  if (found.failed)
+    {
+      /* no memory for the lists: price from the tree */
+      (void) parser_walk_tree (parser, statement, bind_term_walk, ctx, NULL, NULL);
+    }
+  else
+    {
+      for (int i = 0; i < n_terms; i++)
+	{
+	  int unused = PT_CONTINUE_WALK;
+
+	  (void) bind_term_walk (parser, terms[i], ctx, &unused);
+	}
+    }
 
   bind_fp_active_parser = NULL;
   bind_fp_active_statement = NULL;
   bind_fp_active_refresh = NULL;
+  bind_fp_active_memo = NULL;
 
   return ctx->count > 0;
 }

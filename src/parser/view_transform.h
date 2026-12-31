@@ -64,6 +64,7 @@ extern PT_NODE *mq_set_references (PARSER_CONTEXT * parser, PT_NODE * statement,
 extern bool mq_is_outer_join_spec (PARSER_CONTEXT * parser, PT_NODE * spec);
 
 extern bool mq_is_updatable (DB_OBJECT * vclass_object);
+extern bool mq_numbering_terms_skip_rows (PARSER_CONTEXT * parser, PT_NODE * terms, PT_NODE * specs);
 extern bool mq_is_updatable_strict (DB_OBJECT * vclass_object);
 
 extern bool mq_is_updatable_attribute (DB_OBJECT * vclass, const char *attr_name, DB_OBJECT * base_class);

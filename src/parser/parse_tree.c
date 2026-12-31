@@ -100,6 +100,7 @@ struct parser_node_pool
 {
   PARSER_NODE_BLOCK *blocks;	/* newest first; only the newest can have unused nodes */
   PT_NODE *free_nodes;		/* nodes the parser freed, handed out again before any unused node */
+  UINT64 tree_changes;		/* counts the nodes made and freed, see parser_tree_change_count () */
 };
 
 struct parser_string_block
@@ -298,6 +299,7 @@ parser_create_node (const PARSER_CONTEXT * parser)
   PARSER_NODE_BLOCK *block;
   PT_NODE *node;
 
+  pool->tree_changes++;
   if (pool->free_nodes != NULL)
     {
       node = pool->free_nodes;
@@ -322,6 +324,33 @@ parser_create_node (const PARSER_CONTEXT * parser)
   return node;
 }
 
+
+/*
+ * parser_tree_change_count () - a count that moves whenever a tree of this parser may have changed
+ *   return: the count; never 0 once the parser made a node
+ *   parser(in):
+ *
+ * Note :
+ * A freed node is handed out again as another node, so a pointer to a node kept between two executions of a
+ * statement is good only while this count stands still. It moves with every node made or freed; code that changes
+ * a tree in place, and only that, tells it with parser_note_tree_change ().
+ */
+UINT64
+parser_tree_change_count (const PARSER_CONTEXT * parser)
+{
+  return parser->node_pool->tree_changes;
+}
+
+/*
+ * parser_note_tree_change () - move parser_tree_change_count () for a change that makes and frees no node
+ *   return: none
+ *   parser(in):
+ */
+void
+parser_note_tree_change (const PARSER_CONTEXT * parser)
+{
+  parser->node_pool->tree_changes++;
+}
 
 /*
  * pt_free_node_pool () - frees all node blocks of this parser and its node pool
@@ -770,6 +799,7 @@ pt_free_node (const PARSER_CONTEXT * parser, PT_NODE * node, bool free_spec)
 
   assert_release (node->node_type != PT_LAST_NODE_NUMBER);
 
+  pool->tree_changes++;
   if (node->node_type == PT_SPEC && !free_spec)
     {
       /* prevent same spec_id on a parser tree */

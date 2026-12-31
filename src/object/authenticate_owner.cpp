@@ -653,6 +653,9 @@ au_change_sp_owner (PARSER_CONTEXT *parser, MOP sp, MOP owner)
 
   assert (sp != NULL && owner != NULL);
 
+  /* the unique name changes, so a CALL compiled before must be compiled again */
+  jsp_bump_sp_ddl_version ();
+
   AU_SAVE_AND_DISABLE (save);
 
   /* change _db_stored_procedure */
