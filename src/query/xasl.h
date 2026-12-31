@@ -598,6 +598,7 @@ struct cte_proc_node
 #define XASL_INSTNUM_FLAG_EVAL_DEFER	    0x10
 #define XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC	    0x20
 #define XASL_INSTNUM_FLAG_READS_ROW	    0x40	/* instnum_pred reads a value of the row besides the number */
+#define XASL_INSTNUM_FLAG_BOUND_VARIES	    0x80	/* instnum_pred reads no such value, but its bound can change */
 
 /*
  * Macros for buildlist block

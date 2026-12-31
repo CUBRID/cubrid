@@ -37681,6 +37681,9 @@ qexec_analytic_eval_instnum_pred (THREAD_ENTRY * thread_p, ANALYTIC_STATE * anal
       return NO_ERROR;
     }
 
+  /* the values of the scanned row are gone here: pt_check_number_with_column () refuses a condition that reads one */
+  assert (!(instnum_flag & XASL_INSTNUM_FLAG_READS_ROW));
+
   for (i = 0; i < analytic_state->func_count; i++)
     {
       ANALYTIC_TYPE *func_p = analytic_state->func_state_list[i].func_p;
