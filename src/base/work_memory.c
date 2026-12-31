@@ -66,6 +66,7 @@
 #define WORKMEM_MIN_AVAIL_RAM       ((size_t) 64U * 1024U * 1024U)	/* 64 MiB safe container floor */
 #define WORKMEM_MIN_TARGET_BYTES    ((size_t) 32U * 1024U * 1024U)	/* 32 MiB minimum target */
 #define WORKMEM_SHARED_MIN_FREE_ROOM ((uint64_t) 64ULL * 1024ULL * 1024ULL)	/* 64 MiB shared free-room floor */
+#define WORKMEM_XCACHE_MIN_BYTES    ((size_t) (4U * 1024U * 1024U))	/* matches XCACHE_MIN_POOL_LIMIT */
 #define WORKMEM_POST_INIT_HANDSHAKE_HEADROOM ((size_t) (256U * 1024U))	/* connector::run() allocs after shmem_initialize() */
 #define WORKMEM_SET_USED_BATCH      ((int64_t) 4096)	/* flush delta to global/account atomics per 4 KiB */
 #define WORKMEM_MIN_RESERVE_STEP	((size_t) 256U * 1024U)
@@ -181,6 +182,7 @@ workmem_measure_boot_shared_bytes (void)
       total = held_total;
     }
   total += (int64_t) WORKMEM_POST_INIT_HANDSHAKE_HEADROOM;
+  total += (int64_t) MIN (xcache_get_max_memory_size (), WORKMEM_XCACHE_MIN_BYTES);
   total += (int64_t) SHMEM_DBA_RESERVE_BYTES;
   total += (int64_t) SHMEM_RV_RESERVE_BYTES;
 #endif
@@ -202,7 +204,8 @@ workmem_compute_shared_budget (uint64_t non_buf_ram, size_t min_required, size_t
 
   if (!is_hard)
     {
-      uint64_t soft_goal = (uint64_t) min_required + plan_cap + free_room;
+      uint64_t xcache_floor = (uint64_t) MIN (xcache_get_max_memory_size (), WORKMEM_XCACHE_MIN_BYTES);
+      uint64_t soft_goal = (uint64_t) min_required + (plan_cap - MIN (plan_cap, xcache_floor)) + free_room;
       *shared_limit_out = (size_t) soft_goal;
       if (hard_out != NULL)
 	{
@@ -465,9 +468,10 @@ shmem_initialize (void)
       if (is_hard)
 	{
 	  size_t xcache_max = xcache_get_max_memory_size ();
-	  if (xcache_max > 0U && effective_limit < (UINT64) min_required + (UINT64) xcache_max)
+	  size_t xcache_floor = MIN (xcache_max, WORKMEM_XCACHE_MIN_BYTES);
+	  if (xcache_max > xcache_floor && effective_limit < (UINT64) min_required + (UINT64) (xcache_max - xcache_floor))
 	    {
-	      size_t cap = (size_t) (effective_limit - (UINT64) min_required);
+	      size_t cap = xcache_floor + (size_t) (effective_limit - (UINT64) min_required);
 	      if (er_is_initialized ())
 		{
 		  er_stack_push ();
