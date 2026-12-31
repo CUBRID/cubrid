@@ -59,6 +59,8 @@ struct log_work_start
   TRAN_STATE state;
   LOG_LSA tail_lsa;
   int topops_last;
+  size_t sub_mvccid_count;	/* MVCCIDs of sub-transactions that were in use */
+  int fl_mark_repl_recidx;	/* see LOG_TDES; -1 if no flush mark was started */
 };
 
 typedef struct log_topop_range LOG_TOPOP_RANGE;

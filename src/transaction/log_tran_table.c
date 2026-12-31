@@ -5951,6 +5951,9 @@ logtb_get_new_subtransaction_mvccid (THREAD_ENTRY * thread_p, MVCC_INFO * curr_m
 
   mvcc_table = &log_Gl.mvcc_table;
 
+  /* before an id is taken: one that cannot be noted in sub_ids is never completed, and vacuum would wait for it */
+  curr_mvcc_info->sub_ids.reserve (curr_mvcc_info->sub_ids.size () + 1);
+
   // curr_mvcc_info->id must be valid too!
   if (MVCCID_IS_VALID (curr_mvcc_info->id))
     {

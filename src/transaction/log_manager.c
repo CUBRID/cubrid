@@ -4598,6 +4598,8 @@ log_get_work_start (THREAD_ENTRY * thread_p, LOG_WORK_START * start)
   start->state = (tdes != NULL) ? tdes->state : TRAN_ACTIVE;
   start->tail_lsa = (tdes != NULL) ? tdes->tail_lsa : NULL_LSA;
   start->topops_last = (tdes != NULL) ? tdes->topops.last : -1;
+  start->sub_mvccid_count = (tdes != NULL) ? tdes->mvccinfo.sub_ids.size () : 0;
+  start->fl_mark_repl_recidx = (tdes != NULL) ? tdes->fl_mark_repl_recidx : -1;
 }
 
 /*
@@ -4644,8 +4646,9 @@ log_check_state_after_exception (THREAD_ENTRY * thread_p, int reservations)
 
 /*
  * log_end_work_after_exception () - Bring back a state that the server can go on from, after an exception cut a request
- *				     or a task short: give back the pages it left latched and abort the system
- *				     operations it left open. Where that is not possible the server ends
+ *				     or a task short: give back the pages it left latched, abort the system
+ *				     operations it left open, and end the flush mark and the sub-transactions that
+ *				     it left with them. Where that is not possible the server ends
  *
  * return	 : true if the transaction wrote log since the start. The caller has to abort it then: a part of the work
  *		   may be done.
@@ -4656,7 +4659,7 @@ bool
 log_end_work_after_exception (THREAD_ENTRY * thread_p, const LOG_WORK_START * start)
 {
   LOG_TDES *tdes = (start != NULL) ? LOG_FIND_CURRENT_TDES (thread_p) : NULL;
-  LOG_WORK_START begin = { tdes, NULL_TRANID, TRAN_ACTIVE, NULL_LSA, -1 };
+  LOG_WORK_START begin = { tdes, NULL_TRANID, TRAN_ACTIVE, NULL_LSA, -1, 0, -1 };
   int error_code = NO_ERROR;
 
   log_check_state_after_exception (thread_p, 0);
@@ -4687,9 +4690,20 @@ log_end_work_after_exception (THREAD_ENTRY * thread_p, const LOG_WORK_START * st
   /* *INDENT-OFF* */
   error_code = cubmem::catch_alloc_error ([&] ()
     {
+      if (tdes->fl_mark_repl_recidx != -1 && begin.fl_mark_repl_recidx == -1)
+	{
+	  /* otherwise the next operation that commits on its own replicates also the changes before it, which the
+	   * transaction may still roll back */
+	  repl_end_flush_mark (thread_p, true);
+	}
       while (tdes->topops.last > begin.topops_last)
 	{
 	  log_sysop_abort (thread_p);
+	}
+      while (tdes->mvccinfo.sub_ids.size () > begin.sub_mvccid_count)
+	{
+	  /* the end of the transaction does not complete it, and vacuum would wait for it until the server restarts */
+	  logtb_complete_sub_mvcc (thread_p, tdes);
 	}
     });
   /* *INDENT-ON* */
