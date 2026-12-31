@@ -3006,6 +3006,13 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
 #if defined(SERVER_MODE)	/* SERVER_MODE */
   vpid.pageid = bufptr->vpid.pageid;
   vpid.volid = bufptr->vpid.volid;
+
+  if (get_latch (&bufptr->atomic_latch) == PGBUF_LATCH_WRITE)
+    {
+      /* a redundant call: this thread is the only holder, so there is nothing to promote or to count */
+      return NO_ERROR;
+    }
+
   /* performance tracking - get start counter */
   is_perf_tracking = perfmon_is_perf_tracking ();
   if (is_perf_tracking)
