@@ -571,6 +571,7 @@ struct mmon_summary
   uint64_t sh_held;
   uint64_t sh_limit;
   uint64_t sh_reserve;
+  bool sh_hard_limit;
   uint64_t sh_evictions;
   uint64_t sh_evict_wait_count;
   uint64_t sh_evict_wait_usecs;
@@ -716,6 +717,7 @@ mmon_collect_summary (mmon_summary &out, int top_n)
   out.sh_held = (uint64_t) shmem_get_held_bytes ();
   out.sh_limit = (uint64_t) shmem_get_limit_bytes ();
   out.sh_reserve = (uint64_t) shmem_get_reserve_bytes ();
+  out.sh_hard_limit = shmem_is_hard_limit ();
   out.sh_evictions = shmem_get_eviction_count ();
   shmem_get_evict_wait_stats (&out.sh_evict_wait_count, &out.sh_evict_wait_usecs);
   out.work_used = (uint64_t) MAX (workmem_get_untunable_bytes (), 0) + (uint64_t) MAX (workmem_get_tunable_bytes (), 0);
@@ -880,16 +882,32 @@ mmon_format_summary (const mmon_summary &s, char *buf, size_t buf_size, bool raw
 
   mmon_append (buf, buf_size, off,
 	       "====================cubrid memmon====================\nServer Name: %s\n[Spaces]\n", s.server_name);
-  mmon_append (buf, buf_size, off,
-	       "  %-18s used=%12s  held=%12s  limit=%12s  reserve=%12s  evictions=%llu  evict_wait=%llu/%llums\n",
-	       "shared",
-	       mmon_fmt_size (b1, sizeof (b1), s.sh_used, raw_bytes),
-	       mmon_fmt_size (b2, sizeof (b2), s.sh_held, raw_bytes),
-	       mmon_fmt_size (b3, sizeof (b3), s.sh_limit, raw_bytes),
-	       mmon_fmt_size (b4, sizeof (b4), s.sh_reserve, raw_bytes),
-	       (unsigned long long) s.sh_evictions,
-	       (unsigned long long) s.sh_evict_wait_count,
-	       (unsigned long long) (s.sh_evict_wait_usecs / 1000ULL));
+  if (s.sh_hard_limit)
+    {
+      mmon_append (buf, buf_size, off,
+		   "  %-18s used=%12s  held=%12s  limit=%12s  reserve=%12s  evictions=%llu  evict_wait=%llu/%llums\n",
+		   "shared",
+		   mmon_fmt_size (b1, sizeof (b1), s.sh_used, raw_bytes),
+		   mmon_fmt_size (b2, sizeof (b2), s.sh_held, raw_bytes),
+		   mmon_fmt_size (b3, sizeof (b3), s.sh_limit, raw_bytes),
+		   mmon_fmt_size (b4, sizeof (b4), s.sh_reserve, raw_bytes),
+		   (unsigned long long) s.sh_evictions,
+		   (unsigned long long) s.sh_evict_wait_count,
+		   (unsigned long long) (s.sh_evict_wait_usecs / 1000ULL));
+    }
+  else
+    {
+      mmon_append (buf, buf_size, off,
+		   "  %-18s used=%12s  held=%12s  goal=%12s  limit=%12s  evictions=%llu  evict_wait=%llu/%llums\n",
+		   "shared",
+		   mmon_fmt_size (b1, sizeof (b1), s.sh_used, raw_bytes),
+		   mmon_fmt_size (b2, sizeof (b2), s.sh_held, raw_bytes),
+		   mmon_fmt_size (b3, sizeof (b3), s.sh_limit, raw_bytes),
+		   "none",
+		   (unsigned long long) s.sh_evictions,
+		   (unsigned long long) s.sh_evict_wait_count,
+		   (unsigned long long) (s.sh_evict_wait_usecs / 1000ULL));
+    }
   mmon_append (buf, buf_size, off,
 	       "  %-18s used=%12s  held=%12s  target=%11s  limit=%12s\n",
 	       "work",
