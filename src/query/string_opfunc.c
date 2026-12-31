@@ -5297,52 +5297,60 @@ db_string_regexp_count (DB_VALUE * result, DB_VALUE * args[], int const num_args
 	goto exit;
       }
 
-    /* match_type argument check */
-    cubregex::cubregex_string match_type_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
-    if (match_type)
-      {
-	match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
-      }
+    try
+    {
+      /* match_type argument check */
+      cubregex::cubregex_string match_type_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+      if (match_type)
+	{
+	  match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
+	}
 
-    /* check pattern string and position (position counts characters, not bytes) */
-    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
-      {
-	goto exit;
-      }
+      /* check pattern string and position (position counts characters, not bytes) */
+      if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
+	{
+	  goto exit;
+	}
 
-    LANG_COLLATION *collation = lang_get_collation (coll_id);
-    assert (collation != NULL);
+      LANG_COLLATION *collation = lang_get_collation (coll_id);
+      assert (collation != NULL);
 
-    /* compile pattern if needed */
-    cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					      db_get_string (pattern), db_get_string_size (pattern));
-    error_status = cubregex::compile (compiled_regex, pattern_string, match_type_str, collation);
-    if (error_status != NO_ERROR)
-      {
-	goto exit;
-      }
+      /* compile pattern if needed */
+      cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+						db_get_string (pattern), db_get_string_size (pattern));
+      error_status = cubregex::compile (compiled_regex, pattern_string, match_type_str, collation);
+      if (error_status != NO_ERROR)
+	{
+	  goto exit;
+	}
 
-    /* perform regular expression according to the position and occurence value */
-    int result_value = 0;
-    cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					  db_get_string (src), db_get_string_size (src));
-    error_status = cubregex::count (result_value, *compiled_regex, src_string, position_value);
-    if (error_status != NO_ERROR)
-      {
-	/* regex execution error */
-	goto exit;
-      }
+      /* perform regular expression according to the position and occurence value */
+      int result_value = 0;
+      cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+					    db_get_string (src), db_get_string_size (src));
+      error_status = cubregex::count (result_value, *compiled_regex, src_string, position_value);
+      if (error_status != NO_ERROR)
+	{
+	  /* regex execution error */
+	  goto exit;
+	}
 
-    /* make result */
-    db_make_int (result, result_value);
-    goto exit;
+      /* make result */
+      db_make_int (result, result_value);
+      goto exit;
+    }
+    catch (const std::bad_alloc &)
+    {
+      error_status = cubmem::ensure_out_of_memory_error ();
+      goto exit;
+    }
   }
 
 exit:
   if (error_status != NO_ERROR)
     {
       db_make_int (result, 0);
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (qstr_is_null_on_error ())
 	{
 	  /* we must not return an error code */
 	  er_clear ();
@@ -5515,52 +5523,60 @@ db_string_regexp_instr (DB_VALUE * result, DB_VALUE * args[], int const num_args
 	goto exit;
       }
 
-    /* match_type argument check */
-    cubregex::cubregex_string match_type_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
-    if (match_type)
-      {
-	match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
-      }
+    try
+    {
+      /* match_type argument check */
+      cubregex::cubregex_string match_type_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+      if (match_type)
+	{
+	  match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
+	}
 
-    /* check pattern string and position (position counts characters, not bytes) */
-    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
-      {
-	goto exit;
-      }
+      /* check pattern string and position (position counts characters, not bytes) */
+      if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
+	{
+	  goto exit;
+	}
 
-    LANG_COLLATION *collation = lang_get_collation (coll_id);
-    assert (collation != NULL);
+      LANG_COLLATION *collation = lang_get_collation (coll_id);
+      assert (collation != NULL);
 
-    /* compile pattern if needed */
-    cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					      db_get_string (pattern), db_get_string_size (pattern));
-    error_status = cubregex::compile (compiled_regex, pattern_string, match_type_str, collation);
-    if (error_status != NO_ERROR)
-      {
-	goto exit;
-      }
+      /* compile pattern if needed */
+      cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+						db_get_string (pattern), db_get_string_size (pattern));
+      error_status = cubregex::compile (compiled_regex, pattern_string, match_type_str, collation);
+      if (error_status != NO_ERROR)
+	{
+	  goto exit;
+	}
 
-    /* perform regular expression according to the position and occurence value */
-    int result_value = 0;
-    cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					  db_get_string (src), db_get_string_size (src));
-    error_status = cubregex::instr (result_value, *compiled_regex, src_string, position_value,
-				    occurrence_value, return_opt_value);
-    if (error_status != NO_ERROR)
-      {
-	/* regex execution error */
-	goto exit;
-      }
+      /* perform regular expression according to the position and occurence value */
+      int result_value = 0;
+      cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+					    db_get_string (src), db_get_string_size (src));
+      error_status = cubregex::instr (result_value, *compiled_regex, src_string, position_value,
+				      occurrence_value, return_opt_value);
+      if (error_status != NO_ERROR)
+	{
+	  /* regex execution error */
+	  goto exit;
+	}
 
-    /* make result */
-    db_make_int (result, result_value);
-    goto exit;
+      /* make result */
+      db_make_int (result, result_value);
+      goto exit;
+    }
+    catch (const std::bad_alloc &)
+    {
+      error_status = cubmem::ensure_out_of_memory_error ();
+      goto exit;
+    }
   }
 
 exit:
   if (error_status != NO_ERROR)
     {
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (qstr_is_null_on_error ())
 	{
 	  /* we must not return an error code */
 	  db_make_null (result);
@@ -5682,53 +5698,61 @@ db_string_regexp_like (DB_VALUE * result, DB_VALUE * args[], int const num_args,
 	goto exit;
       }
 
-    /* match_type argument check */
-    cubregex::cubregex_string match_type_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
-    if (match_type)
-      {
-	match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
-      }
+    try
+    {
+      /* match_type argument check */
+      cubregex::cubregex_string match_type_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+      if (match_type)
+	{
+	  match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
+	}
 
-    /* check pattern string */
-    if (db_get_string_size (pattern) == 0)
-      {
-	db_make_int (result, 0);
-	goto exit;
-      }
+      /* check pattern string */
+      if (db_get_string_size (pattern) == 0)
+	{
+	  db_make_int (result, 0);
+	  goto exit;
+	}
 
-    LANG_COLLATION *collation = lang_get_collation (coll_id);
-    assert (collation != NULL);
+      LANG_COLLATION *collation = lang_get_collation (coll_id);
+      assert (collation != NULL);
 
-    /* compile pattern if needed */
-    cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					      db_get_string (pattern), db_get_string_size (pattern));
-    error_status = cubregex::compile (compiled_regex, pattern_string, match_type_str, collation);
-    if (error_status != NO_ERROR)
-      {
-	goto exit;
-      }
+      /* compile pattern if needed */
+      cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+						db_get_string (pattern), db_get_string_size (pattern));
+      error_status = cubregex::compile (compiled_regex, pattern_string, match_type_str, collation);
+      if (error_status != NO_ERROR)
+	{
+	  goto exit;
+	}
 
-    /* perform regular expression according to the position and occurence value */
-    int result_value = 0;
-    cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					  db_get_string (src), db_get_string_size (src));
-    error_status = cubregex::search (result_value, *compiled_regex, src_string);
-    if (error_status != NO_ERROR)
-      {
-	/* regex execution error */
-	goto exit;
-      }
+      /* perform regular expression according to the position and occurence value */
+      int result_value = 0;
+      cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+					    db_get_string (src), db_get_string_size (src));
+      error_status = cubregex::search (result_value, *compiled_regex, src_string);
+      if (error_status != NO_ERROR)
+	{
+	  /* regex execution error */
+	  goto exit;
+	}
 
-    /* make result */
-    db_make_int (result, result_value);
-    goto exit;
+      /* make result */
+      db_make_int (result, result_value);
+      goto exit;
+    }
+    catch (const std::bad_alloc &)
+    {
+      error_status = cubmem::ensure_out_of_memory_error ();
+      goto exit;
+    }
   }
 
 exit:
   if (error_status != NO_ERROR)
     {
       db_make_null (result);
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (qstr_is_null_on_error ())
 	{
 	  /* we must not return an error code */
 	  er_clear ();
@@ -5902,70 +5926,78 @@ db_string_regexp_replace (DB_VALUE * result, DB_VALUE * args[], int const num_ar
 	goto exit;
       }
 
-    /* match_type argument check */
-    cubregex::cubregex_string match_type_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
-    if (match_type)
-      {
-	match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
-      }
+    try
+    {
+      /* match_type argument check */
+      cubregex::cubregex_string match_type_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+      if (match_type)
+	{
+	  match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
+	}
 
-    /* check pattern string and position (position counts characters, not bytes) */
-    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
-      {
-	goto exit_copy;
-      }
+      /* check pattern string and position (position counts characters, not bytes) */
+      if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
+	{
+	  goto exit_copy;
+	}
 
-    LANG_COLLATION *collation = lang_get_collation (coll_id);
-    assert (collation != NULL);
+      LANG_COLLATION *collation = lang_get_collation (coll_id);
+      assert (collation != NULL);
 
-    /* compile pattern if needed */
-    cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					      db_get_string (pattern), db_get_string_size (pattern));
-    error_status = cubregex::compile (compiled_regex, pattern_string, match_type_str, collation);
-    if (error_status != NO_ERROR)
-      {
-	goto exit;
-      }
+      /* compile pattern if needed */
+      cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+						db_get_string (pattern), db_get_string_size (pattern));
+      error_status = cubregex::compile (compiled_regex, pattern_string, match_type_str, collation);
+      if (error_status != NO_ERROR)
+	{
+	  goto exit;
+	}
 
-    /* perform regular expression according to the position and occurence value */
-    cubregex::cubregex_string result_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
-    cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					  db_get_string (src), db_get_string_size (src));
-    cubregex::cubregex_string repl_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					   db_get_string (replace), db_get_string_size (replace));
-    error_status = cubregex::replace (result_string, *compiled_regex, src_string, repl_string, position_value,
-				      occurrence_value);
-    if (error_status != NO_ERROR)
-      {
-	/* regex execution error */
-	if (error_status == ER_QSTR_BAD_SRC_CODESET)
-	  {
-	    goto exit_copy;
-	  }
-	else
-	  {
-	    goto exit;
-	  }
-      }
+      /* perform regular expression according to the position and occurence value */
+      cubregex::cubregex_string result_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+      cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+					    db_get_string (src), db_get_string_size (src));
+      cubregex::cubregex_string repl_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+					     db_get_string (replace), db_get_string_size (replace));
+      error_status = cubregex::replace (result_string, *compiled_regex, src_string, repl_string, position_value,
+					occurrence_value);
+      if (error_status != NO_ERROR)
+	{
+	  /* regex execution error */
+	  if (error_status == ER_QSTR_BAD_SRC_CODESET)
+	    {
+	      goto exit_copy;
+	    }
+	  else
+	    {
+	      goto exit;
+	    }
+	}
 
-    /* make result */
-    int result_char_size = result_string.size ();
-    char *result_char_string = (char *) db_private_alloc (NULL, result_char_size + 1);
-    if (result_char_string == NULL)
-      {
-	/* out of memory */
-	error_status = ER_OUT_OF_VIRTUAL_MEMORY;
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
-	goto exit;
-      }
-    memcpy (result_char_string, result_string.c_str (), result_char_size);
-    result_char_string[result_char_size] = '\0';
+      /* make result */
+      int result_char_size = result_string.size ();
+      char *result_char_string = (char *) db_private_alloc (NULL, result_char_size + 1);
+      if (result_char_string == NULL)
+	{
+	  /* out of memory */
+	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+	  goto exit;
+	}
+      memcpy (result_char_string, result_string.c_str (), result_char_size);
+      result_char_string[result_char_size] = '\0';
 
-    qstr_make_typed_string (DB_TYPE_VARCHAR, result,
-			    result_char_size, result_char_string, result_char_size,
-			    db_get_string_codeset (src), coll_id);
-    result->need_clear = true;
-    goto exit;
+      qstr_make_typed_string (DB_TYPE_VARCHAR, result,
+			      result_char_size, result_char_string, result_char_size,
+			      db_get_string_codeset (src), coll_id);
+      result->need_clear = true;
+      goto exit;
+    }
+    catch (const std::bad_alloc &)
+    {
+      error_status = cubmem::ensure_out_of_memory_error ();
+      goto exit;
+    }
   }
 
 exit_copy:
@@ -6148,64 +6180,72 @@ db_string_regexp_substr (DB_VALUE * result, DB_VALUE * args[], int const num_arg
 	goto exit;
       }
 
-    /* match_type argument check */
-    cubregex::cubregex_string match_type_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
-    if (match_type)
-      {
-	match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
-      }
+    try
+    {
+      /* match_type argument check */
+      cubregex::cubregex_string match_type_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+      if (match_type)
+	{
+	  match_type_str.assign (db_get_string (match_type), db_get_string_size (match_type));
+	}
 
-    /* check pattern string and position (position counts characters, not bytes) */
-    if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
-      {
-	goto exit;
-      }
+      /* check pattern string and position (position counts characters, not bytes) */
+      if (db_get_string_size (pattern) == 0 || position_value >= db_get_string_length (src))
+	{
+	  goto exit;
+	}
 
-    LANG_COLLATION *collation = lang_get_collation (coll_id);
-    assert (collation != NULL);
+      LANG_COLLATION *collation = lang_get_collation (coll_id);
+      assert (collation != NULL);
 
-    /* compile pattern if needed */
-    cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					      db_get_string (pattern), db_get_string_size (pattern));
-    error_status = cubregex::compile (compiled_regex, pattern_string, match_type_str, collation);
-    if (error_status != NO_ERROR)
-      {
-	goto exit;
-      }
+      /* compile pattern if needed */
+      cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+						db_get_string (pattern), db_get_string_size (pattern));
+      error_status = cubregex::compile (compiled_regex, pattern_string, match_type_str, collation);
+      if (error_status != NO_ERROR)
+	{
+	  goto exit;
+	}
 
-    /* perform regular expression according to the position and occurence value */
-    cubregex::cubregex_string result_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
-    bool is_matched = false;
-    cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					  db_get_string (src), db_get_string_size (src));
-    error_status = cubregex::substr (result_string, is_matched, *compiled_regex, src_string, position_value,
-				     occurrence_value);
-    if (error_status != NO_ERROR)
-      {
-	/* regex execution error */
-	goto exit;
-      }
+      /* perform regular expression according to the position and occurence value */
+      cubregex::cubregex_string result_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+      bool is_matched = false;
+      cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+					    db_get_string (src), db_get_string_size (src));
+      error_status = cubregex::substr (result_string, is_matched, *compiled_regex, src_string, position_value,
+				       occurrence_value);
+      if (error_status != NO_ERROR)
+	{
+	  /* regex execution error */
+	  goto exit;
+	}
 
-    if (is_matched)
-      {
-	/* make result */
-	int result_char_size = result_string.size ();
-	char *result_char_string = (char *) db_private_alloc (NULL, result_char_size + 1);
-	if (result_char_string == NULL)
-	  {
-	    /* out of memory */
-	    error_status = ER_OUT_OF_VIRTUAL_MEMORY;
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
-	    goto exit;
-	  }
-	memcpy (result_char_string, result_string.c_str (), result_char_size);
-	result_char_string[result_char_size] = '\0';
+      if (is_matched)
+	{
+	  /* make result */
+	  int result_char_size = result_string.size ();
+	  char *result_char_string = (char *) db_private_alloc (NULL, result_char_size + 1);
+	  if (result_char_string == NULL)
+	    {
+	      /* out of memory */
+	      error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_status, 0);
+	      goto exit;
+	    }
+	  memcpy (result_char_string, result_string.c_str (), result_char_size);
+	  result_char_string[result_char_size] = '\0';
 
-	qstr_make_typed_string (DB_TYPE_VARCHAR,
-				result, result_char_size, result_char_string, result_char_size,
-				db_get_string_codeset (src), coll_id);
-	result->need_clear = true;
-      }
+	  qstr_make_typed_string (DB_TYPE_VARCHAR,
+				  result, result_char_size, result_char_string, result_char_size,
+				  db_get_string_codeset (src), coll_id);
+	  result->need_clear = true;
+	}
+    }
+    catch (const std::bad_alloc &)
+    {
+      error_status = cubmem::ensure_out_of_memory_error ();
+      goto exit;
+    }
   }
 
 exit:

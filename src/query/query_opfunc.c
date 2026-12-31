@@ -7730,14 +7730,7 @@ qdata_regexp_function (THREAD_ENTRY * thread_p, FUNCTION_TYPE * function_p, VAL_
       }
 
     cub_compiled_regex *&compiled_regex = function_p->tmp_obj->compiled_regex;
-    try
-    {
-      error_status = regexp_func (function_p->value, args, no_args, &compiled_regex);
-    }
-    catch (const std::bad_alloc &)
-    {
-      error_status = cubmem::ensure_out_of_memory_error ();
-    }
+    error_status = regexp_func (function_p->value, args, no_args, &compiled_regex);
     if (error_status != NO_ERROR)
       {
 	goto exit;
