@@ -27,6 +27,7 @@
 #include "config.h"
 #include "load_worker_manager.hpp"
 #include "log_append.hpp"
+#include "log_prior_inflight.hpp"
 #include "serial.h"
 #include "session.h"
 #include "thread_entry_task.hpp"
@@ -84,6 +85,7 @@
 #include "xserver_interface.h"
 #include "utility.h"
 #include "vacuum.h"
+#include "work_memory.h"
 #include "heap_file.h"
 #ifdef CCI_XA
 #include "dblink_2pc_daemon.h"
@@ -660,15 +662,7 @@ REGISTER_WORKERPOOL (transaction, CSS_MAX_CLIENT_COUNT);
 static void
 css_set_init_memory_error (const char *file, int line, size_t fallback_bytes, bool generic_fallback)
 {
-  if (shmem_is_hard_limit () && shmem_get_limit_bytes () > 0U)
-    {
-      size_t min_req = shmem_get_min_required_bytes ();
-      size_t reserve = shmem_get_reserve_bytes ();
-      size_t fixed = (min_req > reserve) ? (min_req - reserve) : 0U;
-      er_set (ER_ERROR_SEVERITY, file, line, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
-	      shmem_get_limit_bytes (), min_req, fixed, reserve);
-    }
-  else if (generic_fallback)
+  if (generic_fallback)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, file, line, ER_GENERIC_ERROR, 0);
     }
@@ -688,6 +682,7 @@ css_init_internal (THREAD_ENTRY * thread_p, char *server_name, int name_length, 
   std::size_t max_connections;
   cubmem::string name (shmem_heap_id (SHMEM_ID_CONN_TABLE));
   bool pool_ok = false;
+  bool pushed_err = false;
   int status = NO_ERROR;
 
   if (server_name == NULL || port_id <= 0)
@@ -762,6 +757,19 @@ css_init_internal (THREAD_ENTRY * thread_p, char *server_name, int name_length, 
       status = ER_FAILED;
       goto shutdown;
     }
+
+  /* Measure real post-boot shared memory after recovery and css_init() pools are allocated. */
+  shmem_evict_start ();
+  shmem_trim_all_free ();
+  log_prior_pool_trim ();
+  status = shmem_initialize ();
+  if (status != NO_ERROR)
+    {
+      er_stack_push ();
+      pushed_err = true;
+      goto shutdown;
+    }
+  workmem_initialize ();
 
   /* attach thread entry */
   connector.attach (*thread_p);
@@ -839,6 +847,11 @@ shutdown:
 
   /* If this was opened for the new style connection protocol, make sure it gets closed. */
   css_close_server_connection_socket ();
+
+  if (pushed_err)
+    {
+      er_stack_pop ();
+    }
 
   if (status != NO_ERROR && er_errid () == NO_ERROR)
     {

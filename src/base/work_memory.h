@@ -61,8 +61,7 @@ typedef struct workmem_area
 } workmem_area_t;
 
 /* Global lifecycle & parameter refresh */
-extern void shmem_pre_recovery_init (void);
-extern void shmem_post_recovery_reset (void);
+extern void workmem_note_crash_recovery (void);
 extern int shmem_initialize (void);
 extern void workmem_initialize (void);
 extern void workmem_finalize (void);

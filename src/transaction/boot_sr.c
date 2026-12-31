@@ -2809,18 +2809,13 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
   logtb_set_to_system_tran_index (thread_p);
 #endif /* SERVER_MODE && CCI_XA */
 
-#if defined (SERVER_MODE)
-  shmem_trim_all_free ();
-  log_prior_pool_trim ();
-#endif
+#if !defined (SERVER_MODE)
   error_code = shmem_initialize ();
   if (error_code != NO_ERROR)
     {
       goto error;
     }
   workmem_initialize ();
-#if defined (SERVER_MODE)
-  shmem_evict_start ();
 #endif
 
   cfg_free_directory (dir);

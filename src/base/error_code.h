@@ -1901,8 +1901,9 @@
 #define ER_SHARED_MEMORY_LIMIT_TOO_SMALL            -1474
 #define ER_SHARED_MEMORY_LIMIT_XCACHE_CAPPED        -1475
 #define ER_SHARED_MEMORY_GOAL_EXCEEDED              -1476
+#define ER_SHARED_MEMORY_LIMIT_RAISED_FOR_RECOVERY  -1477
 
-#define ER_LAST_ERROR                               -1477
+#define ER_LAST_ERROR                               -1478
 
 /*
  * CAUTION!

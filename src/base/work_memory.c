@@ -66,6 +66,7 @@
 #define WORKMEM_MIN_AVAIL_RAM       ((size_t) 64U * 1024U * 1024U)	/* 64 MiB safe container floor */
 #define WORKMEM_MIN_TARGET_BYTES    ((size_t) 32U * 1024U * 1024U)	/* 32 MiB minimum target */
 #define WORKMEM_SHARED_MIN_FREE_ROOM ((uint64_t) 64ULL * 1024ULL * 1024ULL)	/* 64 MiB shared free-room floor */
+#define WORKMEM_POST_INIT_HANDSHAKE_HEADROOM ((size_t) (256U * 1024U))	/* connector::run() allocs after shmem_initialize() */
 #define WORKMEM_SET_USED_BATCH      ((int64_t) 4096)	/* flush delta to global/account atomics per 4 KiB */
 #define WORKMEM_MIN_RESERVE_STEP	((size_t) 256U * 1024U)
 /* A buffer that fills is counted up to so far ahead at each end. shortcut: when the system gives a huge page for a first write,
@@ -81,9 +82,10 @@ struct alignas (64) wm_config_line
   int policy;
   bool initialized;
   bool shmem_initialized;
+  bool did_crash_recovery;
 };
 
-static wm_config_line g_wm_cfg = { 256ULL * 1024ULL * 1024ULL, WORKMEM_POLICY_AUTO, false, false };
+static wm_config_line g_wm_cfg = { 256ULL * 1024ULL * 1024ULL, WORKMEM_POLICY_AUTO, false, false, false };
 
 /* Lock-free workarea reservation counters (co-located on one 64B line since updated together) */
 struct alignas (64) wm_grant_line
@@ -158,23 +160,6 @@ workmem_detect_non_buffer_ram (uint64_t * total_out)
   return (eff_bytes > buf_bytes) ? (eff_bytes - buf_bytes) : 0ULL;
 }
 
-#if defined (SERVER_MODE)
-/* Estimate shared memory allocated after shmem_initialize() by css_init() and shmem_evict_start(). */
-static size_t
-workmem_estimate_post_boot_shared_bytes (void)
-{
-  size_t max_conns = css_get_max_connections ();
-  size_t freelist_nodes = (size_t) ((double) max_conns * 1.1) + 1U;
-  size_t conn_bytes = freelist_nodes * 4096U;
-  int conn_workers = prm_get_integer_value (PRM_ID_CSS_MAX_CONNECTION_WORKER);
-  int req_workers = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
-  size_t conn_worker_bytes = (size_t) MAX (conn_workers, 1) * (256U * 1024U);
-  size_t req_pool_bytes = (size_t) MAX (req_workers, 1) * (16U * 1024U);
-  size_t base_margin = 2U * 1024U * 1024U;
-  return conn_bytes + conn_worker_bytes + req_pool_bytes + base_margin;
-}
-#endif
-
 static size_t
 workmem_measure_boot_shared_bytes (void)
 {
@@ -190,7 +175,12 @@ workmem_measure_boot_shared_bytes (void)
   total += (int64_t) log_prior_pool_get_bytes (log_prior_free) + (int64_t) log_prior_free;
 #endif
 #if defined (SERVER_MODE)
-  total += (int64_t) workmem_estimate_post_boot_shared_bytes ();
+  int64_t held_total = shmem_get_held_bytes ();
+  if (held_total > total)
+    {
+      total = held_total;
+    }
+  total += (int64_t) WORKMEM_POST_INIT_HANDSHAKE_HEADROOM;
   total += (int64_t) SHMEM_DBA_RESERVE_BYTES;
   total += (int64_t) SHMEM_RV_RESERVE_BYTES;
 #endif
@@ -220,12 +210,14 @@ workmem_compute_shared_budget (uint64_t non_buf_ram, size_t min_required, size_t
 	}
       return (size_t) soft_goal;
     }
-  *shared_limit_out = (size_t) cfg_shared_limit;
+  uint64_t eff_limit = (g_wm_cfg.did_crash_recovery && cfg_shared_limit < (UINT64) min_required)
+    ? (UINT64) min_required : cfg_shared_limit;
+  *shared_limit_out = (size_t) eff_limit;
   if (hard_out != NULL)
     {
       *hard_out = true;
     }
-  return (size_t) cfg_shared_limit;
+  return (size_t) eff_limit;
 }
 
 /*
@@ -411,37 +403,12 @@ workmem_refresh_config (void)
   pthread_mutex_unlock (&g_wm_config_mutex);
 }
 
-/* Apply explicit shared_memory_limit before log recovery so parallel redo respects it. */
+/* Record that this boot ran crash recovery so shmem_initialize() never refuses startup over the limit. */
 void
-shmem_pre_recovery_init (void)
+workmem_note_crash_recovery (void)
 {
   pthread_mutex_lock (&g_wm_config_mutex);
-  if (!g_wm_cfg.shmem_initialized)
-    {
-      UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
-      bool is_hard = !prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
-	&& cfg_shared_limit > 0ULL && cfg_shared_limit != PRM_SHARED_MEMORY_LIMIT_UNLIMITED;
-      if (is_hard)
-	{
-#if defined (SERVER_MODE)
-	  size_t rv_reserve = (cfg_shared_limit > (UINT64) SHMEM_RV_RESERVE_BYTES) ? SHMEM_RV_RESERVE_BYTES : 0U;
-	  shmem_set_rv_reserve_bytes (rv_reserve);
-#endif
-	  shmem_set_budget (0U, (size_t) cfg_shared_limit, true);
-	}
-    }
-  pthread_mutex_unlock (&g_wm_config_mutex);
-}
-
-void
-shmem_post_recovery_reset (void)
-{
-  pthread_mutex_lock (&g_wm_config_mutex);
-  if (!g_wm_cfg.shmem_initialized)
-    {
-      shmem_set_rv_reserve_bytes (0U);
-      shmem_set_budget (0U, 0U, false);
-    }
+  g_wm_cfg.did_crash_recovery = true;
   pthread_mutex_unlock (&g_wm_config_mutex);
 }
 
@@ -468,32 +435,44 @@ shmem_initialize (void)
       UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
       bool is_hard = !prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
 	&& cfg_shared_limit > 0ULL && cfg_shared_limit != PRM_SHARED_MEMORY_LIMIT_UNLIMITED;
+      UINT64 effective_limit = cfg_shared_limit;
       size_t shared_limit = 0U;
 
       if (is_hard && cfg_shared_limit < (UINT64) min_required)
 	{
+	  if (!g_wm_cfg.did_crash_recovery)
+	    {
+	      if (er_is_initialized ())
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
+			  (size_t) cfg_shared_limit, min_required, fixed, reserve);
+		}
+	      error_code = ER_SHARED_MEMORY_LIMIT_TOO_SMALL;
+	      pthread_mutex_unlock (&g_wm_config_mutex);
+	      return error_code;
+	    }
+	  effective_limit = (UINT64) min_required;
 	  if (er_is_initialized ())
 	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
-		      (size_t) cfg_shared_limit, min_required, fixed, reserve);
+	      er_stack_push ();
+	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_RAISED_FOR_RECOVERY, 2,
+		      (size_t) cfg_shared_limit, min_required);
+	      er_stack_pop ();
 	    }
-	  error_code = ER_SHARED_MEMORY_LIMIT_TOO_SMALL;
-	  pthread_mutex_unlock (&g_wm_config_mutex);
-	  return error_code;
 	}
 
       (void) workmem_compute_shared_budget (non_buf_ram, min_required, &shared_limit, &is_hard);
       if (is_hard)
 	{
 	  size_t xcache_max = xcache_get_max_memory_size ();
-	  if (xcache_max > 0U && cfg_shared_limit < (UINT64) min_required + (UINT64) xcache_max)
+	  if (xcache_max > 0U && effective_limit < (UINT64) min_required + (UINT64) xcache_max)
 	    {
-	      size_t cap = (size_t) (cfg_shared_limit - (UINT64) min_required);
+	      size_t cap = (size_t) (effective_limit - (UINT64) min_required);
 	      if (er_is_initialized ())
 		{
 		  er_stack_push ();
 		  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_XCACHE_CAPPED, 3,
-			  (size_t) cfg_shared_limit, cap, xcache_max);
+			  (size_t) effective_limit, cap, xcache_max);
 		  er_stack_pop ();
 		}
 	      xcache_cap_memory_limit (cap);

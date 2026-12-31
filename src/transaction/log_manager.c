@@ -1629,13 +1629,8 @@ log_initialize_internal (THREAD_ENTRY * thread_p, const char *db_fullname, const
       BO_ENABLE_FLUSH_DAEMONS ();
 #endif /* SERVER_MODE */
 
-#if defined (SERVER_MODE)
-      shmem_pre_recovery_init ();
-#endif
+      workmem_note_crash_recovery ();
       log_Restart_chkpt_deferred = !log_recovery (thread_p, ismedia_crash, stopat);
-#if defined (SERVER_MODE)
-      shmem_post_recovery_reset ();
-#endif
       log_Restore_mark_until_chkpt = (log_Gl.hdr.is_restore_incomplete != 0);
     }
   else
