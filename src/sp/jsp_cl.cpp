@@ -5084,8 +5084,6 @@ jsp_alter_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
       return ER_BLOCK_DDL_STMT;
     }
 
-  jsp_bump_sp_ddl_version ();
-
   db_make_null (&user_val);
   db_make_null (&sp_type_val);
   db_make_null (&sp_lang_val);
