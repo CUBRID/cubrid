@@ -3010,6 +3010,10 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
   is_perf_tracking = perfmon_is_perf_tracking ();
   if (is_perf_tracking)
     {
+      /* read the page now, while this thread's READ latch keeps it: a promotion that waits gives the latch up */
+      perf_page_type = pgbuf_get_page_type_for_stat (thread_p, *pgptr_p);
+      perf_promote_cond_type =
+	(condition == PGBUF_PROMOTE_ONLY_READER) ? PERF_PROMOTE_ONLY_READER : PERF_PROMOTE_SHARED_READER;
       tsc_getticks (&start_tick);
     }
 
