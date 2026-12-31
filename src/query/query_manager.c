@@ -119,6 +119,7 @@ struct qmgr_tran_entry
   QMGR_QUERY_ENTRY *free_query_entry_list_p;	/* free query entry list */
 
   DBLINK_CONN_ENTRY *dblink_entry;	/* for dblink tranaction */
+  DBLINK_REWIND_CONN *dblink_rewind_entry;	/* connections shared by the cursor rewind scans */
 
   OID_BLOCK_LIST *modified_classes_p;	/* array of class OIDs */
   pthread_mutex_t mutex;
@@ -147,8 +148,7 @@ struct qmgr_outer_query_exec_info
 };
 
 /*
- * Global query table variable used to keep track of query entries and
- * the anchor for the out of space in the temp vol WFG.
+ * Global query table variable used to keep track of query entries.
  */
 typedef struct qmgr_query_table QMGR_QUERY_TABLE;
 struct qmgr_query_table
@@ -199,6 +199,8 @@ static QFILE_LIST_ID *qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * x
 					  QUERY_FLAG flag, QMGR_QUERY_ENTRY * query_p, QMGR_TRAN_ENTRY * tran_entry_p);
 static void qmgr_get_query_exec_info (int tran_index, QMGR_OUTER_QUERY_EXEC_INFO * outer_info);
 static void qmgr_reset_query_exec_info (int tran_index, const QMGR_OUTER_QUERY_EXEC_INFO * outer_info);
+static void qmgr_deallocate_dblink_rewind_entries (DBLINK_REWIND_CONN * rewind_p);
+static bool qmgr_has_query_in_progress (const QMGR_TRAN_ENTRY * tran_entry_p);
 static bool qmgr_is_list_cache_entry_held_by_other_query (QMGR_TRAN_ENTRY * tran_entry_p,
 							  const QMGR_QUERY_ENTRY * query_p,
 							  const QFILE_LIST_CACHE_ENTRY * list_ent);
@@ -542,6 +544,24 @@ qmgr_deallocate_dblink_entries (DBLINK_CONN_ENTRY * dblink_p)
 }
 
 /*
+ * qmgr_deallocate_dblink_rewind_entries () - free the entries of a cursor rewind connection list
+ *   return: void
+ *   rewind_p(in): the list
+ */
+static void
+qmgr_deallocate_dblink_rewind_entries (DBLINK_REWIND_CONN * rewind_p)
+{
+  DBLINK_REWIND_CONN *p;
+
+  while (rewind_p)
+    {
+      p = rewind_p;
+      rewind_p = rewind_p->next;
+      free (p);
+    }
+}
+
+/*
  * qmgr_add_query_entry () -
  *   return:
  *   q_ptr(in)  : Query Entry Pointer
@@ -800,6 +820,7 @@ qmgr_initialize_tran_entry (QMGR_TRAN_ENTRY * tran_entry_p)
   tran_entry_p->query_entry_list_p = NULL;
   tran_entry_p->free_query_entry_list_p = NULL;
   tran_entry_p->dblink_entry = NULL;
+  tran_entry_p->dblink_rewind_entry = NULL;
   tran_entry_p->modified_classes_p = NULL;
   tran_entry_p->is_dblink_autocommit = true;
   tran_entry_p->is_dblink_sink_aborted = false;
@@ -896,6 +917,7 @@ qmgr_free_tran_entries (void)
       qmgr_deallocate_query_entries (tran_entry_p->free_query_entry_list_p);
       qmgr_deallocate_oid_blocks (tran_entry_p->modified_classes_p);
       qmgr_deallocate_dblink_entries (tran_entry_p->dblink_entry);
+      qmgr_deallocate_dblink_rewind_entries (tran_entry_p->dblink_rewind_entry);
 
       pthread_mutex_destroy (&tran_entry_p->mutex);
 
@@ -2853,6 +2875,27 @@ qmgr_is_related_class_modified (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl
   return false;
 }
 
+/*
+ * qmgr_has_query_in_progress () - whether a query of the transaction is still running
+ *   return: true if one is
+ *   tran_entry_p(in): the transaction's entry
+ */
+static bool
+qmgr_has_query_in_progress (const QMGR_TRAN_ENTRY * tran_entry_p)
+{
+  const QMGR_QUERY_ENTRY *query_p;
+
+  for (query_p = tran_entry_p->query_entry_list_p; query_p != NULL; query_p = query_p->next)
+    {
+      if (query_p->query_status == QUERY_IN_PROGRESS)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
 QMGR_TRAN_STATUS
 qmgr_check_dblink_trans (THREAD_ENTRY * thread_p, bool is_abort)
 {
@@ -2980,6 +3023,18 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
    * function, as do log_commit_local() and logtb_release_tran_index(). Without it the mark reaches
    * whoever is assigned the index next. */
   tran_entry_p->is_dblink_sink_aborted = false;
+
+  /* Each cursor rewind scan releases its shared connection when its query ends.
+   * So none should be left here. If a query of the transaction is still running, its scans may
+   * still use their connections. They are left for those scans to release.
+   * Clearing the list here also covers a transaction that ends through log_abort() alone and an
+   * index that is released without an abort. */
+  if (tran_entry_p->dblink_rewind_entry != NULL && !qmgr_has_query_in_progress (tran_entry_p))
+    {
+      assert (false);
+      dblink_end_rewind_conns (tran_entry_p->dblink_rewind_entry);
+      tran_entry_p->dblink_rewind_entry = NULL;
+    }
 
   /* if the transaction is committing, clear relative cache entries */
   if (tran_entry_p->modified_classes_p)
@@ -3647,7 +3702,6 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
   PAGE_PTR page_p;
   QFILE_PAGE_HEADER pgheader = { 0, NULL_PAGEID, NULL_PAGEID, 0, NULL_PAGEID, NULL_VOLID, NULL_VOLID, NULL_VOLID };
   static int temp_mem_buffer_pages = prm_get_integer_value (PRM_ID_TEMP_MEM_BUFFER_PAGES);
-  static int index_scan_key_buffer_pages = prm_get_integer_value (PRM_ID_INDEX_SCAN_KEY_BUFFER_PAGES);
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
@@ -3694,7 +3748,7 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
   else if (QMGR_IS_VALID_MEMBUF_TYPE (membuf_type))
     {
       num_buffer_pages =
-	((membuf_type == TEMP_FILE_MEMBUF_NORMAL) ? temp_mem_buffer_pages : index_scan_key_buffer_pages);
+	((membuf_type == TEMP_FILE_MEMBUF_NORMAL) ? temp_mem_buffer_pages : qmgr_get_key_buffer_pages ());
 
       if (qctx != NULL)
 	{
@@ -3789,8 +3843,6 @@ qmgr_create_new_temp_file (THREAD_ENTRY * thread_p, QUERY_ID query_id, QMGR_TEMP
     }
   else
     {
-      /* Add transaction to wfg as a holder of temporary file space, but only do so for the first temp file that we
-       * create.  From the wfg's point of view, there's no difference between holding one file or holding one hundred. */
       tfile_vfid_p->next = tfile_vfid_p;
       tfile_vfid_p->prev = tfile_vfid_p;
     }
@@ -4451,19 +4503,15 @@ qmgr_put_temp_file_into_list (QMGR_TEMP_FILE * temp_file_p)
 }
 
 /*
- * qmgr_get_temp_file_membuf_pages () -
- *   return: number of membuf pages belonging to the temporary file
- *   temp_file_list_p(in): temporary file
+ * qmgr_get_key_buffer_pages () - number of pages in the memory buffer of a TEMP_FILE_MEMBUF_KEY_BUFFER file
+ *   return: number of pages
  */
 int
-qmgr_get_temp_file_membuf_pages (QMGR_TEMP_FILE * temp_file_p)
+qmgr_get_key_buffer_pages (void)
 {
-  assert (temp_file_p != NULL);
-  if (temp_file_p == NULL)
-    {
-      return -1;
-    }
-  return temp_file_p->membuf_npages;
+  static const int key_buffer_pages = prm_get_integer_value (PRM_ID_INDEX_SCAN_KEY_BUFFER_PAGES);
+
+  return key_buffer_pages;
 }
 
 #if defined (SERVER_MODE)
@@ -4905,6 +4953,111 @@ qmgr_dblink_conn_has_dml (THREAD_ENTRY * thread_p, int conn_handle)
       dblink = dblink->next;
     }
 
+  return false;
+}
+
+/*
+ * qmgr_dblink_find_rewind_conn () - find a shared connection of the cursor rewind list and take a
+ *   reference on it
+ *   return: the connection handle, or -1 if the list has none to the same place
+ *   thread_p(in):
+ *   conn_url(in): the connection URL of the server, without the gateway flag
+ *   user_name(in):
+ *   password(in):
+ */
+int
+qmgr_dblink_find_rewind_conn (THREAD_ENTRY * thread_p, const char *conn_url, const char *user_name,
+			      const char *password)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+  DBLINK_REWIND_CONN *rewind = tran_entry_p->dblink_rewind_entry;
+
+  while (rewind)
+    {
+      if (!strcmp (rewind->conn_info.conn_url, conn_url) && !strcmp (rewind->conn_info.user_name, user_name)
+	  && !strcmp (rewind->conn_info.password, password))
+	{
+	  rewind->ref_count++;
+	  return rewind->conn_info.conn_handle;
+	}
+      rewind = rewind->next;
+    }
+
+  return -1;
+}
+
+/*
+ * qmgr_dblink_add_rewind_conn () - add a connection to the cursor rewind list with one reference
+ *   return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
+ *   thread_p(in):
+ *   conn_handle(in): the connection just opened
+ *   conn_url(in): the connection URL of the server, without the gateway flag
+ *   user_name(in):
+ *   password(in):
+ */
+int
+qmgr_dblink_add_rewind_conn (THREAD_ENTRY * thread_p, int conn_handle, const char *conn_url, const char *user_name,
+			     const char *password)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+  DBLINK_REWIND_CONN *rewind;
+
+  rewind = (DBLINK_REWIND_CONN *) malloc (sizeof (DBLINK_REWIND_CONN));
+  if (rewind == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DBLINK_REWIND_CONN));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+
+  rewind->conn_info.conn_handle = conn_handle;
+  rewind->conn_info.xa_unsupported = false;
+  OID_SET_NULL (&rewind->conn_info.global_tran_oid);
+  snprintf (rewind->conn_info.conn_url, sizeof (rewind->conn_info.conn_url), "%s", conn_url);
+  snprintf (rewind->conn_info.user_name, sizeof (rewind->conn_info.user_name), "%s", user_name);
+  snprintf (rewind->conn_info.password, sizeof (rewind->conn_info.password), "%s", password);
+  rewind->ref_count = 1;
+
+  rewind->next = tran_entry_p->dblink_rewind_entry;
+  tran_entry_p->dblink_rewind_entry = rewind;
+
+  return NO_ERROR;
+}
+
+/*
+ * qmgr_dblink_release_rewind_conn () - drop one reference on a connection of the cursor rewind list
+ *   return: true if that was the last one. The entry is removed then and the caller disconnects.
+ *   thread_p(in):
+ *   conn_handle(in):
+ */
+bool
+qmgr_dblink_release_rewind_conn (THREAD_ENTRY * thread_p, int conn_handle)
+{
+  int tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+  DBLINK_REWIND_CONN **link = &tran_entry_p->dblink_rewind_entry;
+  DBLINK_REWIND_CONN *rewind;
+
+  while (*link)
+    {
+      rewind = *link;
+      if (rewind->conn_info.conn_handle == conn_handle)
+	{
+	  assert (rewind->ref_count > 0);
+	  if (--rewind->ref_count > 0)
+	    {
+	      return false;
+	    }
+	  *link = rewind->next;
+	  free (rewind);
+	  return true;
+	}
+      link = &rewind->next;
+    }
+
+  /* not in the list: it was ended with its transaction */
+  assert (false);
   return false;
 }
 

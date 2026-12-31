@@ -4173,7 +4173,7 @@ sort_listfile (THREAD_ENTRY * thread_p, INT16 volid, int est_inp_pg_cnt, SORT_GE
   sort_param->internal_memory_bytes = (size_t) sort_param->tot_buffers * (size_t) DB_PAGESIZE;
   er_stack_push ();
   sort_param->internal_memory =
-    (char *) workmem_buf_alloc_for (&sort_param->wm_area, sort_param->internal_memory_bytes, "sort buffer");
+    (char *) workmem_buf_alloc_ends_for (&sort_param->wm_area, sort_param->internal_memory_bytes, "sort buffer");
   er_stack_pop ();
   if (sort_param->internal_memory == NULL)
     {
@@ -4592,6 +4592,31 @@ sort_validate (char **vector, long size, SORT_CMP_FUNC * compare, void *comp_arg
 }
 #endif
 
+/* what a record takes at the high end of the sort buffer: its pointer, one for the sort and the slots of a normalized key */
+#define SORT_MAX_INDEX_SLOTS    (2 + SORT_NK_RESERVED_SLOTS)
+
+/*
+ * sort_get_counted_ends () - how far the next record may go without counting more of the sort buffer
+ *   sort_param(in): sort parameters
+ *   max_item(out): the last place where a record of any length fits in the counted part at the start of the buffer
+ *   min_index(out): the first place of index_buff before the counted part at the end; no place is limited when all of
+ *		     the buffer is counted
+ */
+static inline void
+sort_get_counted_ends (const SORT_PARAM * sort_param, char **max_item, char ***min_index)
+{
+  if (sort_param->wm_area.gap_to == 0)
+    {
+      *max_item = (char *) UINTPTR_MAX;
+      *min_index = NULL;
+    }
+  else
+    {
+      *max_item = sort_param->internal_memory + sort_param->wm_area.gap_from - SORT_MAXREC_LENGTH;
+      *min_index = (char **) (sort_param->internal_memory + sort_param->wm_area.gap_to) + SORT_MAX_INDEX_SLOTS;
+    }
+}
+
 /*
  * sort_inphase_sort () - Internal sorting phase
  *   return:
@@ -4625,6 +4650,8 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
   char **saved_index_area;
   char **index_area;		/* Part of internal memory keeping the addresses of records */
   char **index_buff;		/* buffer area to sort indexes. */
+  char *max_item;		/* item_ptr and index_buff may go so far in the counted part of the sort buffer */
+  char **min_index;
   int i;
   int error = NO_ERROR;
   /* pointer slots set aside per record for the normalized key sort of sort_run_sort () (CBRD-28358), so its entries
@@ -4664,8 +4691,25 @@ sort_inphase_sort (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, SORT_GET_FU
   long_recdes.area_size = 0;
   long_recdes.data = NULL;
 
+  sort_get_counted_ends (sort_param, &max_item, &min_index);
+
   for (;;)
     {
+      /* what the next record and its slots take is counted before it is written */
+      if (__builtin_expect (item_ptr > max_item || index_buff < min_index, 0))
+	{
+	  char *high_start = (char *) (index_buff - SORT_MAX_INDEX_SLOTS);
+
+	  error = workmem_buf_extend (&sort_param->wm_area, sort_param->internal_memory,
+				      item_ptr + SORT_MAXREC_LENGTH - sort_param->internal_memory,
+				      MAX (high_start, sort_param->internal_memory) - sort_param->internal_memory);
+	  if (error != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+	  sort_get_counted_ends (sort_param, &max_item, &min_index);
+	}
+
       if ((char *) index_buff < item_ptr)
 	{
 	  /* Internal memory is already full */
@@ -5742,6 +5786,13 @@ sort_exphase_merge_elim_dup (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
       out_half = 0;
     }
 
+  /* the sections below take all of the buffer */
+  error = workmem_buf_extend (&sort_param->wm_area, sort_param->internal_memory, sort_param->internal_memory_bytes, 0);
+  if (error != NO_ERROR)
+    {
+      goto bailout;
+    }
+
   /* OUTER LOOP */
   /* While there are more than one input files with different runs to merge */
   while ((act_infiles = sort_get_numpages_of_active_infiles (sort_param)) > 1)
@@ -6501,6 +6552,13 @@ sort_put_result_from_tmpfile (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param, 
   int tot_rows = 0;
 
   tot_pages = sort_param->file_contents[result_file_idx].num_pages[0];
+  error = workmem_buf_extend (&sort_param->wm_area, sort_param->internal_memory,
+			      (size_t) MIN (tot_pages, sort_param->tot_buffers) * DB_PAGESIZE,
+			      sort_param->internal_memory_bytes);
+  if (error != NO_ERROR)
+    {
+      goto bailout;
+    }
   while (tot_pages > 0)
     {
       read_pages = (tot_pages > sort_param->tot_buffers) ? sort_param->tot_buffers : tot_pages;
@@ -6740,6 +6798,13 @@ sort_exphase_merge (THREAD_ENTRY * thread_p, SORT_PARAM * sort_param)
   else
     {
       out_half = 0;
+    }
+
+  /* the sections below take all of the buffer */
+  error = workmem_buf_extend (&sort_param->wm_area, sort_param->internal_memory, sort_param->internal_memory_bytes, 0);
+  if (error != NO_ERROR)
+    {
+      goto bailout;
     }
 
   /* OUTER LOOP */
@@ -7777,7 +7842,8 @@ sort_copy_sort_param (THREAD_ENTRY * thread_p, SORT_PARAM * px_sort_param, SORT_
       size_t w_bytes = (size_t) w_buffers * (size_t) DB_PAGESIZE;
 
       px_sort_param[i].internal_memory =
-	(char *) workmem_buf_alloc_for (&px_sort_param[i].wm_area, w_bytes, "sort buffer of a parallel sort worker");
+	(char *) workmem_buf_alloc_ends_for (&px_sort_param[i].wm_area, w_bytes,
+					     "sort buffer of a parallel sort worker");
       if (px_sort_param[i].internal_memory == NULL)
 	{
 	  workmem_area_release (&px_sort_param[i].wm_area);

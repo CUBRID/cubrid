@@ -1674,7 +1674,10 @@ unload_printer (LC_COPYAREA * fetch_area, DESC_OBJ * desc_obj, TEXT_OUTPUT * obj
 	    {
 	      break;
 	    }
+	  /* the object is counted and skipped; clear the error, or desc_disk_to_obj () fails the next objects */
 	  ++failed_objects_atomic;
+	  er_clear ();
+	  error = NO_ERROR;
 	}
       obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
 #if defined(WINDOWS)

@@ -74,7 +74,6 @@
 #include "thread_manager.hpp"
 #include "transaction_sr.h"
 #include "tsc_timer.h"
-#include "wait_for_graph.h"
 #include "xserver_interface.h"
 #include "xasl.h"
 
@@ -344,10 +343,6 @@ struct lk_deadlock_log_entry
 typedef struct lk_deadlock_victim LK_DEADLOCK_VICTIM;
 struct lk_deadlock_victim
 {
-  /* following two fields are used for only global deadlock detection */
-  int (*cycle_fun) (int tran_index, void *args);
-  void *args;			/* Arguments to be passed to cycle_fun */
-
   int tran_index;		/* Index of selected victim */
   TRANID tranid;		/* Transaction identifier */
   bool can_timeout;		/* Is abort or timeout */
@@ -696,6 +691,7 @@ static int lock_initialize_tran_lock_table (void);
 static int lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index);
 static int lock_initialize_object_lock_structures (void);
 static int lock_initialize_deadlock_detection (void);
+static void lock_move_tran_lock_slot (LK_TRAN_LOCK * dest, LK_TRAN_LOCK * src, int tran_index);
 static int lock_expand_tran_lock_slots (int total_indices);
 static int lock_expand_twfg_node (int total_indices);
 static int lock_remove_resource (THREAD_ENTRY * thread_p, LK_RES * res_ptr);
@@ -1062,7 +1058,7 @@ lock_alloc_resource (void)
   LK_RES *res_ptr = (LK_RES *) malloc (sizeof (LK_RES));
   if (res_ptr != NULL)
     {
-      pthread_mutex_init (&(res_ptr->res_mutex), NULL);
+      placement_new (res_ptr);
     }
   return res_ptr;
 }
@@ -1073,7 +1069,7 @@ lock_dealloc_resource (void *res)
   LK_RES *res_ptr = (LK_RES *) res;
   if (res_ptr != NULL)
     {
-      pthread_mutex_destroy (&res_ptr->res_mutex);
+      res_ptr->~lk_res ();
       free (res_ptr);
       return NO_ERROR;
     }
@@ -1488,23 +1484,48 @@ lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
 
 #if defined(SERVER_MODE)
 /*
- * lock_expand_tran_lock_slots - Grow the transaction lock hold table in place
+ * lock_move_tran_lock_slot - Move the transaction lock hold entry of one transaction index to a grown table
+ *
+ * return: nothing
+ *
+ *   dest(out): its slot in the grown table, not initialized yet
+ *   src(in/out): its slot in the old table, only to be freed afterwards
+ *   tran_index(in): its transaction index
+ *
+ * Note: The plain members move, with the entry pool and the lists they own. A mutex and a lock_group cannot be moved,
+ *     so dest gets new ones. Nothing is lost: nobody holds or waits for a mutex, and no parallel section is open.
+ */
+static void
+lock_move_tran_lock_slot (LK_TRAN_LOCK * dest, LK_TRAN_LOCK * src, int tran_index)
+{
+  static_assert (offsetof (LK_TRAN_LOCK, group) + sizeof (src->group) == sizeof (LK_TRAN_LOCK),
+		 "group must stay the last member: the members before it are copied as bytes");
+
+  assert (!src->group.is_gated ());
+
+  memcpy ((void *) dest, src, offsetof (LK_TRAN_LOCK, group));
+  pthread_mutex_init (&dest->hold_mutex, NULL);
+  pthread_mutex_init (&dest->non2pl_mutex, NULL);
+  placement_new (&dest->group, tran_index);
+
+  pthread_mutex_destroy (&src->hold_mutex);
+  pthread_mutex_destroy (&src->non2pl_mutex);
+  (&src->group)->~lock_group ();
+}
+
+/*
+ * lock_expand_tran_lock_slots - Grow the transaction lock hold table
  *
  * return: error code
  *
  *   total_indices(in): new number of transaction indices
  *
- * Note: Growing in place moves the existing slots. Two things make that safe, and
+ * Note: Growing moves the existing slots. Two things make that safe, and
  *     both are properties of recovery: the expanding thread is the lock manager's
  *     only user, so no mutex in this table is held and none is waited on, and
  *     LK_ENTRY names its owner by tran_index rather than by a pointer into the
  *     table, so the hold lists lock_reacquire_crash_locks() has already rebuilt
  *     for the in-doubt 2PC branches still reach their slot.
- *
- *     Moving an initialized mutex is not portable - the Windows pthread_mutex_t
- *     carries a pointer to itself. qmgr_allocate_tran_entries() reallocs its own
- *     mutex-bearing table on this same notification path, so that limit belongs to
- *     the path rather than to this call.
  *
  *     The loop resumes from tran_lock_table_initialized_count and a slot is
  *     counted only once complete, so a call after a partial failure does not lay
@@ -1517,13 +1538,19 @@ lock_expand_tran_lock_slots (int total_indices)
   int i;			/* loop variable */
   int error_code;
 
-  new_table = (LK_TRAN_LOCK *) realloc (lk_Gl.tran_lock_table, SIZEOF_LK_TRAN_LOCK * total_indices);
+  new_table = (LK_TRAN_LOCK *) malloc (SIZEOF_LK_TRAN_LOCK * total_indices);
   if (new_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      (size_t) (SIZEOF_LK_TRAN_LOCK * total_indices));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+
+  for (i = 0; i < lk_Gl.init_state.tran_lock_table_initialized_count; i++)
+    {
+      lock_move_tran_lock_slot (&new_table[i], &lk_Gl.tran_lock_table[i], i);
+    }
+  free_and_init (lk_Gl.tran_lock_table);
   lk_Gl.tran_lock_table = new_table;
 
   for (i = lk_Gl.init_state.tran_lock_table_initialized_count; i < total_indices; i++)
@@ -7315,8 +7342,8 @@ lock_initialize (void)
  *     logtb_expand_trantable() grows the transaction table past it during
  *     recovery; without this the lock manager reads past tran_lock_table.
  *
- *     Growing means realloc, and LK_TRAN_LOCK embeds pthread_mutex_t, so the
- *     mutexes move. That is safe only because the expanding thread is the sole
+ *     Growing moves the slots of tran_lock_table and gives them new mutexes.
+ *     That is safe only because the expanding thread is the sole
  *     user of the lock manager during recovery - client workers and most daemons
  *     do not exist yet, and the two that do self-gate while the server boots.
  *     The assert below pins the phase this rests on. lock_expand_tran_lock_slots()
@@ -11623,184 +11650,6 @@ final_:
   return;
 }
 #endif /* SERVER_MODE */
-
-#if 0				/* NOT_USED */
-/*
- */
-
-/*
- * lk_global_deadlock_detection: RUN THE GLOBAL DEADLOCK DETECTION
- * arguments:
- * returns/side-effects: nothing
- * Note: Run the deadlock detection. For every cycle either timeout or
- *              abort a transaction. The timeout option is always preferred
- *              over the unilaterally abort option. When the unilaterally
- *              abort option is exercised, the youngest transaction in the
- *              cycle is selected. The youngest transaction is hopefully the
- *              one that has done less work.
- */
-void
-lk_global_deadlock_detection (void)
-{
-#if !defined (SERVER_MODE)
-  return;
-#else /* !SERVER_MODE */
-  int i, j;
-  WFG_CYCLE *cycles, *cur_cycle;
-  WFG_CYCLE_CASE cycle_case;
-  int num_victims;
-  int tot_num_victims = 0;
-  LK_DEADLOCK_VICTIM victims[LK_MAX_VICTIM_COUNT];
-  LK_DEADLOCK_VICTIM *v_p;
-  int tran_index;
-  TRANID tranid;
-  int can_timeout;
-  int already_picked;
-  int ok;
-  int error;
-  bool isvictim_tg_waiting;
-  bool iscandidate_tg_waiting;
-
-  /* 1. Find all the cycles that are currently involved in the system */
-  cycle_case = WFG_CYCLE_YES_PRUNE;
-  while (cycle_case == WFG_CYCLE_YES_PRUNE)
-    {
-      error = wfg_detect_cycle (&cycle_case, &cycles);
-
-      if (error == NO_ERROR && (cycle_case == WFG_CYCLE_YES_PRUNE || cycle_case == WFG_CYCLE_YES))
-	{
-	  /* There are deadlocks, we must select a victim for each cycle. We try to break a cycle by timing out a
-	   * transaction whenever is possible. In any other case, we select a victim for an unilaterally abort. */
-	  num_victims = 0;
-	  for (cur_cycle = cycles; cur_cycle != NULL && num_victims < LK_MAX_VICTIM_COUNT; cur_cycle = cur_cycle->next)
-	    {
-	      victims[num_victims].tran_index = NULL_TRAN_INDEX;
-	      victims[num_victims].can_timeout = false;
-	      already_picked = false;
-
-	      /* Pick a victim for next cycle */
-	      for (i = 0; i < cur_cycle->num_trans && already_picked == false; i++)
-		{
-		  tran_index = cur_cycle->waiters[i].tran_index;
-		  for (j = 0; j < num_victims; j++)
-		    {
-		      if (tran_index == victims[j].tran_index)
-			{
-			  /* A victim for this cycle has already been picked. The index is part of another cycle */
-			  already_picked = true;
-			  break;
-			}
-		    }
-		  if (already_picked != true)
-		    {
-		      tranid = logtb_find_tranid (tran_index);
-		      can_timeout = LK_CAN_TIMEOUT (logtb_find_wait_msecs (tran_index));
-		      /* Victim selection: 1) Avoid unactive transactions. 2) Prefer a waiter of TG resources. 3)
-		       * Prefer a transaction with a closer tiemout. 4) Prefer the youngest transaction. */
-		      /* Have we selected a victim or the currently victim is inactive (i.e., in rollback or commit
-		       * process), select the new candidate as the victim. */
-		      ok = 0;
-
-		      /*
-		       * never consider the unactive one as a victim
-		       */
-		      if (logtb_is_active (tranid) == false)
-			continue;
-
-		      if (victims[num_victims].tran_index == NULL_TRAN_INDEX
-			  || (logtb_is_active (victims[num_victims].tranid) == false
-			      && logtb_is_active (tranid) != false))
-			{
-			  ok = 1;
-			}
-		      else
-			{
-			  isvictim_tg_waiting = wfg_is_tran_group_waiting (victims[num_victims].tran_index);
-
-			  iscandidate_tg_waiting = wfg_is_tran_group_waiting (tran_index);
-
-			  if (isvictim_tg_waiting != NO_ERROR)
-			    {
-			      if (iscandidate_tg_waiting == NO_ERROR
-				  || (victims[num_victims].can_timeout == false && can_timeout == true)
-				  || (victims[num_victims].can_timeout == can_timeout
-				      && LK_ISYOUNGER (tranid, victims[num_victims].tranid)))
-				{
-				  ok = 1;
-				}
-			    }
-			  else
-			    {
-			      if (iscandidate_tg_waiting == NO_ERROR
-				  && ((victims[num_victims].can_timeout == false && can_timeout == true)
-				      || (victims[num_victims].can_timeout == can_timeout
-					  && LK_ISYOUNGER (tranid, victims[num_victims].tranid))))
-				{
-				  ok = 1;
-				}
-			    }
-			}
-
-		      if (ok == 1)
-			{
-			  victims[num_victims].tran_index = tran_index;
-			  victims[num_victims].tranid = tranid;
-			  victims[num_victims].can_timeout = can_timeout;
-			  victims[num_victims].cycle_fun = cur_cycle->waiters[i].cycle_fun;
-			  victims[num_victims].args = cur_cycle->waiters[i].args;
-			}
-		    }
-		}
-	      if (already_picked != true && victims[num_victims].tran_index != NULL_TRAN_INDEX)
-		{
-		  num_victims++;
-		}
-	    }
-
-	  /* Now, solve the deadlocks (cycles) by executing the cycle resolution function (e.g., aborting victim) */
-	  for (i = 0; i < num_victims; i++)
-	    {
-	      *v_p = victims[i];
-	      if (v_p->cycle_fun != NULL)
-		{
-		  /* There is a function to solve the cycle. */
-		  if ((*v_p->cycle_fun) (v_p->tran_index, v_p->args) == NO_ERROR)
-		    ok = true;
-		  else
-		    ok = false;
-		}
-	      else
-		{
-		  ok = false;
-		}
-
-	      /* If a function to break the cycle was not provided or the function failed, the transaction is
-	       * aborted/timed-out */
-	      if (ok == false)
-		{
-		  if (v_p->can_timeout == false)
-		    {
-		      if (lock_wakeup_deadlock_victim_aborted (v_p->tran_index) == false)
-			msql_tm_abort_detected (v_p->tran_index, NULL);
-		    }
-		  else
-		    {
-		      if (lock_wakeup_deadlock_victim_timeout (v_p->tran_index) == false)
-			msql_tm_timeout_detected (v_p->tran_index, NULL);
-		    }
-		}
-	    }
-	  wfg_free_cycle (cycles);
-
-	  tot_num_victims += num_victims;
-
-	  if (num_victims >= LK_MAX_VICTIM_COUNT)
-	    cycle_case = WFG_CYCLE_YES_PRUNE;
-	}
-    }
-#endif /* !SERVER_MODE */
-}
-#endif /* NOT_USED */
 
 /*
  * lock_reacquire_crash_locks - Reacquire given (exclusive) locks

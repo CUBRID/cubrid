@@ -1152,7 +1152,7 @@ tde_decrypt_log_page (const LOG_PAGE * logpage_cipher, TDE_ALGORITHM tde_algo, L
  * algorithm context, which is most of what the per call path costs.
  *
  * One slot per (algorithm, direction), because the short re-init path only holds
- * while both stay the same. The contexts are freed when the thread exits.
+ * while both stay the same. The contexts are freed when the thread retires its thread entry, or when it exits.
  */
 // *INDENT-OFF*
 namespace
@@ -1163,6 +1163,11 @@ namespace
       tde_cipher_ctx_pool () = default;
 
       ~tde_cipher_ctx_pool ()
+      {
+	clear ();
+      }
+
+      void clear (void)
       {
 	for (int i = 0; i < SLOT_COUNT; i++)
 	  {
@@ -1231,6 +1236,18 @@ namespace
   thread_local tde_cipher_ctx_pool tde_Cipher_ctx_pool;
 }
 // *INDENT-ON*
+
+/*
+ * tde_free_thread_cipher_ctx () - free the cipher contexts of the current thread
+ *
+ * A thread calls this when it retires its context. The thread itself ends later: the server does not wait for that,
+ * so the destructor of the pool could run at the same time as the exit handler of OpenSSL.
+ */
+void
+tde_free_thread_cipher_ctx (void)
+{
+  tde_Cipher_ctx_pool.clear ();
+}
 
 /*
  * tde_encrypt_internal () - Gerneral encryption function

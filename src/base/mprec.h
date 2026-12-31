@@ -37,14 +37,14 @@
  */
 /* #include "config-int.h" */
 #ifdef _MSC_VER
-# if _MSC_VER < 1600		/* Visual C++ versions previous to Visual Studio 2010 */
+#if _MSC_VER < 1600		/* Visual C++ versions previous to Visual Studio 2010 */
 typedef __int32 int32_t;
 typedef unsigned __int32 uint32_t;
-# else
-#  include <stdint.h>
-# endif
 #else
-# include <stdint.h>
+#include <stdint.h>
+#endif
+#else
+#include <stdint.h>
 #endif
 
 #include "ieeefp.h"
@@ -338,27 +338,6 @@ extern "C"
 
   typedef struct _Jv_Bigint _Jv_Bigint;
 
-#define Balloc  _Jv_Balloc
-#define Bfree   _Jv_Bfree
-#define multadd _Jv_multadd
-#define s2b     _Jv_s2b
-#define lo0bits _Jv_lo0bits
-#define hi0bits _Jv_hi0bits
-#define i2b     _Jv_i2b
-#define mult    _Jv_mult
-#define pow5mult        _Jv_pow5mult
-#define lshift  _Jv_lshift
-#define cmp     _Jv__mcmp
-#define diff    _Jv__mdiff
-#define ulp     _Jv_ulp
-#define b2d     _Jv_b2d
-#define d2b     _Jv_d2b
-#define ratio   _Jv_ratio
-
-#define tens _Jv__mprec_tens
-#define bigtens _Jv__mprec_bigtens
-#define tinytens _Jv__mprec_tinytens
-
 #define _dtoa _Jv_dtoa
 #define _dtoa_r _Jv_dtoa_r
 #define _strtod_r _Jv_strtod_r
@@ -370,23 +349,23 @@ extern "C"
   extern void _EXFUN (_dtoa,
 		      (double d, int mode, int ndigits, int *decpt, int *sign, char **rve, char *buf, int float_type));
 
-  double _EXFUN (ulp, (double x));
-  double _EXFUN (b2d, (_Jv_Bigint * a, int *e));
-  _Jv_Bigint *_EXFUN (Balloc, (struct _Jv_reent * p, int k));
-  void _EXFUN (Bfree, (struct _Jv_reent * p, _Jv_Bigint * v));
-  _Jv_Bigint *_EXFUN (multadd, (struct _Jv_reent * p, _Jv_Bigint *, int, int));
-  _Jv_Bigint *_EXFUN (s2b, (struct _Jv_reent *, const char *, int, int, unsigned long));
-  _Jv_Bigint *_EXFUN (i2b, (struct _Jv_reent *, int));
-  _Jv_Bigint *_EXFUN (mult, (struct _Jv_reent *, _Jv_Bigint *, _Jv_Bigint *));
-  _Jv_Bigint *_EXFUN (pow5mult, (struct _Jv_reent *, _Jv_Bigint *, int k));
-  int _EXFUN (hi0bits, (unsigned long));
-  int _EXFUN (lo0bits, (unsigned long *));
-  _Jv_Bigint *_EXFUN (d2b, (struct _Jv_reent * p, double d, int *e, int *bits));
-  _Jv_Bigint *_EXFUN (lshift, (struct _Jv_reent * p, _Jv_Bigint * b, int k));
-  _Jv_Bigint *_EXFUN (diff, (struct _Jv_reent * p, _Jv_Bigint * a, _Jv_Bigint * b));
-  int _EXFUN (cmp, (_Jv_Bigint * a, _Jv_Bigint * b));
+  double _EXFUN (_Jv_ulp, (double x));
+  double _EXFUN (_Jv_b2d, (_Jv_Bigint * a, int *e));
+  _Jv_Bigint *_EXFUN (_Jv_Balloc, (struct _Jv_reent * p, int k));
+  void _EXFUN (_Jv_Bfree, (struct _Jv_reent * p, _Jv_Bigint * v));
+  _Jv_Bigint *_EXFUN (_Jv_multadd, (struct _Jv_reent * p, _Jv_Bigint *, int, int));
+  _Jv_Bigint *_EXFUN (_Jv_s2b, (struct _Jv_reent *, const char *, int, int, unsigned long));
+  _Jv_Bigint *_EXFUN (_Jv_i2b, (struct _Jv_reent *, int));
+  _Jv_Bigint *_EXFUN (_Jv_mult, (struct _Jv_reent *, _Jv_Bigint *, _Jv_Bigint *));
+  _Jv_Bigint *_EXFUN (_Jv_pow5mult, (struct _Jv_reent *, _Jv_Bigint *, int k));
+  int _EXFUN (_Jv_hi0bits, (unsigned long));
+  int _EXFUN (_Jv_lo0bits, (unsigned long *));
+  _Jv_Bigint *_EXFUN (_Jv_d2b, (struct _Jv_reent * p, double d, int *e, int *bits));
+  _Jv_Bigint *_EXFUN (_Jv_lshift, (struct _Jv_reent * p, _Jv_Bigint * b, int k));
+  _Jv_Bigint *_EXFUN (_Jv__mdiff, (struct _Jv_reent * p, _Jv_Bigint * a, _Jv_Bigint * b));
+  int _EXFUN (_Jv__mcmp, (_Jv_Bigint * a, _Jv_Bigint * b));
 
-  double _EXFUN (ratio, (_Jv_Bigint * a, _Jv_Bigint * b));
+  double _EXFUN (_Jv_ratio, (_Jv_Bigint * a, _Jv_Bigint * b));
 #define Bcopy(x,y) memcpy((char *)&x->_sign, (char *)&y->_sign, y->_wds*sizeof(long) + 2*sizeof(int))
 
 #if defined(_DOUBLE_IS_32BITS) && defined(__v800)
@@ -395,9 +374,9 @@ extern "C"
 #define n_bigtens 5
 #endif
 
-  extern _CONST double tinytens[];
-  extern _CONST double bigtens[];
-  extern _CONST double tens[];
+  extern _CONST double _Jv__mprec_tinytens[];
+  extern _CONST double _Jv__mprec_bigtens[];
+  extern _CONST double _Jv__mprec_tens[];
 
 #ifdef __cplusplus
 }
