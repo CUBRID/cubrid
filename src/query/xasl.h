@@ -1627,7 +1627,7 @@ struct xasl_node
   // *INDENT-OFF*
   parallel_query_execute::query_executor *px_executor;
   bool is_px_job;		/* the block above handed this node to its px_executor as a job (run time). Read only when
-				 * this node has a px_executor of its own; reset when the executors are made */
+				 * this node or the block above has a px_executor; reset when the executors are made */
   memoize::storage *memoize_storage;
   // *INDENT-ON*
   struct qexec_nl_batch *nl_batch;	/* outer rows a batched nested-loop join holds for this inner scan (run time) */

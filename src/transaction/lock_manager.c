@@ -8036,6 +8036,21 @@ lock_transient_scope_is_outermost (THREAD_ENTRY * thread_p)
 }
 
 /*
+ * lock_transient_scope_depth () - How many transient scopes are open, for one who ends those that an exception left open
+ *   return: 0 outside of any scope
+ *   thread_p(in): thread entry
+ */
+int
+lock_transient_scope_depth (THREAD_ENTRY * thread_p)
+{
+#if !defined (SERVER_MODE)
+  return 0;
+#else /* !SERVER_MODE */
+  return lk_Gl.tran_lock_table[LOG_FIND_THREAD_TRAN_INDEX (thread_p)].transient.scope;
+#endif /* !SERVER_MODE */
+}
+
+/*
  * lock_transient_scope_end () - Leave such a statement, giving back its own transient locks or keeping them to commit
  *   return: void
  *   thread_p(in): thread entry

@@ -112,6 +112,7 @@ namespace cubthread
 
     if (!has_returned)
       {
+	thread_ref.set_cut_short ();
 	(void) db_change_private_heap (&thread_ref, heap_id);
 	thread_ref.check_interrupt = check_interrupt;
 	thread_ref.xasl_recursion_depth = xasl_recursion_depth;

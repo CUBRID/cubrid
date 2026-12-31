@@ -274,6 +274,7 @@ namespace cubregex
     if (cr)
       {
 	delete cr;
+	cr = nullptr;
       }
 
     cr = new compiled_regex ();

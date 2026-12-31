@@ -442,7 +442,7 @@ extern int pgbuf_force_latch_wait (THREAD_ENTRY * thread_p);
 extern void pgbuf_unfix_all (THREAD_ENTRY * thread_p);
 #if defined (SERVER_MODE)
 extern bool pgbuf_is_permanent_page_latched_for_write (THREAD_ENTRY * thread_p);
-extern void pgbuf_unfix_all_after_exception (THREAD_ENTRY * thread_p);
+extern void pgbuf_unfix_all_after_exception (THREAD_ENTRY * thread_p, bool is_only_permanent);
 #endif /* SERVER_MODE */
 extern int pgbuf_read_ahead (THREAD_ENTRY * thread_p, const VPID * vpids, int count);
 extern bool pgbuf_has_unbuffered_page (const VPID * vpids, int count);

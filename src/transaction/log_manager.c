@@ -1920,11 +1920,18 @@ loop:
 	  else if (LOG_ISTRAN_ACTIVE (tdes) && abort_thread_running[i] == 0)
 	    {
               // *INDENT-OFF*
-              cubthread::entry_callable_task::exec_func_type exec_f =
-                std::bind (log_abort_task_execute, std::placeholders::_1, std::ref (*tdes));
-	      css_push_external_task (css_find_conn_by_tran_index (i), new cubthread::entry_callable_task (exec_f));
+	      cubthread::entry_callable_task *task =
+		cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE,
+								     std::bind (log_abort_task_execute,
+										std::placeholders::_1,
+										std::ref (*tdes)));
               // *INDENT-ON*
-	      abort_thread_running[i] = 1;
+
+	      if (task != NULL && css_push_external_task (css_find_conn_by_tran_index (i), task))
+		{
+		  abort_thread_running[i] = 1;
+		}
+	      /* without memory for the task, the next round tries again */
 	      repeat_loop = true;
 	    }
 	}
@@ -4661,7 +4668,7 @@ log_end_work_after_exception (THREAD_ENTRY * thread_p, const LOG_WORK_START * st
     }
   if (tdes == NULL)
     {
-      pgbuf_unfix_all_after_exception (thread_p);
+      pgbuf_unfix_all_after_exception (thread_p, false);
       return false;
     }
 
@@ -4675,7 +4682,7 @@ log_end_work_after_exception (THREAD_ENTRY * thread_p, const LOG_WORK_START * st
 						   "log_end_work_after_exception: an exception in the end of a transaction");
     }
 
-  pgbuf_unfix_all_after_exception (thread_p);
+  pgbuf_unfix_all_after_exception (thread_p, false);
 
   /* *INDENT-OFF* */
   error_code = cubmem::catch_alloc_error ([&] ()

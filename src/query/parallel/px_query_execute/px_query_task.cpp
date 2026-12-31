@@ -23,6 +23,7 @@
 #include "list_file.h"
 #include "log_impl.h"
 #include "log_manager.h"
+#include "page_buffer.h"
 #include "perf_monitor.h"
 #include "query_executor.h"
 #include "runtime_memory.h"
@@ -253,20 +254,22 @@ namespace parallel_query_execute
 #endif
     if (has_thrown)
       {
+	/* first: where the server cannot go on, nothing may wait or be cleared */
+	log_check_state_after_exception (cur_thread_p, reservations);
 	qexec_end_scans_after_exception (cur_thread_p, xasl);
+	if (!is_on_root_thread)
+	  {
+	    /* the root thread keeps them: the scans around this executor may hold pages. Those that this job left go at
+	     * the end of the query */
+	    pgbuf_unfix_all_after_exception (cur_thread_p, true);
+	  }
+	/* the other threads see the interrupt that the error raised above */
+	qexec_end_jobs_after_exception (cur_thread_p, xasl);
       }
     (void) qexec_clear_xasl_for_parallel_aptr (cur_thread_p, xasl, true);
-    if (has_thrown)
+    if (has_thrown && !is_on_root_thread)
       {
-	if (is_on_root_thread)
-	  {
-	    /* the scans around this executor may hold pages: what this job left goes at the end of the request */
-	    log_check_state_after_exception (cur_thread_p, reservations);
-	  }
-	else
-	  {
-	    (void) log_end_work_after_exception (cur_thread_p, nullptr);
-	  }
+	(void) log_end_work_after_exception (cur_thread_p, nullptr);
       }
     if (is_list_id_exists)
       {

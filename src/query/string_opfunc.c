@@ -5048,7 +5048,11 @@ db_string_rlike (const DB_VALUE * src, const DB_VALUE * pattern, const DB_VALUE 
   int error_status = NO_ERROR;
   *result = V_FALSE;
 
-  cub_compiled_regex *compiled_regex = (comp_regex != NULL) ? *comp_regex : nullptr;
+  /* the caller's pointer itself: when an exception leaves this function, it must not point to an object deleted here */
+  cub_compiled_regex *local_regex = nullptr;
+  // *INDENT-OFF*
+  cub_compiled_regex *&compiled_regex = (comp_regex != NULL) ? *comp_regex : local_regex;
+  // *INDENT-ON*
 
   {
     /* check for allocated DB values */
@@ -5155,10 +5159,6 @@ cleanup:
       delete compiled_regex;
       compiled_regex = NULL;
     }
-  else
-    {
-      *comp_regex = compiled_regex;
-    }
 
   return error_status;
 }
@@ -5204,7 +5204,11 @@ db_string_regexp_count (DB_VALUE * result, DB_VALUE * args[], int const num_args
   int error_status = NO_ERROR;
   db_make_int (result, 0);
 
-  cub_compiled_regex *compiled_regex = (comp_regex != NULL) ? *comp_regex : nullptr;
+  /* the caller's pointer itself: when an exception leaves this function, it must not point to an object deleted here */
+  cub_compiled_regex *local_regex = nullptr;
+  // *INDENT-OFF*
+  cub_compiled_regex *&compiled_regex = (comp_regex != NULL) ? *comp_regex : local_regex;
+  // *INDENT-ON*
 
   {
     for (int i = 0; i < num_args; i++)
@@ -5337,10 +5341,6 @@ exit:
       delete compiled_regex;
       compiled_regex = NULL;
     }
-  else
-    {
-      *comp_regex = compiled_regex;
-    }
 
   return error_status;
 }
@@ -5386,7 +5386,11 @@ db_string_regexp_instr (DB_VALUE * result, DB_VALUE * args[], int const num_args
   int error_status = NO_ERROR;
   db_make_int (result, 0);
 
-  cub_compiled_regex *compiled_regex = (comp_regex != NULL) ? *comp_regex : nullptr;
+  /* the caller's pointer itself: when an exception leaves this function, it must not point to an object deleted here */
+  cub_compiled_regex *local_regex = nullptr;
+  // *INDENT-OFF*
+  cub_compiled_regex *&compiled_regex = (comp_regex != NULL) ? *comp_regex : local_regex;
+  // *INDENT-ON*
 
   {
     for (int i = 0; i < num_args; i++)
@@ -5555,10 +5559,6 @@ exit:
       delete compiled_regex;
       compiled_regex = NULL;
     }
-  else
-    {
-      *comp_regex = compiled_regex;
-    }
 
   return error_status;
 }
@@ -5604,7 +5604,11 @@ db_string_regexp_like (DB_VALUE * result, DB_VALUE * args[], int const num_args,
   int error_status = NO_ERROR;
   db_make_null (result);
 
-  cub_compiled_regex *compiled_regex = (comp_regex != NULL) ? *comp_regex : nullptr;
+  /* the caller's pointer itself: when an exception leaves this function, it must not point to an object deleted here */
+  cub_compiled_regex *local_regex = nullptr;
+  // *INDENT-OFF*
+  cub_compiled_regex *&compiled_regex = (comp_regex != NULL) ? *comp_regex : local_regex;
+  // *INDENT-ON*
   {
     for (int i = 0; i < num_args; i++)
       {
@@ -5720,10 +5724,6 @@ exit:
       delete compiled_regex;
       compiled_regex = NULL;
     }
-  else
-    {
-      *comp_regex = compiled_regex;
-    }
 
   return error_status;
 }
@@ -5769,7 +5769,11 @@ db_string_regexp_replace (DB_VALUE * result, DB_VALUE * args[], int const num_ar
   int error_status = NO_ERROR;
   db_make_null (result);
 
-  cub_compiled_regex *compiled_regex = (comp_regex != NULL) ? *comp_regex : nullptr;
+  /* the caller's pointer itself: when an exception leaves this function, it must not point to an object deleted here */
+  cub_compiled_regex *local_regex = nullptr;
+  // *INDENT-OFF*
+  cub_compiled_regex *&compiled_regex = (comp_regex != NULL) ? *comp_regex : local_regex;
+  // *INDENT-ON*
 
   {
     for (int i = 0; i < num_args; i++)
@@ -5981,10 +5985,6 @@ exit:
       delete compiled_regex;
       compiled_regex = NULL;
     }
-  else
-    {
-      *comp_regex = compiled_regex;
-    }
 
   return error_status;
 }
@@ -6030,7 +6030,11 @@ db_string_regexp_substr (DB_VALUE * result, DB_VALUE * args[], int const num_arg
   int error_status = NO_ERROR;
   db_make_null (result);
 
-  cub_compiled_regex *compiled_regex = (comp_regex != NULL) ? *comp_regex : nullptr;
+  /* the caller's pointer itself: when an exception leaves this function, it must not point to an object deleted here */
+  cub_compiled_regex *local_regex = nullptr;
+  // *INDENT-OFF*
+  cub_compiled_regex *&compiled_regex = (comp_regex != NULL) ? *comp_regex : local_regex;
+  // *INDENT-ON*
 
   {
     for (int i = 0; i < num_args; i++)
@@ -6197,10 +6201,6 @@ exit:
       /* free memory if this function is invoked in constant folding */
       delete compiled_regex;
       compiled_regex = NULL;
-    }
-  else
-    {
-      *comp_regex = compiled_regex;
     }
 
   return error_status;

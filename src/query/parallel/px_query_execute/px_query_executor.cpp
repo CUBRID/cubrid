@@ -21,6 +21,7 @@
 
 #include "px_query_executor.hpp"
 #include "error_manager.h"
+#include "fault_injection.h"
 #include "lock_manager.h"		/* lock_group_has_open_section, lock_group_clear_interrupt */
 #include "xasl.h"
 #include "xasl_cache.h"
@@ -226,11 +227,17 @@ namespace parallel_query_execute
 
     m_ran_after_workers = m_wake_event_p->is_workers_stopped();
 
-    /* 2. if no task is running, create a new task */
-    if (!*m_is_task_running_p)
+    /* 2. if no task is running, create a new task. Not after the workers stopped, when the worker manager is gone: no
+     *    task was running then either if the root had no memory for it */
+    if (!*m_is_task_running_p && !m_ran_after_workers)
       {
-	task *new_task = new task (m_root_thread_p, m_rtmem_account, m_job_execution_queue, m_wake_event_p,
-				   m_error_messages_p, m_interrupt_p, m_worker_manager_p);
+	task *new_task = nullptr;
+
+	if (FI_TEST (thread_p, FI_TEST_QUERY_SUBQUERY_TASK_ALLOC_FAIL, 0) == NO_ERROR)
+	  {
+	    new_task = new task (m_root_thread_p, m_rtmem_account, m_job_execution_queue, m_wake_event_p,
+				 m_error_messages_p, m_interrupt_p, m_worker_manager_p);
+	  }
 	/* without memory for the task this thread runs every job (step 4) */
 	if (new_task != nullptr)
 	  {
