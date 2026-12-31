@@ -6386,7 +6386,6 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   RECDES recdes = RECDES_INITIALIZER;
   SCAN_CODE sp_scan;
   DB_LOGICAL ev_res;
-  OID current_oid, *p_current_oid = NULL;
   MVCC_SCAN_REEV_DATA mvcc_sel_reev_data;
   MVCC_REEV_DATA mvcc_reev_data;
   UPDDEL_MVCC_COND_REEVAL upd_reev;
@@ -6398,17 +6397,6 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
   regu_variable_list_node *p;
 
   hsidp = &scan_id->s.hsid;
-  p_current_oid = &hsidp->curr_oid;
-
-  if (scan_id->mvcc_select_lock_needed)
-    {
-      COPY_OID (&current_oid, &hsidp->curr_oid);
-      p_current_oid = &current_oid;
-    }
-  else
-    {
-      p_current_oid = &hsidp->curr_oid;
-    }
 
   /* set data filter information */
   data_filter =
@@ -6530,7 +6518,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       /* evaluate the predicates to see if the object qualifies */
       scan_id->scan_stats.read_rows++;
 
-      ev_res = eval_data_filter (thread_p, p_current_oid, &recdes, &hsidp->scan_cache, &data_filter);
+      ev_res = eval_data_filter (thread_p, &hsidp->curr_oid, &recdes, &hsidp->scan_cache, &data_filter);
       if (ev_res == V_ERROR)
 	{
 	  return S_ERROR;
@@ -6591,7 +6579,6 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	  mvcc_sel_reev_data.set_filters (upd_reev);
 	  mvcc_sel_reev_data.qualification = &scan_id->qualification;
 	  mvcc_reev_data.set_scan_reevaluation (mvcc_sel_reev_data);
-	  COPY_OID (&current_oid, &hsidp->curr_oid);
 	  if (scan_id->fixed)
 	    {
 	      /* Reset recdes.data */
@@ -6600,7 +6587,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
 	  /* get with lock and reevaluate if the visible version wasn't the latest version */
 	  sp_scan =
-	    locator_lock_and_get_object_with_evaluation (thread_p, &current_oid, NULL, &recdes, &hsidp->scan_cache,
+	    locator_lock_and_get_object_with_evaluation (thread_p, &hsidp->curr_oid, NULL, &recdes, &hsidp->scan_cache,
 							 is_peeking, NULL_CHN, &mvcc_reev_data, LOG_WARNING_IF_DELETED,
 							 scan_id->lock_ends_with_statement, true,
 							 HEAP_RECDES_DONT_CONSUME_RAW_BYTES);
@@ -6618,7 +6605,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      return S_ERROR;
 	    }
 	  if (scan_reread_locked_pred_values (thread_p, scan_id, &hsidp->scan_pred, &hsidp->pred_attrs, &hsidp->cls_oid,
-					      p_current_oid, &recdes) != NO_ERROR)
+					      &hsidp->curr_oid, &recdes) != NO_ERROR)
 	    {
 	      return S_ERROR;
 	    }
@@ -6736,7 +6723,8 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       if (hsidp->rest_regu_list)
 	{
 	  /* read the rest of the values from the heap into the attribute cache */
-	  if (heap_attrinfo_read_dbvalues (thread_p, p_current_oid, &recdes, hsidp->rest_attrs.attr_cache) != NO_ERROR)
+	  if (heap_attrinfo_read_dbvalues (thread_p, &hsidp->curr_oid, &recdes, hsidp->rest_attrs.attr_cache) !=
+	      NO_ERROR)
 	    {
 	      return S_ERROR;
 	    }
@@ -6752,7 +6740,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	  /* fetch the rest of the values from the object instance */
 	  if (scan_id->val_list)
 	    {
-	      if (fetch_val_list (thread_p, hsidp->rest_regu_list, scan_id->vd, &hsidp->cls_oid, p_current_oid, NULL,
+	      if (fetch_val_list (thread_p, hsidp->rest_regu_list, scan_id->vd, &hsidp->cls_oid, &hsidp->curr_oid, NULL,
 				  PEEK) != NO_ERROR)
 		{
 		  return S_ERROR;
@@ -6773,7 +6761,7 @@ scan_next_heap_scan_rows (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	  /* fetch the record info values */
 	  if (scan_id->val_list)
 	    {
-	      if (fetch_val_list (thread_p, hsidp->recordinfo_regu_list, scan_id->vd, &hsidp->cls_oid, p_current_oid,
+	      if (fetch_val_list (thread_p, hsidp->recordinfo_regu_list, scan_id->vd, &hsidp->cls_oid, &hsidp->curr_oid,
 				  NULL, PEEK) != NO_ERROR)
 		{
 		  return S_ERROR;
