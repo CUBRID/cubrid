@@ -7821,7 +7821,7 @@ struct alignas (64) shmem_heap
   int64_t large_live_bytes;	/* live bytes of > 1 MiB direct mappings (shard live bytes live on each shard) */
 };
 
-#define SHMEM_TCACHE_SLOTS       4
+#define SHMEM_TCACHE_SLOTS       5
 #define SHMEM_TCACHE_BINS        32	/* req_chunk 32..528 in 16B steps */
 #define SHMEM_TCACHE_SMALL_MAX   8U
 #define SHMEM_TCACHE_SMALL_FLUSH 4U
@@ -7931,7 +7931,7 @@ static shmem_heap_t g_shared_heaps[SHMEM_ID_COUNT] =
   { MEMSEG_EXT_SHARED, 1U,  "dblink_2pc",      false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
   { MEMSEG_EXT_SHARED, 1U,  "thread_mgr",      false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
   { MEMSEG_EXT_SHARED, 1U,  "perfmon",         false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
-  { MEMSEG_EXT_SHARED, 1U,  "pl_server",       false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
+  { MEMSEG_EXT_SHARED, SHMEM_HOT_SHARDS, "pl_server",       false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
   { MEMSEG_EXT_SHARED, 1U,  "boot_config",     false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
   { MEMSEG_EXT_SHARED, 1U,  "error_mgr",       false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
   { MEMSEG_EXT_SHARED, SHMEM_HOT_SHARDS, "cpp_runtime",     false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
@@ -8171,6 +8171,7 @@ shmem_init_shards (void)
   g_shared_heaps[SHMEM_ID_COMM_BUF].tcache_slot = 1;
   g_shared_heaps[SHMEM_ID_TRAN_TABLE].tcache_slot = 2;
   g_shared_heaps[SHMEM_ID_CPP_RUNTIME].tcache_slot = 3;
+  g_shared_heaps[SHMEM_ID_PL_SERVER].tcache_slot = 4;
   __atomic_store_n (&g_shared_inited, 1, __ATOMIC_RELEASE);
 }
 
