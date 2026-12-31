@@ -13085,6 +13085,10 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   char *reply_data = NULL;
   int reply_data_size = 0;
+  int error_code = NO_ERROR;
+  bool is_batch_accepted = false;
+  load_session *session = NULL;
+  char *mem_reply = NULL;
 
   bool use_temp_batch = false;
   unpacker.unpack_bool (use_temp_batch);
@@ -13093,17 +13097,15 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
       batch = load_new (cubload::load_heap_id (), cubload::batch);
       if (batch == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cubload::batch));
-	  return_error_to_client (thread_p, rid);
-	  return;
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, sizeof (cubload::batch));
+	  (void) return_error_to_client (thread_p, rid);
+	  goto send_reply;
 	}
       batch->unpack (unpacker);
     }
 
-  bool is_batch_accepted = false;
-  load_session *session = NULL;
-
-  int error_code = session_get_load_session (thread_p, session);
+  error_code = session_get_load_session (thread_p, session);
   if (error_code == NO_ERROR)
     {
       assert (session != NULL);
@@ -13130,26 +13132,30 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
       return_error_to_client (thread_p, rid);
     }
 
+  if (reply_data_size > 0)
+    {
+      mem_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_data_size);
+      if (mem_reply == NULL)
+	{
+	  size_t alloc_size = (size_t) reply_data_size;
+	  reply_data_size = 0;
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, alloc_size);
+	  (void) return_error_to_client (thread_p, rid);
+	}
+      else
+	{
+	  std::memcpy (mem_reply, reply_data, reply_data_size);
+	}
+    }
+
+send_reply:
   OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
 
   char *ptr = or_pack_int (reply, reply_data_size);
   ptr = or_pack_int (ptr, error_code);
   or_pack_int (ptr, (is_batch_accepted ? 1 : 0));
-
-  char *mem_reply = NULL;
-
-  if (reply_data_size > 0)
-    {
-      mem_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_data_size);
-      if (mem_reply == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) reply_data_size);
-	  return_error_to_client (thread_p, rid);
-	  return;
-	}
-      std::memcpy (mem_reply, reply_data, reply_data_size);
-    }
   auto deleter = [buffer = mem_reply]() noexcept
   {
     if (buffer != NULL)
@@ -13471,19 +13477,6 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   char *reply_data = eb.get_ptr ();
   int reply_data_size = (int) packer.get_current_size ();
 
-  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
-  char *reply = OR_ALIGNED_BUF_START (a_reply);
-  char *ptr = or_pack_int (reply, (int) END_CALLBACK);
-  ptr = or_pack_int (ptr, reply_data_size);
-  ptr = or_pack_int (ptr, error_code);
-
-  // clear
-  //if (top_on_stack)
-  //  {
-  //    top_on_stack->reset (true);
-  //    top_on_stack->end ();
-  //  }
-
   char *mem_reply = NULL;
 
   if (reply_data_size > 0)
@@ -13491,12 +13484,23 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
       mem_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_data_size);
       if (mem_reply == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) reply_data_size);
-	  return_error_to_client (thread_p, rid);
-	  return;
+	  size_t alloc_size = (size_t) reply_data_size;
+	  reply_data_size = 0;
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, alloc_size);
+	  (void) return_error_to_client (thread_p, rid);
 	}
-      std::memcpy (mem_reply, reply_data, reply_data_size);
+      else
+	{
+	  std::memcpy (mem_reply, reply_data, reply_data_size);
+	}
     }
+
+  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
+  char *reply = OR_ALIGNED_BUF_START (a_reply);
+  char *ptr = or_pack_int (reply, (int) END_CALLBACK);
+  ptr = or_pack_int (ptr, reply_data_size);
+  ptr = or_pack_int (ptr, error_code);
 
   auto deleter = [buffer = mem_reply]() noexcept
   {
