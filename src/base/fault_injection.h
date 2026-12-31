@@ -79,6 +79,11 @@ typedef enum
   FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
 						 * it took the page's oldest unflushed LSA and before it writes */
 
+  /* DOUBLE WRITE BUFFER (100300 ~ 100399) */
+  FI_TEST_DWB_FLUSH_BLOCK_WRITE_FAIL = 100300,	/* (FI_INSERTED only) the first write of a block to the double write
+						 * volume after the code is set fails as an I/O error, once in
+						 * the process */
+
   /* FILE MANAGER */
   FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER = 200000,	/* unused */
   FI_TEST_FILE_MANAGER_DESTROY_HOLD = 200001,	/* hold a destroy after its pages are discarded, before its sectors are freed */
@@ -90,8 +95,7 @@ typedef enum
 								 * its log flushed */
   FI_TEST_FILE_MANAGER_TRACKER_ITEM_BAD_ALLOC = 200005,	/* throw std::bad_alloc where a file tracker walk adds an
 							 * item to its sets, the tracker pages latched */
-  FI_TEST_FILE_MANAGER_TRACKER_CLASS_READ_FAIL = 200040,	/* fail as out of memory the read of a class record that tells
-								 * whether a tracked file still has its class */
+  FI_TEST_FILE_MANAGER_OWNER_CLASS_READ_FAIL = 200006,	/* make cleanfiledb fail to read the class record of a file */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
@@ -109,6 +113,10 @@ typedef enum
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP = 500001,
   FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD = 500002,	/* hold a checkpoint after its start LSA is fixed */
+  FI_TEST_LOG_2PC_PREPARE_HOLD = 500003,	/* hold an XA prepare between its LOG_2PC_PREPARE append and flush */
+  FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD = 500004,	/* hold a rollback of a prepared XA branch before its undo */
+  FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID = 500006,	/* (FI_INSERTED only) copylogdb starts every archive with the
+							 * current page id of its background archive file NULL */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */

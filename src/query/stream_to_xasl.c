@@ -2948,6 +2948,7 @@ stx_build_xasl_node (THREAD_ENTRY * thread_p, char *ptr, XASL_NODE * xasl)
     }
 
   ptr = or_unpack_int (ptr, (int *) &xasl->instnum_flag);
+  xasl->instnum_upper_bound = DB_BIGINT_MAX;
 
   ptr = or_unpack_int (ptr, &offset);
   if (offset == 0)

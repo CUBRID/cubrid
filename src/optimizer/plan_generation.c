@@ -65,6 +65,7 @@ static void qo_set_nl_inner_memoize_key (QO_ENV * env, QO_PLAN * outer, QO_PLAN 
 static XASL_NODE *add_fetch_proc (QO_ENV * env, XASL_NODE * xasl, XASL_NODE * proc);
 static XASL_NODE *add_uncorrelated (QO_ENV * env, XASL_NODE * xasl, XASL_NODE * sub);
 static XASL_NODE *add_subqueries (QO_ENV * env, XASL_NODE * xasl, BITSET *);
+static bool is_iss_with_mixed_order_ranges (INDX_INFO * indexptr, PT_NODE * order_by);
 static XASL_NODE *add_sort_spec (QO_ENV *, XASL_NODE *, QO_PLAN *, DB_VALUE *, bool);
 static XASL_NODE *add_if_predicate (QO_ENV *, XASL_NODE *, PT_NODE *);
 static XASL_NODE *add_after_join_predicate (QO_ENV *, XASL_NODE *, PT_NODE *);
@@ -1323,11 +1324,45 @@ add_subqueries (QO_ENV * env, XASL_NODE * xasl, BITSET * subqueries)
 }
 
 /*
- * add_sort_spec () -
+ * is_iss_with_mixed_order_ranges () - check for an index skip scan with several key ranges under an ORDER BY whose items
+ *   have different directions
+ *   return: true if the sort must be kept
+ *   indexptr(in): index information of the scan
+ *   order_by(in): ORDER BY list
+ *
+ * Reason:
+ *   - The key ranges are on a later index column, but the scan reads them in the direction of the first ORDER BY item.
+ */
+static bool
+is_iss_with_mixed_order_ranges (INDX_INFO * indexptr, PT_NODE * order_by)
+{
+  PT_NODE *item;
+
+  assert (indexptr != NULL && order_by != NULL);
+
+  if (!indexptr->use_iss || (indexptr->range_type != R_KEYLIST && indexptr->range_type != R_RANGELIST))
+    {
+      return false;
+    }
+
+  for (item = order_by->next; item != NULL; item = item->next)
+    {
+      if (item->info.sort_spec.asc_or_desc != order_by->info.sort_spec.asc_or_desc)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * add_sort_spec () - set up the ORDER BY and its limit in the XASL node, only for a SORT-LIMIT plan
  *   return: XASL_NODE *
  *   env(in): The optimizer environment
  *   xasl(in): The XASL node that should build a sorted result
  *   plan(in): The plan that needs sorting
+ *   ordby_val(in): The value that holds orderby_num ()
  *   instnum_flag(in): instnum indicator
  */
 static XASL_NODE *
@@ -1362,6 +1397,7 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
       QO_LIMIT_INFO *limit_infop;
       PARSER_CONTEXT *parser = QO_ENV_PARSER (env);
       PT_NODE *query = QO_ENV_PT_TREE (env);
+      PT_NODE *order_by = query->info.query.order_by;
       PT_NODE *upper_bound = NULL, *save_next = NULL;
       bool free_upper_bound = false;
 
@@ -1405,7 +1441,7 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
 	  if ((qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
 	      && (subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_USE
 		  || subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE) && xasl->spec_list->where_pred == NULL
-	      && xasl->if_pred == NULL)
+	      && xasl->if_pred == NULL && !is_iss_with_mixed_order_ranges (xasl->spec_list->indexptr, order_by))
 	    {
 	      assert (xasl->instnum_pred == NULL);
 	      assert (xasl->ordbynum_pred != NULL);
@@ -1425,6 +1461,11 @@ add_sort_spec (QO_ENV * env, XASL_NODE * xasl, QO_PLAN * plan, DB_VALUE * ordby_
 	      key_infop->key_limit_l = limit_infop->lower;
 	      key_infop->key_limit_u = limit_infop->upper;
 	      key_infop->key_limit_reset = false;
+
+	      /* the scan replaces the sort, so it reads the key ranges in ORDER BY order too (see scan_get_index_oidset ()) */
+	      xasl->spec_list->indexptr->orderby_skip = 1;
+	      xasl->spec_list->indexptr->orderby_desc = (order_by->info.sort_spec.asc_or_desc == PT_DESC) ? 1 : 0;
+	      xasl->iscan_oid_order = false;
 
 	      XASL_SET_FLAG (xasl, XASL_SKIP_ORDERBY_LIST);
 	    }
@@ -3919,6 +3960,7 @@ qo_to_xasl (QO_PLAN * plan, xasl_node * xasl)
 {
   QO_ENV *env;
   XASL_NODE *lastxasl;
+  PT_NODE *term, *next;
 
   if (plan && xasl && (env = (plan->info)->env))
     {
@@ -3949,6 +3991,18 @@ qo_to_xasl (QO_PLAN * plan, xasl_node * xasl)
 	    }
 	}
       (void) pt_set_dptr (env->parser, env->pt_tree->info.query.q.select.list, lastxasl, MATCH_ALL);
+
+      /* a term with a row number is evaluated where the select list is, so are its correlated subqueries */
+      for (term = env->pt_tree->info.query.q.select.where; term != NULL; term = next)
+	{
+	  next = term->next;
+	  if (pt_term_has_inst_num (env->parser, term))
+	    {
+	      term->next = NULL;
+	      pt_set_dptr (env->parser, term, lastxasl, MATCH_ALL);
+	      term->next = next;
+	    }
+	}
 
       xasl = preserve_info (env, plan, xasl);
       if (xasl != NULL)
@@ -4082,6 +4136,31 @@ qo_is_index_iss_scan (QO_PLAN * plan)
     }
 
   return false;
+}
+
+/*
+ * qo_iss_hint_direction () - the scan direction an INDEX_SS_ASC or INDEX_SS_DESC hint gives an index skip scan
+ *   return: PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC or PT_HINT_NONE
+ *   plan(in): QO_PLAN
+ */
+PT_HINT_ENUM
+qo_iss_hint_direction (QO_PLAN * plan)
+{
+  PT_HINT_ENUM direction;
+
+  if (plan == NULL || plan->plan_type != QO_PLANTYPE_SCAN || !qo_is_index_iss_scan (plan))
+    {
+      return PT_HINT_NONE;
+    }
+
+  direction = QO_NODE_HINT (plan->plan_un.scan.node) & (PT_HINT_INDEX_SS_ASC | PT_HINT_INDEX_SS_DESC);
+  if (direction != PT_HINT_INDEX_SS_ASC && direction != PT_HINT_INDEX_SS_DESC)
+    {
+      /* both or neither */
+      return PT_HINT_NONE;
+    }
+
+  return direction;
 }
 
 /*
@@ -5640,6 +5719,12 @@ qo_check_terms_for_multiple_range_opt (QO_PLAN * plan, int first_sort_col_idx, b
 	  && BITSET_MEMBER (QO_TERM_NODES (termp), QO_NODE_IDX (node_of_plan)))
 	{
 	  /* a term of this node that is no key filter: the rows it drops are dropped after the keys are counted */
+	  return NO_ERROR;
+	}
+
+      if (QO_TERM_CLASS (termp) == QO_TC_TOTALLY_AFTER_JOIN)
+	{
+	  /* it drops rows after the scan kept the first ones of the ORDER BY */
 	  return NO_ERROR;
 	}
 

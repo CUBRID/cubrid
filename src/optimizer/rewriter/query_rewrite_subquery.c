@@ -29,7 +29,7 @@
 /* hints whose argument list names the specs they apply to; with no argument they apply to every spec */
 #define QO_UNNEST_SPEC_HINTS \
   (PT_HINT_USE_NL | PT_HINT_USE_IDX | PT_HINT_USE_MERGE | PT_HINT_USE_HASH | PT_HINT_NO_USE_HASH \
-   | PT_HINT_INDEX_SS | PT_HINT_INDEX_LS)
+   | PT_HINT_INDEX_SS_ANY | PT_HINT_INDEX_LS)
 
 /* hints of the subquery that the unnest drops */
 #define QO_UNNEST_DROPPED_HINTS \
@@ -382,6 +382,12 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
   /* a located conjunct is some join's ON condition parked here by qo_move_on_of_explicit_join_to_where ();
    * unnesting it would turn that join's own condition into a filter on the whole query */
   if (cnf_node->info.expr.location != 0)
+    {
+      return false;
+    }
+
+  /* the ON would read the row number before the row has one */
+  if (pt_term_has_inst_num (parser, cnf_node))
     {
       return false;
     }
@@ -961,6 +967,10 @@ qo_rewrite_exists_semi_anti (PARSER_CONTEXT * parser, PT_NODE * node)
 			     &subq->info.query.q.select.use_idx);
 	  qo_move_spec_hint (parser, node, subq, inner_spec, PT_HINT_INDEX_SS, &node->info.query.q.select.index_ss,
 			     &subq->info.query.q.select.index_ss);
+	  qo_move_spec_hint (parser, node, subq, inner_spec, PT_HINT_INDEX_SS_ASC,
+			     &node->info.query.q.select.index_ss_asc, &subq->info.query.q.select.index_ss_asc);
+	  qo_move_spec_hint (parser, node, subq, inner_spec, PT_HINT_INDEX_SS_DESC,
+			     &node->info.query.q.select.index_ss_desc, &subq->info.query.q.select.index_ss_desc);
 	  qo_move_spec_hint (parser, node, subq, inner_spec, PT_HINT_INDEX_LS, &node->info.query.q.select.index_ls,
 			     &subq->info.query.q.select.index_ls);
 	  qo_move_spec_hint (parser, node, subq, inner_spec, PT_HINT_USE_MERGE, &node->info.query.q.select.use_merge,

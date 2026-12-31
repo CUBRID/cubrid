@@ -158,6 +158,7 @@ static void scan_init_scan_pred (SCAN_PRED * scan_pred_p, regu_variable_list_nod
 				 PR_EVAL_FNC pr_eval_fnc);
 static void scan_init_scan_attrs (SCAN_ATTRS * scan_attrs_p, int num_attrs, ATTR_ID * attr_ids,
 				  HEAP_CACHE_ATTRINFO * attr_cache);
+static int scan_empty_indx_cov_list (THREAD_ENTRY * thread_p, INDX_COV * indx_cov);
 static int scan_get_index_root_info (THREAD_ENTRY * thread_p, INDX_INFO * indx_info, bool is_max_key_len_needed,
 				     BTID_INT * btid_int);
 #if !defined (NDEBUG)
@@ -692,6 +693,7 @@ scan_get_next_iss_value (THREAD_ENTRY * thread_p, SCAN_ID * scan_id, INDX_SCAN_I
   /* prepare for range search */
   isidp->iss.current_op = ISS_OP_DO_RANGE_SEARCH;
   isidp->curr_keyno = -1;
+  scan_id->scan_stats.iss_skips++;
 
   return S_SUCCESS;
 }
@@ -723,6 +725,36 @@ scan_init_scan_attrs (SCAN_ATTRS * scan_attrs_p, int num_attrs, ATTR_ID * attr_i
   scan_attrs_p->num_attrs = num_attrs;
   scan_attrs_p->attr_ids = attr_ids;
   scan_attrs_p->attr_cache = attr_cache;
+}
+
+/*
+ * scan_empty_indx_cov_list () - empty the key list of a covered index scan for the next keys
+ *   return: NO_ERROR, or ER_code
+ *   indx_cov(in/out): index coverage data; no scan of the list is open
+ *
+ * Note: a list that outgrew its memory buffer by more than the temporary file cache keeps is replaced by a new one.
+ *	 A list no key went to has no buffer yet (QFILE_FLAG_DEFER_FILE).
+ */
+static int
+scan_empty_indx_cov_list (THREAD_ENTRY * thread_p, INDX_COV * indx_cov)
+{
+  static const int temp_cache_max_pages = prm_get_integer_value (PRM_ID_MAX_PAGES_IN_TEMP_FILE_CACHE);
+  QFILE_LIST_ID *list_id = indx_cov->list_id;
+
+  if (list_id->tfile_vfid == NULL || list_id->page_cnt - list_id->tfile_vfid->membuf_npages <= temp_cache_max_pages)
+    {
+      return qfile_truncate_list (thread_p, list_id);
+    }
+
+  qfile_destroy_list (thread_p, list_id);
+  if (qfile_open_list (thread_p, indx_cov->type_list, NULL, indx_cov->query_id, 0, list_id) == NULL)
+    {
+      int error;
+
+      ASSERT_ERROR_AND_SET (error);
+      return error;
+    }
+  return NO_ERROR;
 }
 
 /*
@@ -780,9 +812,9 @@ scan_init_indx_coverage (THREAD_ENTRY * thread_p, int coverage_enabled, valptr_l
       err = ER_FAILED;
       goto exit_on_error;
     }
-  if (indx_cov->list_id != NULL && indx_cov->list_id->tfile_vfid != NULL)
+  if (indx_cov->list_id != NULL && indx_cov->list_id->type_list.domp != NULL)
     {
-      assert (indx_cov->list_id->tfile_vfid != NULL);
+      /* open already, with or without its file */
       qfile_truncate_list (thread_p, indx_cov->list_id);
     }
   else
@@ -794,9 +826,12 @@ scan_init_indx_coverage (THREAD_ENTRY * thread_p, int coverage_enabled, valptr_l
        * To do it, QFILE_FLAG_USE_KEY_BUFFER is introduced. If the flag is set,
        * the list file allocates PRM_INDEX_SCAN_KEY_BUFFER_PAGES pages memory
        * for its memory buffer, which is generally larger than prm_get_integer_value (PRM_ID_TEMP_MEM_BUFFER_PAGES).
+       *
+       * The buffer is made with the first key that goes to the list (btree_dump_curr_key ()): a block that takes the
+       * rows straight from the leaf (qexec_covered_visit ()) or only counts them puts none there.
        */
       indx_cov->list_id =
-	qfile_open_list (thread_p, indx_cov->type_list, NULL, query_id, QFILE_FLAG_USE_KEY_BUFFER, indx_cov->list_id);
+	qfile_open_list (thread_p, indx_cov->type_list, NULL, query_id, QFILE_FLAG_DEFER_FILE, indx_cov->list_id);
       if (indx_cov->list_id == NULL)
 	{
 	  err = ER_FAILED;
@@ -804,7 +839,7 @@ scan_init_indx_coverage (THREAD_ENTRY * thread_p, int coverage_enabled, valptr_l
 	}
     }
 
-  num_membuf_pages = qmgr_get_temp_file_membuf_pages (indx_cov->list_id->tfile_vfid);
+  num_membuf_pages = qmgr_get_key_buffer_pages ();
   assert (num_membuf_pages > 0);
 
   if (max_key_len > 0 && num_membuf_pages > 0)
@@ -3335,6 +3370,7 @@ scan_open_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
     }
 
   scan_id->scan_stats.loose_index_scan = indx_info->ils_prefix_len > 0;
+  scan_id->scan_stats.index_skip_scan = indx_info->use_iss != 0;
 
   /* is a single range? */
   isidp->one_range = false;
@@ -5016,25 +5052,10 @@ scan_reset_scan_block (THREAD_ENTRY * thread_p, SCAN_ID * s_id)
 	      qfile_close_scan (thread_p, indx_cov_p->lsid);
 	    }
 
-	  if (indx_cov_p->list_id != NULL)
+	  if (indx_cov_p->list_id != NULL && scan_empty_indx_cov_list (thread_p, indx_cov_p) != NO_ERROR)
 	    {
-	      static int temp_cache_max_pages = prm_get_integer_value (PRM_ID_MAX_PAGES_IN_TEMP_FILE_CACHE);
-	      if (indx_cov_p->list_id->page_cnt - indx_cov_p->list_id->tfile_vfid->membuf_npages > temp_cache_max_pages)
-		{
-		  qfile_destroy_list (thread_p, indx_cov_p->list_id);
-
-		  if (qfile_open_list (thread_p, indx_cov_p->type_list, NULL, indx_cov_p->query_id, 0,
-				       indx_cov_p->list_id) == NULL)
-		    {
-		      status = S_ERROR;
-		      break;
-		    }
-		}
-	      else if (qfile_truncate_list (thread_p, indx_cov_p->list_id) != NO_ERROR)
-		{
-		  status = S_ERROR;
-		  break;
-		}
+	      status = S_ERROR;
+	      break;
 	    }
 	}
       break;
@@ -5653,7 +5674,7 @@ scan_close_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
       break;
 
     case S_DBLINK_SCAN:
-      dblink_close_scan (&scan_id->s.dblid.scan_info, false);
+      dblink_close_scan (thread_p, &scan_id->s.dblid.scan_info, false);
       break;
 
     case S_JSON_TABLE_SCAN:
@@ -6028,6 +6049,7 @@ scan_next_scan_local (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 	      scan_id->partition_stats->read_keys += scan_id->scan_stats.read_keys - old_scan_stats.read_keys;
 	      scan_id->partition_stats->read_ahead_pages +=
 		scan_id->scan_stats.read_ahead_pages - old_scan_stats.read_ahead_pages;
+	      scan_id->partition_stats->iss_skips += scan_id->scan_stats.iss_skips - old_scan_stats.iss_skips;
 	      scan_id->partition_stats->qualified_keys +=
 		scan_id->scan_stats.qualified_keys - old_scan_stats.qualified_keys;
 	      scan_id->partition_stats->key_qualified_rows +=
@@ -7631,24 +7653,8 @@ scan_next_index_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id)
 
 		      if (SCAN_IS_INDEX_COVERED (isidp))
 			{
-			  INDX_COV *indx_cov_p = &isidp->indx_cov;
-			  static int temp_cache_max_pages = prm_get_integer_value (PRM_ID_MAX_PAGES_IN_TEMP_FILE_CACHE);
-
-			  qfile_close_scan (thread_p, indx_cov_p->lsid);
-
-			  if (indx_cov_p->list_id->page_cnt - indx_cov_p->list_id->tfile_vfid->membuf_npages >
-			      temp_cache_max_pages)
-			    {
-			      /* close current list and start a new one */
-			      qfile_destroy_list (thread_p, indx_cov_p->list_id);
-
-			      if (qfile_open_list (thread_p, indx_cov_p->type_list, NULL, indx_cov_p->query_id, 0,
-						   indx_cov_p->list_id) == NULL)
-				{
-				  return S_ERROR;
-				}
-			    }
-			  else if (qfile_truncate_list (thread_p, indx_cov_p->list_id) != NO_ERROR)
+			  qfile_close_scan (thread_p, isidp->indx_cov.lsid);
+			  if (scan_empty_indx_cov_list (thread_p, &isidp->indx_cov) != NO_ERROR)
 			    {
 			      return S_ERROR;
 			    }
@@ -12138,6 +12144,7 @@ scan_print_stats_json (SCAN_ID * scan_id, trace_json_t * scan_stats)
       if (scan_id->scan_stats.index_skip_scan == true)
 	{
 	  trace_json_object_set_new (scan_stats, "iss", trace_json_true ());
+	  trace_json_object_set_new (scan_stats, "skips", trace_json_integer (scan_id->scan_stats.iss_skips));
 	}
 
       if (scan_id->scan_stats.loose_index_scan == true)
@@ -12379,7 +12386,7 @@ scan_print_stats_text (FILE * fp, SCAN_ID * scan_id)
 
       if (scan_id->scan_stats.index_skip_scan == true)
 	{
-	  fprintf (fp, ", iss: true");
+	  fprintf (fp, ", iss: true, skips: %llu", (unsigned long long int) scan_id->scan_stats.iss_skips);
 	}
 
       if (scan_id->scan_stats.loose_index_scan == true)

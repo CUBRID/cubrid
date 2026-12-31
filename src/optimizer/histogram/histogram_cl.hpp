@@ -145,6 +145,21 @@ struct bind_term_memo
   double total_rows[BIND_WATCH_MAX_TERMS];
   UINT64 refresh_generation;	/* the statistics checks of this client the statement's histogram copies are up to
 				 * date with (bind_refresh_histograms ()); 0 = none yet */
+
+  /* the predicates the fingerprint prices and the specs of their columns, in tree order: an execution takes them
+   * from here instead of walking the statement, while the tree has not changed (bind_term_vector ()) */
+  UINT64 tree_changes;		/* parser_tree_change_count () they were found at; 0 = none kept */
+  int n_term_nodes;
+  int n_spec_nodes;
+  PT_NODE *term_node[BIND_WATCH_MAX_TERMS];
+  PT_NODE *spec_node[BIND_WATCH_MAX_TERMS];
+
+  /* the sums over every bucket and MCV of the histogram copies on the statement's columns, each computed once
+   * (histogram_init_reader_from_lhs ()); a copy made after new statistics takes the oldest slot */
+  int next_sum;
+  DB_VALUE *sum_histogram[BIND_WATCH_MAX_TERMS];
+  INT64 sum_nonmcv_distinct[BIND_WATCH_MAX_TERMS];
+  double sum_mcv_freq[BIND_WATCH_MAX_TERMS];
 };
 typedef struct bind_term_memo BIND_TERM_MEMO;
 

@@ -36,6 +36,7 @@ namespace cubload
     , m_error_handler (NULL)
     , m_semantic_helper ()
     , m_start_line_no (0)
+    , m_is_stopped (false)
     , m_is_initialized (false)
   {
     //
@@ -135,6 +136,18 @@ namespace cubload
   driver::get_start_line ()
   {
     return m_start_line_no;
+  }
+
+  void
+  driver::stop ()
+  {
+    m_is_stopped = true;
+  }
+
+  bool
+  driver::is_stopped ()
+  {
+    return m_is_stopped;
   }
 
 } // namespace cubload

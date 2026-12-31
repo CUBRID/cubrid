@@ -23789,13 +23789,6 @@ parser_make_expression (PARSER_CONTEXT * parser, PT_OP_TYPE OP, PT_NODE * arg1, 
       expr->info.expr.arg2 = arg2;
       expr->info.expr.arg3 = arg3;
 
-      if (parser_instnum_check == 1 && !pt_instnum_compatibility (expr))
-	{
-	  PT_ERRORmf2 (parser, expr, MSGCAT_SET_PARSER_SEMANTIC,
-		       MSGCAT_SEMANTIC_INSTNUM_COMPATIBILITY_ERR,
-		       "INST_NUM() or ROWNUM", "INST_NUM() or ROWNUM");
-	}
-
       if (parser_groupbynum_check == 1 && !pt_groupbynum_compatibility (expr))
 	{
 	  PT_ERRORmf2 (parser, expr, MSGCAT_SET_PARSER_SEMANTIC,
@@ -25104,6 +25097,8 @@ PT_HINT parser_hint_table[] = {
   INIT_PT_HINT("LEADING", PT_HINT_LEADING),
   INIT_PT_HINT("NO_INDEX_SS", PT_HINT_NO_INDEX_SS),
   INIT_PT_HINT("INDEX_SS", PT_HINT_INDEX_SS),
+  INIT_PT_HINT("INDEX_SS_ASC", PT_HINT_INDEX_SS_ASC),
+  INIT_PT_HINT("INDEX_SS_DESC", PT_HINT_INDEX_SS_DESC),
   INIT_PT_HINT("USE_NL", PT_HINT_USE_NL),
   INIT_PT_HINT("USE_IDX", PT_HINT_USE_IDX),
   INIT_PT_HINT("USE_MERGE", PT_HINT_USE_MERGE),

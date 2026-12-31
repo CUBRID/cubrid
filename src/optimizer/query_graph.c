@@ -2371,15 +2371,15 @@ qo_add_inner_dummy_join_term (QO_ENV * env, QO_NODE * head_node, QO_NODE * tail_
  *   - planner_visit_node () grows a join order along join edges only. When only the node of an ON clause connects
  *     the nodes the ON clause reads, and the node comes after them, the planner finds no join order.
  *   - These leave no join edge between the nodes an ON clause reads:
- *     a cross join, which has no ON clause;
- *     a merged view whose FROM clause is a cartesian product, which brings its tables in as PT_JOIN_NONE specs;
- *     an ON clause condition over three or more nodes, which is no join edge.
+ *       + a cross join, which has no ON clause.
+ *       + a merged view whose FROM clause is a cartesian product, which brings its tables in as PT_JOIN_NONE specs.
+ *       + an ON clause condition over three or more nodes, which is no join edge.
  *
  * Steps (for each node, as on_node):
  *   Step 1: add the node before on_node to visitable_set.
  *   Step 2: go on only when on_node comes after a node its ON clause reads.
- *   Step 3: collect dependent_set, the nodes the ON clause of on_node reads and, for a right outer join, the join
- *           expression to its left.
+ *   Step 3: collect dependent_set, the nodes before on_node that its ON clause reads and, for a right outer join, the
+ *           join expression to its left.
  *   Step 4: add dummy join terms until dependent_set is connected without going through on_node, unless on_node is
  *           an inner join node.
  */
@@ -2467,8 +2467,8 @@ qo_add_connected_dummy_join_terms (QO_ENV * env)
 	  bitset_add (&visitable_set, on_node_idx);
 	}
 
-      /* Step 3: collect dependent_set, the nodes the ON clause of on_node reads and, for a right outer join, the join
-       * expression to its left.
+      /* Step 3: collect dependent_set, the nodes before on_node that its ON clause reads and, for a right outer join, the
+       * join expression to its left.
        *
        * dependent_set = U { QO_TERM_NODES (term) : term is an ON cond term at the location of on_node }.
        *
@@ -2493,6 +2493,18 @@ qo_add_connected_dummy_join_terms (QO_ENV * env)
        * e.g. tc  ->  {ta}
        *      te  ->  {tb, td} */
       bitset_remove (&dependent_set, on_node_idx);
+
+      /* dependent_set &= visitable_set, which takes out the nodes after on_node.
+       *
+       * The ON clause of an inner join with a merged view stays on the first table of the view, so it can read the later
+       * tables of the view. on_node does not come after them, as a condition on such a table is checked when the table
+       * is joined.
+       *
+       * e.g. create view va as select tc.ca, td.cb from tc inner join td on td.ca = tc.ca;
+       *      select count(*) from ta left outer join tb on tb.ca = ta.ca inner join va on va.cb = ta.cb;
+       *
+       *      tc  ->  {ta, tb, td}  ->  {ta, tb} */
+      bitset_intersect (&dependent_set, &visitable_set);
 
       /* A right outer join preserves its rows against the whole join expression to its left,
        * not only against the nodes its ON clause reads.
@@ -2602,9 +2614,7 @@ qo_add_connected_dummy_join_terms (QO_ENV * env)
 	  /* unconnected_idx < on_node_idx: dependent_set still has a node outside connected_set,
 	   * its index is below on_node_idx, and unconnected_idx does not pass it.
 	   *
-	   * dependent_set has no node at or after on_node_idx. An ON clause reads only the specs up to its own.
-	   * Path entity nodes come after every spec, but no ON clause reads one: a join condition rejects a path
-	   * expression, and a subquery with one is not unnested. */
+	   * dependent_set has no node at or after on_node_idx, as Step 3 took them out. */
 	  QO_ASSERT (env, unconnected_idx < on_node_idx);
 
 	  /* If the node right after the connected nodes is in target_set, link it to the node before it,
@@ -2907,6 +2917,7 @@ qo_analyze_term (QO_TERM * term, int term_type)
   PARSER_CONTEXT *parser = NULL;
   bool merge_applies;
   bool lhs_indexable, rhs_indexable;
+  bool inst_num;
   PT_NODE *pt_expr = NULL, *lhs_expr = NULL, *rhs_expr = NULL, *func_arg = NULL;
   QO_NODE *head_node = NULL, *tail_node = NULL;
   QO_SEGMENT *head_seg = NULL, *tail_seg = NULL;
@@ -3106,9 +3117,21 @@ qo_analyze_term (QO_TERM * term, int term_type)
       QO_TERM_SET_FLAG (term, QO_TERM_OR_PRED);
     }				/* if (pt_expr->or_next == NULL) */
 
-  /* get nodes from segments */
-  qo_seg_nodes (env, &lhs_segs, &lhs_nodes);
-  qo_seg_nodes (env, &rhs_segs, &rhs_nodes);
+  inst_num = pt_has_inst_num (parser, pt_expr);
+  if (inst_num)
+    {
+      /* A term with a row number is evaluated on the joined row, once the row has its number, whatever columns it reads:
+       * it belongs to no node, so that no scan, key range, key filter or join edge takes it. Its segments stay, so that
+       * the plans below carry its columns up to there (qo_compute_projected_segs ()). */
+      lhs_indexable = rhs_indexable = false;
+      merge_applies = false;
+    }
+  else
+    {
+      /* get nodes from segments */
+      qo_seg_nodes (env, &lhs_segs, &lhs_nodes);
+      qo_seg_nodes (env, &rhs_segs, &rhs_nodes);
+    }
 
   /* do LHS and RHS of the term belong to the different node? */
   if (!bitset_intersects (&lhs_nodes, &rhs_nodes))
@@ -3461,9 +3484,6 @@ qo_analyze_term (QO_TERM * term, int term_type)
     }
   else if (n == 0)
     {
-      bool inst_num = false;
-
-      (void) parser_walk_tree (parser, pt_expr, pt_check_instnum_pre, NULL, pt_check_instnum_post, &inst_num);
       QO_TERM_CLASS (term) = inst_num ? QO_TC_TOTALLY_AFTER_JOIN : QO_TC_OTHER;
     }
   else if (n == 1)
@@ -4849,7 +4869,11 @@ check_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 	      if (node == env->subqueries[i].node)
 		{
 		  bitset_add (&(env->subqueries[i].terms), QO_TERM_IDX (info->term));
-		  bitset_add (&(QO_TERM_SUBQUERIES (info->term)), i);
+		  if (QO_TERM_CLASS (info->term) != QO_TC_TOTALLY_AFTER_JOIN)
+		    {
+		      bitset_add (&(QO_TERM_SUBQUERIES (info->term)), i);
+		    }
+		  /* else: it runs with the term, on the joined row (qo_to_xasl ()); no plan pins it, as none has its term */
 		  break;
 		}
 	    }
@@ -5778,6 +5802,18 @@ add_hint (QO_ENV * env, PT_NODE * tree)
   if (hint & PT_HINT_INDEX_SS)
     {
       add_hint_args (env, tree->info.query.q.select.index_ss, PT_HINT_INDEX_SS);
+    }
+  /* USE_DESC_IDX and NO_DESC_IDX turn every index scan of the block (pt_gen_optimized_plan ()): with either of them
+   * the direction hints only make the tables skip scan candidates */
+  if (hint & PT_HINT_INDEX_SS_ASC)
+    {
+      add_hint_args (env, tree->info.query.q.select.index_ss_asc,
+		     (hint & (PT_HINT_USE_IDX_DESC | PT_HINT_NO_IDX_DESC)) ? PT_HINT_INDEX_SS : PT_HINT_INDEX_SS_ASC);
+    }
+  if (hint & PT_HINT_INDEX_SS_DESC)
+    {
+      add_hint_args (env, tree->info.query.q.select.index_ss_desc,
+		     (hint & (PT_HINT_USE_IDX_DESC | PT_HINT_NO_IDX_DESC)) ? PT_HINT_INDEX_SS : PT_HINT_INDEX_SS_DESC);
     }
   if (hint & PT_HINT_INDEX_LS)
     {
@@ -9369,6 +9405,13 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
       return 0;			/* not applicable */
     }
 
+  if (pt_has_inst_num (env->parser, tree->info.query.q.select.where)
+      || pt_has_inst_num (env->parser, tree->info.query.q.select.list))
+    {
+      /* ROWNUM numbers every row the scan returns, before DISTINCT, and a loose scan skips some of them */
+      return 0;			/* not applicable */
+    }
+
   if (pt_has_analytic (env->parser, tree))
     {
       /* an analytic function of this block is computed over every row the scan returns, before DISTINCT, while a
@@ -9627,7 +9670,7 @@ qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
 
   /* check hint */
   if ((tree->info.query.q.select.hint & PT_HINT_NO_INDEX_SS)
-      || !(tree->info.query.q.select.hint & PT_HINT_INDEX_SS) || !(QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS))
+      || !(tree->info.query.q.select.hint & PT_HINT_INDEX_SS_ANY) || !(QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS_ANY))
     {
       return false;
     }
@@ -12226,7 +12269,8 @@ qo_discover_sort_limit_nodes (QO_ENV * env)
    */
   for (i = 0; i < env->nterms; i++)
     {
-      if (QO_TERM_CLASS (&env->terms[i]) == QO_TC_AFTER_JOIN || QO_TERM_CLASS (&env->terms[i]) == QO_TC_OTHER)
+      if (QO_TERM_CLASS (&env->terms[i]) == QO_TC_AFTER_JOIN || QO_TERM_CLASS (&env->terms[i]) == QO_TC_OTHER
+	  || QO_TERM_CLASS (&env->terms[i]) == QO_TC_TOTALLY_AFTER_JOIN)
 	{
 	  goto abandon_stop_limit;
 	}

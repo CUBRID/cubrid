@@ -417,6 +417,7 @@ static void mq_invert_insert_values (PARSER_CONTEXT * parser, PT_NODE * attr, PT
 static void mq_invert_insert_subquery (PARSER_CONTEXT * parser, PT_NODE ** attr, PT_NODE * subquery);
 static void mq_invert_insert_defaults (PARSER_CONTEXT * parser, PT_NODE * statement);
 static int mq_invert_assignments (PARSER_CONTEXT * parser, PT_NODE * assignments);
+static int mq_check_derived_assignments (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * assignments);
 static PT_NODE *mq_push_arg2 (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * dot_arg2);
 static PT_NODE *mq_lambda_node_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *void_arg, int *continue_walk);
 static PT_NODE *mq_lambda_node (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
@@ -527,7 +528,6 @@ static void mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_
 static PT_NODE *mq_find_column_reference (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static bool mq_has_column_of_specs (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * specs);
 static bool mq_numbering_term_skips_rows (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * specs);
-static bool mq_numbering_terms_skip_rows (PARSER_CONTEXT * parser, PT_NODE * terms, PT_NODE * specs);
 static bool mq_numbering_column_terms_skip_rows (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * where,
 						 PT_NODE * class_spec, PT_NODE * class_);
 static bool mq_is_rownum_only_predicate (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * node, PT_NODE * order_by,
@@ -553,6 +553,7 @@ static int mq_update_analytic_pos (PARSER_CONTEXT * parser, PT_NODE * node_list,
 static void mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 static PT_NODE *mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *mq_check_with_clause_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_rewrite_set_operands_with_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * query);
@@ -1172,10 +1173,12 @@ mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE
   PT_NODE *new_from = info->new_from;
   PT_NODE *node_next, *data_type, *temp;
   PT_TYPE_ENUM type;
+  const char *alias;
   int line_no, col_no, is_hidden_column;
   int i;
 
   node_next = node->next;
+  alias = node->alias_print;
   type = node->type_enum;
   data_type = parser_copy_tree_list (parser, node->data_type);
 
@@ -1198,6 +1201,11 @@ mq_push_expr_to_derived (PARSER_CONTEXT * parser, PT_NODE * node, PT_AGG_REWRITE
   node->flag.is_hidden_column = is_hidden_column;
 
   mq_insert_symbol (parser, &new_from->info.spec.as_attr_list, node);
+
+  if (info->keep_alias)
+    {
+      node->alias_print = alias;
+    }
 
   return node;
 }
@@ -2159,6 +2167,8 @@ mq_substitute_spec_in_method_and_hints (PARSER_CONTEXT * parser, PT_NODE * node,
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.use_nl, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.use_idx, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ss, info);
+      MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ss_asc, info);
+      MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ss_desc, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.index_ls, info);
       MQ_FIX_SPEC_ID (tmp_hint, node->info.query.q.select.use_merge, info);
       break;
@@ -3159,6 +3169,13 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   if (pt_has_inst_in_where_and_select_list (parser, subquery))
     {
       if (!is_only_spec)
+	{
+	  return NON_PUSHABLE;
+	}
+
+      /* A block with an analytic function numbers its rows after the last sort of the functions, which read the rows
+       * that a condition on the number drops too: the subquery would no longer number and drop its rows first. */
+      if (PT_IS_SELECT (mainquery) && pt_has_analytic (parser, mainquery))
 	{
 	  return NON_PUSHABLE;
 	}
@@ -5972,8 +5989,9 @@ mq_numbering_term_skips_rows (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE *
       return false;
     }
 
-  if (!PT_IS_EXPR_NODE (term))
+  if (!PT_IS_EXPR_NODE (term) || term->or_next != NULL)
     {
+      /* a disjunction as rownum <= 3 or a = 5 keeps later rows by its other predicates */
       return true;
     }
 
@@ -5993,6 +6011,18 @@ mq_numbering_term_skips_rows (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE *
     case PT_GE:
       num = term->info.expr.arg2;
       bound = term->info.expr.arg1;
+      break;
+
+    case PT_RANGE:
+      /* the form that the rewriter gives num < c and num <= c */
+      num = term->info.expr.arg1;
+      bound = term->info.expr.arg2;
+      if (bound->or_next != NULL
+	  || (bound->info.expr.op != PT_BETWEEN_INF_LE && bound->info.expr.op != PT_BETWEEN_INF_LT))
+	{
+	  return true;
+	}
+      bound = bound->info.expr.arg1;
       break;
 
     default:
@@ -6020,7 +6050,7 @@ mq_numbering_term_skips_rows (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE *
  *   terms(in): CNF list of terms
  *   specs(in): FROM list whose columns change from row to row
  */
-static bool
+bool
 mq_numbering_terms_skip_rows (PARSER_CONTEXT * parser, PT_NODE * terms, PT_NODE * specs)
 {
   PT_NODE *term;
@@ -8256,6 +8286,29 @@ mq_rewrite_set_operands_with_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * 
 }
 
 /*
+ * mq_check_with_clause_pre () - decide which CTEs of a WITH clause are materialized
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in):
+ *
+ * Note: This is the pre function of the walk whose post function is mq_rewrite_cte_as_derived (). A statement's WITH
+ *       clause is walked before the rest of the statement, so the CTEs of an outer WITH clause are decided before
+ *       the rewrite of a subquery that has its own WITH clause and refers to them (CBRD-29515).
+ */
+static PT_NODE *
+mq_check_with_clause_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (node->node_type == PT_WITH_CLAUSE)
+    {
+      mq_check_cte_inline_or_materialize (parser, node);
+    }
+
+  return node;
+}
+
+/*
  * mq_rewrite_cte_as_derived () -
  *   return:
  *   parser(in):
@@ -8263,7 +8316,8 @@ mq_rewrite_set_operands_with_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * 
  *   arg(in):
  *   continue_walk(in):
  *
- * Note: This function is used to rewrite CTE as a derived table.
+ * Note: This function is used to rewrite CTE as a derived table. mq_check_with_clause_pre () has decided which CTEs
+ *       are materialized.
  */
 static PT_NODE *
 mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -8305,8 +8359,6 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       return node;
     }
 
-  mq_check_cte_inline_or_materialize (parser, *with_clause);
-
   /* rewrite the main query considering the reference count. */
   node = parser_walk_tree (parser, node, mq_inline_cte_pre, NULL, NULL, NULL);
 
@@ -8340,9 +8392,16 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	    }
 	}
     }
-  else
+
+  if (cte_definition_list == NULL)
     {
-      parser_free_tree (parser, *with_clause);
+      /* every CTE is removed, by the first loop or by the second one */
+      (*with_clause)->info.with_clause.cte_definition_list = NULL;
+      if (!PT_IS_SELECT (node) || !PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_IS_UPD_DEL_QUERY))
+	{
+	  parser_free_tree (parser, *with_clause);
+	}
+      /* else the WITH clause belongs to the UPDATE or DELETE the select is made for (pt_to_upd_del_query ()) */
       *with_clause = NULL;
     }
 
@@ -8975,9 +9034,11 @@ mq_remove_select_list_for_cte (PARSER_CONTEXT * parser, PT_NODE * statement, PT_
  *           subquery to form accumulation on
  *   parser(in):
  *   agg_sel(in):
+ *   keep_alias(in): keep the column aliases in the select list of agg_sel, where CREATE VIEW takes the column names from.
+ *		    An alias shows in the printed query, so a caller that runs after the columns are named passes false.
  */
 PT_NODE *
-mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
+mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel, bool keep_alias)
 {
   PT_NODE *derived, *range, *spec;
   PT_AGG_REWRITE_INFO info;
@@ -9014,6 +9075,12 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
 
   derived->info.query.q.select.index_ss = agg_sel->info.query.q.select.index_ss;
   agg_sel->info.query.q.select.index_ss = NULL;
+
+  derived->info.query.q.select.index_ss_asc = agg_sel->info.query.q.select.index_ss_asc;
+  agg_sel->info.query.q.select.index_ss_asc = NULL;
+
+  derived->info.query.q.select.index_ss_desc = agg_sel->info.query.q.select.index_ss_desc;
+  agg_sel->info.query.q.select.index_ss_desc = NULL;
 
   derived->info.query.q.select.index_ls = agg_sel->info.query.q.select.index_ls;
   agg_sel->info.query.q.select.index_ls = NULL;
@@ -9083,6 +9150,7 @@ mq_rewrite_aggregate_as_derived (PARSER_CONTEXT * parser, PT_NODE * agg_sel)
   derived->flag.cannot_prepare = agg_sel->flag.cannot_prepare;
 
   /* move spec over */
+  info.keep_alias = keep_alias;
   info.from = derived->info.query.q.select.from;
   info.derived_select = derived;
   info.select_stack = pt_pointer_stack_push (parser, NULL, derived);
@@ -9273,7 +9341,7 @@ mq_translate_select (PARSER_CONTEXT * parser, PT_NODE * select_statement)
     {
       /* we can't process analytics and aggregates in the same statement; we must build a subquery for the aggregation
        * and keep the parent statement for the analytics */
-      mq_rewrite_aggregate_as_derived (parser, select_statement);
+      mq_rewrite_aggregate_as_derived (parser, select_statement, false);
       /* LIMIT was left for the analytic functions of the parent statement */
       pt_rewrite_select_limit (parser, select_statement);
       mq_reset_ids_in_statement (parser, select_statement);
@@ -9358,6 +9426,13 @@ mq_translate_update (PARSER_CONTEXT * parser, PT_NODE * update_statement)
 
   if (update_statement)
     {
+      if (!pt_has_error (parser)
+	  && mq_check_derived_assignments (parser, update_statement,
+					   update_statement->info.update.assignment) != NO_ERROR)
+	{
+	  return NULL;
+	}
+
       /* mark specs on translated tree and add oids where necessary */
       pt_mark_spec_list_for_update (parser, update_statement);
 
@@ -10570,7 +10645,7 @@ mq_translate_local (PARSER_CONTEXT * parser, PT_NODE * statement, void *void_arg
 	      /* We need to push class methods or correlated subqueries from the select list into the derived table
 	       * because we have no other way of generating correct XASL for correlated subqueries on aggregate
 	       * queries. */
-	      statement = mq_rewrite_aggregate_as_derived (parser, statement);
+	      statement = mq_rewrite_aggregate_as_derived (parser, statement, false);
 	      aggregate_rewrote_as_derived = true;
 	    }
 	}
@@ -11582,7 +11657,8 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 
       /* rewrite the CTEs of the query spec as derived tables, as mq_translate_helper () does for the main query */
       query_spec = parser_walk_tree (parser, query_spec, mq_count_cte_references, NULL, pt_continue_walk, NULL);
-      query_spec = parser_walk_tree (parser, query_spec, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
+      query_spec =
+	parser_walk_tree (parser, query_spec, mq_check_with_clause_pre, NULL, mq_rewrite_cte_as_derived, NULL);
       if (query_spec == NULL || pt_has_error (parser))
 	{
 	  return NULL;
@@ -12044,12 +12120,12 @@ mq_mark_location (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
 
   *continue_walk = PT_CONTINUE_WALK;
 
-  if (!locp && node->node_type == PT_SELECT)
+  if (!locp)
     {
       short location = 0;
       PT_NODE *spec, *on_cond;
 
-      for (spec = node->info.query.q.select.from; spec; spec = spec->next)
+      for (spec = pt_class_part (node); spec; spec = spec->next)
 	{
 	  spec->info.spec.location = location++;
 	  on_cond = spec->info.spec.on_cond;
@@ -12488,7 +12564,7 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_INTERSECTION:
       /* count the number of CTE references, except for the with clause. */
       node = parser_walk_tree (parser, node, mq_count_cte_references, NULL, pt_continue_walk, NULL);
-      node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
+      node = parser_walk_tree (parser, node, mq_check_with_clause_pre, NULL, mq_rewrite_cte_as_derived, NULL);
       /*
        * The mq_push_paths will convert the expression as CNF. if subquery is
        * in the expression, it may be copied several times. To avoid repeatedly
@@ -12553,7 +12629,7 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_MERGE:
     case PT_DO:
       node = parser_walk_tree (parser, node, mq_count_cte_references, NULL, pt_continue_walk, NULL);
-      node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
+      node = parser_walk_tree (parser, node, mq_check_with_clause_pre, NULL, mq_rewrite_cte_as_derived, NULL);
 
       /*
        * The mq_push_paths will convert the expression as CNF. if subquery is
@@ -19612,12 +19688,14 @@ mq_copy_view_error_msgs (PARSER_CONTEXT * parser, PARSER_CONTEXT * query_cache)
 static void
 mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_NODE * src_query)
 {
-  bool is_index_ss, is_index_ls, is_use_hash, is_no_use_hash;
+  bool is_index_ss, is_index_ss_asc, is_index_ss_desc, is_index_ls, is_use_hash, is_no_use_hash;
   PT_HINT_ENUM src_hint;
 
   if (dest_query->node_type == PT_SELECT)
     {
       is_index_ss = dest_query->info.query.q.select.hint & PT_HINT_INDEX_SS;
+      is_index_ss_asc = dest_query->info.query.q.select.hint & PT_HINT_INDEX_SS_ASC;
+      is_index_ss_desc = dest_query->info.query.q.select.hint & PT_HINT_INDEX_SS_DESC;
       is_index_ls = dest_query->info.query.q.select.hint & PT_HINT_INDEX_LS;
 
       /* src_query can be the cached definition of a view, which later uses of the view read again. Hints are dropped
@@ -19659,6 +19737,20 @@ mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_NODE * src_q
 	  dest_query->info.query.q.select.index_ss =
 	    parser_append_node (parser_copy_tree_list (parser, src_query->info.query.q.select.index_ss),
 				dest_query->info.query.q.select.index_ss);
+	}
+
+      if (!is_index_ss_asc || dest_query->info.query.q.select.index_ss_asc != NULL)
+	{
+	  dest_query->info.query.q.select.index_ss_asc =
+	    parser_append_node (parser_copy_tree_list (parser, src_query->info.query.q.select.index_ss_asc),
+				dest_query->info.query.q.select.index_ss_asc);
+	}
+
+      if (!is_index_ss_desc || dest_query->info.query.q.select.index_ss_desc != NULL)
+	{
+	  dest_query->info.query.q.select.index_ss_desc =
+	    parser_append_node (parser_copy_tree_list (parser, src_query->info.query.q.select.index_ss_desc),
+				dest_query->info.query.q.select.index_ss_desc);
 	}
 
       if (!is_index_ls || dest_query->info.query.q.select.index_ls != NULL)
