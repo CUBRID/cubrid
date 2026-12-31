@@ -12101,12 +12101,12 @@ mq_mark_location (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
 
   *continue_walk = PT_CONTINUE_WALK;
 
-  if (!locp && node->node_type == PT_SELECT)
+  if (!locp)
     {
       short location = 0;
       PT_NODE *spec, *on_cond;
 
-      for (spec = node->info.query.q.select.from; spec; spec = spec->next)
+      for (spec = pt_class_part (node); spec; spec = spec->next)
 	{
 	  spec->info.spec.location = location++;
 	  on_cond = spec->info.spec.on_cond;
