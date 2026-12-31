@@ -85,6 +85,8 @@ extern "C"
   extern PT_NODE **parser_parse_file (PARSER_CONTEXT * parser, FILE * file);
 
   extern PT_NODE *parser_create_node (const PARSER_CONTEXT * parser);
+  extern UINT64 parser_tree_change_count (const PARSER_CONTEXT * parser);
+  extern void parser_note_tree_change (const PARSER_CONTEXT * parser);
   extern PT_NODE *parser_new_node (PARSER_CONTEXT * parser, PT_NODE_TYPE node);
   extern PT_NODE *parser_init_node (PT_NODE * node, PT_NODE_TYPE node_type);
   extern PT_NODE *parser_reinit_node (PT_NODE * node);
