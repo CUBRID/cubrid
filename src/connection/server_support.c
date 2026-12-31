@@ -680,6 +680,7 @@ css_init_internal (THREAD_ENTRY * thread_p, char *server_name, int name_length, 
   std::size_t max_connection_workers;
   std::size_t max_connections;
   cubmem::string name (shmem_heap_id (SHMEM_ID_CONN_TABLE));
+  bool pool_ok = false;
   int status = NO_ERROR;
 
   if (server_name == NULL || port_id <= 0)
@@ -739,7 +740,6 @@ css_init_internal (THREAD_ENTRY * thread_p, char *server_name, int name_length, 
     }
 
   /* initialize epoll worker pool */
-  bool pool_ok = false;
   try
     {
       pool_ok = connections.initialize (max_connections, max_connection_workers);

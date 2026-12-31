@@ -562,12 +562,23 @@ namespace
 	  }
 	else if (chunk == NULL && no_memory == LOG_PRIOR_WAIT_OR_STOP)
 	  {
-	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_STOP, &is_spare, is_critical);
+#if !defined (NDEBUG)
+	    log_prior_check_can_drain (thread_p);
+#endif
+	    /* Drain once without sleeping; if shared_memory_limit is still full, bypass it immediately under use (2)
+	     * of shmem_heap_alloc_no_limit () instead of sleeping up to 10s while holding a page latch. */
+	    const int drain_spare = (size_class == 0 && !is_critical)
+				    ? log_prior_noncritical_spare_floor ()
+				    : log_prior_spare_count (size_class);
+	    chunk = log_prior_chunk_drain_and_get (thread_p, size_class, drain_spare);
 	    if (chunk == NULL)
 	      {
-		/* Use (2) of shmem_heap_alloc_no_limit (): after draining, bypass shared_memory_limit once so other
-		 * consumers cannot stop the server on a log append. Fail fatally only if the OS refuses mmap. */
 		chunk = log_prior_chunk_map (size_class, true);
+	      }
+	    if (chunk == NULL)
+	      {
+		/* Only when the OS itself refuses mmap() do we wait for in-flight chunks to drain. */
+		chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_STOP, &is_spare, is_critical);
 	      }
 	    if (chunk == NULL)
 	      {
