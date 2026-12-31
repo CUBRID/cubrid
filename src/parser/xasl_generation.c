@@ -31829,6 +31829,9 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
 
   assert (parser != NULL && node != NULL);
 
+  /* the generation changes nodes in place: what a statement kept of its tree is looked up again */
+  parser_note_tree_change (parser);
+
   next = node->next;
   node->next = NULL;
   parser->dbval_cnt = 0;
