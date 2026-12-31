@@ -34,6 +34,7 @@
 #include "object_representation_sr.h"
 #include "log_comm.h"
 #include "lock_manager.h"
+#include "memory_segment.h"
 #include "scope_exit.hpp"
 #include "server_support.h"
 #include "thread_entry_task.hpp"
@@ -1452,7 +1453,7 @@ pack_one_column_layout (TP_DOMAIN *domain)
   int length = 0;
   EXPECT_EQ (repl_layout_pack (0, 1, 1, &column, &data, &length), NO_ERROR);
   std::string bytes = data != NULL ? std::string (data, length) : std::string ();
-  free_and_init (data);
+  shmem_free_and_init (data);
   return bytes;
 }
 
@@ -1743,7 +1744,7 @@ TEST (OosServerTest, ReplicationKeyWithEnumColumnMatchesItsDigest)
   char digest[REPL_KEY_DIGEST_SIZE];
   repl_key_digest (data, length, digest);
   EXPECT_TRUE (repl_key_matches_digest (digest, REPL_KEY_DIGEST_SIZE, data, length));
-  free_and_init (data);
+  shmem_free_and_init (data);
 }
 
 TEST (OosServerTest, ReplicaFixupRejectsInsufficientOids)
