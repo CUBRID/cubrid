@@ -204,6 +204,7 @@ extern bool qo_is_index_loose_scan (QO_PLAN * plan);
 extern bool qo_is_index_mro_scan (QO_PLAN * plan);
 extern bool qo_plan_multi_range_opt (QO_PLAN * plan);
 extern bool qo_plan_priced_limit_guess (QO_PLAN * plan);
+extern bool qo_prefer_subquery_in_parallel_scan (QO_PLAN * plan, PT_NODE * outer_query);
 
 /*
  *  QO_XASL support functions

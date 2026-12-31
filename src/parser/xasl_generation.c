@@ -25021,6 +25021,13 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
       plan = qo_optimize_query (parser, select_node);
     }
 
+  if (PT_SELECT_INFO_IS_FLAGED (select_node, PT_SELECT_INFO_ANALYTIC_FILTERED)
+      && qo_prefer_subquery_in_parallel_scan (plan, parser->symbols->stack->query_node))
+    {
+      /* the workers of the scan evaluate the subqueries sooner than the outer query would alone */
+      PT_SELECT_INFO_CLEAR_FLAG (select_node, PT_SELECT_INFO_ANALYTIC_FILTERED);
+    }
+
   if (pt_is_single_tuple (parser, select_node))
     {
       xasl = pt_to_buildvalue_proc (parser, select_node, plan);
