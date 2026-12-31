@@ -488,6 +488,7 @@ namespace cubmem
   // Contiguous NUL-terminated buffer using memcpy/memmove/memset directly (GCC 8 std::vector with custom
   // allocators emits scalar byte loops in __uninitialized_copy_a/__uninitialized_default_n_a).
   // Empty string keeps m_data == nullptr with zero heap allocations and returns "" from data()/c_str().
+  // It is also the container for a block of bytes, for the same reason: not vector<char>.
   struct string
   {
       using value_type = char;
@@ -644,6 +645,10 @@ namespace cubmem
       {
 	return m_alloc;
       }
+      cubmem::heap_id get_heap_id () const noexcept
+      {
+	return heap_id_of (m_alloc);
+      }
       const char *c_str () const noexcept
       {
 	return (m_data != nullptr) ? m_data : "";
@@ -702,6 +707,16 @@ namespace cubmem
       }
       void resize (size_type count, char ch)
       {
+	size_type old_size = m_size;
+	resize_for_overwrite (count);
+	if (count > old_size)
+	  {
+	    std::memset (m_data + old_size, ch, count - old_size);
+	  }
+      }
+      // resize () that leaves the new bytes as they are: the caller writes all of them before it reads one
+      void resize_for_overwrite (size_type count)
+      {
 	if (count == 0)
 	  {
 	    clear ();
@@ -722,7 +737,6 @@ namespace cubmem
 	  {
 	    ensure_cap (need);
 	  }
-	std::memset (m_data + m_size, ch, count - m_size);
 	m_size = count;
 	m_data[m_size] = '\0';
       }

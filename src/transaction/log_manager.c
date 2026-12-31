@@ -15056,11 +15056,11 @@ struct cdc_oos_value
  * cdc_read_log_data - Read the data of a log record, unzipping it when the length says it is zipped
  */
 static int
-cdc_read_log_data (cdc_log_cursor & cursor, int length, cubmem::vector < char >&out)
+cdc_read_log_data (cdc_log_cursor & cursor, int length, cubmem::string & out)
 {
   const bool is_zip = ZIP_CHECK (length);
   const int stored_length = is_zip ? (int) GET_ZIP_LEN (length) : length;
-  cubmem::vector < char >stored (cubmem::req_heap_id (SHMEM_ID_CDC));
+  cubmem::string stored (cubmem::req_heap_id (SHMEM_ID_CDC));
 
   stored.resize (stored_length);
   int error_code = cursor.read_data (stored.data (), stored_length);
@@ -15090,7 +15090,7 @@ cdc_read_log_data (cdc_log_cursor & cursor, int length, cubmem::vector < char >&
   /* *INDENT-OFF* */
   try
     {
-      out.assign (unzip->log_data, unzip->log_data + unzip->data_length);
+      out.assign (unzip->log_data, (std::size_t) unzip->data_length);
     }
   catch (...)
     {
@@ -15135,7 +15135,7 @@ cdc_collect_supplemental_oos_values (THREAD_ENTRY * thread_p, const LOG_LSA * dm
   cdc_log_cursor cursor (thread_p);
   LOG_RECORD_HEADER header;
   LOG_REC_SUPPLEMENT supplement;
-  cubmem::vector < char >data (cubmem::req_heap_id (SHMEM_ID_CDC));
+  cubmem::string data (cubmem::req_heap_id (SHMEM_ID_CDC));
   LOG_LSA lsa;
 
   int error_code = cursor.read_record_header (*dml_lsa, header);
@@ -15270,7 +15270,7 @@ cdc_collect_supplemental_oos_values (THREAD_ENTRY * thread_p, const LOG_LSA * dm
  *   data(out): the data of its OOS_COPY record; the bytes start at CDC_OOS_COPY_HEADER_SIZE
  */
 static int
-cdc_read_copy_piece (cdc_log_cursor & cursor, const cdc_copy_piece & piece, cubmem::vector < char >&data)
+cdc_read_copy_piece (cdc_log_cursor & cursor, const cdc_copy_piece & piece, cubmem::string & data)
 {
   LOG_RECORD_HEADER header;
   LOG_REC_SUPPLEMENT supplement;
@@ -15317,7 +15317,7 @@ static int
 cdc_read_copied_value (THREAD_ENTRY * thread_p, const cdc_oos_value & value, heap_oos_byte_vec & out)
 {
   cdc_log_cursor cursor (thread_p);
-  cubmem::vector < char >data (cubmem::req_heap_id (SHMEM_ID_CDC));
+  cubmem::string data (cubmem::req_heap_id (SHMEM_ID_CDC));
   INT64 filled = 0;
 
   out.resize ((std::size_t) value.total_length);
@@ -15358,7 +15358,7 @@ cdc_read_oos_value_from_log (THREAD_ENTRY * thread_p, const LOG_LSA & head_log_l
   cdc_log_cursor cursor (thread_p);
   LOG_RECORD_HEADER header;
   LOG_REC_UNDOREDO undoredo;
-  cubmem::vector < char >redo (cubmem::req_heap_id (SHMEM_ID_CDC));
+  cubmem::string redo (cubmem::req_heap_id (SHMEM_ID_CDC));
   OID chunk_oid = ref.head_oid;
   LOG_LSA chunk_stamp = ref.identity_stamp;
   LOG_LSA lsa = head_log_lsa;
@@ -15477,7 +15477,7 @@ class cdc_lob_chain_reader
 
     /* append whole units of the payload to out until it holds want bytes or the chain ends. Out of memory, the reader
      * stays at the chunk it was reading, and out keeps the whole chunks appended before. */
-    int read_units (std::size_t want, cubmem::vector<char> &out)
+    int read_units (std::size_t want, cubmem::string &out)
     {
       while (!m_done && (out.size () < want || m_unit_remaining > 0))
 	{
@@ -15491,7 +15491,7 @@ class cdc_lob_chain_reader
     }
 
   private:
-    int read_chunk (cubmem::vector<char> &out)
+    int read_chunk (cubmem::string &out)
     {
       LOG_RECORD_HEADER header;
       LOG_REC_UNDOREDO undoredo;
@@ -15581,7 +15581,7 @@ class cdc_lob_chain_reader
 	{
 	  return ER_CDC_OOS_VALUE_NOT_IN_LOG;
 	}
-      out.insert (out.end (), body, body + body_length);
+      out.append (body, body_length);
       m_unit_remaining = unit_remaining - (int) (body_length - pos);
       m_plain_seen = plain_seen;
 
@@ -15606,7 +15606,7 @@ class cdc_lob_chain_reader
     INT64 m_plain_seen = 0;		/* plain bytes of the units begun so far */
     int m_unit_remaining = 0;		/* stored bytes of the current unit still to come */
     bool m_done = false;
-    cubmem::vector<char> m_redo = cubmem::vector<char> (shmem_heap_id_unlimited (SHMEM_ID_CDC));
+    cubmem::string m_redo = cubmem::string (shmem_heap_id_unlimited (SHMEM_ID_CDC));
 };
 /* *INDENT-ON* */
 
@@ -15667,7 +15667,7 @@ cdc_read_lob_value_from_log (THREAD_ENTRY * thread_p, const LOG_LSA & head_log_l
 			     DB_BIGINT length, heap_oos_byte_vec & value)
 {
   cdc_lob_chain_reader reader (thread_p, head_log_lsa, ref, length);
-  cubmem::vector < char >units (cubmem::req_heap_id (SHMEM_ID_CDC));
+  cubmem::string units (cubmem::req_heap_id (SHMEM_ID_CDC));
 
   value.clear ();
   value.reserve ((std::size_t) length);
@@ -15898,8 +15898,8 @@ struct cdc_lob_out
   INTERNAL_LOB_READER file_reader;
   bool file_opened = false;
   INT64 plain_sent = 0;
-  cubmem::vector<char> bytes = cubmem::vector<char> (shmem_heap_id_unlimited (SHMEM_ID_CDC));	/* the piece being made */
-  cubmem::vector<char> record = cubmem::vector<char> (shmem_heap_id_unlimited (SHMEM_ID_CDC));	/* an OOS_COPY record being read */
+  cubmem::string bytes = cubmem::string (shmem_heap_id_unlimited (SHMEM_ID_CDC));	/* the piece being made */
+  cubmem::string record = cubmem::string (shmem_heap_id_unlimited (SHMEM_ID_CDC));	/* an OOS_COPY record being read */
 
   void next_value ()
   {
@@ -16016,8 +16016,7 @@ cdc_lob_out_is_armed (void)
  * return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
  */
 static int
-cdc_pack_lob_piece (int trid, int value_index, int flags, const cubmem::vector < char >&bytes,
-		    CDC_LOGINFO_ENTRY * entry)
+cdc_pack_lob_piece (int trid, int value_index, int flags, const cubmem::string & bytes, CDC_LOGINFO_ENTRY * entry)
 {
   const int size = OR_INT_SIZE * 6 + or_packed_string_length ("", NULL) + (int) bytes.size () + MAX_ALIGNMENT;
   char *buffer = (char *) shmem_alloc_unlimited (SHMEM_ID_CDC, size + MAX_ALIGNMENT);
@@ -16123,7 +16122,7 @@ cdc_lob_out_read (THREAD_ENTRY * thread_p, cdc_lob_out_value & value, int &flags
               if (error_code == NO_ERROR)
                 {
                   const char *bytes = out.record.data () + CDC_OOS_COPY_HEADER_SIZE;
-                  out.bytes.insert (out.bytes.end (), bytes, bytes + piece.length);
+                  out.bytes.append (bytes, (std::size_t) piece.length);
                   out.plain_sent += piece.length;
                   out.copy_next++;
                 }

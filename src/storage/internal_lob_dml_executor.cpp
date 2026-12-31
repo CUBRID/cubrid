@@ -59,7 +59,7 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
     {
       if (dbval_data_size > 0)
 	{
-	  m_dbval_data.assign (dbval_data, dbval_data + dbval_data_size);
+	  m_dbval_data.assign (dbval_data, (std::size_t) dbval_data_size);
 	}
     }
 
@@ -172,7 +172,7 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
 
     XASL_ID m_xasl_id;
     int m_dbval_count;
-    cubmem::vector<char> m_dbval_data { shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE) };
+    cubmem::string m_dbval_data { shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE) };
     QUERY_FLAG m_query_flag;
     CACHE_TIME m_client_cache_time;
     int m_query_timeout;

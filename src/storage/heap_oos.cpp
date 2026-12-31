@@ -937,7 +937,7 @@ heap_oos_read_values (THREAD_ENTRY *thread_p, HEAP_OOS_EXPAND_STATE *state)
 	  continue;
 	}
 
-      state->oos_payloads[i].resize (state->oos_lengths[i]);
+      state->oos_payloads[i].resize_for_overwrite (state->oos_lengths[i]);
       oos_read_request request = { state->oos_refs[i],
 				   oos_buffer (state->oos_payloads[i].data (), state->oos_lengths[i])
 				 };
@@ -1261,7 +1261,7 @@ heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context)
   try
     {
       /* Snapshot input bytes: rec->data may be invalidated during reallocation below. */
-      heap_oos_byte_vec src_buf (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE), rec->data, rec->data + rec->length);
+      heap_oos_byte_vec src_buf (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE), rec->data, (std::size_t) rec->length);
 
       HEAP_OOS_EXPAND_STATE state = { };
       state.src = src_buf.data ();
@@ -2128,7 +2128,7 @@ heap_oos_append_supplemental_lob_copy (THREAD_ENTRY *thread_p, const heap_oos_su
 {
   const int header_size = HEAP_OOS_SUPPLEMENTAL_COPY_HEADER_SIZE;
   INTERNAL_LOB_LOCATOR locator;
-  INTERNAL_LOB_READER reader;
+  INTERNAL_LOB_READER reader (cubmem::req_heap_id (SHMEM_ID_COMM_BUF));
   DB_BIGINT total_length = 0;
   heap_oos_byte_vec piece (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
 

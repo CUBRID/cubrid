@@ -17202,7 +17202,7 @@ heap_internal_lob_insert_stream (THREAD_ENTRY * thread_p, const OID * class_oid,
 				 DB_BIGINT bit_length, INTERNAL_LOB_LOCATOR * locator)
 {
   VFID lob_vfid;
-  INTERNAL_LOB_REVERSE_WRITER writer;
+  INTERNAL_LOB_REVERSE_WRITER writer (cubmem::req_heap_id (SHMEM_ID_COMM_BUF));
   DB_TYPE lob_type = (bit_length >= 0) ? DB_TYPE_BLOB : DB_TYPE_CLOB;
   DB_BIGINT offset;
   /* The reverse writer emits one chunk per page, so a page-sized slice is the unit; bigger only costs
@@ -17375,7 +17375,7 @@ heap_internal_lob_insert_value (THREAD_ENTRY * thread_p, const OID * class_oid, 
 				INTERNAL_LOB_LOCATOR * locator)
 {
   VFID lob_vfid;
-  INTERNAL_LOB_REVERSE_WRITER writer;
+  INTERNAL_LOB_REVERSE_WRITER writer (cubmem::req_heap_id (SHMEM_ID_COMM_BUF));
   INTERNAL_LOB_LOCATOR source_locator;
   const DB_VALUE *source_value = value;
   const char *raw_data = NULL;

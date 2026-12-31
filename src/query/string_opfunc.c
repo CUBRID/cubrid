@@ -26108,7 +26108,7 @@ internal_lob_copy_to_external (const DB_VALUE * src_value, DB_TYPE lob_type, DB_
 {
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
   INTERNAL_LOB_LOCATOR locator;
-  INTERNAL_LOB_READER reader;
+  INTERNAL_LOB_READER reader (cubmem::req_heap_id (SHMEM_ID_COMM_BUF));
   char *chunk = NULL;
   DB_BIGINT offset = 0;
   int error;

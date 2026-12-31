@@ -81,7 +81,7 @@ extern SCAN_CODE heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_
 
 /* Replace the OOS stubs of a record with values fetch supplies instead of the OOS file (cdc and flashback take them
  * from the log). fetch fills value with the full value of the chain ref names, length bytes. */
-using heap_oos_byte_vec = cubmem::vector<char>;
+using heap_oos_byte_vec = cubmem::string;
 using heap_oos_value_fetch = std::function<int (const oos_chain_ref &ref, DB_BIGINT length, heap_oos_byte_vec &value)>;
 /* fetch of an Internal LOB's plain bytes; length is its logical length (bytes for CLOB, bits for BLOB). Without it, the
  * expanded record holds the LOB's locator, as on the OOS file path. */
