@@ -58,6 +58,8 @@
 #include "heartbeat.h"
 #include "log_impl.h"
 #endif /* !defined (WINDOWS) */
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined(WINDOWS)
 LONG WINAPI CreateMiniDump (struct _EXCEPTION_POINTERS *pException, char *db_name);
@@ -207,9 +209,6 @@ crash_handler (int signo, siginfo_t * siginfo, void *dummyp)
 static void
 abort_handler (int signo, siginfo_t * siginfo, void *dummyp)
 {
-  int *local_clients_pid = NULL;
-  int i, num_clients, client_pid;
-
   if (os_set_signal_handler (signo, SIG_DFL) == SIG_ERR)
     {
       return;
@@ -220,26 +219,7 @@ abort_handler (int signo, siginfo_t * siginfo, void *dummyp)
       return;
     }
 
-  num_clients = logtb_collect_local_clients (&local_clients_pid);
-
-  for (i = 0; i < num_clients; i++)
-    {
-      client_pid = local_clients_pid[i];
-      if (client_pid == 0)
-	{
-	  /* reached the end. */
-	  break;
-	}
-
-      assert (client_pid > 0);
-
-      kill (client_pid, SIGABRT);
-    }
-
-  if (local_clients_pid != NULL)
-    {
-      free (local_clients_pid);
-    }
+  logtb_kill_local_clients (SIGABRT);
 
   er_print_crash_callstack (signo);
   /* abort the server itself */

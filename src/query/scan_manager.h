@@ -696,6 +696,7 @@ struct scan_stats
   UINT64 bitmap_heap_ioreads;
   UINT64 bitmap_heap_pages;	/* recorded pages it read */
   UINT64 read_ahead_pages;	/* heap pages named to the OS ahead of their lookups, by the scan or the batched join */
+  UINT64 iss_skips;		/* index skip scan: the first column values it went to, one descent each */
   bool multi_range_opt;
   bool index_skip_scan;
   bool loose_index_scan;
@@ -980,6 +981,8 @@ constexpr int SCAN_BITMAP_WORDS = 10;       /* slot bits of a page entry: 640 */
 constexpr int SCAN_BITMAP_BATCH = 4096;     /* records gathered before they are written */
 constexpr std::uint32_t SCAN_BITMAP_MAX_PARTITIONS = 256;
 constexpr int SCAN_BITMAP_CHUNK = DISK_SECTOR_NPAGES;	/* pages of a loaded part a worker takes at a time */
+constexpr int SCAN_BITMAP_COPY_MIN_ROWS = 4;	/* marked rows from which one copy of a page costs less than a fix for
+						 * each row, measured with 16 KB pages */
 
 /* The memory of a bitmap heap scan is on the query context (malloc without one): a worker grows what the leader frees.
  * Its containers cannot report a refusal for runtime_memory_limit, so they get none; the statement stops at its next
@@ -1043,6 +1046,24 @@ struct scan_bitmap_entry
   std::uint32_t unused;
   std::uint64_t w[SCAN_BITMAP_WORDS];
 };
+/* whether a heap step that keeps no page between its rows copies the page with these marks, or fixes it for each row */
+inline bool
+scan_bitmap_copies_page (const std::uint64_t *words)
+{
+  int rows = 0;
+
+  for (int k = 0; k < SCAN_BITMAP_WORDS; k++)
+    {
+      for (std::uint64_t word = words[k]; word != 0; word &= word - 1)
+	{
+	  if (++rows >= SCAN_BITMAP_COPY_MIN_ROWS)
+	    {
+	      return true;
+	    }
+	}
+    }
+  return false;
+}
 struct rtmem_query_ctx;
 struct scan_bitmap_table
 {

@@ -324,11 +324,9 @@ session_state_alloc (void)
   state = (SESSION_STATE *) malloc (sizeof (SESSION_STATE));
   if (state != NULL)
     {
-      pthread_mutex_init (&state->mutex, NULL);
-      /* for the entry's whole life, as the mutex: the lock-free freelist may uninit an entry more than once */
-      pthread_mutex_init (&state->stream_mutex, NULL);
-      pthread_cond_init (&state->stream_cond, NULL);
-      state->stream_handles_p = NULL;
+      /* the mutexes, the condition and stream_handles_p live as long as the entry: the lock-free freelist may uninit
+       * an entry more than once */
+      placement_new (state);
     }
   return (void *) state;
 }
@@ -343,10 +341,9 @@ session_state_free (void *st)
 {
   if (st != NULL)
     {
-      pthread_mutex_destroy (&((SESSION_STATE *) st)->mutex);
-      pthread_mutex_destroy (&((SESSION_STATE *) st)->stream_mutex);
-      pthread_cond_destroy (&((SESSION_STATE *) st)->stream_cond);
-      delete ((SESSION_STATE *) st)->stream_handles_p;
+      // *INDENT-OFF*
+      ((SESSION_STATE *) st)->~session_state ();
+      // *INDENT-ON*
       free (st);
       return NO_ERROR;
     }
@@ -4561,7 +4558,7 @@ session_internal_lob_dml_consume (THREAD_ENTRY * thread_p, int slot, const OID *
 
 int
 session_internal_lob_upload_begin (THREAD_ENTRY * thread_p, DB_TYPE type, DB_BIGINT data_length,
-				   DB_BIGINT logical_length, INT64 * token)
+				   DB_BIGINT logical_length, INT64 owner, INT64 * token)
 {
   SESSION_STATE *state_p = session_get_session_state (thread_p);
 
@@ -4569,7 +4566,7 @@ session_internal_lob_upload_begin (THREAD_ENTRY * thread_p, DB_TYPE type, DB_BIG
     {
       return stream_session_set_error ("LOB upload store is unavailable");
     }
-  return state_p->internal_lob_upload_store_p->begin (type, data_length, logical_length, *token);
+  return state_p->internal_lob_upload_store_p->begin (type, data_length, logical_length, *token, owner);
 }
 
 int
@@ -4626,6 +4623,18 @@ session_internal_lob_issued (THREAD_ENTRY * thread_p)
       return NULL;
     }
   return state_p->internal_lob_issued_p;
+}
+
+/* the query that staged uploads for its own rows (owner: its query id) ends */
+void
+session_internal_lob_upload_abort_owner (THREAD_ENTRY * thread_p, INT64 owner)
+{
+  SESSION_STATE *state_p = session_get_session_state (thread_p);
+
+  if (state_p != NULL && state_p->internal_lob_upload_store_p != NULL)
+    {
+      state_p->internal_lob_upload_store_p->abort_owner (owner);
+    }
 }
 
 /* the statement that bound the upload is closed; nothing staged in this session is not an error */

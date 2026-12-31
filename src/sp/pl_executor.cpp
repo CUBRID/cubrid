@@ -1142,7 +1142,7 @@ exit:
 	error = ER_OBJ_INVALID_ARGUMENTS;
       }
 
-    cubmem::block blk = std::move (pack_data_block (error));
+    cubmem::block blk = pack_data_block (error);
     if (blk.is_valid ())
       {
 	error = m_stack->send_data_to_java (blk);

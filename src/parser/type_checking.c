@@ -14804,6 +14804,24 @@ pt_evaluate_length_as_varchar (PARSER_CONTEXT * parser, PT_OP_TYPE op, DB_VALUE 
 }
 
 /*
+ * pt_get_row_count () - the value of ROW_COUNT (): the rows that the statement executed before changed
+ *   return: row count of the session, -1 after a statement that changes no rows
+ */
+int
+pt_get_row_count (void)
+{
+  int row_count = db_get_row_count_cache ();
+
+  if (row_count == DB_ROW_COUNT_NOT_SET)
+    {
+      /* the client does not know it yet: read it from the server and keep it */
+      db_get_row_count (&row_count);
+      db_update_row_count_cache (row_count);
+    }
+  return row_count;
+}
+
+/*
  * pt_cast_error () - report a value that could not be cast
  *   return: none
  *   parser(in): handle to the parser context
@@ -15530,10 +15548,6 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
 	_true = (op == PT_IS) ? 1 : 0;
 	_false = 1 - _true;
 
-	if ((o1 && o1->node_type != PT_VALUE) || (o2 && o2->node_type != PT_VALUE))
-	  {
-	    return 0;
-	  }
 	if (DB_IS_NULL (arg1))
 	  {
 	    if (DB_IS_NULL (arg2))
@@ -19125,18 +19139,8 @@ pt_evaluate_db_value_expr (PARSER_CONTEXT * parser, PT_NODE * expr, PT_OP_TYPE o
       }
 
     case PT_ROW_COUNT:
-      {
-	int row_count = db_get_row_count_cache ();
-	if (row_count == DB_ROW_COUNT_NOT_SET)
-	  {
-	    /* We do not have a cached value of row count. In this case we read it from the server and update the
-	     * cached value */
-	    db_get_row_count (&row_count);
-	    db_update_row_count_cache (row_count);
-	  }
-	db_make_int (result, row_count);
-	return 1;
-      }
+      db_make_int (result, pt_get_row_count ());
+      return 1;
 
     case PT_LAST_INSERT_ID:
       if (csession_get_last_insert_id (&tmp_val, !obt_Last_insert_id_generated) != NO_ERROR)
@@ -20418,7 +20422,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
   DB_VALUE dummy, dbval_res, *arg1, *arg2, *arg3;
   PT_OP_TYPE op;
   PT_NODE *expr_next;
-  int line, column, save_set_host_var;
+  int line, column, save_set_host_var, paren_type;
   short location;
   const char *alias_print;
   unsigned is_hidden_column;
@@ -20449,6 +20453,7 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 			       && PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_REMOVABLE)) ? 1 : save_set_host_var;
 
   location = expr->info.expr.location;
+  paren_type = expr->info.expr.paren_type;
 
   db_make_null (&dbval_res);
 
@@ -20597,15 +20602,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
     }
   else if (op == PT_ROW_COUNT)
     {
-      int row_count = db_get_row_count_cache ();
-      if (row_count == DB_ROW_COUNT_NOT_SET)
-	{
-	  /* Read the value from the server and cache it */
-	  db_get_row_count (&row_count);
-	  db_update_row_count_cache (row_count);
-	}
-      db_make_int (&dbval_res, row_count);
-      result = pt_dbval_to_value (parser, &dbval_res);
+      /* not folded: a driver compiles the statement once and executes it many times, each after another statement.
+       * An execution reads the count of its own when it makes the XASL (pt_to_regu_variable ()) */
       goto end;
     }
   else if (op == PT_COERCIBILITY)
@@ -21317,6 +21315,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		   && op != PT_TO_TIMESTAMP && op != PT_TO_DATETIME && op != PT_NULLIF && op != PT_COALESCE
 		   && op != PT_NVL && op != PT_NVL2 && op != PT_DECODE && op != PT_IFNULL && op != PT_TO_DATETIME_TZ
 		   && op != PT_TO_TIMESTAMP_TZ
+		   /* x IS UNKNOWN depends on x, so IS folds only when both operands are values */
+		   && op != PT_IS && op != PT_IS_NOT
 		   /* CAST (NULL AS type) is kept as a typed NULL, the same as a CAST of any other value */
 		   && (op != PT_CAST || PT_EXPR_INFO_IS_FLAGED (expr, PT_EXPR_INFO_CAST_SHOULD_FOLD)))
 	       || (opd2 && pt_is_null_fold_operand (expr, opd2)
@@ -21324,7 +21324,8 @@ pt_fold_const_expr (PARSER_CONTEXT * parser, PT_NODE * expr, void *arg)
 		   && op != PT_TO_TIMESTAMP && op != PT_TO_DATETIME && op != PT_BETWEEN && op != PT_NOT_BETWEEN
 		   && op != PT_SYS_CONNECT_BY_PATH && op != PT_NULLIF && op != PT_COALESCE && op != PT_NVL
 		   && op != PT_NVL2 && op != PT_DECODE && op != PT_IFNULL && op != PT_IF
-		   && (op != PT_RANGE || !opd2->or_next) && op != PT_TO_DATETIME_TZ && op != PT_TO_TIMESTAMP_TZ)
+		   && (op != PT_RANGE || !opd2->or_next) && op != PT_TO_DATETIME_TZ && op != PT_TO_TIMESTAMP_TZ
+		   && op != PT_IS && op != PT_IS_NOT)
 	       || (opd3 && pt_is_null_fold_operand (expr, opd3)
 		   && op != PT_BETWEEN && op != PT_NOT_BETWEEN && op != PT_NVL2 && op != PT_IF)
 	       || (opd2 && opd3 && op == PT_IF && (opd2->type_enum == PT_TYPE_NA || opd2->type_enum == PT_TYPE_NULL)
@@ -21590,6 +21591,11 @@ end:
       if (result->node_type == PT_EXPR)
 	{
 	  result->info.expr.location = location;
+	  if (paren_type)
+	    {
+	      /* the expression left by constant folding takes over the parentheses of the one it replaces */
+	      result->info.expr.paren_type = paren_type;
+	    }
 	}
       else if (result->node_type == PT_VALUE)
 	{

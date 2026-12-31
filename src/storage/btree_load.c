@@ -1271,7 +1271,7 @@ btree_load_filter_pred_function_info (THREAD_ENTRY * thread_p, SORT_ARGS * sort_
 
   if (func_index_info_p && func_index_info_p->expr_stream && func_index_info_p->expr_stream_size > 0)
     {
-      if (stx_map_stream_to_func_pred (thread_p, &func_index_info_p->expr, func_index_info_p->expr_stream,
+      if (stx_map_stream_to_func_pred (thread_p, &func_index_info_p->expr, false, func_index_info_p->expr_stream,
 				       func_index_info_p->expr_stream_size, func_unpack_info_p) != NO_ERROR)
 	{
 	  return ER_FAILED;
@@ -1480,7 +1480,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
       func_index_info.col_id = func_col_id;
       func_index_info.attr_index_start = func_attr_index_start;
       func_index_info.expr = NULL;
-      if (stx_map_stream_to_func_pred (thread_p, &func_index_info.expr, func_pred_stream,
+      if (stx_map_stream_to_func_pred (thread_p, &func_index_info.expr, false, func_pred_stream,
 				       func_pred_stream_size, &func_unpack_info))
 	{
 	  goto error;
@@ -2481,11 +2481,17 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
    */
   if (load_args->provider != NULL)
     {
+      /* give the pages back now and not when the transaction commits, as they were allocated: the file header counts
+       * them until then, and the statistics of the new index are collected before the commit. No page of the tree refers
+       * to them, and a rollback destroys the whole file. */
+      log_sysop_start (thread_p);
       ret = bt_load_provider_reconcile (thread_p, load_args->provider, load_args->report_overflow_key_count == 0);
       if (ret != NO_ERROR)
 	{
+	  log_sysop_abort (thread_p);
 	  goto end;
 	}
+      log_sysop_commit (thread_p);
     }
   if (load_args->provider != NULL && load_args->report_overflow_key_count == 0
       && !VFID_ISNULL (&load_args->btid->ovfid))
@@ -7592,7 +7598,7 @@ xbtree_load_online_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_n
 	  func_index_info.col_id = func_col_id;
 	  func_index_info.attr_index_start = func_attr_index_start;
 	  func_index_info.expr = NULL;
-	  if (stx_map_stream_to_func_pred (thread_p, &func_index_info.expr, func_pred_stream,
+	  if (stx_map_stream_to_func_pred (thread_p, &func_index_info.expr, false, func_pred_stream,
 					   func_pred_stream_size, &func_unpack_info))
 	    {
 	      goto error;

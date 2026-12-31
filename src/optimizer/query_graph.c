@@ -169,6 +169,7 @@ static QO_SEGMENT *qo_insert_segment (QO_NODE * head, QO_NODE * tail, PT_NODE * 
 				      const char *expr_str);
 static QO_SEGMENT *qo_join_segment (QO_NODE * head, QO_NODE * tail, PT_NODE * name, QO_ENV * env);
 static PT_NODE *qo_add_final_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
+static PT_NODE *qo_add_output_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static QO_TERM *qo_add_term (PT_NODE * conjunct, int term_type, QO_ENV * env);
 static void qo_add_dep_term (QO_NODE * derived_node, BITSET * depend_nodes, BITSET * depend_segs, QO_ENV * env);
 static QO_TERM *qo_add_dummy_join_term (QO_ENV * env, QO_NODE * p_node, QO_NODE * on_node);
@@ -748,7 +749,7 @@ qo_optimize_helper (QO_ENV * env)
 
   bitset_delset (&nodeset);
 
-  (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_add_final_segment, &local_env, pt_continue_walk,
+  (void) parser_walk_tree (parser, tree->info.query.q.select.list, qo_add_output_segment, &local_env, pt_continue_walk,
 			   NULL);
   (void) parser_walk_tree (parser, tree->info.query.q.select.group_by, qo_add_final_segment, &local_env,
 			   pt_continue_walk, NULL);
@@ -1975,6 +1976,43 @@ qo_add_final_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *c
 }
 
 /*
+ * qo_add_output_segment () - qo_add_final_segment () for the SELECT list
+ *   return: PT_NODE *
+ *   parser(in): parser environment
+ *   tree(in): tree to walk
+ *   arg(in):
+ *   continue_walk(in):
+ *
+ * Note: Nothing estimates a selectivity with a column of the SELECT list, so its histogram is not loaded
+ *      (qo_seg_load_histogram ()): the copy of each would stay in the parser until the statement is closed.
+ */
+static PT_NODE *
+qo_add_output_segment (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk)
+{
+  QO_ENV *env = *(QO_ENV **) arg;
+  PT_NODE *attr, *entity;
+  QO_NODE *node;
+  QO_SEGMENT *seg;
+
+  *continue_walk = PT_CONTINUE_WALK;
+
+  if (tree->node_type != PT_NAME && tree->node_type != PT_DOT_)
+    {
+      return tree;
+    }
+
+  attr = (tree->node_type == PT_DOT_) ? tree->info.dot.arg2 : tree;
+  node = lookup_node (attr, env, &entity);
+  if (node != NULL && (seg = lookup_seg (node, attr, env)) != NULL)
+    {
+      bitset_add (&env->final_segs, QO_SEG_IDX (seg));
+    }
+  *continue_walk = PT_LIST_WALK;
+
+  return tree;			/* don't alter tree structure */
+}
+
+/*
  * qo_add_term () - Creates a new term in the env term table
  *   return: void
  *   conjunct(in): term to add
@@ -2330,15 +2368,15 @@ qo_add_inner_dummy_join_term (QO_ENV * env, QO_NODE * head_node, QO_NODE * tail_
  *   - planner_visit_node () grows a join order along join edges only. When only the node of an ON clause connects
  *     the nodes the ON clause reads, and the node comes after them, the planner finds no join order.
  *   - These leave no join edge between the nodes an ON clause reads:
- *     a cross join, which has no ON clause;
- *     a merged view whose FROM clause is a cartesian product, which brings its tables in as PT_JOIN_NONE specs;
- *     an ON clause condition over three or more nodes, which is no join edge.
+ *       + a cross join, which has no ON clause.
+ *       + a merged view whose FROM clause is a cartesian product, which brings its tables in as PT_JOIN_NONE specs.
+ *       + an ON clause condition over three or more nodes, which is no join edge.
  *
  * Steps (for each node, as on_node):
  *   Step 1: add the node before on_node to visitable_set.
  *   Step 2: go on only when on_node comes after a node its ON clause reads.
- *   Step 3: collect dependent_set, the nodes the ON clause of on_node reads and, for a right outer join, the join
- *           expression to its left.
+ *   Step 3: collect dependent_set, the nodes before on_node that its ON clause reads and, for a right outer join, the
+ *           join expression to its left.
  *   Step 4: add dummy join terms until dependent_set is connected without going through on_node, unless on_node is
  *           an inner join node.
  */
@@ -2426,8 +2464,8 @@ qo_add_connected_dummy_join_terms (QO_ENV * env)
 	  bitset_add (&visitable_set, on_node_idx);
 	}
 
-      /* Step 3: collect dependent_set, the nodes the ON clause of on_node reads and, for a right outer join, the join
-       * expression to its left.
+      /* Step 3: collect dependent_set, the nodes before on_node that its ON clause reads and, for a right outer join, the
+       * join expression to its left.
        *
        * dependent_set = U { QO_TERM_NODES (term) : term is an ON cond term at the location of on_node }.
        *
@@ -2452,6 +2490,18 @@ qo_add_connected_dummy_join_terms (QO_ENV * env)
        * e.g. tc  ->  {ta}
        *      te  ->  {tb, td} */
       bitset_remove (&dependent_set, on_node_idx);
+
+      /* dependent_set &= visitable_set, which takes out the nodes after on_node.
+       *
+       * The ON clause of an inner join with a merged view stays on the first table of the view, so it can read the later
+       * tables of the view. on_node does not come after them, as a condition on such a table is checked when the table
+       * is joined.
+       *
+       * e.g. create view va as select tc.ca, td.cb from tc inner join td on td.ca = tc.ca;
+       *      select count(*) from ta left outer join tb on tb.ca = ta.ca inner join va on va.cb = ta.cb;
+       *
+       *      tc  ->  {ta, tb, td}  ->  {ta, tb} */
+      bitset_intersect (&dependent_set, &visitable_set);
 
       /* A right outer join preserves its rows against the whole join expression to its left,
        * not only against the nodes its ON clause reads.
@@ -2561,9 +2611,7 @@ qo_add_connected_dummy_join_terms (QO_ENV * env)
 	  /* unconnected_idx < on_node_idx: dependent_set still has a node outside connected_set,
 	   * its index is below on_node_idx, and unconnected_idx does not pass it.
 	   *
-	   * dependent_set has no node at or after on_node_idx. An ON clause reads only the specs up to its own.
-	   * Path entity nodes come after every spec, but no ON clause reads one: a join condition rejects a path
-	   * expression, and a subquery with one is not unnested. */
+	   * dependent_set has no node at or after on_node_idx, as Step 3 took them out. */
 	  QO_ASSERT (env, unconnected_idx < on_node_idx);
 
 	  /* If the node right after the connected nodes is in target_set, link it to the node before it,
@@ -3886,6 +3934,7 @@ set_seg_node (PT_NODE * attr, QO_ENV * env, BITSET * bitset)
        */
       if (attr->node_type == PT_NAME)
 	{
+	  qo_seg_load_histogram (env, seg);
 	  attr->info.name.histogram = seg->pt_node->info.name.histogram;
 	  attr->info.name.null_frequency = seg->pt_node->info.name.null_frequency;
 	}
@@ -5619,7 +5668,7 @@ add_hint (QO_ENV * env, PT_NODE * tree)
 {
   PT_HINT_ENUM hint;
   int i, k;
-  QO_NODE *node, *p_node;
+  QO_NODE *node, *p_node = NULL;
   PT_NODE *arg, *p_arg, *spec, *p_spec;
 
   hint = tree->info.query.q.select.hint;
@@ -5735,6 +5784,18 @@ add_hint (QO_ENV * env, PT_NODE * tree)
   if (hint & PT_HINT_INDEX_SS)
     {
       add_hint_args (env, tree->info.query.q.select.index_ss, PT_HINT_INDEX_SS);
+    }
+  /* USE_DESC_IDX and NO_DESC_IDX turn every index scan of the block (pt_gen_optimized_plan ()): with either of them
+   * the direction hints only make the tables skip scan candidates */
+  if (hint & PT_HINT_INDEX_SS_ASC)
+    {
+      add_hint_args (env, tree->info.query.q.select.index_ss_asc,
+		     (hint & (PT_HINT_USE_IDX_DESC | PT_HINT_NO_IDX_DESC)) ? PT_HINT_INDEX_SS : PT_HINT_INDEX_SS_ASC);
+    }
+  if (hint & PT_HINT_INDEX_SS_DESC)
+    {
+      add_hint_args (env, tree->info.query.q.select.index_ss_desc,
+		     (hint & (PT_HINT_USE_IDX_DESC | PT_HINT_NO_IDX_DESC)) ? PT_HINT_INDEX_SS : PT_HINT_INDEX_SS_DESC);
     }
   if (hint & PT_HINT_INDEX_LS)
     {
@@ -6221,6 +6282,10 @@ qo_get_attr_info_func_index (QO_ENV * env, QO_SEGMENT * seg, const char *expr_st
       return NULL;
     }
 
+  attr_infop->hist_class = NULL;
+  attr_infop->hist_attr_id = -1;
+  attr_infop->prev_histogram = NULL;
+
   cum_statsp = &attr_infop->cum_stats;
   cum_statsp->type = pt_type_enum_to_db (QO_SEG_PT_NODE (seg)->type_enum);
   cum_statsp->valid_limits = false;
@@ -6461,6 +6526,45 @@ qo_copy_histogram_value (PARSER_CONTEXT * parser, DB_VALUE * src, DB_VALUE * pre
 }
 
 /*
+ * qo_seg_load_histogram () - put the histogram of a segment's column on the segment's name
+ *   return: nothing
+ *   env(in): optimizer environment
+ *   seg(in): segment
+ *
+ * Note: Every reader of a histogram must come through here first; without it the column looks like one that has no
+ *	 histogram.  The blob is looked up again in the class cache, which may have replaced it since qo_get_attr_info ()
+ *	 found it, and copied, since the cache can free it before the term analysis consumes the annotation
+ *	 (qo_copy_histogram_value ()).
+ */
+void
+qo_seg_load_histogram (QO_ENV * env, QO_SEGMENT * seg)
+{
+  QO_ATTR_INFO *info = QO_SEG_INFO (seg);
+  HIST_STATS *hist_stats;
+  int h;
+
+  if (info == NULL || info->hist_class == NULL)
+    {
+      return;
+    }
+
+  hist_stats = QO_GET_HIST_STATS (info->hist_class);
+  if (hist_stats != NULL && hist_stats->attr_ids != NULL)
+    {
+      for (h = 0; h < hist_stats->n_attrs; h++)
+	{
+	  if (hist_stats->attr_ids[h] == info->hist_attr_id)
+	    {
+	      QO_SEG_PT_NODE (seg)->info.name.histogram =
+		qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h], info->prev_histogram);
+	      break;
+	    }
+	}
+    }
+  info->hist_class = NULL;
+}
+
+/*
  * qo_get_attr_info () - Find the ATTR_STATS information about each actual
  *			 attribute that underlies this segment
  *   return: QO_ATTR_INFO *
@@ -6485,11 +6589,7 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
   SM_CLASS_CONSTRAINT *consp;
   CLASS_STATS *stats;
   HIST_STATS *hist_stats;
-  DB_VALUE *prev_histogram;
   bool is_reserved_name = false;
-
-  /* the copy an earlier optimization of this tree left: reused when the blob is unchanged */
-  prev_histogram = QO_SEG_PT_NODE (seg)->info.name.histogram;
 
   if ((QO_SEG_PT_NODE (seg))->info.name.meta_class == PT_RESERVED)
     {
@@ -6521,6 +6621,11 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QO_ATTR_INFO));
       return NULL;
     }
+
+  attr_infop->hist_class = NULL;
+  attr_infop->hist_attr_id = -1;
+  /* the copy an earlier optimization of this tree left: reused when the blob is unchanged */
+  attr_infop->prev_histogram = QO_SEG_PT_NODE (seg)->info.name.histogram;
 
   /* initialize QO_ATTR_CUM_STATS structure of QO_ATTR_INFO */
   cum_statsp = &attr_infop->cum_stats;
@@ -6603,10 +6708,10 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
       /* set Number of Distinct Values */
       attr_infop->ndv += attr_statsp->ndv;
 
-      /* set histogram. hist_stats->histogram[] is filled in class attribute-list order, which is
+      /* find histogram. hist_stats->histogram[] is filled in class attribute-list order, which is
        * NOT the attr_stats order searched above (attr_stats loses id order on schema updates such
        * as column drops), so match the slot by attribute id instead of reusing that index. */
-      QO_SEG_PT_NODE (seg)->info.name.histogram = NULL;
+      attr_infop->hist_class = NULL;
       /* -1 until the column's slot is found: unknown, so the planner falls back to its default selectivity. 0 would
        * say the column has no NULL and make IS NULL select nothing, as with the empty histogram CREATE TABLE caches,
        * whose slots carry no attribute id (do_cache_empty_histogram (), CBRD-28310) */
@@ -6619,10 +6724,9 @@ qo_get_attr_info (QO_ENV * env, QO_SEGMENT * seg)
 	    {
 	      if (hist_stats->attr_ids[h] == attr_id)
 		{
-		  /* own a copy: the cache-owned blob can be freed before the term analysis
-		   * consumes this annotation (see qo_copy_histogram_value ()) */
-		  QO_SEG_PT_NODE (seg)->info.name.histogram =
-		    qo_copy_histogram_value (QO_ENV_PARSER (env), hist_stats->histogram[h], prev_histogram);
+		  /* copied when a predicate needs it (qo_seg_load_histogram ()) */
+		  attr_infop->hist_class = class_info_entryp;
+		  attr_infop->hist_attr_id = attr_id;
 		  QO_SEG_PT_NODE (seg)->info.name.null_frequency = hist_stats->null_frequency[h];
 		  break;
 		}
@@ -9435,7 +9539,7 @@ qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry)
 
   /* check hint */
   if ((tree->info.query.q.select.hint & PT_HINT_NO_INDEX_SS)
-      || !(tree->info.query.q.select.hint & PT_HINT_INDEX_SS) || !(QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS))
+      || !(tree->info.query.q.select.hint & PT_HINT_INDEX_SS_ANY) || !(QO_NODE_HINT (nodep) & PT_HINT_INDEX_SS_ANY))
     {
       return false;
     }

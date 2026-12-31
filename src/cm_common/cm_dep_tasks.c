@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <float.h>
 
 #include "cm_dep.h"
 #include "cm_utils.h"
@@ -2661,7 +2662,7 @@ op_get_trigger_information (nvplist * res, DB_OBJECT * p_trigger)
   DB_TRIGGER_ACTION action_type;
   DB_TRIGGER_STATUS status;
   double priority;
-  char pri_string[16];
+  char pri_string[DBL_MAX_10_EXP + 16];	/* "%4.5f" of DBL_MAX needs 316 bytes */
 
   trigger_name = action = comment = NULL;
 
@@ -2803,7 +2804,7 @@ op_get_trigger_information (nvplist * res, DB_OBJECT * p_trigger)
 
   /* priority */
   db_trigger_priority (p_trigger, &priority);
-  snprintf (pri_string, sizeof (pri_string) - 1, "%4.5f", priority);
+  snprintf (pri_string, sizeof (pri_string), "%4.5f", priority);
   nv_add_nvp (res, "priority", pri_string);
 
   /* trigger comment */

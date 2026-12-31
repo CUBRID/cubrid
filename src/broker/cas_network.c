@@ -64,6 +64,9 @@
 
 static int write_buffer (SOCKET sock_fd, const char *buf, int size);
 static int read_buffer (SOCKET sock_fd, char *buf, int size);
+#if !defined(WINDOWS)
+static int net_remaining_msec (const struct timespec *start, int timeout_msec);
+#endif /* !WINDOWS */
 
 static void set_net_timeout_flag (void);
 static void unset_net_timeout_flag (void);
@@ -428,7 +431,8 @@ net_decode_str (char *msg, int msg_size, char *func_code, void ***ret_argv)
       remain_size -= 4;
       cur_p += 4;
 
-      if (remain_size < i_val)
+      /* the size of a NULL value is -1, and no byte follows it */
+      if (i_val < -1 || remain_size < i_val)
 	{
 	  FREE_MEM (argv);
 	  return CAS_ER_COMMUNICATION;
@@ -441,8 +445,11 @@ net_decode_str (char *msg, int msg_size, char *func_code, void ***ret_argv)
 
       argv[argc - 1] = argp;
 
-      cur_p += i_val;
-      remain_size -= i_val;
+      if (i_val > 0)
+	{
+	  cur_p += i_val;
+	  remain_size -= i_val;
+	}
     }
 
   *ret_argv = argv;
@@ -528,6 +535,21 @@ net_timeout_set (int timeout_sec)
   net_timeout = timeout_sec;
 }
 
+#if !defined(WINDOWS)
+/* the milliseconds left now of a timeout of timeout_msec that started at start, 0 once it has passed */
+static int
+net_remaining_msec (const struct timespec *start, int timeout_msec)
+{
+  struct timespec now;
+  INT64 elapsed_msec;
+
+  clock_gettime (CLOCK_MONOTONIC, &now);
+  elapsed_msec = ((INT64) (now.tv_sec - start->tv_sec) * 1000000000 + (now.tv_nsec - start->tv_nsec)) / 1000000;
+
+  return (elapsed_msec >= timeout_msec) ? 0 : (int) (timeout_msec - elapsed_msec);
+}
+#endif /* !WINDOWS */
+
 static int
 read_buffer (SOCKET sock_fd, char *buf, int size)
 {
@@ -535,6 +557,9 @@ read_buffer (SOCKET sock_fd, char *buf, int size)
 #if defined(ASYNC_MODE)
   struct pollfd po[2] = { {0, 0, 0}, {0, 0, 0} };
   int timeout, po_size, n;
+#if !defined(WINDOWS)
+  struct timespec poll_start;
+#endif /* !WINDOWS */
 #endif /* ASYNC_MODE */
 
   unset_net_timeout_flag ();
@@ -551,6 +576,9 @@ read_buffer (SOCKET sock_fd, char *buf, int size)
 
 #if defined(ASYNC_MODE)
   timeout = net_timeout < 0 ? -1 : net_timeout * 1000;
+#if !defined(WINDOWS)
+  clock_gettime (CLOCK_MONOTONIC, &poll_start);
+#endif /* !WINDOWS */
 
   po[0].fd = sock_fd;
   po[0].events = POLLIN;
@@ -589,6 +617,15 @@ retry_poll:
 	      net_error_flag = 1;
 	      return -1;
 	    }
+#if !defined(WINDOWS)
+	  if (timeout > 0)
+	    {
+	      /* Any other signal, such as the SIGUSR2 of the SQL log flush timer, only cuts the wait short. Wait for
+	       * the rest of the timeout, not for all of it again: the CAS waits for a request in steps of
+	       * DEFAULT_CHECK_INTERVAL, and a flush in a step would make the step last up to twice as long. */
+	      timeout = net_remaining_msec (&poll_start, net_timeout * 1000);
+	    }
+#endif /* !WINDOWS */
 	  goto retry_poll;
 	}
       else
@@ -638,6 +675,9 @@ write_buffer (SOCKET sock_fd, const char *buf, int size)
 #ifdef ASYNC_MODE
   struct pollfd po[1] = { {0, 0, 0} };
   int timeout, n;
+#if !defined(WINDOWS)
+  struct timespec poll_start;
+#endif /* !WINDOWS */
 
   timeout = net_timeout < 0 ? -1 : net_timeout * 1000;
 #endif /* ASYNC_MODE */
@@ -656,6 +696,9 @@ write_buffer (SOCKET sock_fd, const char *buf, int size)
 #ifdef ASYNC_MODE
   po[0].fd = sock_fd;
   po[0].events = POLLOUT;
+#if !defined(WINDOWS)
+  clock_gettime (CLOCK_MONOTONIC, &poll_start);
+#endif /* !WINDOWS */
 
 retry_poll:
   n = poll (po, 1, timeout);
@@ -668,6 +711,14 @@ retry_poll:
 	      net_error_flag = 1;
 	      return -1;
 	    }
+#if !defined(WINDOWS)
+	  if (timeout > 0)
+	    {
+	      /* As in read_buffer (), wait only for the rest of the timeout, so that a signal such as the SIGUSR2 of
+	       * the SQL log flush timer does not extend the write timeout while the peer is not reading. */
+	      timeout = net_remaining_msec (&poll_start, net_timeout * 1000);
+	    }
+#endif /* !WINDOWS */
 	  goto retry_poll;
 	}
       else

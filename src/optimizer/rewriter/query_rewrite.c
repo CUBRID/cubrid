@@ -26,6 +26,65 @@
 
 #include "query_rewrite.h"
 
+typedef struct qo_group_vars QO_GROUP_VARS;
+struct qo_group_vars
+{
+  PT_NODE *assignments;		/* PT_POINTER list of the session variable assignments (@v := ...) that run once a group */
+  bool found;
+};
+
+/*
+ * qo_collect_assignments () - collect the session variable assignments of a clause (parser_walk_tree () pre function)
+ *   return: node
+ *   arg(in/out): QO_GROUP_VARS
+ */
+static PT_NODE *
+qo_collect_assignments (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_GROUP_VARS *vars = (QO_GROUP_VARS *) arg;
+
+  if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_DEFINE_VARIABLE))
+    {
+      vars->assignments = parser_append_node (pt_point (parser, node), vars->assignments);
+    }
+
+  return node;
+}
+
+/*
+ * qo_find_assigned_variable () - find an assignment, or a read of a variable that the collected assignments change
+ *				  (parser_walk_tree () pre function)
+ *   return: node
+ *   arg(in/out): QO_GROUP_VARS, found is set to true
+ */
+static PT_NODE *
+qo_find_assigned_variable (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_GROUP_VARS *vars = (QO_GROUP_VARS *) arg;
+  const char *name, *assigned;
+  PT_NODE *p;
+
+  if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_DEFINE_VARIABLE))
+    {
+      vars->found = true;
+    }
+  else if (PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_EVALUATE_VARIABLE))
+    {
+      name = pt_session_variable_name (parser, node);
+      for (p = vars->assignments; p != NULL && !vars->found; p = p->next)
+	{
+	  assigned = pt_session_variable_name (parser, p->info.pointer.node);
+	  vars->found = name == NULL || assigned == NULL || intl_identifier_casecmp (name, assigned) == 0;
+	}
+    }
+
+  if (vars->found)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
 
 /*
  * qo_rewrite_queries () - checks all subqueries for rewrite optimizations
@@ -362,8 +421,20 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 	  PT_AGG_FIND_INFO info;
 	  int has_pseudocolumn;
 	  bool can_move;
+	  QO_GROUP_VARS vars = { NULL, false };
 
 	  col_info.groupby = node->info.query.q.select.group_by;
+
+	  /* an assignment (@v := ...) runs once a group in HAVING but once a row in WHERE, and a term that reads a
+	   * variable that HAVING or the select list assigns has to see the assignments of the groups before. The select
+	   * list also has the ORDER BY expressions, which pt_check_order_by () adds as hidden columns. A term that reads
+	   * any other variable can still move, and with it the index range that it makes */
+	  if (parser->flag.has_session_variable)
+	    {
+	      (void) parser_walk_tree (parser, node->info.query.q.select.list, qo_collect_assignments, &vars, NULL,
+				       NULL);
+	      (void) parser_walk_tree (parser, *havingp, qo_collect_assignments, &vars, NULL, NULL);
+	    }
 
 	  prev = NULL;		/* init */
 	  for (cnf = *havingp; cnf; cnf = next)
@@ -401,6 +472,13 @@ qo_rewrite_queries (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 		    {
 		      can_move = false;
 		    }
+		}
+
+	      if (can_move && vars.assignments != NULL)
+		{
+		  vars.found = false;
+		  (void) parser_walk_tree (parser, cnf, qo_find_assigned_variable, &vars, NULL, NULL);
+		  can_move = !vars.found;
 		}
 
 	      /* Not found aggregate function in cnf node and no ROLLUP clause. So, move it from HAVING clause to WHERE

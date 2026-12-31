@@ -1041,6 +1041,13 @@ pt_find_aggregate_functions_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *
 	      else if (select_stack->next == NULL)
 		{
 		  info->base_count++;
+
+		  if (tree->info.function.all_or_distinct == PT_ALL && tree->info.function.function_type != PT_MIN
+		      && tree->info.function.function_type != PT_MAX)
+		    {
+		      /* SUM (1) needs each row, as COUNT (*) does */
+		      info->disable_loose_scan = true;
+		    }
 		}
 	    }
 	}
@@ -4723,15 +4730,16 @@ pt_alloc_packing_buf (int size)
     }
   else if (packing_heap_num_slot == packing_level - 1)
     {
-      packing_heap_num_slot += PACKING_MMGR_BLOCK_SIZE;
+      size_t new_size = (packing_heap_num_slot + PACKING_MMGR_BLOCK_SIZE) * sizeof (HL_HEAPID);
+      HL_HEAPID *new_packing_heap = (HL_HEAPID *) realloc (packing_heap, new_size);
 
-      packing_heap = (HL_HEAPID *) realloc (packing_heap, packing_heap_num_slot * sizeof (HL_HEAPID));
-      if (packing_heap == NULL)
+      if (new_packing_heap == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  PACKING_MMGR_BLOCK_SIZE * sizeof (HL_HEAPID));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_size);
 	  return NULL;
 	}
+      packing_heap = new_packing_heap;
+      packing_heap_num_slot += PACKING_MMGR_BLOCK_SIZE;
 
       for (i = 0; i < PACKING_MMGR_BLOCK_SIZE; i++)
 	{
@@ -4781,7 +4789,8 @@ pt_free_packing_buf (int slot)
       sig->~pl_signature ();
     }
 
-  if (packing_heap && slot >= 0 && packing_heap[slot])
+  /* a level that allocated nothing, or could not get its slot, can be above the last slot */
+  if (packing_heap && slot >= 0 && slot < packing_heap_num_slot && packing_heap[slot])
     {
       db_destroy_ostk_heap (packing_heap[slot]);
       packing_heap[slot] = 0;
@@ -9633,6 +9642,19 @@ pt_split_delete_stmt (PARSER_CONTEXT * parser, PT_NODE * delete_stmt)
 	  if (last_new_del_stmt != NULL)
 	    {
 	      last_new_del_stmt->info.delete_.hint = delete_stmt->info.delete_.hint;
+	      /* the table lists stay behind: an index skip scan hint that names tables must not reach the others */
+	      if (delete_stmt->info.delete_.index_ss_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS;
+		}
+	      if (delete_stmt->info.delete_.index_ss_asc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_ASC;
+		}
+	      if (delete_stmt->info.delete_.index_ss_desc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_DESC;
+		}
 	      last_new_del_stmt->flag.recompile = delete_stmt->flag.recompile;
 	      if ((last_new_del_stmt->info.delete_.hint & PT_HINT_LK_TIMEOUT)
 		  && delete_stmt->info.delete_.waitsecs_hint != NULL)
@@ -10634,61 +10656,6 @@ pt_check_grammar_charset_collation (PARSER_CONTEXT * parser, PT_NODE * charset_n
     }
 
   return NO_ERROR;
-}
-
-/*
- * pt_make_tuple_value_reference () - create a PT_TUPLE_VALUE node for a
- *				      SELECT list of a SELECT statement
- * return : new node or NULL
- * parser (in)	    : parser context
- * name (in)	    : name node
- * select_list (in) : select list of a query
- * cursor_p (in)    : cursor for the query
- */
-PT_NODE *
-pt_make_tuple_value_reference (PARSER_CONTEXT * parser, PT_NODE * name, PT_NODE * select_list, CURSOR_ID * cursor_p)
-{
-  int index = 0;
-  PT_NODE *node = NULL, *new_col = NULL, *last_node = NULL, *next = NULL;
-
-  assert_release (select_list != NULL);
-
-  for (node = select_list, index = 0; node != NULL; node = node->next, index++)
-    {
-      if (pt_check_path_eq (parser, node, name) == 0)
-	{
-	  /* found it, just make a tuple_value reference to it */
-	  next = name->next;
-	  name->next = NULL;
-	  name = pt_tuple_value (parser, name, cursor_p, index);
-	  name->next = next;
-	  return name;
-	}
-      last_node = node;
-    }
-
-  next = name->next;
-  name->next = NULL;
-
-  /* add it to the end of the select_list */
-  new_col = parser_copy_tree (parser, name);
-  if (new_col == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "allocate new node");
-      return NULL;
-    }
-  last_node->next = new_col;
-
-  /* change name to tuple value */
-  name = pt_tuple_value (parser, name, cursor_p, index);
-  if (name == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "allocate new node");
-      return NULL;
-    }
-  name->next = next;
-
-  return name;
 }
 
 /*
@@ -12015,6 +11982,35 @@ pt_recompile_for_limit_optimizations (PARSER_CONTEXT * parser, PT_NODE * stateme
     }
 
   return false;
+}
+
+/*
+ * pt_is_limit_unseen () - whether the LIMIT or ORDERBY_NUM () bound of a query is a host variable whose value this
+ *			   compilation does not have, as at the prepare of a driver
+ * return : true/false
+ * parser (in) : parser context
+ * statement (in) : statement
+ */
+bool
+pt_is_limit_unseen (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  DB_VALUE limit_val;
+  bool unseen;
+
+  if (parser->flag.set_host_var || parser->host_var_count == 0)
+    {
+      return false;
+    }
+
+  /* a host variable without a value reads as NULL (pt_get_query_limit_from_limit ()); so does LIMIT NULL, for which
+   * the check of the first execution gives the answer the prepare would */
+  if (pt_get_query_limit_value (parser, statement, &limit_val, true) != NO_ERROR)
+    {
+      return false;
+    }
+  unseen = DB_IS_NULL (&limit_val);
+  pr_clear_value (&limit_val);
+  return unseen;
 }
 
 /*
