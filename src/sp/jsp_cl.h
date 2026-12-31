@@ -65,6 +65,8 @@ extern int jsp_alter_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * statem
 extern int alter_stored_procedure_code (PARSER_CONTEXT * parser, MOP sp_mop, const char *name, const char *owner_str,
 					int sp_recompile);
 extern int jsp_drop_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * statement);
+extern unsigned int jsp_sp_ddl_version (void);
+extern void jsp_bump_sp_ddl_version (void);
 extern int jsp_call_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 extern int jsp_check_return_type_supported (DB_TYPE type);

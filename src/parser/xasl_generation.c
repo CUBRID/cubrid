@@ -530,7 +530,10 @@ static PT_NODE *pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * 
 static int pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl);
 static int pt_move_subinsert_class_oids (XASL_NODE * xasl);
 static int pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl);
+static int pt_add_to_class_oid_list (XASL_NODE * xasl, const OID * oids, const int *locks, const int *tcards,
+				     int count);
 static int pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from);
+static PT_NODE *pt_add_serial_oid (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static int pt_merge_separate_class_oid_lists (XASL_NODE * xasl);
 static int pt_add_for_update_class_oids (XASL_NODE * xasl, PT_NODE * select);
 static bool pt_orderby_has_group_keys (PARSER_CONTEXT * parser, PT_NODE * select_node);
@@ -943,14 +946,15 @@ pt_make_connect_by_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NO
 			     &select_xasl->ordbynum_val);
   where = parser_copy_tree_list (parser, select_node->info.query.q.select.after_cb_filter);
 
-  pt_split_if_instnum (parser, where, &if_part, &instnum_part);
+  /* first set 'etc' field for pseudo-columns, operators and function nodes, to support them in after_connect_by_pred and in
+   * instnum_pred */
+  pt_set_level_node_etc (parser, where, &select_xasl->level_val);
+  pt_set_isleaf_node_etc (parser, where, &select_xasl->isleaf_val);
+  pt_set_iscycle_node_etc (parser, where, &select_xasl->iscycle_val);
+  pt_set_connect_by_operator_node_etc (parser, where, select_xasl);
+  pt_set_qprior_node_etc (parser, where, select_xasl);
 
-  /* first set 'etc' field for pseudo-columns, operators and function nodes, to support them in after_connect_by_pred */
-  pt_set_level_node_etc (parser, if_part, &select_xasl->level_val);
-  pt_set_isleaf_node_etc (parser, if_part, &select_xasl->isleaf_val);
-  pt_set_iscycle_node_etc (parser, if_part, &select_xasl->iscycle_val);
-  pt_set_connect_by_operator_node_etc (parser, if_part, select_xasl);
-  pt_set_qprior_node_etc (parser, if_part, select_xasl);
+  pt_split_if_instnum (parser, where, &if_part, &instnum_part);
 
   while (from)
     {
@@ -3297,26 +3301,24 @@ pt_split_access_if_instnum (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * w
     {
       next = where->next;
       where->next = NULL;
-      if (pt_table_compatible (parser, where, spec) == ENTITY_COMPATIBLE)
+
+      /* check for instnum_predicate first: it may read the table too */
+      inst_num = false;
+      (void) parser_walk_tree (parser, where, pt_check_instnum_pre, NULL, pt_check_instnum_post, &inst_num);
+      if (inst_num)
+	{
+	  where->next = *instnum_part;
+	  *instnum_part = where;
+	}
+      else if (pt_table_compatible (parser, where, spec) == ENTITY_COMPATIBLE)
 	{
 	  where->next = *access_part;
 	  *access_part = where;
 	}
       else
 	{
-	  /* check for instnum_predicate */
-	  inst_num = false;
-	  (void) parser_walk_tree (parser, where, pt_check_instnum_pre, NULL, pt_check_instnum_post, &inst_num);
-	  if (inst_num)
-	    {
-	      where->next = *instnum_part;
-	      *instnum_part = where;
-	    }
-	  else
-	    {
-	      where->next = *if_part;
-	      *if_part = where;
-	    }
+	  where->next = *if_part;
+	  *if_part = where;
 	}
       where = next;
     }
@@ -10616,10 +10618,13 @@ pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl)
 }
 
 /*
- * pt_merge_class_oid_list () - add the class_oid_list of an XASL to that of the statement it is part of
+ * pt_add_to_class_oid_list () - add classes or serials to the class_oid_list of a statement
  *   return: NO_ERROR or ER_FAILED
  *   xasl(in/out): the XASL of the statement
- *   from(in): the XASL generated for a part of it
+ *   oids(in): the classes or serials
+ *   locks(in): the lock of each
+ *   tcards(in): the tcard of each
+ *   count(in): the number of them
  *
  * Note: The server locks the classes of the list before it runs the plan, and drops the plan when one of them changes. A
  *	 class in both lists merges its lock the way pt_spec_to_xasl_class_oid_list () does when two specs reach the same
@@ -10627,21 +10632,20 @@ pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl)
  *	 elimination) and the other scanned the class.
  */
 static int
-pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from)
+pt_add_to_class_oid_list (XASL_NODE * xasl, const OID * oids, const int *locks, const int *tcards, int count)
 {
   OID *class_oid_list;
   int *class_locks, *tcard_list;
   int i, j;
 
-  XASL_SET_FLAG (xasl, from->flag & XASL_INCLUDES_TDE_CLASS);
-  if (from->n_oid_list <= 0)
+  if (count <= 0)
     {
       return NO_ERROR;
     }
 
-  class_oid_list = regu_oid_array_alloc (xasl->n_oid_list + from->n_oid_list);
-  class_locks = regu_int_array_alloc (xasl->n_oid_list + from->n_oid_list);
-  tcard_list = regu_int_array_alloc (xasl->n_oid_list + from->n_oid_list);
+  class_oid_list = regu_oid_array_alloc (xasl->n_oid_list + count);
+  class_locks = regu_int_array_alloc (xasl->n_oid_list + count);
+  tcard_list = regu_int_array_alloc (xasl->n_oid_list + count);
   if (class_oid_list == NULL || class_locks == NULL || tcard_list == NULL)
     {
       return ER_FAILED;
@@ -10656,29 +10660,75 @@ pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from)
   xasl->class_locks = class_locks;
   xasl->tcard_list = tcard_list;
 
-  for (i = 0; i < from->n_oid_list; i++)
+  for (i = 0; i < count; i++)
     {
-      for (j = 0; j < xasl->n_oid_list && !OID_EQ (&class_oid_list[j], &from->class_oid_list[i]); j++)
+      for (j = 0; j < xasl->n_oid_list && !OID_EQ (&class_oid_list[j], &oids[i]); j++)
 	{
 	  ;
 	}
       if (j < xasl->n_oid_list)
 	{
-	  class_locks[j] = (int) lock_conv ((LOCK) class_locks[j], (LOCK) from->class_locks[i]);
-	  if (tcard_list[j] == XASL_CLASS_NO_TCARD && from->tcard_list[i] >= 0)
+	  class_locks[j] = (int) lock_conv ((LOCK) class_locks[j], (LOCK) locks[i]);
+	  if (tcard_list[j] == XASL_CLASS_NO_TCARD && tcards[i] >= 0)
 	    {
-	      tcard_list[j] = from->tcard_list[i];
+	      tcard_list[j] = tcards[i];
 	    }
 	  continue;
 	}
 
-      COPY_OID (&class_oid_list[j], &from->class_oid_list[i]);
-      class_locks[j] = from->class_locks[i];
-      tcard_list[j] = from->tcard_list[i];
+      COPY_OID (&class_oid_list[j], &oids[i]);
+      class_locks[j] = locks[i];
+      tcard_list[j] = tcards[i];
       xasl->n_oid_list++;
     }
 
   return NO_ERROR;
+}
+
+/*
+ * pt_merge_class_oid_list () - add the class_oid_list of an XASL to that of the statement it is part of
+ *   return: NO_ERROR or ER_FAILED
+ *   xasl(in/out): the XASL of the statement
+ *   from(in): the XASL generated for a part of it
+ */
+static int
+pt_merge_class_oid_list (XASL_NODE * xasl, const XASL_NODE * from)
+{
+  XASL_SET_FLAG (xasl, from->flag & XASL_INCLUDES_TDE_CLASS);
+
+  return pt_add_to_class_oid_list (xasl, from->class_oid_list, from->class_locks, from->tcard_list, from->n_oid_list);
+}
+
+/*
+ * pt_add_serial_oid () - add the serial of an expression to the class_oid_list of the statement
+ *			  (parser_walk_tree () pre function)
+ *   return: node
+ *   arg(in/out): the XASL of the statement
+ */
+static PT_NODE *
+pt_add_serial_oid (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  const int lock = NULL_LOCK, tcard = XASL_SERIAL_OID_TCARD;
+  MOP serial;
+  OID *serial_oid;
+
+  if (!PT_IS_EXPR_NODE (node) || !PT_IS_SERIAL (node->info.expr.op))
+    {
+      return node;
+    }
+
+  serial = pt_resolve_serial (parser, node->info.expr.arg1);
+  serial_oid = serial != NULL ? db_identifier (serial) : NULL;
+  if (serial_oid == NULL || pt_add_to_class_oid_list ((XASL_NODE *) arg, serial_oid, &lock, &tcard, 1) != NO_ERROR)
+    {
+      if (!pt_has_error (parser))
+	{
+	  PT_INTERNAL_ERROR (parser, "generate xasl");
+	}
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
 }
 
 /*
@@ -16120,6 +16170,12 @@ pt_instnum_to_key_limit (PARSER_CONTEXT * parser, QO_PLAN * plan, XASL_NODE * xa
       return NO_ERROR;
     }
 
+  /* a bound that changes from row to row limits no keys */
+  if (xasl->instnum_flag & XASL_INSTNUM_FLAG_READS_ROW)
+    {
+      return NO_ERROR;
+    }
+
   limit_infop = qo_get_key_limit_from_instnum (parser, plan, xasl);
   if (!limit_infop)
     {
@@ -20927,6 +20983,7 @@ pt_gen_simple_plan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * pl
       /* make sure all scan_ptrs are found before putting correlated subqueries from the select list on the last
        * (inner) scan_ptr. because they may be correlated to specs later in the from list. */
       pt_set_dptr (parser, select_node->info.query.q.select.list, lastxasl, 0);
+      pt_set_dptr (parser, instnum_part, lastxasl, MATCH_ALL);
 
       xasl->val_list = pt_to_val_list (parser, from->info.spec.id);
 
@@ -27938,7 +27995,10 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
 	{
 	  xasl->stmt_flags |= XASL_STMT_WRITE_CASCADES;
 	}
-      if (pt_merge_separate_class_oid_lists (xasl) != NO_ERROR || pt_move_subinsert_class_oids (xasl) != NO_ERROR
+      /* parser_generate_xasl_post () collects the serials of the VALUES or of the source, but does not see these */
+      (void) parser_walk_tree (parser, statement->info.insert.odku_assignments, pt_add_serial_oid, xasl, NULL, NULL);
+      if (pt_has_error (parser) || pt_merge_separate_class_oid_lists (xasl) != NO_ERROR
+	  || pt_move_subinsert_class_oids (xasl) != NO_ERROR
 	  || pt_add_read_class_oids (parser, statement, xasl) != NO_ERROR)
 	{
 	  return NULL;
@@ -31759,6 +31819,9 @@ parser_generate_xasl (PARSER_CONTEXT * parser, PT_NODE * node)
   bool nested = pt_Generating_xasl;
 
   assert (parser != NULL && node != NULL);
+
+  /* the generation changes nodes in place: what a statement kept of its tree is looked up again */
+  parser_note_tree_change (parser);
 
   next = node->next;
   node->next = NULL;
@@ -38361,22 +38424,71 @@ pt_fix_buildlist_aggregate_cume_dist_percent_rank (PARSER_CONTEXT * parser, PT_N
 }
 
 /*
+ * pt_find_block_column_pre () - find a column of the block whose plan is generated
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(out): bool, set when one is found
+ *   continue_walk(out):
+ *
+ * Note: a number in the condition of CASE, DECODE or IF counts too, as in rownum <= case when rownum < 5 then 10 else 3 end:
+ *	 the bound changes with the row, and qo_validate_regu_var_for_limit () does not look into the condition. So do LEVEL
+ *	 and the other values of a hierarchical query.
+ *	 A subquery is searched too, as it can read the block. A column of an outer block is constant while the block runs.
+ */
+static PT_NODE *
+pt_find_block_column_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if ((node->node_type == PT_NAME && node->info.name.spec_id != 0
+       && pt_find_table_info (node->info.name.spec_id, parser->symbols->table_info) != NULL)
+      || ((PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_CASE) || PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_DECODE)
+	   || PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_IF)) && pt_term_has_inst_num (parser, node))
+      || (PT_IS_EXPR_NODE (node) && PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op)))
+    {
+      *(bool *) arg = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
  * pt_to_instnum_pred () -
  *
  * return : XASL
  * parser (in)  :
  * xasl (in) :
  * pred (in)
+ *
+ * Note: a term that reads a column too can be false for one row and true for a later one, so the scan does not stop at the
+ *	 first row that fails.
  */
 XASL_NODE *
 pt_to_instnum_pred (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * pred)
 {
   int flag = 0;
+  PT_NODE *term, *node, *save_next;
 
   if (xasl && pred)
     {
+      bool has_column = false;
+
       xasl->instnum_pred = pt_to_pred_expr_with_arg (parser, pred, &flag);
-      if (flag & PT_PRED_ARG_INSTNUM_CONTINUE)
+      for (term = pred; term != NULL && !has_column; term = term->next)
+	{
+	  /* the planner points to the terms in WHERE, where the next one follows: search this one only */
+	  node = term;
+	  CAST_POINTER_TO_NODE (node);
+	  save_next = node->next;
+	  node->next = NULL;
+	  (void) parser_walk_tree (parser, node, pt_find_block_column_pre, &has_column, NULL, NULL);
+	  node->next = save_next;
+	}
+      if (has_column)
+	{
+	  xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_CONTINUE | XASL_INSTNUM_FLAG_READS_ROW;
+	}
+      else if (flag & PT_PRED_ARG_INSTNUM_CONTINUE)
 	{
 	  xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_CONTINUE;
 	}
