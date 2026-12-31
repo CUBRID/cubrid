@@ -560,15 +560,12 @@ spage_add_saved_space (THREAD_ENTRY * thread_p, TRANID tranid, VPID * vpid_p, in
   assert (space > 0);
 
   /* Allocate before acquiring head_p->mutex so RV reserve wait cannot cycle with spage_free_saved_spaces (). */
-  if (memseg_in_rv_critical_path ())
+  memseg_rv_reserve_enter ();
+  prealloc = (SPAGE_SAVE_ENTRY *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (*prealloc));
+  memseg_rv_reserve_leave ();
+  if (prealloc == NULL)
     {
-      memseg_rv_reserve_enter ();
-      prealloc = (SPAGE_SAVE_ENTRY *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (*prealloc));
-      memseg_rv_reserve_leave ();
-      if (prealloc == NULL)
-	{
-	  return ER_FAILED;
-	}
+      return ER_FAILED;
     }
 
   /* retrieve a hash entry for specified VPID */
@@ -2379,9 +2376,12 @@ spage_delete (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID slot_id)
   /* Indicate that we are savings */
   if (page_header_p->is_saving && spage_save_space (thread_p, page_header_p, page_p, free_space) != NO_ERROR)
     {
-      assert (false);
-
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      pgbuf_set_dirty (thread_p, page_p, DONT_FREE);
+      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
+      if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
       return NULL_SLOTID;
     }
 
@@ -2842,9 +2842,12 @@ spage_update (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID slot_id, const 
   if (page_header_p->is_saving
       && spage_save_space (thread_p, page_header_p, page_p, page_header_p->total_free - total_free_save) != NO_ERROR)
     {
-      assert (false);
-
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      pgbuf_set_dirty (thread_p, page_p, DONT_FREE);
+      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
+      if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
       return SP_ERROR;
     }
   SPAGE_VERIFY_HEADER (page_header_p);
