@@ -360,7 +360,7 @@ static bool qo_seg_has_unique_index (QO_SEGMENT * seg);
 static double qo_node_filtered_rows (QO_NODE * node);
 static QO_SEGMENT *qo_term_seg_of_node (QO_TERM * term, QO_NODE * node, QO_SEGMENT ** other);
 static bool qo_node_matches_at_most_once (QO_ENV * env, QO_NODE * node, BITSET * from);
-static double qo_node_rows_in_join (QO_ENV * env, QO_NODE * node, BITSET * outer_nodes, double calls);
+static double qo_node_rows_in_join (QO_ENV * env, QO_NODE * node, QO_PLAN * outer, double calls);
 static void qo_estimate_ngroups (QO_PLAN *, SORT_TYPE);
 static double qo_get_group_ndv (QO_PLAN *, SORT_TYPE, double);
 static double qo_estimate_ndv (double N, double p, double n);
@@ -6445,11 +6445,68 @@ qo_node_matches_at_most_once (QO_ENV * env, QO_NODE * node, BITSET * from)
 }
 
 /*
+ * qo_plan_anti_join_keep () - the share of its outer rows the ANTI JOIN of a node keeps in a plan
+ *   return: the share, or -1 if the plan does not join the node as an ANTI JOIN inner of its own
+ *   plan(in):
+ *   anti_idx(in): the index of an ANTI JOIN node in the plan
+ *
+ * The share is the one the planner gave the join (planner_visit_node ()), so the rows of a table the
+ * ANTI JOIN removes are counted as the outer cardinality counts them.
+ */
+static double
+qo_plan_anti_join_keep (QO_PLAN * plan, int anti_idx)
+{
+  QO_PLAN *outer, *inner;
+
+  while (plan != NULL)
+    {
+      switch (plan->plan_type)
+	{
+	case QO_PLANTYPE_SORT:
+	  plan = plan->plan_un.sort.subplan;
+	  break;
+
+	case QO_PLANTYPE_FOLLOW:
+	  plan = plan->plan_un.follow.head;
+	  break;
+
+	case QO_PLANTYPE_JOIN:
+	  outer = plan->plan_un.join.outer;
+	  inner = plan->plan_un.join.inner;
+	  if (BITSET_MEMBER (outer->info->nodes, anti_idx))
+	    {
+	      plan = outer;
+	      break;
+	    }
+	  if (!BITSET_MEMBER (inner->info->nodes, anti_idx))
+	    {
+	      return -1.0;
+	    }
+	  if (bitset_cardinality (&(inner->info->nodes)) > 1)
+	    {
+	      plan = inner;
+	      break;
+	    }
+	  if (qo_plan_semi_anti_join_type (inner) != PT_JOIN_ANTI || outer->info->cardinality <= 0.0)
+	    {
+	      return -1.0;
+	    }
+	  return MIN (1.0, plan->info->cardinality / outer->info->cardinality);
+
+	default:
+	  return -1.0;
+	}
+    }
+
+  return -1.0;
+}
+
+/*
  * qo_node_rows_in_join () - how many distinct rows of node an inner join outer holds
  *   return: the rows, or -1 if they cannot be estimated
  *   env(in):
  *   node(in): a table of the outer
- *   outer_nodes(in): the tables of the outer
+ *   outer(in): the outer plan
  *   calls(in): the outer cardinality
  *
  * A row of node is repeated in the outer only by the tables it joins. When the other tables are
@@ -6460,21 +6517,23 @@ qo_node_matches_at_most_once (QO_ENV * env, QO_NODE * node, BITSET * from)
  * relation's own search conditions only, and also counts what the joins on node remove: under the
  * containment assumption of eqjoinsel_inner (), an equi join node.a = other.b keeps
  * min (1, ndv (other.b) / ndv (node.a)) of the rows of node, where ndv (other.b) is reduced by
- * other's search conditions; an ANTI JOIN keeps the rest, as PostgreSQL takes 1 - the SEMI JOIN
- * selectivity (CBRD-29500). A table that duplicates rows of node raises calls, not this count. The
- * search conditions of tables that do not join node itself are not counted.
+ * other's search conditions. An ANTI JOIN keeps the rows the other side does not match, which
+ * containment does not tell: it keeps the share of the rows the planner gave it, once for all of its
+ * terms on node (qo_plan_anti_join_keep (), CBRD-29500). A table that duplicates rows of node raises
+ * calls, not this count. The search conditions of tables that do not join node itself are not counted.
  */
 static double
-qo_node_rows_in_join (QO_ENV * env, QO_NODE * node, BITSET * outer_nodes, double calls)
+qo_node_rows_in_join (QO_ENV * env, QO_NODE * node, QO_PLAN * outer, double calls)
 {
-  BITSET reached;
-  BITSET_ITERATOR bi;
+  BITSET *outer_nodes = &(outer->info->nodes);
+  BITSET reached, anti_done;
+  BITSET_ITERATOR bi, bj;
   QO_TERM *term;
   QO_SEGMENT *mine, *other;
   QO_NODE *other_node;
   double rows, mine_ndv, other_ndv, keep;
   bool added, all_reached;
-  int i;
+  int i, j;
 
   /* all the other tables are joined through their unique keys: no row of node is repeated */
   bitset_init (&reached, env);
@@ -6501,7 +6560,8 @@ qo_node_rows_in_join (QO_ENV * env, QO_NODE * node, BITSET * outer_nodes, double
     }
 
   rows = qo_node_filtered_rows (node);
-  for (i = 0; i < env->nterms; i++)
+  bitset_init (&anti_done, env);
+  for (i = 0; i < env->nterms && rows >= 0.0; i++)
     {
       term = QO_ENV_TERM (env, i);
       if (bitset_cardinality (&QO_TERM_NODES (term)) < 2 || !BITSET_MEMBER (QO_TERM_NODES (term), QO_NODE_IDX (node))
@@ -6510,32 +6570,47 @@ qo_node_rows_in_join (QO_ENV * env, QO_NODE * node, BITSET * outer_nodes, double
 	  continue;
 	}
 
+      for (j = bitset_iterate (&QO_TERM_NODES (term), &bj); j != -1; j = bitset_next_member (&bj))
+	{
+	  if (QO_NODE_PT_JOIN_TYPE (QO_ENV_NODE (env, j)) == PT_JOIN_ANTI)
+	    {
+	      break;
+	    }
+	}
+      if (j != -1)
+	{
+	  if (!BITSET_MEMBER (anti_done, j))
+	    {
+	      bitset_add (&anti_done, j);
+	      keep = qo_plan_anti_join_keep (outer, j);
+	      rows = (keep < 0.0) ? -1.0 : rows * keep;
+	    }
+	  continue;
+	}
+
       mine = qo_term_seg_of_node (term, node, &other);
       if (mine == NULL)
 	{
 	  /* a join term on node that is not a simple equi join: what it removes is unknown */
-	  return -1.0;
+	  rows = -1.0;
+	  break;
 	}
 
       mine_ndv = qo_seg_ndv (mine);
       other_ndv = qo_seg_ndv (other);
       if (mine_ndv <= 0.0 || other_ndv <= 0.0)
 	{
-	  return -1.0;
+	  rows = -1.0;
+	  break;
 	}
 
       other_node = QO_SEG_HEAD (other);
       other_ndv = qo_estimate_ndv ((double) QO_NODE_NCARD (other_node), qo_node_filtered_rows (other_node), other_ndv);
-      keep = MIN (1.0, other_ndv / mine_ndv);
-      if (QO_NODE_PT_JOIN_TYPE (other_node) == PT_JOIN_ANTI)
-	{
-	  /* an ANTI JOIN keeps the rows of node the other side does not match */
-	  keep = 1.0 - keep;
-	}
-      rows *= keep;
+      rows *= MIN (1.0, other_ndv / mine_ndv);
     }
+  bitset_delset (&anti_done);
 
-  return MIN (rows, calls);
+  return (rows < 0.0) ? -1.0 : MIN (rows, calls);
 }
 
 /*
@@ -6713,7 +6788,7 @@ qo_nl_inner_memoize_is_useless (QO_PLAN * outer, QO_PLAN * inner, BITSET * key_s
 	  continue;
 	}
 
-      node_rows = qo_node_rows_in_join (env, node, &(outer->info->nodes), calls);
+      node_rows = qo_node_rows_in_join (env, node, outer, calls);
       if (node_rows <= 0.0)
 	{
 	  continue;
@@ -8570,11 +8645,11 @@ qo_nl_inner_partitions (QO_PLAN * planp, QO_NODE * node)
  *   return: the estimate, 0 without statistics
  *   env(in):
  *   seg(in): a column of a table in the outer
- *   outer_nodes(in): the tables of the outer
+ *   outer(in): the outer plan
  *   rows(in): the outer rows
  */
 static double
-qo_outer_seg_ndv (QO_ENV * env, QO_SEGMENT * seg, BITSET * outer_nodes, double rows)
+qo_outer_seg_ndv (QO_ENV * env, QO_SEGMENT * seg, QO_PLAN * outer, double rows)
 {
   QO_NODE *node = QO_SEG_HEAD (seg);
   double seg_ndv = qo_seg_ndv (seg);
@@ -8585,7 +8660,7 @@ qo_outer_seg_ndv (QO_ENV * env, QO_SEGMENT * seg, BITSET * outer_nodes, double r
       return 0.0;
     }
 
-  node_rows = qo_node_rows_in_join (env, node, outer_nodes, rows);
+  node_rows = qo_node_rows_in_join (env, node, outer, rows);
   if (node_rows <= 0.0)
     {
       return 0.0;
@@ -8650,7 +8725,7 @@ qo_nl_outer_key_ndv (QO_PLAN * planp, QO_NODE * inner_node, double rows)
 
   for (s = bitset_iterate (&key_segs, &si); s != -1; s = bitset_next_member (&si))
     {
-      seg_ndv = qo_outer_seg_ndv (env, QO_ENV_SEG (env, s), &(outer->info->nodes), rows);
+      seg_ndv = qo_outer_seg_ndv (env, QO_ENV_SEG (env, s), outer, rows);
       if (seg_ndv <= 0.0)
 	{
 	  /* no statistics */
@@ -8676,7 +8751,7 @@ qo_nl_outer_key_ndv (QO_PLAN * planp, QO_NODE * inner_node, double rows)
 		{
 		  continue;
 		}
-	      other_ndv = qo_outer_seg_ndv (env, other, &(outer->info->nodes), rows);
+	      other_ndv = qo_outer_seg_ndv (env, other, outer, rows);
 	      counted = (other_ndv > 0.0 && (other_ndv < seg_ndv || (other_ndv == seg_ndv && o < s)));
 	    }
 	  if (counted)
