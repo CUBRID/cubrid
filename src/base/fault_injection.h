@@ -65,16 +65,24 @@ typedef enum
   FI_TEST_DISK_MANAGER_VOLUME_ADD = 100000,
   FI_TEST_DISK_MANAGER_VOLUME_EXPAND = 100001,
   FI_TEST_DISK_MANAGER_VOLHEADER_HOLD = 100002,	/* keep the volume header latched, to make contention observable */
+  FI_TEST_DISK_MANAGER_VOLUME_ADD_EXIT_BEFORE_COMMIT = 100006,	/* exit after boot_Db_parm counts a new permanent volume,
+								 * before the addition commits */
 
   /* FILE IO (100100 ~ 100199) */
   FI_TEST_FILE_IO_FORMAT = 100100,
   FI_TEST_FILE_IO_WRITE_PARTS1 = 100101,
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
+  FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL = 100103,	/* fail the allocation of the last backup read task */
   FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL = 100104,	/* fail the backup of the keys file after its header */
 
   /* PAGE BUFFER (100200 ~ 100299) */
   FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
 						 * it took the page's oldest unflushed LSA and before it writes */
+
+  /* DOUBLE WRITE BUFFER (100300 ~ 100399) */
+  FI_TEST_DWB_FLUSH_BLOCK_WRITE_FAIL = 100300,	/* (FI_INSERTED only) the first write of a block to the double write
+						 * volume after the code is set fails as an I/O error, once in
+						 * the process */
 
   /* FILE MANAGER */
   FI_TEST_FILE_MANAGER_UNDO_TRACKER_REGISTER = 200000,	/* unused */
@@ -85,6 +93,9 @@ typedef enum
   FI_TEST_FILE_MANAGER_REUSED_MERGED_FTAB_PAGE_HOLD = 200004,	/* hold a deallocation that wrote a new partial table
 								 * page over the merged table page it had deallocated,
 								 * its log flushed */
+  FI_TEST_FILE_MANAGER_TRACKER_ITEM_BAD_ALLOC = 200005,	/* throw std::bad_alloc where a file tracker walk adds an
+							 * item to its sets, the tracker pages latched */
+  FI_TEST_FILE_MANAGER_OWNER_CLASS_READ_FAIL = 200006,	/* make cleanfiledb fail to read the class record of a file */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
@@ -102,6 +113,10 @@ typedef enum
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP = 500001,
   FI_TEST_LOG_MANAGER_CHECKPOINT_HOLD = 500002,	/* hold a checkpoint after its start LSA is fixed */
+  FI_TEST_LOG_2PC_PREPARE_HOLD = 500003,	/* hold an XA prepare between its LOG_2PC_PREPARE append and flush */
+  FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD = 500004,	/* hold a rollback of a prepared XA branch before its undo */
+  FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID = 500006,	/* (FI_INSERTED only) copylogdb starts every archive with the
+							 * current page id of its background archive file NULL */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */

@@ -106,13 +106,13 @@
 #include "tcp.h"
 #endif /* WINDOWS */
 
-#if defined (SUPPRESS_STRLEN_WARNING)
-#define strlen(s1)  ((int) strlen(s1))
-#endif /* defined (SUPPRESS_STRLEN_WARNING) */
-
 #if defined(SA_MODE)
 #include "domain_rules.h"
 #endif /* SA_MODE */
+
+#if defined (SUPPRESS_STRLEN_WARNING)
+#define strlen(s1)  ((int) strlen(s1))
+#endif /* defined (SUPPRESS_STRLEN_WARNING) */
 
 #define BOOT_FORMAT_MAX_LENGTH 500
 

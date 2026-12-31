@@ -17,10 +17,12 @@
  */
 
 #include "resource_tracker.hpp"
+#include "critical_section.h"
 #include "critical_section_tracker.hpp"
 #include "error_manager.h"
 
 #include <cstdio>
+#include <cstring>
 
 using test_restrack = cubbase::resource_tracker<unsigned>;
 const std::size_t DEFAULT_MAX_ITEMS = 8;
@@ -52,6 +54,8 @@ static void test_leaks (void);
 static void test_amount (void);
 static void test_abort (void);
 static void test_csect (void);
+static void test_csect_names (void);
+static void test_origin (void);
 
 int
 main (int, char **)
@@ -75,6 +79,8 @@ main (int, char **)
   test_amount ();
   test_abort ();
   test_csect ();
+  test_csect_names ();
+  test_origin ();
 
   er_final (ER_ALL_FINAL);
 
@@ -423,4 +429,90 @@ test_csect (void)
     cst.stop ();
   }
   check_has_error ();
+}
+
+static void
+check_csect_name (int cs_index, const char *expected, int line)
+{
+  const char *actual = csect_name_at (cs_index);
+  if (actual == NULL || std::strcmp (actual, expected) != 0)
+    {
+      ++Failed_checks;
+      std::printf ("FAILED: line %d csect_name_at(%d) expected '%s', got '%s'\n", line, cs_index, expected,
+		   actual != NULL ? actual : "(null)");
+    }
+}
+
+void
+test_csect_names (void)
+{
+  if (CSECT_LOG != 0)
+    {
+      ++Failed_checks;
+      std::printf ("FAILED: CSECT_LOG expected 0, got %d\n", static_cast<int> (CSECT_LOG));
+    }
+
+  check_csect_name (CSECT_LOG, "LOG", __LINE__);
+  check_csect_name (CSECT_LOCATOR_SR_CLASSNAME_TABLE, "LOCATOR_CLASSNAME_TABLE", __LINE__);
+  check_csect_name (CSECT_DISK_CHECK, "DISK_CHECK", __LINE__);
+  check_csect_name (CSECT_ACCESS_STATUS, "ACCESS_STATUS", __LINE__);
+
+  for (int i = 0; i < CRITICAL_SECTION_COUNT; ++i)
+    {
+      const char *name = csect_name_at (i);
+      if (name == NULL || name[0] == '\0' || std::strcmp (name, "WFG") == 0 || std::strcmp (name, "UNKNOWN") == 0)
+	{
+	  ++Failed_checks;
+	  std::printf ("FAILED: unexpected critical section name at index %d: '%s'\n", i,
+		       name != NULL ? name : "(null)");
+	}
+    }
+}
+
+// where a resource was taken and what for
+void
+test_origin (void)
+{
+  const cubbase::resource_origin origin (ARG_FILE_LINE, __func__, "a purpose");
+
+  // a moved resource is the same resource under another name
+  {
+    test_restrack rt (DEFAULT_CT_ARGS);
+    rt.push_track ();
+    rt.increment (origin, 16, "kind", 0);
+    rt.move (0, 1, origin, 32);
+    rt.decrement (1);
+    rt.pop_track ();
+  }
+  check_no_error ();
+  // the old name is gone
+  {
+    test_restrack rt (DEFAULT_CT_ARGS);
+    rt.push_track ();
+    rt.increment (origin, 16, "kind", 0);
+    rt.move (0, 1, origin, 32);
+    rt.decrement (0);
+    rt.decrement (1);
+    rt.pop_track ();
+  }
+  check_has_error ();
+  // moving what is not tracked
+  {
+    test_restrack rt (DEFAULT_CT_ARGS);
+    rt.push_track ();
+    rt.move (0, 1, origin, 32);
+    rt.pop_track ();
+  }
+  check_has_error ();
+#if !defined (NDEBUG)
+  // the first caller counts while it lives
+  {
+    cubbase::restrack_caller outer (__FILE__, 1, __func__, "outer");
+    cubbase::restrack_caller inner (__FILE__, 2, __func__, "inner");
+    cubbase::restrack_set_error (cubbase::restrack_caller::get ().m_line != 1);
+  }
+  check_no_error ();
+  cubbase::restrack_set_error (cubbase::restrack_caller::get ().m_line != 0);
+  check_no_error ();
+#endif // !NDEBUG
 }

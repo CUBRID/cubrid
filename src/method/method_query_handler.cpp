@@ -27,13 +27,10 @@
 #include "dbtype.h"
 #include "method_query_util.hpp"
 #include "method_schema_info.hpp"
+#include "jsp_cl.h"
 #include "object_primitive.h"
 #include "optimizer.h" /* qo_get_optimization_param, qo_set_optimization_param */
 #include "sp_context_rules.hpp"
-
-/* from jsp_cl.c */
-extern void jsp_set_prepare_call ();
-extern void jsp_unset_prepare_call ();
 
 namespace cubmethod
 {
@@ -101,6 +98,7 @@ namespace cubmethod
     , m_is_occupied (false)
     , m_query_id (-1)
     , m_column_signature (0)
+    , m_sp_ddl_version (0)
     , m_prepare_info ()
     , m_execute_info ()
     , m_prepare_call_info ()
@@ -178,6 +176,18 @@ namespace cubmethod
 			       m_query_result.stmt_id - 1) : NULL;
 
     return statement != NULL && statement->node_type == PT_EXECUTE_PREPARE;
+  }
+
+  /* A CALL checks the modes of its arguments when it is compiled.
+   * After a stored routine DDL the modes may differ, so the compilation is not reused as it is.
+   * The other changes jsp_sp_ddl_version () counts also compile it again, once. */
+  bool
+  query_handler::is_call_before_sp_ddl () const
+  {
+    const PT_NODE *statement = (m_is_prepared && m_session != NULL) ? db_get_statement (m_session,
+			       m_query_result.stmt_id - 1) : NULL;
+
+    return statement != NULL && statement->node_type == PT_METHOD_CALL && m_sp_ddl_version != jsp_sp_ddl_version ();
   }
 
   uint64_t
@@ -288,6 +298,7 @@ namespace cubmethod
   {
     m_sql_stmt.assign (sql);
     m_prepare_flag = flag;
+    m_sp_ddl_version = jsp_sp_ddl_version ();
 
     int error = NO_ERROR;
     if (kept != NULL)
@@ -338,6 +349,9 @@ namespace cubmethod
       {
 	// error handling
 	close_and_free_session ();
+	/* The flag can still be set by an earlier compile, e.g. when prepare_call () fails.
+	 * Clear it, or the next execution finds no session instead of compiling again. */
+	m_is_prepared = false;
       }
 
     return error;
@@ -682,7 +696,11 @@ namespace cubmethod
 	  {
 	    DB_VALUE val;
 	    error = db_query_get_tuple_value ((DB_QUERY_RESULT *) qresult.result, 0, &val);
-	    if (error >= 0)
+	    if (error == ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+		error = NO_ERROR;	/* the rows are inserted: only their OID is not told, as in CAS */
+	      }
+	    else if (error >= 0)
 	      {
 		if (DB_VALUE_DOMAIN_TYPE (&val) == DB_TYPE_OBJECT)
 		  {
@@ -782,7 +800,13 @@ namespace cubmethod
       {
 	if (result != NULL)
 	  {
-	    db_query_get_tuple_value (result, 0, &call_info.dbval_args[0]);
+	    error = db_query_get_tuple_value (result, 0, &call_info.dbval_args[0]);
+	    if (error != NO_ERROR)
+	      {
+		db_query_end_internal (result, false);
+		m_error_ctx.set_error (error, NULL, __FILE__, __LINE__);
+		return ER_FAILED;
+	      }
 	  }
 	i++;
       }

@@ -163,9 +163,8 @@ extern void catalog_free_class_info (CLS_INFO * class_info_p);
 extern int catalog_initialize (CTID * catid);
 extern void catalog_finalize (void);
 
-/* these two routines should be called only once and by the root */
+/* this routine should be called only once and by the root */
 extern CTID *catalog_create (THREAD_ENTRY * thread_p, CTID * catid);
-extern int catalog_destroy (void);
 
 extern int catalog_reclaim_space (THREAD_ENTRY * thread_p);
 extern int catalog_add_representation (THREAD_ENTRY * thread_p, OID * class_id, REPR_ID repr_id, DISK_REPR * Disk_Repr,
