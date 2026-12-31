@@ -235,6 +235,7 @@ struct alignas (64) workmem_heap
   memseg_freelist_t fl;
 #if !defined (NDEBUG)
   uint64_t owner_tid;		/* 0 when unclaimed/idle, self_tid when active (debug assertion only) */
+  uint64_t debug_clear_count;	/* alternates unmap and warm-extent paths in workmem_heap_clear () */
 #endif
   memseg_segment_t *segments_head;
   uint32_t decommitted_nonempty_mask;
@@ -5103,11 +5104,14 @@ workmem_heap_clear (UINTPTR heap_id)
   workmem_heap_t *heap = (workmem_heap_t *) heap_id;
   assert (!workmem_heap_is_long_lived (heap));
 #if !defined (NDEBUG)
-  /* Unmap every request-heap extent and large block at request end so any dangling pointer fails on first use. */
-  workmem_heap_drop_spare_caches (heap);
-  workmem_heap_clear_internal (heap, true, true, false);
-  workmem_check_pressure_fast ();
-  return;
+  /* Alternate unmap and warm-extent paths so optdebug covers both dangling-pointer traps and warm-extent asserts. */
+  if ((heap->debug_clear_count++ & 1ULL) == 0ULL)
+    {
+      workmem_heap_drop_spare_caches (heap);
+      workmem_heap_clear_internal (heap, true, true, false);
+      workmem_check_pressure_fast ();
+      return;
+    }
 #endif
   bool pressure = workmem_under_pressure_fast () || (heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ());
   if (__builtin_expect (!pressure, 1))
