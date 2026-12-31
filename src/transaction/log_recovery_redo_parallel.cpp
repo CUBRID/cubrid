@@ -18,6 +18,7 @@
 
 #include "log_recovery_redo_parallel.hpp"
 
+#include "fault_injection.h"
 #include "log_manager.h"
 #include "scope_exit.hpp"
 #include "vpid.hpp"
@@ -272,6 +273,10 @@ namespace cublog
 		if (m_do_monitor_unapplied_log_lsa)
 		  {
 		    set_unapplied_log_lsa_from_execute_func (job->get_log_lsa ());
+		  }
+		if (FI_TEST (thread_entry, FI_TEST_LOG_RECOVERY_REDO_JOB_BAD_ALLOC, 0) != NO_ERROR)
+		  {
+		    throw std::bad_alloc ();
 		  }
 		job->execute (thread_entry, m_redo_context);
 		m_perf_stats.time_and_increment (cublog::PERF_STAT_ID_PARALLEL_EXECUTE);
