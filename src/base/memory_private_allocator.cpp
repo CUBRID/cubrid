@@ -42,6 +42,10 @@ namespace cubmem
 #endif // not SERVER_MODE
   }
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  thread_local int library_new_scope::tl_depth = 0;
+#endif
+
   static void private_block_deallocate (block &b);
 
   void

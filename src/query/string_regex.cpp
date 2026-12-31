@@ -222,6 +222,7 @@ namespace cubregex
 	return ER_QSTR_BAD_SRC_CODESET;
       }
 
+    cubmem::library_new_scope scope;
     switch (reg.type)
       {
       case engine_type::LIB_CPPSTD:
@@ -246,6 +247,7 @@ namespace cubregex
 	return ER_QSTR_BAD_SRC_CODESET;
       }
 
+    cubmem::library_new_scope scope;
     switch (reg.type)
       {
       case engine_type::LIB_CPPSTD:
@@ -271,6 +273,7 @@ namespace cubregex
 	return ER_QSTR_BAD_SRC_CODESET;
       }
 
+    cubmem::library_new_scope scope;
     switch (reg.type)
       {
       case engine_type::LIB_CPPSTD:
@@ -306,6 +309,7 @@ namespace cubregex
 
     int error = NO_ERROR;
     cubregex_string utf8_result (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    cubmem::library_new_scope scope;
     switch (reg.type)
       {
       case engine_type::LIB_CPPSTD:
@@ -339,6 +343,7 @@ namespace cubregex
 
     int error = NO_ERROR;
     cubregex_string utf8_result (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    cubmem::library_new_scope scope;
     switch (reg.type)
       {
       case engine_type::LIB_CPPSTD:
@@ -399,6 +404,7 @@ namespace cubregex
     new_cr->type = type;
     new_cr->compiled = new compiled_regex_object { nullptr };
 #endif
+    cubmem::library_new_scope scope;
     try
       {
 	new_cr->pattern.assign (pattern_string.data (), pattern_string.size ());

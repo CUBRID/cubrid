@@ -1568,6 +1568,40 @@ namespace cubmem
       const bool m_save_check_interrupt;
   };
 
+  // library_new_scope - while it lives, the debug server lets operator new of this thread give 1 MiB or more
+  //
+  //  For a call into a library whose blocks grow with a string of the user (std::regex, RE2). Our own code takes such
+  //  blocks from the heap of their owner, and operator new stops the debug server otherwise.
+  //
+  class library_new_scope
+  {
+    public:
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+      library_new_scope ()
+      {
+	tl_depth++;
+      }
+      ~library_new_scope ()
+      {
+	tl_depth--;
+      }
+      static bool is_open ()
+      {
+	return tl_depth > 0;
+      }
+#else
+      library_new_scope () {}
+#endif
+
+      library_new_scope (const library_new_scope &) = delete;
+      library_new_scope &operator= (const library_new_scope &) = delete;
+
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+    private:
+      static thread_local int tl_depth;
+#endif
+  };
+
   // Calls func with the global heap set for allocating memory
   template <typename Func, typename ...Args>
   inline void switch_to_global_allocator_and_call (Func &&func, Args &&... args);

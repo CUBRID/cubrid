@@ -31,6 +31,7 @@
 
 #include "error_manager.h"
 #include "memory_cwrapper.h"
+#include "memory_private_allocator.hpp"
 #include "memory_segment.h"
 
 /*
@@ -214,7 +215,7 @@ wrapped_operator_new (size_t size, size_t alignment)
     }
 
 #if !defined (NDEBUG)
-  if (size >= (size_t) (1024U * 1024U) && memseg_is_request_thread ())
+  if (size >= (size_t) (1024U * 1024U) && memseg_is_request_thread () && !cubmem::library_new_scope::is_open ())
     {
       cub_forbidden_alloc_abort ("operator new (>=1MiB in cpp_runtime)", __FILE__, __LINE__, size);
     }
