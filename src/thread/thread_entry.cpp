@@ -114,7 +114,7 @@ namespace cubthread
     T *
     alloc_thread_mgr_or_throw (Args &&... args)
     {
-      T *p = shmem_new (SHMEM_ID_THREAD_MGR, T, std::forward<Args> (args)...);
+      T *p = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, T, std::forward<Args> (args)...);
       if (p == nullptr)
 	{
 	  throw std::bad_alloc ();
@@ -667,7 +667,7 @@ namespace cubthread
   entry::claim_system_worker ()
   {
     assert (m_systdes == NULL);
-    log_system_tdes *systdes = shmem_new (SHMEM_ID_THREAD_MGR, log_system_tdes);
+    log_system_tdes *systdes = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, log_system_tdes);
     if (systdes == NULL)
       {
 	throw std::bad_alloc ();

@@ -2370,7 +2370,8 @@ qdump_find_check_node_for (XASL_NODE * xasl_p, QDUMP_XASL_CHECK_NODE * chk_nodes
   if (!check_node_p)
     {
       /* forward reference */
-      check_node_p = (QDUMP_XASL_CHECK_NODE *) shmem_alloc (SHMEM_ID_COMM_BUF, sizeof (QDUMP_XASL_CHECK_NODE));
+      check_node_p =
+	(QDUMP_XASL_CHECK_NODE *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, sizeof (QDUMP_XASL_CHECK_NODE));
       if (check_node_p == NULL)
 	{
 	  return NULL;
@@ -3310,7 +3311,7 @@ qdump_print_xasl (xasl_node * xasl_p)
 /* a hash build and the scan that probes it show one number in a trace: the builds of the dump under way, in the
  * order they were first printed (as a build or through its probe scan) */
 /* *INDENT-OFF* */
-static thread_local cubmem::vector<const xasl_node *> qdump_Stats_hash_builds (shmem_heap_id (SHMEM_ID_QUERY_MGR));
+static thread_local cubmem::vector<const xasl_node *> qdump_Stats_hash_builds (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
 /* *INDENT-ON* */
 
 /*

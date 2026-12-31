@@ -215,7 +215,7 @@ es_new_fsh (const char *mds_ip, const char *svc_code)
   int ret;
   ES_OWFS_FSH *es_fsh;
 
-  es_fsh = (ES_OWFS_FSH *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (ES_OWFS_FSH));
+  es_fsh = (ES_OWFS_FSH *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, sizeof (ES_OWFS_FSH));
   if (!es_fsh)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (ES_OWFS_FSH));

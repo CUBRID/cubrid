@@ -1274,7 +1274,7 @@ mht_create_private (const char *name, int est_size, unsigned int (*hash_func) (c
 #if defined (SERVER_MODE)
   if (parent == 0)
     {
-      parent = shmem_heap_id (SHMEM_ID_QUERY_MGR);
+      parent = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
     }
 #endif
   return mht_create_on_heap (parent, name, est_size, hash_func, cmp_func);

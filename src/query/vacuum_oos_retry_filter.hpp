@@ -138,7 +138,7 @@ class vacuum_oos_retry_filter
 	    }
 	}
 
-      shared_vfid_vec copy (shmem_heap_id (SHMEM_ID_VACUUM));
+      shared_vfid_vec copy (shmem_heap_id_unlimited (SHMEM_ID_VACUUM));
       try
 	{
 	  copy.assign (deferred_heaps.begin (), deferred_heaps.end ());
@@ -194,7 +194,7 @@ class vacuum_oos_retry_filter
   private:
     mutable std::mutex m_mutex;
     cubmem::map<blockid_type, shared_vfid_vec> m_blocks =
-	    cubmem::map<blockid_type, shared_vfid_vec> (shmem_heap_id (SHMEM_ID_VACUUM));
+	    cubmem::map<blockid_type, shared_vfid_vec> (shmem_heap_id_unlimited (SHMEM_ID_VACUUM));
 };
 
 #endif /* _VACUUM_OOS_RETRY_FILTER_HPP_ */

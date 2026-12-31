@@ -124,7 +124,7 @@ namespace lockfree
       }
     else
       {
-	bitmap->bitfield = shmem_new_array (SHMEM_ID_LOCK_TABLE, std::atomic<unsigned int>, chunk_count);
+	bitmap->bitfield = shmem_new_array_unlimited (SHMEM_ID_LOCK_TABLE, std::atomic<unsigned int>, chunk_count);
 	if (bitmap->bitfield == NULL)
 	  {
 	    bitmap->entry_count = 0;

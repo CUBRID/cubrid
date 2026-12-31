@@ -63,7 +63,7 @@
  * library of the Windows build has neither, see binary_block_checksum ().
  */
 #if defined (SERVER_MODE)
-#define malloc(s) shmem_heap_alloc (SHMEM_ID_LOADDB, (s))
+#define malloc(s) shmem_heap_alloc_unlimited (SHMEM_ID_LOADDB, (s))
 #define free(p) shmem_heap_free (p)
 #endif
 #define XXH_INLINE_ALL

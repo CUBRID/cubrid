@@ -486,7 +486,7 @@ namespace cubperf
   generic_statset<IsAtomic>::generic_statset (std::size_t value_count)
     : m_value_count (value_count)
 #if defined (SERVER_MODE)
-    , m_values (static_cast<generic_value<IsAtomic> *> (shmem_heap_calloc (SHMEM_ID_PERFMON, m_value_count,
+    , m_values (static_cast<generic_value<IsAtomic> *> (shmem_heap_calloc_unlimited (SHMEM_ID_PERFMON, m_value_count,
 		sizeof (generic_value<IsAtomic>))))
 #else
     , m_values (new generic_value<IsAtomic>[m_value_count])

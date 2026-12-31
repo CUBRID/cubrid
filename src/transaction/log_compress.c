@@ -280,7 +280,7 @@ log_zip_realloc_if_needed (LOG_ZIP & log_zip, LOG_ZIP_SIZE_T new_size)
       assert (buf_size <= LZ4_MAX_INPUT_SIZE);
 
 #if defined (SERVER_MODE)
-      const UINTPTR heap_id = (log_zip.heap_id != 0) ? log_zip.heap_id : shmem_heap_id (SHMEM_ID_LOG_MGR);
+      const UINTPTR heap_id = (log_zip.heap_id != 0) ? log_zip.heap_id : shmem_heap_id_unlimited (SHMEM_ID_LOG_MGR);
 #if !defined (NDEBUG)
       assert (workmem_thread_heap_owned_by_self (heap_id));
 #endif
@@ -294,7 +294,7 @@ log_zip_realloc_if_needed (LOG_ZIP & log_zip, LOG_ZIP_SIZE_T new_size)
 	    }
 	}
 #else
-      char *log_data = (char *) shmem_realloc (SHMEM_ID_LOG_MGR, log_zip.log_data, buf_size);
+      char *log_data = (char *) shmem_realloc_unlimited (SHMEM_ID_LOG_MGR, log_zip.log_data, buf_size);
       if (log_data == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buf_size);
@@ -329,12 +329,12 @@ log_zip_alloc_on (UINTPTR heap_id, LOG_ZIP_SIZE_T size)
   assert (size <= LZ4_MAX_INPUT_SIZE);
 
 #if defined (SERVER_MODE)
-  const UINTPTR owner_heap = (heap_id != 0) ? heap_id : shmem_heap_id (SHMEM_ID_LOG_MGR);
+  const UINTPTR owner_heap = (heap_id != 0) ? heap_id : shmem_heap_id_unlimited (SHMEM_ID_LOG_MGR);
   log_zip = (LOG_ZIP *) memseg_alloc (owner_heap, sizeof (LOG_ZIP));
 #else
   (void) heap_id;
   const UINTPTR owner_heap = 0;
-  log_zip = (LOG_ZIP *) shmem_alloc (SHMEM_ID_LOG_MGR, sizeof (LOG_ZIP));
+  log_zip = (LOG_ZIP *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, sizeof (LOG_ZIP));
 #endif
   if (log_zip == NULL)
     {
@@ -362,7 +362,7 @@ log_zip_alloc_on (UINTPTR heap_id, LOG_ZIP_SIZE_T size)
 LOG_ZIP *
 log_zip_alloc (LOG_ZIP_SIZE_T size)
 {
-  return log_zip_alloc_on (shmem_heap_id (SHMEM_ID_LOG_MGR), size);
+  return log_zip_alloc_on (shmem_heap_id_unlimited (SHMEM_ID_LOG_MGR), size);
 }
 
 void
@@ -371,7 +371,7 @@ log_zip_free_data (LOG_ZIP & log_zip)
   if (log_zip.log_data != nullptr)
     {
 #if defined (SERVER_MODE)
-      const UINTPTR heap_id = (log_zip.heap_id != 0) ? log_zip.heap_id : shmem_heap_id (SHMEM_ID_LOG_MGR);
+      const UINTPTR heap_id = (log_zip.heap_id != 0) ? log_zip.heap_id : shmem_heap_id_unlimited (SHMEM_ID_LOG_MGR);
 #if !defined (NDEBUG)
       assert (workmem_thread_heap_owned_by_self (heap_id));
 #endif
@@ -395,7 +395,7 @@ log_zip_free (LOG_ZIP * log_zip)
 {
   assert (log_zip != NULL);
 #if defined (SERVER_MODE)
-  const UINTPTR heap_id = (log_zip->heap_id != 0) ? log_zip->heap_id : shmem_heap_id (SHMEM_ID_LOG_MGR);
+  const UINTPTR heap_id = (log_zip->heap_id != 0) ? log_zip->heap_id : shmem_heap_id_unlimited (SHMEM_ID_LOG_MGR);
   log_zip_free_data (*log_zip);
   // *INDENT-OFF*
   log_zip->~log_zip ();

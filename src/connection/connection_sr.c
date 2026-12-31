@@ -627,8 +627,8 @@ css_init_conn_list (void)
    *  conn entries
    */
   css_Num_max_conn = css_Num_max_client * 2;
-  css_Conn_array = (CSS_CONN_ENTRY *) shmem_heap_alloc_aligned (SHMEM_ID_CONN_TABLE, alignof (CSS_CONN_ENTRY),
-								sizeof (CSS_CONN_ENTRY) * (css_Num_max_conn));
+  css_Conn_array = (CSS_CONN_ENTRY *) shmem_heap_alloc_aligned_unlimited (SHMEM_ID_CONN_TABLE, alignof (CSS_CONN_ENTRY),
+									  sizeof (CSS_CONN_ENTRY) * (css_Num_max_conn));
   if (css_Conn_array == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1565,7 +1565,8 @@ css_get_session_ids_for_active_connections (SESSION_ID ** session_ids, int *coun
 
   START_SHARED_ACCESS_ACTIVE_CONN_ANCHOR (r);
   *count = css_Num_active_conn;
-  sessions_p = (SESSION_ID *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, css_Num_active_conn * sizeof (SESSION_ID));
+  sessions_p =
+    (SESSION_ID *) shmem_heap_alloc_unlimited (SHMEM_ID_CONN_TABLE, css_Num_active_conn * sizeof (SESSION_ID));
 
   if (sessions_p == NULL)
     {
@@ -2032,7 +2033,7 @@ css_make_queue_entry (CSS_CONN_ENTRY * conn, unsigned int key, char *buffer,
     }
   else
     {
-      p = (CSS_QUEUE_ENTRY *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, sizeof (CSS_QUEUE_ENTRY));
+      p = (CSS_QUEUE_ENTRY *) shmem_heap_alloc_unlimited (SHMEM_ID_CONN_TABLE, sizeof (CSS_QUEUE_ENTRY));
     }
 
   if (p == NULL)
@@ -2197,7 +2198,7 @@ css_make_wait_queue_entry (CSS_CONN_ENTRY * conn, unsigned int key, char **buffe
     }
   else
     {
-      p = (CSS_WAIT_QUEUE_ENTRY *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, sizeof (CSS_WAIT_QUEUE_ENTRY));
+      p = (CSS_WAIT_QUEUE_ENTRY *) shmem_heap_alloc_unlimited (SHMEM_ID_CONN_TABLE, sizeof (CSS_WAIT_QUEUE_ENTRY));
     }
 
   if (p == NULL)
@@ -2520,7 +2521,7 @@ css_queue_data_packet (CSS_CONN_ENTRY * conn, unsigned short request_id,
     }
   else
     {
-      buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, size);
+      buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, size);
     }
 
   /*
@@ -2613,7 +2614,7 @@ css_queue_error_packet (CSS_CONN_ENTRY * conn, unsigned short request_id, const 
   int size;
 
   size = ntohl (header->buffer_size);
-  buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, size);
+  buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, size);
 
   if (buffer != NULL)
     {
@@ -2666,7 +2667,7 @@ css_queue_command_packet (CSS_CONN_ENTRY * conn, unsigned short request_id, cons
       return NO_ERRORS;
     }
 
-  p = (NET_HEADER *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, sizeof (NET_HEADER));
+  p = (NET_HEADER *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, sizeof (NET_HEADER));
   if (p == NULL)
     {
       assert (false);
@@ -3270,7 +3271,7 @@ css_set_user_access_status (const char *db_user, const char *host, const char *p
 
   if (access == NULL)
     {
-      access = (LAST_ACCESS_STATUS *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, sizeof (LAST_ACCESS_STATUS));
+      access = (LAST_ACCESS_STATUS *) shmem_heap_alloc_unlimited (SHMEM_ID_CONN_TABLE, sizeof (LAST_ACCESS_STATUS));
       if (access == NULL)
 	{
 	  /* if memory allocation fail, just ignore and return */

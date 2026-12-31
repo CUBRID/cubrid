@@ -224,7 +224,7 @@ namespace cubconn::connection
       bool m_stop;
 
       cubthread::entry *m_entry;
-      cubmem::unordered_set<context *> m_context { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
+      cubmem::unordered_set<context *> m_context { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 
       std::size_t m_index;
 
@@ -260,12 +260,12 @@ namespace cubconn::connection
       /* starvation.							*/
       std::atomic<uint64_t> m_queue_size[static_cast<std::size_t> (queue_type::TYPE_COUNT)];
 
-      cubmem::vector<context *> m_removed_context { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
+      cubmem::vector<context *> m_removed_context { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 
       /* limiter */
       size_t m_recv_budget;
       size_t m_send_budget;
-      cubmem::unordered_map<uint64_t, exhausted_context> m_exhausted { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
+      cubmem::unordered_map<uint64_t, exhausted_context> m_exhausted { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 
       /* statistics */
       statistics::metrics<statistics::worker> m_stats;

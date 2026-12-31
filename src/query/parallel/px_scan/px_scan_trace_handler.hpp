@@ -89,7 +89,7 @@ namespace parallel_scan
   class trace_handler
   {
     public:
-      explicit trace_handler (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+      explicit trace_handler (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
 	: m_heap_id (heap_id)
 	, m_stats (heap_id)
 	, m_expr_compile_dump (heap_id)

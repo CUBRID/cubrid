@@ -71,7 +71,7 @@ namespace parallel_query
       cubmem::heap_id m_heap_id;
       cubmem::vector<er_message *> m_error_messages;
       er_message *m_first_message;	// made here: the error of the worker may be that there is no memory
-      explicit err_messages_with_lock (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_ERROR_MGR))
+      explicit err_messages_with_lock (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_ERROR_MGR))
 	:m_mutex (),
 	 m_heap_id (heap_id),
 	 m_error_messages (heap_id),

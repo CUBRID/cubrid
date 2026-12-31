@@ -64,7 +64,7 @@ namespace parallel_scan
     public:
       result_handler (QUERY_ID query_id, interrupt *interrupt_p, err_messages_with_lock *err_messages_p, int parallelism,
 		      XASL_NODE *orig_xasl_tree_for_domain_resolve,
-		      cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR));
+		      cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
       /* makes the room for what each worker adds, before the workers start */
       void reserve_results ();
       void read_initialize (THREAD_ENTRY *thread_p);
@@ -100,7 +100,7 @@ namespace parallel_scan
   class mergeable_list_variables
   {
     public:
-      explicit mergeable_list_variables (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+      explicit mergeable_list_variables (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
 	: writer_results (heap_id),
 	  orig_xasl (nullptr),
 	  active_results (0),
@@ -138,7 +138,7 @@ namespace parallel_scan
   class xasl_snapshot_variables
   {
     public:
-      explicit xasl_snapshot_variables (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+      explicit xasl_snapshot_variables (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
 	: m_heap_id (heap_id),
 	  list_id_headers (heap_id),
 	  read_specs (heap_id),
@@ -204,7 +204,7 @@ namespace parallel_scan
       cubmem::vector<std::atomic<TP_DOMAIN *> *> m_type_list;
       int m_type_cnt;
 
-      explicit list_id_header (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+      explicit list_id_header (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
 	: m_first_vpid(), m_last_vpid(), m_list_closed (false), m_valid (false),
 	  m_list_id_p (nullptr), m_type_list (heap_id), m_type_cnt (0) {}
       list_id_header (const list_id_header &other)
@@ -307,7 +307,7 @@ namespace parallel_scan
     public:
       result_handler (QUERY_ID query_id, interrupt *interrupt_p, err_messages_with_lock *err_messages_p, int parallelism,
 		      AGGREGATE_TYPE *orig_agg_list,
-		      cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR));
+		      cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
       void read_initialize (THREAD_ENTRY *thread_p);
       SCAN_CODE read (THREAD_ENTRY *thread_p, read_dest_type *dest);
       void read_finalize (THREAD_ENTRY *thread_p);

@@ -95,25 +95,25 @@
 static inline void *
 pmon_rt_malloc (size_t sz)
 {
-  return shmem_alloc (SHMEM_ID_PERFMON, sz);
+  return shmem_alloc_unlimited (SHMEM_ID_PERFMON, sz);
 }
 
 static inline void *
 pmon_rt_calloc (size_t n, size_t sz)
 {
-  return shmem_calloc (SHMEM_ID_PERFMON, n, sz);
+  return shmem_calloc_unlimited (SHMEM_ID_PERFMON, n, sz);
 }
 
 static inline void *
 pmon_rt_realloc (void *p, size_t sz)
 {
-  return shmem_realloc (SHMEM_ID_PERFMON, p, sz);
+  return shmem_realloc_unlimited (SHMEM_ID_PERFMON, p, sz);
 }
 
 static inline char *
 pmon_rt_strdup (const char *s)
 {
-  return shmem_strdup (SHMEM_ID_PERFMON, s);
+  return shmem_strdup_unlimited (SHMEM_ID_PERFMON, s);
 }
 
 static inline void
@@ -4907,7 +4907,7 @@ perfmon_er_log_current_stats (THREAD_ENTRY * thread_p)
   xperfmon_server_copy_global_stats (stats);
 
   const size_t STATS_DUMP_MAX_SIZE = ONE_M;     // a mega-byte
-  char *strbuf = (char *) shmem_alloc (SHMEM_ID_PERFMON, STATS_DUMP_MAX_SIZE);
+  char *strbuf = (char *) shmem_alloc_unlimited (SHMEM_ID_PERFMON, STATS_DUMP_MAX_SIZE);
   if (strbuf == NULL)
     {
       return;

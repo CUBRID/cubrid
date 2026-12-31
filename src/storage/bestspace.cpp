@@ -1516,7 +1516,7 @@ namespace cubstorage
   bestspace::create_shard ()
   {
 #if defined (SERVER_MODE)
-    void *area = shmem_heap_alloc_aligned (SHMEM_ID_BESTSPACE, alignof (shard), sizeof (shard));
+    void *area = shmem_heap_alloc_aligned_unlimited (SHMEM_ID_BESTSPACE, alignof (shard), sizeof (shard));
 #else
     void *area = cub_aligned_alloc (alignof (shard), sizeof (shard), __FILE__, __LINE__);
 #endif
@@ -1736,7 +1736,7 @@ namespace cubstorage
   bestspace::map_grow_page_slots ()
   {
     std::size_t alloc = m_map_pages_alloc == 0 ? 4 : m_map_pages_alloc * 2;
-    VPID *pages = (VPID *) shmem_realloc (SHMEM_ID_BESTSPACE, m_map_pages, alloc * sizeof (VPID));
+    VPID *pages = (VPID *) shmem_realloc_unlimited (SHMEM_ID_BESTSPACE, m_map_pages, alloc * sizeof (VPID));
 
     if (pages == nullptr)
       {
@@ -2139,8 +2139,8 @@ namespace cubstorage
     // the engine does not use exceptions, and in SERVER_MODE memory_wrapper.hpp turns 'new' into a macro that does not
     // take std::nothrow: malloc and construct in place (destroy_entry () undoes both)
     static_assert (alignof (bestspace) <= alignof (std::max_align_t), "malloc must align a bestspace");
-    registry_entry *node = (registry_entry *) shmem_alloc (SHMEM_ID_BESTSPACE, sizeof (registry_entry));
-    void *area = shmem_alloc (SHMEM_ID_BESTSPACE, sizeof (bestspace));
+    registry_entry *node = (registry_entry *) shmem_alloc_unlimited (SHMEM_ID_BESTSPACE, sizeof (registry_entry));
+    void *area = shmem_alloc_unlimited (SHMEM_ID_BESTSPACE, sizeof (bestspace));
 
     if (node == nullptr || area == nullptr)
       {
@@ -2295,7 +2295,7 @@ namespace cubstorage
       {
 	return NO_ERROR;
       }
-    out = (pinned *) shmem_alloc (SHMEM_ID_BESTSPACE, n * sizeof (pinned));
+    out = (pinned *) shmem_alloc_unlimited (SHMEM_ID_BESTSPACE, n * sizeof (pinned));
     if (out == nullptr)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, n * sizeof (pinned));
@@ -2560,7 +2560,7 @@ namespace cubstorage
     registry_cache *cache = static_cast<registry_cache *> (pthread_getspecific (bestspace_Tls_cache_key));
     if (cache == nullptr && create)
       {
-	cache = shmem_new (SHMEM_ID_BESTSPACE, registry_cache);
+	cache = shmem_new_unlimited (SHMEM_ID_BESTSPACE, registry_cache);
 	if (cache == nullptr)
 	  {
 	    return nullptr;
@@ -2638,7 +2638,7 @@ namespace cubstorage
     // the size reaches the count the list cannot be empty, hence get_tail_from_list () cannot return null here.
     if (tls_cache->size < cache_count)
       {
-	cache = shmem_new (SHMEM_ID_BESTSPACE, registry_entry);	// does not throw, see memory_wrapper.hpp
+	cache = shmem_new_unlimited (SHMEM_ID_BESTSPACE, registry_entry);	// does not throw, see memory_wrapper.hpp
 	if (cache == nullptr)
 	  {
 	    // the next call looks in the global list again

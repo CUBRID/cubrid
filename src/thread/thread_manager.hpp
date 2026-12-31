@@ -268,11 +268,11 @@ namespace cubthread
       // guard for thread resources
       std::mutex m_entries_mutex;
       // worker pools
-      mgr_vec<worker_pool *> m_worker_pools { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      mgr_vec<worker_pool *> m_worker_pools { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       // daemons
-      mgr_vec<daemon *> m_daemons { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      mgr_vec<daemon *> m_daemons { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       // daemons without entries
-      mgr_vec<daemon *> m_daemons_without_entries { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      mgr_vec<daemon *> m_daemons_without_entries { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
 
       // entries
       entry *m_all_entries;
@@ -467,7 +467,7 @@ namespace cubthread
     Res *new_res = nullptr;
     try
       {
-	new_res = shmem_new (SHMEM_ID_THREAD_MGR, Res, std::forward<CtArgs> (args)...);
+	new_res = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, Res, std::forward<CtArgs> (args)...);
       }
     catch (...)
       {

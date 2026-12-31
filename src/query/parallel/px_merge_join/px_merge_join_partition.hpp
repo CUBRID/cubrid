@@ -40,7 +40,7 @@ namespace parallel_query
     class partition_key
     {
       public:
-	explicit partition_key (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+	explicit partition_key (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
 	  : m_vals (heap_id)
 	{
 	}
@@ -66,7 +66,7 @@ namespace parallel_query
      * positions: a duplicate group never straddles ranges; range i + 1 starts at starts[i] */
     struct merge_partitions
     {
-      explicit merge_partitions (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+      explicit merge_partitions (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
 	: m_boundaries (heap_id)
 	, m_outer_starts (heap_id)
 	, m_inner_starts (heap_id)

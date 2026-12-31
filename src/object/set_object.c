@@ -167,7 +167,7 @@ set_area_init (void)
   if (Set_Ref_Area == NULL)
     {
       Set_Ref_Area =
-	area_create_on_heap (shmem_heap_id (SHMEM_ID_VALUE_AREA), "Set references", sizeof (DB_COLLECTION),
+	area_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_VALUE_AREA), "Set references", sizeof (DB_COLLECTION),
 			     SET_AREA_COUNT);
       if (Set_Ref_Area == NULL)
 	{
@@ -178,7 +178,8 @@ set_area_init (void)
   if (Set_Obj_Area == NULL)
     {
       Set_Obj_Area =
-	area_create_on_heap (shmem_heap_id (SHMEM_ID_VALUE_AREA), "Set objects", sizeof (COL), SET_AREA_COUNT);
+	area_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_VALUE_AREA), "Set objects", sizeof (COL),
+			     SET_AREA_COUNT);
       if (Set_Obj_Area == NULL)
 	{
 	  goto error;

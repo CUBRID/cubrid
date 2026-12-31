@@ -50,7 +50,7 @@ namespace cubmem
       }
     else
       {
-	ptr = (char *) shmem_heap_alloc (SHMEM_ID_CPP_RUNTIME, size);
+	ptr = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_CPP_RUNTIME, size);
       }
 #else
     try
@@ -228,7 +228,7 @@ namespace cubmem
   {
     if (b.ptr == NULL || b.dim == 0)
       {
-	char *ptr = (char *) shmem_heap_alloc (SHMEM_ID_PL_SERVER, size);
+	char *ptr = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_PL_SERVER, size);
 	if (ptr == NULL)
 	  {
 	    throw bad_block_alloc (size);
@@ -242,7 +242,7 @@ namespace cubmem
       }
     else
       {
-	char *new_ptr = (char *) shmem_heap_alloc (SHMEM_ID_PL_SERVER, size);
+	char *new_ptr = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_PL_SERVER, size);
 	if (new_ptr == NULL)
 	  {
 	    throw bad_block_alloc (size);

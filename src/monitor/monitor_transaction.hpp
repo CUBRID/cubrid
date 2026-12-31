@@ -172,7 +172,7 @@ namespace cubmonitor
       }
 
     // allocate new buffer
-    statistic_type *new_collectors = shmem_new_array (SHMEM_ID_PERFMON, statistic_type, to);
+    statistic_type *new_collectors = shmem_new_array_unlimited (SHMEM_ID_PERFMON, statistic_type, to);
     if (new_collectors == nullptr)
       {
 	throw std::bad_alloc ();

@@ -497,7 +497,7 @@ envvar_trim_char (char *env_val, const int c)
 
   if (*env_val == c && size > 2)
     {
-      buf = (char *) shmem_alloc (SHMEM_ID_BOOT_CONFIG, 1 + size);
+      buf = (char *) shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, 1 + size);
       if (buf != NULL)
 	{
 	  strcpy (buf, env_val);

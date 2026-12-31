@@ -28,7 +28,7 @@ namespace os::parser
 {
   cubmem::vector<cubmem::string> string_to_vector (const std::string_view view, const char separator)
   {
-    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
     cubmem::vector<cubmem::string> vec (hid);
     std::size_t pos, end;
 
@@ -50,7 +50,7 @@ namespace os::parser
 
   cubmem::vector<cubmem::string> string_to_vector (const std::string_view view, const std::string_view separator)
   {
-    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
     cubmem::vector<cubmem::string> vec (hid);
     std::size_t pos, end;
 

@@ -268,7 +268,7 @@ hb_make_set_hbp_register (int type)
   char *p, *last;
   char **argv;
 
-  hbp_register = (HBP_PROC_REGISTER *) shmem_alloc (SHMEM_ID_CONN_TABLE, sizeof (HBP_PROC_REGISTER));
+  hbp_register = (HBP_PROC_REGISTER *) shmem_alloc_unlimited (SHMEM_ID_CONN_TABLE, sizeof (HBP_PROC_REGISTER));
   if (NULL == hbp_register)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HBP_PROC_REGISTER));

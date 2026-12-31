@@ -168,7 +168,7 @@ dblink_2pc_completion_create (int num_participants)
 
   assert (num_participants > 0);
 
-  completion = (DBLINK_2PC_COMPLETION *) shmem_alloc (SHMEM_ID_DBLINK_2PC, sizeof (DBLINK_2PC_COMPLETION));
+  completion = (DBLINK_2PC_COMPLETION *) shmem_alloc_unlimited (SHMEM_ID_DBLINK_2PC, sizeof (DBLINK_2PC_COMPLETION));
   if (completion == NULL)
     {
       return NULL;
@@ -341,7 +341,8 @@ global_tran_queue_expand (void)
 
   new_size = global_tran_queue_size + GLOBAL_TRAN_QUEUE_GROW_SIZE;
   new_queue =
-    (GLOBAL_TRAN_QUEUE_ENTRY *) shmem_alloc (SHMEM_ID_DBLINK_2PC, new_size * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+    (GLOBAL_TRAN_QUEUE_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_DBLINK_2PC,
+						       new_size * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
   if (new_queue == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -566,8 +567,8 @@ dblink_2pc_daemon_delete_delivered (THREAD_ENTRY * thread_p)
 static void
 dblink_2pc_daemon_add_delivered (const GLOBAL_TRAN_QUEUE_ENTRY * e)
 {
-  DBLINK_2PC_DELIVERED *delivered = (DBLINK_2PC_DELIVERED *) shmem_alloc (SHMEM_ID_DBLINK_2PC,
-									  sizeof (DBLINK_2PC_DELIVERED));
+  DBLINK_2PC_DELIVERED *delivered = (DBLINK_2PC_DELIVERED *) shmem_alloc_unlimited (SHMEM_ID_DBLINK_2PC,
+										    sizeof (DBLINK_2PC_DELIVERED));
 
   if (delivered == NULL)
     {
@@ -852,7 +853,7 @@ global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, int end_in_flight
       if (FI_TEST (thread_get_thread_entry_info (), FI_TEST_DBLINK_2PC_WORKER_TASK_ALLOC_FAIL, 0) == NO_ERROR)
 	{
 	  /* *INDENT-OFF* */
-	  worker_task = shmem_new (SHMEM_ID_DBLINK_2PC, cubthread::entry_callable_task, dblink_2pc_worker_execute);
+	  worker_task = shmem_new_unlimited (SHMEM_ID_DBLINK_2PC, cubthread::entry_callable_task, dblink_2pc_worker_execute);
 	  /* *INDENT-ON* */
 	}
       if (worker_task == NULL)
@@ -962,7 +963,7 @@ dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p)
       return NO_ERROR;
     }
 
-  pending = (DBLINK_2PC_PENDING *) shmem_alloc (SHMEM_ID_DBLINK_2PC, count * sizeof (DBLINK_2PC_PENDING));
+  pending = (DBLINK_2PC_PENDING *) shmem_alloc_unlimited (SHMEM_ID_DBLINK_2PC, count * sizeof (DBLINK_2PC_PENDING));
   if (pending == NULL)
     {
       pthread_mutex_unlock (&global_tran_queue_mutex);
@@ -1157,8 +1158,8 @@ dblink_2pc_daemon_init (void)
   global_tran_queue = NULL;
 
   global_tran_queue =
-    (GLOBAL_TRAN_QUEUE_ENTRY *) shmem_alloc (SHMEM_ID_DBLINK_2PC,
-					     GLOBAL_TRAN_QUEUE_INIT_SIZE * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+    (GLOBAL_TRAN_QUEUE_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_DBLINK_2PC,
+						       GLOBAL_TRAN_QUEUE_INIT_SIZE * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
   if (global_tran_queue == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1172,15 +1173,15 @@ dblink_2pc_daemon_init (void)
       memset (global_tran_in_flight_valid, 0, sizeof (global_tran_in_flight_valid));
 
       /* *INDENT-OFF* */
-      dblink_2pc_Daemon_context_manager = shmem_new (SHMEM_ID_DBLINK_2PC, dblink_2pc_daemon_context_manager);
+      dblink_2pc_Daemon_context_manager = shmem_new_unlimited (SHMEM_ID_DBLINK_2PC, dblink_2pc_daemon_context_manager);
       dblink_2pc_Cleanup_daemon =
 	cubthread::get_manager ()->create_daemon (cubthread::looper (std::chrono::seconds (1)),
-						  shmem_new (SHMEM_ID_DBLINK_2PC, cubthread::entry_callable_task,
+						  shmem_new_unlimited (SHMEM_ID_DBLINK_2PC, cubthread::entry_callable_task,
 							     dblink_2pc_cleanup_daemon_execute),
 						  "dblink_2pc_cleanup", dblink_2pc_Daemon_context_manager);
       dblink_2pc_Retry_daemon =
 	cubthread::get_manager ()->create_daemon (cubthread::looper (std::chrono::seconds (1)),
-						  shmem_new (SHMEM_ID_DBLINK_2PC, cubthread::entry_callable_task,
+						  shmem_new_unlimited (SHMEM_ID_DBLINK_2PC, cubthread::entry_callable_task,
 							     dblink_2pc_retry_daemon_execute),
 						  "dblink_2pc_retry");
       dblink_2pc_Worker_pool =

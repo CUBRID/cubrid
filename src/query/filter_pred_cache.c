@@ -185,7 +185,7 @@ fpcache_initialize (THREAD_ENTRY * thread_p)
 
   /* Cleanup */
   /* Use global heap to allocate binary heap. */
-  save_heapid = db_change_private_heap (thread_p, shmem_heap_id (SHMEM_ID_FPCACHE_META));
+  save_heapid = db_change_private_heap (thread_p, shmem_heap_id_unlimited (SHMEM_ID_FPCACHE_META));
   fpcache_Cleanup_flag = 0;
   fpcache_Cleanup_bh =
     bh_create (thread_p, (int) (FPCACHE_CLEANUP_RATIO * fpcache_Soft_capacity), sizeof (FPCACHE_CLEANUP_CANDIDATE),
@@ -237,7 +237,7 @@ fpcache_finalize (THREAD_ENTRY * thread_p)
   fpcache_Hashmap.destroy ();
 
   /* Use fpcache meta heap */
-  save_heapid = db_change_private_heap (thread_p, shmem_heap_id (SHMEM_ID_FPCACHE_META));
+  save_heapid = db_change_private_heap (thread_p, shmem_heap_id_unlimited (SHMEM_ID_FPCACHE_META));
   if (fpcache_Cleanup_bh != NULL)
     {
       bh_destroy (thread_p, fpcache_Cleanup_bh);
@@ -268,7 +268,8 @@ fpcache_ent::~fpcache_ent ()
 static void *
 fpcache_entry_alloc (void)
 {
-  FPCACHE_ENTRY *fpcache_entry = (FPCACHE_ENTRY *) shmem_alloc (SHMEM_ID_FPCACHE_META, sizeof (FPCACHE_ENTRY));
+  FPCACHE_ENTRY *fpcache_entry =
+    (FPCACHE_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_FPCACHE_META, sizeof (FPCACHE_ENTRY));
   if (fpcache_entry == NULL)
     {
       return NULL;
@@ -307,8 +308,8 @@ fpcache_entry_init (void *entry)
   fpcache_entry->clone_stack_head = -1;
   /* Allocate clone stack. */
   fpcache_entry->clone_stack =
-    (PRED_EXPR_WITH_CONTEXT **) shmem_alloc (SHMEM_ID_FPCACHE_META,
-					     fpcache_Clone_stack_size * sizeof (PRED_EXPR_WITH_CONTEXT *));
+    (PRED_EXPR_WITH_CONTEXT **) shmem_alloc_unlimited (SHMEM_ID_FPCACHE_META,
+						       fpcache_Clone_stack_size * sizeof (PRED_EXPR_WITH_CONTEXT *));
   if (fpcache_entry->clone_stack == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

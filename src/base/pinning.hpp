@@ -41,7 +41,7 @@ namespace cubbase
   {
     public:
       pinner ()
-	: references (shmem_heap_id (SHMEM_ID_TRAN_TABLE))
+	: references (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE))
       {
       }
 
@@ -68,7 +68,7 @@ namespace cubbase
   {
     public:
       pinnable ()
-	: pinners (shmem_heap_id (SHMEM_ID_TRAN_TABLE))
+	: pinners (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE))
       {
       }
 

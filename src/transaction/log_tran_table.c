@@ -183,7 +183,7 @@ logtb_reset_topops_stack (LOG_TDES * tdes)
     {
       size_t size = (size_t) LOG_TOPOPS_INITIAL_ENTRIES * sizeof (*tdes->topops.stack);
       LOG_TOPOPS_ADDRESSES *shrunk =
-	(LOG_TOPOPS_ADDRESSES *) shmem_realloc (SHMEM_ID_TRAN_TABLE, tdes->topops.stack, size);
+	(LOG_TOPOPS_ADDRESSES *) shmem_realloc_unlimited (SHMEM_ID_TRAN_TABLE, tdes->topops.stack, size);
       if (shrunk != NULL)
 	{
 	  tdes->topops.stack = shrunk;
@@ -218,7 +218,7 @@ logtb_realloc_topops_stack (LOG_TDES * tdes, int num_elms)
   size = tdes->topops.max + num_elms;
   size = size * sizeof (*tdes->topops.stack);
 
-  newptr = (LOG_TOPOPS_ADDRESSES *) shmem_realloc (SHMEM_ID_TRAN_TABLE, tdes->topops.stack, size);
+  newptr = (LOG_TOPOPS_ADDRESSES *) shmem_realloc_unlimited (SHMEM_ID_TRAN_TABLE, tdes->topops.stack, size);
   if (newptr != NULL)
     {
       tdes->topops.stack = (LOG_TOPOPS_ADDRESSES *) newptr;
@@ -263,7 +263,7 @@ logtb_rollback_tdes_area (THREAD_ENTRY * thread_p, LOG_ADDR_TDESAREA * area, int
 	  log_Gl.trantable.all_tdes[start_index + j] = NULL;
 	}
 #if defined (SERVER_MODE)
-      cubmem::alloc_delete_array (shmem_get_heap_id (SHMEM_ID_TRAN_TABLE), area->tdesarea);
+      cubmem::alloc_delete_array (shmem_get_heap_id_unlimited (SHMEM_ID_TRAN_TABLE), area->tdesarea);
 #else
       delete[]area->tdesarea;
 #endif
@@ -283,7 +283,7 @@ logtb_allocate_tdes_area (THREAD_ENTRY * thread_p, int num_indices)
    * each transaction descriptor, and keep the address of the area for
    * deallocation purposes at shutdown time.
    */
-  area = (LOG_ADDR_TDESAREA *) shmem_alloc (SHMEM_ID_TRAN_TABLE, sizeof (LOG_ADDR_TDESAREA));
+  area = (LOG_ADDR_TDESAREA *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, sizeof (LOG_ADDR_TDESAREA));
   if (area == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_ADDR_TDESAREA));
@@ -291,7 +291,8 @@ logtb_allocate_tdes_area (THREAD_ENTRY * thread_p, int num_indices)
     }
 
 #if defined (SERVER_MODE)
-  area->tdesarea = cubmem::alloc_new_array < LOG_TDES > (shmem_get_heap_id (SHMEM_ID_TRAN_TABLE), (size_t) num_indices);
+  area->tdesarea =
+    cubmem::alloc_new_array < LOG_TDES > (shmem_get_heap_id_unlimited (SHMEM_ID_TRAN_TABLE), (size_t) num_indices);
 #else
   area->tdesarea = new LOG_TDES[num_indices];
 #endif
@@ -313,8 +314,8 @@ logtb_allocate_tdes_area (THREAD_ENTRY * thread_p, int num_indices)
        * The two only coincide for the first area, which starts at index zero. */
       logtb_initialize_tdes (tdes, tran_index);
       tdes->topops.stack =
-	(LOG_TOPOPS_ADDRESSES *) shmem_calloc (SHMEM_ID_TRAN_TABLE, (size_t) LOG_TOPOPS_INITIAL_ENTRIES,
-					       sizeof (*tdes->topops.stack));
+	(LOG_TOPOPS_ADDRESSES *) shmem_calloc_unlimited (SHMEM_ID_TRAN_TABLE, (size_t) LOG_TOPOPS_INITIAL_ENTRIES,
+							 sizeof (*tdes->topops.stack));
       if (tdes->topops.stack == NULL)
 	{
 	  logtb_rollback_tdes_area (thread_p, area, NUM_TOTAL_TRAN_INDICES, i + 1);
@@ -396,7 +397,7 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
    * Nobody should have pointer to transaction table
    */
   i = total_indices * sizeof (*log_Gl.trantable.all_tdes);
-  log_Gl.trantable.all_tdes = (LOG_TDES **) shmem_realloc (SHMEM_ID_TRAN_TABLE, log_Gl.trantable.all_tdes, i);
+  log_Gl.trantable.all_tdes = (LOG_TDES **) shmem_realloc_unlimited (SHMEM_ID_TRAN_TABLE, log_Gl.trantable.all_tdes, i);
   if (log_Gl.trantable.all_tdes == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) i);
@@ -2037,10 +2038,11 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->log_upd_stats.unique_stats_hash = NULL;
 
   tdes->log_upd_stats.unique_stats_hash =
-    mht_create_on_heap (shmem_heap_id (SHMEM_ID_TRAN_TABLE), "Tran_unique_stats", 101,
+    mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE), "Tran_unique_stats", 101,
 			logtb_tran_btid_hash_func, logtb_tran_btid_hash_cmp_func);
   tdes->log_upd_stats.classes_cos_hash =
-    mht_create_on_heap (shmem_heap_id (SHMEM_ID_TRAN_TABLE), "Tran_classes_cos", 101, oid_hash, oid_compare_equals);
+    mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE), "Tran_classes_cos", 101, oid_hash,
+			oid_compare_equals);
 
   tdes->block_global_oldest_active_until_commit = false;
   tdes->is_user_active = false;
@@ -4114,7 +4116,7 @@ logtb_tran_create_btid_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
 	  int size =
 	    sizeof (LOG_TRAN_BTID_UNIQUE_STATS_CHUNK) + (TRAN_UNIQUE_STATS_CHUNK_SIZE -
 							 1) * sizeof (LOG_TRAN_BTID_UNIQUE_STATS);
-	  chunk = (LOG_TRAN_BTID_UNIQUE_STATS_CHUNK *) shmem_alloc (SHMEM_ID_TRAN_TABLE, size);
+	  chunk = (LOG_TRAN_BTID_UNIQUE_STATS_CHUNK *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, size);
 
 	  if (chunk == NULL)
 	    {
@@ -4186,7 +4188,7 @@ logtb_tran_create_class_cos (THREAD_ENTRY * thread_p, const OID * class_oid)
 	{
 	  /* if the entire allocated space was exhausted then alloc a new chunk */
 	  int size = sizeof (LOG_TRAN_CLASS_COS_CHUNK) + (COS_CLASSES_CHUNK_SIZE - 1) * sizeof (LOG_TRAN_CLASS_COS);
-	  chunk = (LOG_TRAN_CLASS_COS_CHUNK *) shmem_alloc (SHMEM_ID_TRAN_TABLE, size);
+	  chunk = (LOG_TRAN_CLASS_COS_CHUNK *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, size);
 
 	  if (chunk == NULL)
 	    {
@@ -6176,7 +6178,7 @@ logtb_global_unique_stat_alloc (void)
 {
   GLOBAL_UNIQUE_STATS *unique_stat;
 
-  unique_stat = (GLOBAL_UNIQUE_STATS *) shmem_alloc (SHMEM_ID_TRAN_TABLE, sizeof (GLOBAL_UNIQUE_STATS));
+  unique_stat = (GLOBAL_UNIQUE_STATS *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, sizeof (GLOBAL_UNIQUE_STATS));
   if (unique_stat == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (GLOBAL_UNIQUE_STATS));

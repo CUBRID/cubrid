@@ -199,7 +199,7 @@ catcls_allocate_entry (THREAD_ENTRY * thread_p)
     }
   else
     {
-      entry_p = (CATCLS_ENTRY *) shmem_alloc (SHMEM_ID_CATALOG_REPR, sizeof (CATCLS_ENTRY));
+      entry_p = (CATCLS_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, sizeof (CATCLS_ENTRY));
       if (entry_p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (CATCLS_ENTRY));
@@ -256,7 +256,7 @@ catcls_initialize_class_oid_to_oid_hash_table (THREAD_ENTRY * thread_p, int num_
     }
 
   catcls_Class_oid_to_oid_hash_table =
-    mht_create_on_heap (shmem_heap_id (SHMEM_ID_CATALOG_REPR), "Class OID to OID", num_entry, oid_hash,
+    mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_CATALOG_REPR), "Class OID to OID", num_entry, oid_hash,
 			oid_compare_equals);
 
   if (catcls_Class_oid_to_oid_hash_table == NULL)

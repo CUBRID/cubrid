@@ -736,7 +736,7 @@ fileio_initialize_volume_info_cache (void)
     {
       n = (VOLID_MAX - 1) / FILEIO_VOLINFO_INCREMENT + 1;
       fileio_Vol_info_header.volinfo =
-	(FILEIO_VOLUME_INFO **) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_VOLUME_INFO *) * n);
+	(FILEIO_VOLUME_INFO **) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, sizeof (FILEIO_VOLUME_INFO *) * n);
       if (fileio_Vol_info_header.volinfo == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (FILEIO_VOLUME_INFO *) * n);
@@ -766,7 +766,8 @@ fileio_allocate_and_initialize_volume_info (FILEIO_VOLUME_HEADER * header_p, int
   memseg_rv_reserve_enter ();
 #endif
   vol_info_p =
-    (FILEIO_VOLUME_INFO *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_VOLUME_INFO) * FILEIO_VOLINFO_INCREMENT);
+    (FILEIO_VOLUME_INFO *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO,
+						  sizeof (FILEIO_VOLUME_INFO) * FILEIO_VOLINFO_INCREMENT);
 #if defined (SERVER_MODE)
   memseg_rv_reserve_leave ();
 #endif
@@ -2788,7 +2789,7 @@ fileio_copy_volume (THREAD_ENTRY * thread_p, int from_vol_desc, DKNPAGES npages,
     }
 
   /* Don't read the pages from the page buffer pool but directly from disk */
-  malloc_io_page_p = (FILEIO_PAGE *) shmem_alloc (SHMEM_ID_FILE_IO, IO_PAGESIZE);
+  malloc_io_page_p = (FILEIO_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, IO_PAGESIZE);
   if (malloc_io_page_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_PAGESIZE);
@@ -2870,7 +2871,7 @@ fileio_reset_volume (THREAD_ENTRY * thread_p, int vol_fd, const char *vlabel, DK
   int success = NO_ERROR;
   bool skip_flush = false;
 
-  malloc_io_page_p = (FILEIO_PAGE *) shmem_alloc (SHMEM_ID_FILE_IO, IO_PAGESIZE);
+  malloc_io_page_p = (FILEIO_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, IO_PAGESIZE);
   if (malloc_io_page_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_PAGESIZE);
@@ -3614,7 +3615,7 @@ fileio_page_hexa_dump (const char *src_data, int length)
   const size_t size = length * 4;
   int line_no, i;
 
-  dest_ptr = log_block_string = (char *) shmem_alloc (SHMEM_ID_FILE_IO, size);
+  dest_ptr = log_block_string = (char *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, size);
   if (log_block_string == NULL)
     {
       return;
@@ -4775,7 +4776,7 @@ fileio_read_user_area (THREAD_ENTRY * thread_p, int vol_fd, PAGEID page_id, off_
   int actual_nread;
 #endif /* WINDOWS && SERVER_MODE */
 
-  io_page_p = (FILEIO_PAGE *) shmem_alloc (SHMEM_ID_FILE_IO, IO_PAGESIZE);
+  io_page_p = (FILEIO_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, IO_PAGESIZE);
   if (io_page_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_PAGESIZE);
@@ -4926,7 +4927,7 @@ fileio_write_user_area (THREAD_ENTRY * thread_p, int vol_fd, PAGEID page_id, off
 
 	}
 
-      io_page_p = (FILEIO_PAGE *) shmem_alloc (SHMEM_ID_FILE_IO, IO_PAGESIZE);
+      io_page_p = (FILEIO_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, IO_PAGESIZE);
       if (io_page_p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_PAGESIZE);
@@ -5952,7 +5953,8 @@ fileio_alloc_system_volume_info (void)
 #if defined (SERVER_MODE)
   memseg_rv_reserve_enter ();
 #endif
-  sys_vol_info_p = (FILEIO_SYSTEM_VOLUME_INFO *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_SYSTEM_VOLUME_INFO));
+  sys_vol_info_p =
+    (FILEIO_SYSTEM_VOLUME_INFO *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, sizeof (FILEIO_SYSTEM_VOLUME_INFO));
 #if defined (SERVER_MODE)
   memseg_rv_reserve_leave ();
 #endif
@@ -6278,7 +6280,7 @@ fileio_get_volume_label (VOLID vol_id, bool is_peek)
 
   if (!is_peek)
     {
-      char *ret = shmem_strdup (SHMEM_ID_FILE_IO, vol_label_p);
+      char *ret = shmem_strdup_unlimited (SHMEM_ID_FILE_IO, vol_label_p);
 
       if (ret == NULL)
 	{
@@ -6839,7 +6841,7 @@ fileio_is_formatted_page (THREAD_ENTRY * thread_p, const char *io_page, PGLENGTH
   char *ref_page;
   bool is_formatted = false;
 
-  ref_page = (char *) shmem_alloc (SHMEM_ID_FILE_IO, page_size);
+  ref_page = (char *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, page_size);
   if (ref_page == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) page_size);

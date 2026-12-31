@@ -42,7 +42,7 @@ namespace os::parser
   template <typename V>
   cubmem::set<V> range_to_set (const std::string_view chunk)
   {
-    cubmem::set<V> set (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+    cubmem::set<V> set (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
     std::size_t delimiter;
     V start, end;
     V i;
@@ -79,7 +79,7 @@ namespace os::parser
   cubmem::set<V> range_set_to_set (const std::string_view line)
   {
     std::string_view item;
-    cubmem::set<V> set (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+    cubmem::set<V> set (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
     V pos, end;
 
     pos = 0;
@@ -99,7 +99,7 @@ namespace os::parser
   template <typename V>
   cubmem::set<V> intersection (cubmem::set<V> &a, cubmem::set<V> &b)
   {
-    cubmem::set<V> set (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+    cubmem::set<V> set (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
 
     if (a.empty () || b.empty ())
       {

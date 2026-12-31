@@ -62,7 +62,7 @@ namespace cubregex
     re2::StringPiece pattern_piece (cr->pattern.data (), cr->pattern.size ());
 #if defined (SERVER_MODE)
     REFPTR (RE2, reg) = cr->compiled->re2_obj =
-				cubmem::alloc_new<RE2> (shmem_get_heap_id (SHMEM_ID_XCACHE_META), pattern_piece, opt);
+				cubmem::alloc_new<RE2> (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META), pattern_piece, opt);
     if (reg == NULL)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (RE2));

@@ -35,7 +35,7 @@ wset_history_map::init ()
 {
   if (!m_map.has_value ())
     {
-      m_map.emplace (map_type::allocator_type (shmem_heap_id (SHMEM_ID_WRITESET)));
+      m_map.emplace (map_type::allocator_type (shmem_heap_id_unlimited (SHMEM_ID_WRITESET)));
     }
 }
 

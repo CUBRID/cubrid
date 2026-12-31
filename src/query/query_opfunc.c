@@ -423,7 +423,7 @@ qdata_valptr_prog_compile (THREAD_ENTRY * thread_p, valptr_list_node * valptr_li
       return;
     }
 
-  idx = (int *) shmem_alloc (SHMEM_ID_XCACHE_META, sizeof (int) * valptr_list_p->valptr_cnt);
+  idx = (int *) shmem_alloc_unlimited (SHMEM_ID_XCACHE_META, sizeof (int) * valptr_list_p->valptr_cnt);
   if (idx == NULL)
     {
       return;
@@ -7705,7 +7705,8 @@ qdata_regexp_function (THREAD_ENTRY * thread_p, FUNCTION_TYPE * function_p, VAL_
     if (function_p->tmp_obj == NULL)
       {
 #if defined (SERVER_MODE)
-	function_p->tmp_obj = cubmem::alloc_new < function_tmp_obj > (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
+	function_p->tmp_obj =
+	  cubmem::alloc_new < function_tmp_obj > (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META));
 	if (function_p->tmp_obj == NULL)
 	  {
 	    error_status = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -7713,10 +7714,10 @@ qdata_regexp_function (THREAD_ENTRY * thread_p, FUNCTION_TYPE * function_p, VAL_
 	    goto exit;
 	  }
 	function_p->tmp_obj->compiled_regex =
-	  cubmem::alloc_new < cub_compiled_regex > (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
+	  cubmem::alloc_new < cub_compiled_regex > (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META));
 	if (function_p->tmp_obj->compiled_regex == NULL)
 	  {
-	    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_XCACHE_META), function_p->tmp_obj);
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META), function_p->tmp_obj);
 	    function_p->tmp_obj = NULL;
 	    error_status = ER_OUT_OF_VIRTUAL_MEMORY;
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cub_compiled_regex));
@@ -8229,7 +8230,7 @@ qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid
 #if defined (SERVER_MODE)
 	  HL_HEAPID hid = (vd->xasl_state != NULL && vd->xasl_state->qctx != NULL)
 			  ? workmem_qctx_to_heap_id (vd->xasl_state->qctx)
-			  : shmem_get_heap_id (SHMEM_ID_QUERY_MGR);
+			  : shmem_get_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
 	  /* the server's new returns NULL rather than throw (memory_wrapper.hpp) */
 	  vd->class_stats_memo = cubmem::alloc_new<qdata_class_stats_memo> (hid, hid);
 #else

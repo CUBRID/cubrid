@@ -369,7 +369,7 @@ internal_lob_reverse_allocate_unit (INTERNAL_LOB_REVERSE_WRITER &writer)
    * unit until the head is written.
    * Not db_private_alloc (request-thread scoped): the writer survives across STREAM_SEND_DATA requests and a
    * later request may free this buffer on another thread. */
-  writer.unit_buffer = (char *) shmem_alloc (SHMEM_ID_FILE_IO, (std::size_t) payload_size);
+  writer.unit_buffer = (char *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, (std::size_t) payload_size);
   if (writer.unit_buffer == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (std::size_t) payload_size);

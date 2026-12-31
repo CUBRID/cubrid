@@ -195,7 +195,8 @@ repl_log_info_alloc (LOG_TDES * tdes)
   LOG_REPL_RECORD *records;
 
   records =
-    (LOG_REPL_RECORD *) shmem_realloc (SHMEM_ID_TRAN_TABLE, tdes->repl_records, size * DB_SIZEOF (LOG_REPL_RECORD));
+    (LOG_REPL_RECORD *) shmem_realloc_unlimited (SHMEM_ID_TRAN_TABLE, tdes->repl_records,
+						 size * DB_SIZEOF (LOG_REPL_RECORD));
   if (records == NULL)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
@@ -226,7 +227,7 @@ repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec)
 {
   repl_rec->is_in_chunk = tdes->cur_repl_record >= REPL_LOG_INFO_ALLOC_SIZE;
   repl_rec->repl_data = (repl_rec->is_in_chunk ? log_prior_chunk_list_alloc (tdes->repl_chunks, repl_rec->length)
-			 : (char *) shmem_alloc (SHMEM_ID_TRAN_TABLE, repl_rec->length));
+			 : (char *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, repl_rec->length));
   /* in a flush mark the log record is written at the end of the system operation, where nothing can fail */
   if (repl_rec->repl_data != NULL && tdes->fl_mark_repl_recidx != -1
       && log_prior_reserve_record (NULL, repl_rec->length) != NO_ERROR)
@@ -354,7 +355,8 @@ repl_pack_key_metadata (const OR_INDEX * index, char **data, int *length)
       return ER_HA_GENERIC_ERROR;
     }
 
-  REPL_KEY_COLUMN *columns = (REPL_KEY_COLUMN *) shmem_calloc (SHMEM_ID_TRAN_TABLE, index->n_atts, sizeof (*columns));
+  REPL_KEY_COLUMN *columns =
+    (REPL_KEY_COLUMN *) shmem_calloc_unlimited (SHMEM_ID_TRAN_TABLE, index->n_atts, sizeof (*columns));
   if (columns == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, index->n_atts * sizeof (*columns));
@@ -481,7 +483,7 @@ repl_get_layout_digest (const OR_CLASSREP * rep, char *digest)
   REPL_LAYOUT_COLUMN *columns = NULL;
   if (rep->n_attributes > 0)
     {
-      columns = (REPL_LAYOUT_COLUMN *) shmem_calloc (SHMEM_ID_CDC, rep->n_attributes, sizeof (*columns));
+      columns = (REPL_LAYOUT_COLUMN *) shmem_calloc_unlimited (SHMEM_ID_CDC, rep->n_attributes, sizeof (*columns));
       if (columns == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

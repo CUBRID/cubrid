@@ -265,7 +265,7 @@ namespace test_lockfree
       g_uninit_calls = 0;
       tran::system transys { 1,
 #if defined (SERVER_MODE)
-			     shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			     shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			     0
 #endif
@@ -307,7 +307,7 @@ namespace test_lockfree
       g_uninit_calls = 0;
       tran::system transys { ABANDONED,
 #if defined (SERVER_MODE)
-			     shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			     shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			     0
 #endif
@@ -425,7 +425,7 @@ namespace test_lockfree
     {
       tran::system l_transys { 2,
 #if defined (SERVER_MODE)
-			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			       0
 #endif
@@ -461,7 +461,7 @@ namespace test_lockfree
       lf_tran_system l_transys;
       lf_tran_system_init_on_heap (&l_transys, 2,
 #if defined (SERVER_MODE)
-				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				   0
 #endif
@@ -522,7 +522,7 @@ namespace test_lockfree
 
     tran::system *l_transys = new tran::system { 2,
 #if defined (SERVER_MODE)
-	shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+	shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 	0
 #endif
@@ -585,7 +585,7 @@ namespace test_lockfree
 
     tran::system l_transys { 2,
 #if defined (SERVER_MODE)
-			     shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			     shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			     0
 #endif
@@ -647,7 +647,7 @@ namespace test_lockfree
     lf_tran_system l_transys;
     lf_tran_system_init_on_heap (&l_transys, 2,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				 shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				 0
 #endif
@@ -801,7 +801,7 @@ namespace test_lockfree
     {
       tran::system l_transys { 2,
 #if defined (SERVER_MODE)
-			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			       0
 #endif
@@ -907,7 +907,7 @@ namespace test_lockfree
       lf_tran_system l_transys;
       lf_tran_system_init_on_heap (&l_transys, 2,
 #if defined (SERVER_MODE)
-				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				   0
 #endif
@@ -1172,7 +1172,7 @@ namespace test_lockfree
 
       tran::system l_transys { THREADS,
 #if defined (SERVER_MODE)
-			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			       0
 #endif
@@ -1230,7 +1230,7 @@ namespace test_lockfree
       lf_tran_system l_transys;
       lf_tran_system_init_on_heap (&l_transys, (int) THREADS,
 #if defined (SERVER_MODE)
-				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				   0
 #endif
@@ -1395,7 +1395,7 @@ namespace test_lockfree
     lf_tran_system l_transys;
     lf_tran_system_init_on_heap (&l_transys, (int) TINY_THREADS + 1,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				 shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				 0
 #endif
@@ -1438,7 +1438,7 @@ namespace test_lockfree
 
 	tran::system l_transys { TINY_THREADS + 1,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				 shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				 0
 #endif
@@ -1799,7 +1799,7 @@ namespace test_lockfree
 
 	  tran::system l_transys { MPI_THREADS + 1,
 #if defined (SERVER_MODE)
-				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				   0
 #endif
@@ -1845,7 +1845,7 @@ namespace test_lockfree
 	  lf_tran_system l_transys;
 	  lf_tran_system_init_on_heap (&l_transys, (int) MPI_THREADS + 1,
 #if defined (SERVER_MODE)
-				       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				       0
 #endif
@@ -2038,7 +2038,7 @@ namespace test_lockfree
 
 	  tran::system l_transys { CAPL_THREADS + 1,
 #if defined (SERVER_MODE)
-				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				   0
 #endif
@@ -2090,7 +2090,7 @@ namespace test_lockfree
 	  lf_tran_system l_transys;
 	  lf_tran_system_init_on_heap (&l_transys, (int) CAPL_THREADS + 1,
 #if defined (SERVER_MODE)
-				       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				       0
 #endif
@@ -2278,7 +2278,7 @@ namespace test_lockfree
 
       tran::system l_transys { SHT_THREADS + 1,
 #if defined (SERVER_MODE)
-			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			       0
 #endif
@@ -2359,7 +2359,7 @@ namespace test_lockfree
 	  lf_tran_system *sys = new lf_tran_system ();
 	  lf_tran_system_init_on_heap (sys, (int) SHT_THREADS + 1,
 #if defined (SERVER_MODE)
-				       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				       0
 #endif
@@ -2601,7 +2601,7 @@ namespace test_lockfree
 
     tran::system l_transys { ICH_THREADS + 1,
 #if defined (SERVER_MODE)
-			     shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			     shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			     0
 #endif
@@ -2672,7 +2672,7 @@ namespace test_lockfree
     lf_tran_system l_transys;
     lf_tran_system_init_on_heap (&l_transys, (int) (ICH_THREADS + 1),
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				 shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				 0
 #endif
@@ -2959,7 +2959,7 @@ namespace test_lockfree
 
       tran::system l_transys { THREADS + 1,
 #if defined (SERVER_MODE)
-			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			       0
 #endif
@@ -3028,7 +3028,7 @@ namespace test_lockfree
       lf_tran_system l_transys;
       lf_tran_system_init_on_heap (&l_transys, (int) THREADS + 1,
 #if defined (SERVER_MODE)
-				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				   0
 #endif
@@ -3251,7 +3251,7 @@ namespace test_lockfree
       adv_edesc_init (*l_edesc, true, LF_ENTRY_DESCRIPTOR_MAX_ALLOC);
       tran::system *l_transys = new tran::system { 4,
 #if defined (SERVER_MODE)
-	  shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+	  shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 	  0
 #endif
@@ -3296,7 +3296,7 @@ namespace test_lockfree
       lf_tran_system *l_transys = new lf_tran_system ();
       lf_tran_system_init_on_heap (l_transys, 4,
 #if defined (SERVER_MODE)
-				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				   0
 #endif
@@ -3525,7 +3525,7 @@ namespace test_lockfree
 
     tran::system l_transys { IGP_THREADS + 1,
 #if defined (SERVER_MODE)
-			     shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			     shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			     0
 #endif
@@ -3574,7 +3574,7 @@ namespace test_lockfree
     lf_tran_system l_transys;
     lf_tran_system_init_on_heap (&l_transys, (int) IGP_THREADS + 1,
 #if defined (SERVER_MODE)
-				 shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				 shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				 0
 #endif
@@ -3728,7 +3728,7 @@ namespace test_lockfree
       adv_edesc_init (l_edesc, true, LF_ENTRY_DESCRIPTOR_MAX_ALLOC);
       tran::system l_transys { 2,
 #if defined (SERVER_MODE)
-			       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+			       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 			       0
 #endif
@@ -3751,7 +3751,7 @@ namespace test_lockfree
       lf_tran_system l_transys;
       lf_tran_system_init_on_heap (&l_transys, 2,
 #if defined (SERVER_MODE)
-				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				   0
 #endif

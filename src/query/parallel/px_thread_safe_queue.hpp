@@ -47,7 +47,7 @@ namespace parallel_query
   {
     public:
       explicit thread_safe_queue (std::size_t capacity = 1024,
-				  cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR));
+				  cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
       ~thread_safe_queue ();
 
       thread_safe_queue (const thread_safe_queue &) = delete;

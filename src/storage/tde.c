@@ -1282,7 +1282,7 @@ namespace
     tde_cipher_ctx_pool *pool = static_cast<tde_cipher_ctx_pool *> (pthread_getspecific (tde_Cipher_ctx_key));
     if (pool == NULL && create)
       {
-	pool = static_cast<tde_cipher_ctx_pool *> (shmem_calloc (SHMEM_ID_LOG_MGR, 1, sizeof (tde_cipher_ctx_pool)));
+	pool = static_cast<tde_cipher_ctx_pool *> (shmem_calloc_unlimited (SHMEM_ID_LOG_MGR, 1, sizeof (tde_cipher_ctx_pool)));
 	if (pool == NULL)
 	  {
 	    return NULL;

@@ -49,7 +49,7 @@
 static inline char *
 trace_log_strdup (const char *s)
 {
-  return shmem_strdup (SHMEM_ID_ERROR_MGR, s);
+  return shmem_strdup_unlimited (SHMEM_ID_ERROR_MGR, s);
 }
 
 static inline void

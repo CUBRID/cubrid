@@ -72,7 +72,7 @@ namespace cubload
   {
 #if defined (SERVER_MODE)
     cubmem::heap_id hid = load_current_session_heap_id ();
-    return (hid.value != 0) ? hid : shmem_heap_id (SHMEM_ID_LOADDB);
+    return (hid.value != 0) ? hid : shmem_heap_id_unlimited (SHMEM_ID_LOADDB);
 #else
     return cubmem::heap_id (0);
 #endif
@@ -82,7 +82,7 @@ namespace cubload
   load_effective_heap_id (cubmem::heap_id hid) noexcept
   {
 #if defined (SERVER_MODE)
-    return (hid.value != 0) ? hid : shmem_heap_id (SHMEM_ID_LOADDB);
+    return (hid.value != 0) ? hid : shmem_heap_id_unlimited (SHMEM_ID_LOADDB);
 #else
     (void) hid;
     return cubmem::heap_id (0);

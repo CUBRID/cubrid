@@ -48,13 +48,13 @@
 static inline char *
 util_func_strdup (const char *s)
 {
-  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+  return shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, s);
 }
 
 static inline void *
 util_func_realloc (void *p, size_t sz)
 {
-  return shmem_realloc (SHMEM_ID_BOOT_CONFIG, p, sz);
+  return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
 }
 
 static inline void

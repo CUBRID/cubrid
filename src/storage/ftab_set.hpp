@@ -39,7 +39,7 @@ class ftab_set
 
     static cubmem::heap_id default_heap_id () noexcept
     {
-      return shmem_heap_id (SHMEM_ID_FILE_MGR);
+      return shmem_heap_id_unlimited (SHMEM_ID_FILE_MGR);
     }
 
   private:

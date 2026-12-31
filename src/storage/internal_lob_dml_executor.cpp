@@ -172,7 +172,7 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
 
     XASL_ID m_xasl_id;
     int m_dbval_count;
-    cubmem::vector<char> m_dbval_data { shmem_heap_id (SHMEM_ID_SESSION_TABLE) };
+    cubmem::vector<char> m_dbval_data { shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE) };
     QUERY_FLAG m_query_flag;
     CACHE_TIME m_client_cache_time;
     int m_query_timeout;
@@ -277,8 +277,8 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
 	  slot_configs.push_back (slot);
 	}
 
-      context = shmem_new (SHMEM_ID_SESSION_TABLE, internal_lob_xasl_dml_context, slot_configs, xasl_id,
-			   dbval_count, ptr, dbval_data_size, query_flag, client_cache_time, query_timeout);
+      context = shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, internal_lob_xasl_dml_context, slot_configs, xasl_id,
+				     dbval_count, ptr, dbval_data_size, query_flag, client_cache_time, query_timeout);
     }
   catch (std::bad_alloc &)
     {
@@ -308,7 +308,7 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
    * request handler, so allocate the session under the same guard as the context above. */
   try
     {
-      session = shmem_new (SHMEM_ID_SESSION_TABLE, internal_lob_dml_session);
+      session = shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, internal_lob_dml_session);
     }
   catch (std::bad_alloc &)
     {

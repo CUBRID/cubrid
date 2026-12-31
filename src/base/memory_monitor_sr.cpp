@@ -74,8 +74,8 @@ namespace cubmem
   };
 
   memory_monitor::memory_monitor (const char *server_name)
-    : m_maps {cubmem::alloc_new<maps> (shmem_heap_id (SHMEM_ID_PERFMON),
-				       shmem_heap_id (SHMEM_ID_PERFMON))},
+    : m_maps {cubmem::alloc_new<maps> (shmem_heap_id_unlimited (SHMEM_ID_PERFMON),
+				       shmem_heap_id_unlimited (SHMEM_ID_PERFMON))},
       m_next_stat_id {0},
 #if (MMON_DEBUG_LEVEL == 1) || (MMON_DEBUG_LEVEL == 3)
       m_stat_alloc_count {},
@@ -111,7 +111,7 @@ namespace cubmem
 
   memory_monitor::~memory_monitor ()
   {
-    cubmem::alloc_delete (shmem_heap_id (SHMEM_ID_PERFMON), m_maps);
+    cubmem::alloc_delete (shmem_heap_id_unlimited (SHMEM_ID_PERFMON), m_maps);
     m_maps = nullptr;
   }
 
@@ -470,9 +470,9 @@ retry:
   {
     double mem_usage_ratio = 0.0;
     MMON_SERVER_INFO server_info;
-    cubmem::vector<uint64_t> stat_alloc_count_vector (shmem_heap_id (SHMEM_ID_PERFMON));
-    cubmem::vector<uint64_t> stat_free_count_vector (shmem_heap_id (SHMEM_ID_PERFMON));
-    cubmem::vector<uint64_t> stat_peak_vector (shmem_heap_id (SHMEM_ID_PERFMON));
+    cubmem::vector<uint64_t> stat_alloc_count_vector (shmem_heap_id_unlimited (SHMEM_ID_PERFMON));
+    cubmem::vector<uint64_t> stat_free_count_vector (shmem_heap_id_unlimited (SHMEM_ID_PERFMON));
+    cubmem::vector<uint64_t> stat_peak_vector (shmem_heap_id_unlimited (SHMEM_ID_PERFMON));
     char filename[MMON_MAX_NAME_LENGTH * 2];
     FILE *outfile_fp = NULL;
 

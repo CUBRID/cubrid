@@ -512,7 +512,7 @@ dwb_make_wait_queue_entry (DWB_WAIT_QUEUE *wait_queue, void *data)
     }
   else
     {
-      wait_queue_entry = (DWB_WAIT_QUEUE_ENTRY *) shmem_alloc (SHMEM_ID_DWB_CTRL, sizeof (DWB_WAIT_QUEUE_ENTRY));
+      wait_queue_entry = (DWB_WAIT_QUEUE_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_DWB_CTRL, sizeof (DWB_WAIT_QUEUE_ENTRY));
       if (wait_queue_entry == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DWB_WAIT_QUEUE_ENTRY));
@@ -1064,7 +1064,7 @@ dwb_create_blocks (THREAD_ENTRY *thread_p, unsigned int num_blocks, unsigned int
       flush_volumes_info[i] = NULL;
     }
 
-  blocks = (DWB_BLOCK *) shmem_alloc (SHMEM_ID_DWB_CTRL, num_blocks * sizeof (DWB_BLOCK));
+  blocks = (DWB_BLOCK *) shmem_alloc_unlimited (SHMEM_ID_DWB_CTRL, num_blocks * sizeof (DWB_BLOCK));
   if (blocks == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_blocks * sizeof (DWB_BLOCK));
@@ -1076,7 +1076,7 @@ dwb_create_blocks (THREAD_ENTRY *thread_p, unsigned int num_blocks, unsigned int
   block_buffer_size = num_block_pages * IO_PAGESIZE;
   for (i = 0; i < num_blocks; i++)
     {
-      blocks_write_buffer[i] = (char *) shmem_alloc (SHMEM_ID_DWB_BUFFER, block_buffer_size * sizeof (char));
+      blocks_write_buffer[i] = (char *) shmem_alloc_unlimited (SHMEM_ID_DWB_BUFFER, block_buffer_size * sizeof (char));
       if (blocks_write_buffer[i] == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, block_buffer_size * sizeof (char));
@@ -1088,7 +1088,7 @@ dwb_create_blocks (THREAD_ENTRY *thread_p, unsigned int num_blocks, unsigned int
 
   for (i = 0; i < num_blocks; i++)
     {
-      slots[i] = (DWB_SLOT *) shmem_alloc (SHMEM_ID_DWB_CTRL, num_block_pages * sizeof (DWB_SLOT));
+      slots[i] = (DWB_SLOT *) shmem_alloc_unlimited (SHMEM_ID_DWB_CTRL, num_block_pages * sizeof (DWB_SLOT));
       if (slots[i] == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_block_pages * sizeof (DWB_SLOT));
@@ -1100,7 +1100,7 @@ dwb_create_blocks (THREAD_ENTRY *thread_p, unsigned int num_blocks, unsigned int
 
   for (i = 0; i < num_blocks; i++)
     {
-      flush_volumes_info[i] = (FLUSH_VOLUME_INFO *) shmem_alloc (SHMEM_ID_DWB_CTRL,
+      flush_volumes_info[i] = (FLUSH_VOLUME_INFO *) shmem_alloc_unlimited (SHMEM_ID_DWB_CTRL,
 			      num_block_pages * sizeof (FLUSH_VOLUME_INFO));
       if (flush_volumes_info[i] == NULL)
 	{
@@ -1130,7 +1130,7 @@ dwb_create_blocks (THREAD_ENTRY *thread_p, unsigned int num_blocks, unsigned int
   for (i = 0; i < num_blocks; i++)
     {
       blocks[i].ordered_slots =
-	      (DWB_SLOT *) shmem_alloc (SHMEM_ID_DWB_CTRL, (num_block_pages + 1) * sizeof (DWB_SLOT));
+	      (DWB_SLOT *) shmem_alloc_unlimited (SHMEM_ID_DWB_CTRL, (num_block_pages + 1) * sizeof (DWB_SLOT));
       if (blocks[i].ordered_slots == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1337,7 +1337,7 @@ dwb_slots_hash_entry_alloc (void)
 {
   DWB_SLOTS_HASH_ENTRY *slots_hash_entry;
 
-  slots_hash_entry = (DWB_SLOTS_HASH_ENTRY *) shmem_alloc (SHMEM_ID_DWB_CTRL, sizeof (DWB_SLOTS_HASH_ENTRY));
+  slots_hash_entry = (DWB_SLOTS_HASH_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_DWB_CTRL, sizeof (DWB_SLOTS_HASH_ENTRY));
   if (slots_hash_entry == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DWB_SLOTS_HASH_ENTRY));
@@ -1929,7 +1929,7 @@ dwb_block_create_ordered_slots (DWB_BLOCK *block, DWB_SLOT **p_dwb_ordered_slots
   else
     {
       /* including sentinel */
-      p_local_dwb_ordered_slots = (DWB_SLOT *) shmem_alloc (SHMEM_ID_DWB_CTRL,
+      p_local_dwb_ordered_slots = (DWB_SLOT *) shmem_alloc_unlimited (SHMEM_ID_DWB_CTRL,
 				  (block->count_wb_pages + 1) * sizeof (DWB_SLOT));
       if (p_local_dwb_ordered_slots == NULL)
 	{
@@ -4510,7 +4510,7 @@ void
 dwb_flush_block_daemon_init ()
 {
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (1));
-  dwb_flush_block_daemon_task *daemon_task = shmem_new (SHMEM_ID_DWB_CTRL, dwb_flush_block_daemon_task);
+  dwb_flush_block_daemon_task *daemon_task = shmem_new_unlimited (SHMEM_ID_DWB_CTRL, dwb_flush_block_daemon_task);
 
   dwb_flush_block_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "dwb-flush-block");
 }
@@ -4524,7 +4524,7 @@ void
 dwb_file_sync_helper_daemon_init ()
 {
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (10));
-  cubthread::entry_callable_task *daemon_task = shmem_new (SHMEM_ID_DWB_CTRL, cubthread::entry_callable_task,
+  cubthread::entry_callable_task *daemon_task = shmem_new_unlimited (SHMEM_ID_DWB_CTRL, cubthread::entry_callable_task,
       dwb_file_sync_helper_execute);
 
   dwb_file_sync_helper_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "dwb-file-sync");

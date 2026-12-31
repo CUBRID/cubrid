@@ -478,53 +478,62 @@ lf_initialize_transaction_systems (int max_threads)
     }
 
 #if defined (SERVER_MODE)
-  if (lf_tran_system_init_on_heap (&spage_saving_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_PGBUF_CTRL)) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&spage_saving_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL)) !=
+      NO_ERROR)
     {
       goto error;
     }
-  if (lf_tran_system_init_on_heap (&obj_lock_res_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&obj_lock_res_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)) !=
+      NO_ERROR)
     {
       goto error;
     }
-  if (lf_tran_system_init_on_heap (&obj_lock_ent_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&obj_lock_ent_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)) !=
+      NO_ERROR)
     {
       goto error;
     }
-  if (lf_tran_system_init_on_heap (&catalog_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_CATALOG_REPR)) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&catalog_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_CATALOG_REPR)) !=
+      NO_ERROR)
     {
       goto error;
     }
-  if (lf_tran_system_init_on_heap (&sessions_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_SESSION_TABLE)) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&sessions_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_SESSION_TABLE)) !=
+      NO_ERROR)
     {
       goto error;
     }
-  if (lf_tran_system_init_on_heap (&free_sort_list_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_LIST_CACHE))
+  if (lf_tran_system_init_on_heap (&free_sort_list_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_LIST_CACHE))
       != NO_ERROR)
     {
       goto error;
     }
   if (lf_tran_system_init_on_heap (&global_unique_stats_Ts, max_threads,
-				   shmem_get_heap_id (SHMEM_ID_TRAN_TABLE)) != NO_ERROR)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_TRAN_TABLE)) != NO_ERROR)
     {
       goto error;
     }
-  if (lf_tran_system_init_on_heap (&hfid_table_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_HEAP_CACHE)) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&hfid_table_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_HEAP_CACHE)) !=
+      NO_ERROR)
     {
       goto error;
     }
-  if (lf_tran_system_init_on_heap (&xcache_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_XCACHE_META)) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&xcache_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META)) !=
+      NO_ERROR)
     {
       goto error;
     }
-  if (lf_tran_system_init_on_heap (&fpcache_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_FPCACHE_META)) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&fpcache_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_FPCACHE_META)) !=
+      NO_ERROR)
     {
       goto error;
     }
-  if (lf_tran_system_init_on_heap (&dwb_slots_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_DWB_CTRL)) != NO_ERROR)
+  if (lf_tran_system_init_on_heap (&dwb_slots_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_DWB_CTRL)) !=
+      NO_ERROR)
     {
       goto error;
     }
-  if (lf_tran_system_init_on_heap (&serial_Cache_Ts, max_threads, shmem_get_heap_id (SHMEM_ID_CATALOG_REPR))
+  if (lf_tran_system_init_on_heap (&serial_Cache_Ts, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_CATALOG_REPR))
       != NO_ERROR)
     {
       goto error;

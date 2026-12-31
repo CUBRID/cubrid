@@ -711,7 +711,7 @@ namespace cubmethod
     // call_info is only allocated by unpack() in cub_server
     if (call_info != nullptr)
       {
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_PL_SERVER), call_info);
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_PL_SERVER), call_info);
       }
 #endif
     call_info = nullptr;
@@ -771,7 +771,7 @@ namespace cubmethod
     deserializator.unpack_bool (has_call_info);
     if (has_call_info)
       {
-	call_info = shmem_new (SHMEM_ID_PL_SERVER, prepare_call_info);	// need to be freed;
+	call_info = shmem_new_unlimited (SHMEM_ID_PL_SERVER, prepare_call_info);	// need to be freed;
 	if (call_info == nullptr)
 	  {
 	    throw std::bad_alloc ();

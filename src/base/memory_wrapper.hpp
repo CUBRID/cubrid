@@ -54,11 +54,11 @@ inline T *placement_new (T *ptr, Args &&... args)
 /* Server code must allocate from an owner heap in BOTH optdebug and release builds.
  * Audited libc calls use cub_sys_* (..., reason) and are listed in cubrid/server_alloc_allowlist.txt. */
 /* *INDENT-OFF* */
-void *cub_server_malloc_forbidden (size_t) = delete; /* Use db_private_alloc, workmem_qctx_alloc, workmem_session_alloc, shmem_alloc, or cub_sys_malloc with a reason. */
-void *cub_server_calloc_forbidden (size_t, size_t) = delete; /* Use db_private_alloc + memset, shmem_calloc, or cub_sys_calloc with a reason. */
-void *cub_server_realloc_forbidden (void *, size_t) = delete; /* Use db_private_realloc, memseg_realloc, shmem_realloc, or cub_sys_realloc with a reason. */
-char *cub_server_strdup_forbidden (const char *) = delete; /* Use db_private_strdup, shmem_strdup, or cub_sys_strdup with a reason. */
-char *cub_server_strndup_forbidden (const char *, size_t) = delete; /* Use db_private_strndup, shmem_alloc + memcpy, or cub_sys_strndup with a reason. */
+void *cub_server_malloc_forbidden (size_t) = delete; /* Use db_private_alloc, workmem_qctx_alloc, workmem_session_alloc, shmem_alloc_unlimited, or cub_sys_malloc with a reason. */
+void *cub_server_calloc_forbidden (size_t, size_t) = delete; /* Use db_private_alloc + memset, shmem_calloc_unlimited, or cub_sys_calloc with a reason. */
+void *cub_server_realloc_forbidden (void *, size_t) = delete; /* Use db_private_realloc, memseg_realloc, shmem_realloc_unlimited, or cub_sys_realloc with a reason. */
+char *cub_server_strdup_forbidden (const char *) = delete; /* Use db_private_strdup, shmem_strdup_unlimited, or cub_sys_strdup with a reason. */
+char *cub_server_strndup_forbidden (const char *, size_t) = delete; /* Use db_private_strndup, shmem_alloc_unlimited + memcpy, or cub_sys_strndup with a reason. */
 void cub_server_free_forbidden (void *) = delete; /* Use db_private_free, memseg_free, shmem_free, or cub_sys_free with a reason. */
 
 namespace cubmem
@@ -66,10 +66,10 @@ namespace cubmem
   struct forbidden_plain_new_t {};
 }
 
-void *operator new (size_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use cubmem::alloc_new<T> (heap_id, ...), shmem_new (OWNER, T, ...), or cubmem::vector/string with heap_id. */
-void *operator new[] (size_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use cubmem::alloc_new_array<T> (heap_id, n), shmem_new_array (OWNER, T, n), or cubmem::vector with heap_id. */
-void *operator new (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use memseg_alloc_aligned or shmem_heap_alloc_aligned. */
-void *operator new[] (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use memseg_alloc_aligned or shmem_heap_alloc_aligned. */
+void *operator new (size_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use cubmem::alloc_new<T> (heap_id, ...), shmem_new_unlimited (OWNER, T, ...), or cubmem::vector/string with heap_id. */
+void *operator new[] (size_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use cubmem::alloc_new_array<T> (heap_id, n), shmem_new_array_unlimited (OWNER, T, n), or cubmem::vector with heap_id. */
+void *operator new (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use memseg_alloc_aligned or shmem_heap_alloc_aligned_unlimited. */
+void *operator new[] (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use memseg_alloc_aligned or shmem_heap_alloc_aligned_unlimited. */
 /* *INDENT-ON* */
 
 #undef malloc

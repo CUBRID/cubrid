@@ -36,12 +36,12 @@ clientids::UNKNOWN_ID = "(unknown)";
 
 clientids::clientids ()
   : client_type (DB_CLIENT_TYPE_UNKNOWN)
-  , client_info (shmem_heap_id (SHMEM_ID_CONN_TABLE))
-  , db_user (shmem_heap_id (SHMEM_ID_CONN_TABLE))
-  , program_name (shmem_heap_id (SHMEM_ID_CONN_TABLE))
-  , login_name (shmem_heap_id (SHMEM_ID_CONN_TABLE))
-  , host_name (shmem_heap_id (SHMEM_ID_CONN_TABLE))
-  , client_ip_addr (shmem_heap_id (SHMEM_ID_CONN_TABLE))
+  , client_info (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
+  , db_user (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
+  , program_name (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
+  , login_name (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
+  , host_name (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
+  , client_ip_addr (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
   , process_id (0)
 {
 }
@@ -222,7 +222,7 @@ clientids::unpack (cubpacking::unpacker &deserializator)
 
 boot_client_credential::boot_client_credential ()
   : clientids ()
-  , db_name (shmem_heap_id (SHMEM_ID_CONN_TABLE))
+  , db_name (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
   , preferred_hosts (NULL)
   , connect_order (0)
 {

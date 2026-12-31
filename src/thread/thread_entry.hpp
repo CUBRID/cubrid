@@ -414,10 +414,10 @@ namespace cubthread
 	bool reused = false;
 	LOG_LSA log_lsa = NULL_LSA;	/* RVOOS_INSERT of the chain's head chunk, for the supplemental log */
       };
-      cubmem::vector<oos_published_ref> oos_oids { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      cubmem::vector<oos_published_ref> oos_oids { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       /* paired 1:1 with oos_oids for replication: each OID's attribute id and whether it is an internal LOB node */
-      cubmem::vector<int> oos_attrids { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
-      cubmem::vector<bool> oos_is_internal_lob { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      cubmem::vector<int> oos_attrids { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
+      cubmem::vector<bool> oos_is_internal_lob { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
 
       void clear_oos_tracking ()
       {
@@ -450,7 +450,7 @@ namespace cubthread
 	int lob_type = 0;		/* DB_TYPE_BLOB or DB_TYPE_CLOB for an Internal LOB, else 0 (DB_TYPE_NULL) */
 	INT64 lob_length = 0;		/* an Internal LOB's logical length: bytes for CLOB, bits for BLOB */
       };
-      cubmem::vector<supp_oos_old_ref> supp_oos_old_refs { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      cubmem::vector<supp_oos_old_ref> supp_oos_old_refs { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       OID supp_oos_old_owner = OID_INITIALIZER;
 
       /* Reusable per-thread scratch buffers leased by a single scoped heap_pending_record on server

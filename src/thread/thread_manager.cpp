@@ -62,8 +62,8 @@ namespace cubthread
   manager::manager (void)
     : m_max_threads (0)
     , m_entries_mutex ()
-    , m_worker_pools (shmem_heap_id (SHMEM_ID_THREAD_MGR))
-    , m_daemons (shmem_heap_id (SHMEM_ID_THREAD_MGR))
+    , m_worker_pools (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR))
+    , m_daemons (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR))
     , m_all_entries (NULL)
     , m_entry_dispatcher (NULL)
     , m_available_entries_count (0)
@@ -100,15 +100,15 @@ namespace cubthread
     // entry::index is an int. The cast tells GCC 14 that the array size cannot overflow (-Walloc-size-larger-than)
     assert (m_max_threads < (std::size_t) std::numeric_limits<int>::max ());
     m_all_entries =
-	    cubmem::alloc_new_array<entry> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR),
+	    cubmem::alloc_new_array<entry> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR),
 					    static_cast<unsigned int> (m_max_threads));
     if (m_all_entries == nullptr)
       {
 	throw std::bad_alloc ();
       }
     m_entry_dispatcher =
-	    cubmem::alloc_new<entry_dispatcher> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR),
-		shmem_heap_id (SHMEM_ID_THREAD_MGR), m_all_entries, m_max_threads);
+	    cubmem::alloc_new<entry_dispatcher> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR),
+		shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), m_all_entries, m_max_threads);
     if (m_entry_dispatcher == nullptr)
       {
 	shmem_delete_array (SHMEM_ID_THREAD_MGR, m_all_entries);
@@ -138,8 +138,8 @@ namespace cubthread
   {
 #if defined (SERVER_MODE)
     // threads + main
-    m_lf_tran_sys = cubmem::alloc_new<lockfree::tran::system> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR),
-		    m_max_threads + 1, shmem_get_heap_id (SHMEM_ID_THREAD_MGR));
+    m_lf_tran_sys = cubmem::alloc_new<lockfree::tran::system> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR),
+		    m_max_threads + 1, shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
     if (m_lf_tran_sys == nullptr)
       {
 	throw std::bad_alloc ();
@@ -376,12 +376,12 @@ namespace cubthread
     assert (Manager == NULL);
     if (Manager == NULL)
       {
-	Manager = shmem_new (SHMEM_ID_THREAD_MGR, manager);
+	Manager = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, manager);
       }
 
     // init main entry
     assert (Main_entry_p == NULL);
-    Main_entry_p = shmem_new (SHMEM_ID_THREAD_MGR, entry);
+    Main_entry_p = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, entry);
     Main_entry_p->type = TT_MASTER;
     Main_entry_p->index = 0;
     Main_entry_p->register_id ();

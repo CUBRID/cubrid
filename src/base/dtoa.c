@@ -895,7 +895,7 @@ _DEFUN (_dtoa, (_d, mode, ndigits, decpt, sign, rve, buf, float_type),
   memset (&reent, 0, sizeof reent);
 #if defined (SERVER_MODE)
   reent._workmem_heap =
-    (void *) (memseg_is_request_thread ()? db_get_request_heap () : shmem_get_heap_id (SHMEM_ID_ERROR_MGR));
+    (void *) (memseg_is_request_thread ()? db_get_request_heap () : shmem_get_heap_id_unlimited (SHMEM_ID_ERROR_MGR));
 #endif
 
   p = _dtoa_r (&reent, _d, mode, ndigits, decpt, sign, rve, float_type);

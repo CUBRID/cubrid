@@ -979,9 +979,9 @@ memseg_side_table_set_range (void *base, size_t size, memseg_extent_meta_t * met
 
 enum
 {
-  SHMEM_LIMIT_NORMAL = 0,
+  SHMEM_LIMIT_UNLIMITED = 0,
   SHMEM_LIMIT_THROWING = 1,
-  SHMEM_LIMIT_REFUSABLE = 2
+  SHMEM_LIMIT_LIMITED = 2
 };
 
 #define SHMEM_LARGE_REFUSE_THRESHOLD ((size_t) (1U * 1024U * 1024U))
@@ -6145,7 +6145,7 @@ workmem_qctx_alloc (workmem_query_ctx_t * qctx, size_t size)
       cub_forbidden_alloc_abort ("qctx == NULL in workmem_qctx_alloc", __FILE__, __LINE__, size);
 #else
       shmem_no_owner_warn_once ("workmem_qctx_alloc(NULL)", size);
-      void *p = shmem_heap_alloc (SHMEM_ID_NO_OWNER, size);
+      void *p = shmem_heap_alloc_unlimited (SHMEM_ID_NO_OWNER, size);
       if (p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size > 0 ? size : 1);
@@ -8147,7 +8147,7 @@ shmem_add_held (shmem_heap_t * heap, int64_t delta)
 }
 
 UINTPTR
-shmem_get_heap_id (shmem_id_t id)
+shmem_get_heap_id_unlimited (shmem_id_t id)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   return ((UINTPTR) & g_shared_heaps[id]) | MEMSEG_EXT_TAG_BIT;
@@ -8979,7 +8979,7 @@ shmem_try_charge_external (size_t bytes, bool allow_reclaim)
 }
 
 void
-shmem_charge_external_no_limit (size_t bytes)
+shmem_charge_external_unlimited (size_t bytes)
 {
   if (bytes == 0U)
     {
@@ -9243,7 +9243,7 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
   (void) shmem_rv_policy (heap, &allow_rv_reserve, &skip_reclaim);
   bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
   bool from_err_overflow = false;
-  bool may_refuse = (limit_mode == SHMEM_LIMIT_REFUSABLE) || (size >= SHMEM_LARGE_REFUSE_THRESHOLD);
+  bool may_refuse = (limit_mode == SHMEM_LIMIT_LIMITED) || (size >= SHMEM_LARGE_REFUSE_THRESHOLD);
   size_t map_sz = memseg_align_up (size, MEMSEG_GRANULE_SIZE);
   bool preacc = heap->preaccounted;
   if (!preacc)
@@ -9450,7 +9450,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
   bool from_rv_reserve = false;
   bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
   bool from_err_overflow = false;
-  bool may_refuse = (limit_mode == SHMEM_LIMIT_REFUSABLE) || (req_chunk >= SHMEM_LARGE_REFUSE_THRESHOLD);
+  bool may_refuse = (limit_mode == SHMEM_LIMIT_LIMITED) || (req_chunk >= SHMEM_LARGE_REFUSE_THRESHOLD);
   size_t min_ext_sz = memseg_extent_bytes_for (req_chunk, MEMSEG_MIN_EXTENT_BYTES);
   if (!preacc)
     {
@@ -9729,7 +9729,7 @@ shmem_alloc_by_ptr_ex (shmem_heap_t * heap, size_t size, bool * already_zero_out
 static inline void *
 shmem_alloc_by_ptr (shmem_heap_t * heap, size_t size)
 {
-  return shmem_alloc_by_ptr_ex (heap, size, NULL, SHMEM_LIMIT_NORMAL);
+  return shmem_alloc_by_ptr_ex (heap, size, NULL, SHMEM_LIMIT_UNLIMITED);
 }
 
 static void
@@ -9834,39 +9834,39 @@ shmem_free_meta (memseg_extent_meta_t * meta, void *ptr)
 }
 
 void *
-shmem_heap_alloc (shmem_id_t id, size_t size)
+shmem_heap_alloc_unlimited (shmem_id_t id, size_t size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   return shmem_alloc_by_ptr (&g_shared_heaps[id], size);
 }
 
 void *
-shmem_heap_alloc_aligned (shmem_id_t id, size_t alignment, size_t size)
+shmem_heap_alloc_aligned_unlimited (shmem_id_t id, size_t alignment, size_t size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   if (alignment <= MEMSEG_ALIGN)
     {
       return shmem_alloc_by_ptr (&g_shared_heaps[id], size);
     }
-  return memseg_alloc_aligned (shmem_get_heap_id (id), alignment, size);
+  return memseg_alloc_aligned (shmem_get_heap_id_unlimited (id), alignment, size);
 }
 
 void *
-shmem_heap_alloc_throwing (shmem_id_t id, size_t size)
+shmem_heap_alloc_unlimited_throwing (shmem_id_t id, size_t size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_THROWING);
 }
 
 void *
-shmem_heap_alloc_aligned_throwing (shmem_id_t id, size_t alignment, size_t size)
+shmem_heap_alloc_aligned_unlimited_throwing (shmem_id_t id, size_t alignment, size_t size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   if (alignment <= MEMSEG_ALIGN)
     {
       return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_THROWING);
     }
-  return memseg_alloc_aligned_throwing (shmem_get_heap_id (id), alignment, size);
+  return memseg_alloc_aligned_throwing (shmem_get_heap_id_unlimited (id), alignment, size);
 }
 
 #if !defined (NDEBUG)
@@ -9889,7 +9889,7 @@ shmem_assert_zero_block (const void *ptr, size_t len)
 #endif
 
 void *
-shmem_heap_calloc (shmem_id_t id, size_t num, size_t size)
+shmem_heap_calloc_unlimited (shmem_id_t id, size_t num, size_t size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   if (size != 0 && num > SIZE_MAX / size)
@@ -9898,7 +9898,7 @@ shmem_heap_calloc (shmem_id_t id, size_t num, size_t size)
     }
   size_t total = num * size;
   bool already_zero = false;
-  void *p = shmem_alloc_by_ptr_ex (&g_shared_heaps[id], total, &already_zero, SHMEM_LIMIT_NORMAL);
+  void *p = shmem_alloc_by_ptr_ex (&g_shared_heaps[id], total, &already_zero, SHMEM_LIMIT_UNLIMITED);
   if (p != NULL)
     {
       size_t zlen = total > 0 ? total : 1;
@@ -9917,14 +9917,14 @@ shmem_heap_calloc (shmem_id_t id, size_t num, size_t size)
 }
 
 char *
-shmem_heap_strdup (shmem_id_t id, const char *str)
+shmem_heap_strdup_unlimited (shmem_id_t id, const char *str)
 {
   if (str == NULL)
     {
       return NULL;
     }
   size_t len = strlen (str) + 1U;
-  char *p = (char *) shmem_heap_alloc (id, len);
+  char *p = (char *) shmem_heap_alloc_unlimited (id, len);
   if (p != NULL)
     {
       memcpy (p, str, len);
@@ -10028,25 +10028,25 @@ shmem_realloc_by_ptr_ex (shmem_heap_t * heap, void *ptr, size_t new_size, int li
 static void *
 shmem_realloc_by_ptr (shmem_heap_t * heap, void *ptr, size_t new_size)
 {
-  return shmem_realloc_by_ptr_ex (heap, ptr, new_size, SHMEM_LIMIT_NORMAL);
+  return shmem_realloc_by_ptr_ex (heap, ptr, new_size, SHMEM_LIMIT_UNLIMITED);
 }
 
 void *
-shmem_heap_realloc (shmem_id_t id, void *ptr, size_t new_size)
+shmem_heap_realloc_unlimited (shmem_id_t id, void *ptr, size_t new_size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   return shmem_realloc_by_ptr (&g_shared_heaps[id], ptr, new_size);
 }
 
 void *
-shmem_heap_alloc_refusable (shmem_id_t id, size_t size)
+shmem_heap_alloc_limited (shmem_id_t id, size_t size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
-  return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_REFUSABLE);
+  return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_LIMITED);
 }
 
 void *
-shmem_heap_calloc_refusable (shmem_id_t id, size_t num, size_t size)
+shmem_heap_calloc_limited (shmem_id_t id, size_t num, size_t size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   if (size != 0 && num > SIZE_MAX / size)
@@ -10055,7 +10055,7 @@ shmem_heap_calloc_refusable (shmem_id_t id, size_t num, size_t size)
     }
   size_t total = num * size;
   bool already_zero = false;
-  void *p = shmem_alloc_by_ptr_ex (&g_shared_heaps[id], total, &already_zero, SHMEM_LIMIT_REFUSABLE);
+  void *p = shmem_alloc_by_ptr_ex (&g_shared_heaps[id], total, &already_zero, SHMEM_LIMIT_LIMITED);
   if (p != NULL)
     {
       size_t zlen = total > 0 ? total : 1;
@@ -10074,21 +10074,21 @@ shmem_heap_calloc_refusable (shmem_id_t id, size_t num, size_t size)
 }
 
 void *
-shmem_heap_realloc_refusable (shmem_id_t id, void *ptr, size_t new_size)
+shmem_heap_realloc_limited (shmem_id_t id, void *ptr, size_t new_size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
-  return shmem_realloc_by_ptr_ex (&g_shared_heaps[id], ptr, new_size, SHMEM_LIMIT_REFUSABLE);
+  return shmem_realloc_by_ptr_ex (&g_shared_heaps[id], ptr, new_size, SHMEM_LIMIT_LIMITED);
 }
 
 char *
-shmem_heap_strdup_refusable (shmem_id_t id, const char *str)
+shmem_heap_strdup_limited (shmem_id_t id, const char *str)
 {
   if (str == NULL)
     {
       return NULL;
     }
   size_t len = strlen (str) + 1U;
-  char *p = (char *) shmem_heap_alloc_refusable (id, len);
+  char *p = (char *) shmem_heap_alloc_limited (id, len);
   if (p != NULL)
     {
       memcpy (p, str, len);
@@ -10109,7 +10109,7 @@ shmem_alloc_by_ptr_mmon_ex (shmem_heap_t * heap, size_t size, const char *file, 
     {
       return NULL;
     }
-  void *p = shmem_alloc_by_ptr_ex (heap, size + mmon_meta, already_zero_out, SHMEM_LIMIT_NORMAL);
+  void *p = shmem_alloc_by_ptr_ex (heap, size + mmon_meta, already_zero_out, SHMEM_LIMIT_UNLIMITED);
   if (p != NULL)
     {
       memseg_extent_meta_t *meta = memseg_side_table_lookup (p);
@@ -10129,14 +10129,14 @@ shmem_alloc_by_ptr_mmon (shmem_heap_t * heap, size_t size, const char *file, int
 }
 
 void *
-shmem_heap_alloc_mmon (shmem_id_t id, size_t size, const char *file, int line)
+shmem_heap_alloc_unlimited_mmon (shmem_id_t id, size_t size, const char *file, int line)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   return shmem_alloc_by_ptr_mmon (&g_shared_heaps[id], size, file, line);
 }
 
 void *
-shmem_heap_calloc_mmon (shmem_id_t id, size_t num, size_t size, const char *file, int line)
+shmem_heap_calloc_unlimited_mmon (shmem_id_t id, size_t num, size_t size, const char *file, int line)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   if (size != 0 && num > SIZE_MAX / size)
@@ -10164,14 +10164,14 @@ shmem_heap_calloc_mmon (shmem_id_t id, size_t num, size_t size, const char *file
 }
 
 char *
-shmem_heap_strdup_mmon (shmem_id_t id, const char *str, const char *file, int line)
+shmem_heap_strdup_unlimited_mmon (shmem_id_t id, const char *str, const char *file, int line)
 {
   if (str == NULL)
     {
       return NULL;
     }
   size_t len = strlen (str) + 1U;
-  char *p = (char *) shmem_heap_alloc_mmon (id, len, file, line);
+  char *p = (char *) shmem_heap_alloc_unlimited_mmon (id, len, file, line);
   if (p != NULL)
     {
       memcpy (p, str, len);
@@ -10180,11 +10180,11 @@ shmem_heap_strdup_mmon (shmem_id_t id, const char *str, const char *file, int li
 }
 
 void *
-shmem_heap_realloc_mmon (shmem_id_t id, void *ptr, size_t new_size, const char *file, int line)
+shmem_heap_realloc_unlimited_mmon (shmem_id_t id, void *ptr, size_t new_size, const char *file, int line)
 {
   if (ptr == NULL)
     {
-      return shmem_heap_alloc_mmon (id, new_size, file, line);
+      return shmem_heap_alloc_unlimited_mmon (id, new_size, file, line);
     }
   if (new_size == 0)
     {
@@ -10207,7 +10207,7 @@ shmem_heap_realloc_mmon (shmem_id_t id, void *ptr, size_t new_size, const char *
     {
       return NULL;
     }
-  void *np = shmem_heap_alloc_mmon (id, new_size, file, line);
+  void *np = shmem_heap_alloc_unlimited_mmon (id, new_size, file, line);
   if (np == NULL)
     {
       return NULL;
@@ -10497,7 +10497,7 @@ memseg_alloc_slow (UINTPTR heap_id, size_t size)
       cub_forbidden_alloc_abort ("heap_id == 0 in memseg_alloc", __FILE__, __LINE__, size);
 #else
       shmem_no_owner_warn_once ("memseg_alloc(heap_id=0)", size);
-      void *p = shmem_heap_alloc (SHMEM_ID_NO_OWNER, size);
+      void *p = shmem_heap_alloc_unlimited (SHMEM_ID_NO_OWNER, size);
       if (p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
@@ -10593,7 +10593,7 @@ static inline void *
 memseg_alloc_mode (UINTPTR heap_id, size_t size, int shmem_mode)
 {
 #if !defined (CS_MODE)
-  if (shmem_mode != SHMEM_LIMIT_NORMAL && size > 0 && size <= MEMSEG_MAX_ALLOC_SIZE && shmem_is_heap_id (heap_id))
+  if (shmem_mode != SHMEM_LIMIT_UNLIMITED && size > 0 && size <= MEMSEG_MAX_ALLOC_SIZE && shmem_is_heap_id (heap_id))
     {
       return shmem_alloc_by_ptr_ex (shmem_heap_id_to_heap (heap_id), size, NULL, shmem_mode);
     }
@@ -10635,7 +10635,7 @@ memseg_alloc_aligned_ex (UINTPTR heap_id, size_t alignment, size_t size, int shm
       cub_forbidden_alloc_abort ("heap_id == 0 in memseg_alloc_aligned", __FILE__, __LINE__, size);
 #else
       shmem_no_owner_warn_once ("memseg_alloc_aligned(heap_id=0)", size);
-      return shmem_heap_alloc_aligned (SHMEM_ID_NO_OWNER, alignment, size);
+      return shmem_heap_alloc_aligned_unlimited (SHMEM_ID_NO_OWNER, alignment, size);
 #endif
 #else
       return cub_sys_aligned_alloc (MAX (alignment, sizeof (void *)), size, "memseg heap_id 0");
@@ -10696,7 +10696,7 @@ memseg_alloc_aligned_ex (UINTPTR heap_id, size_t alignment, size_t size, int shm
 void *
 memseg_alloc_aligned (UINTPTR heap_id, size_t alignment, size_t size)
 {
-  return memseg_alloc_aligned_ex (heap_id, alignment, size, SHMEM_LIMIT_NORMAL);
+  return memseg_alloc_aligned_ex (heap_id, alignment, size, SHMEM_LIMIT_UNLIMITED);
 }
 
 void *
@@ -11294,7 +11294,7 @@ memseg_realloc (UINTPTR heap_id, void *ptr, size_t new_size)
 #if defined (SERVER_MODE)
       UINTPTR origin_heap_id =
 	(meta->owner_heap != NULL) ? (UINTPTR) meta->owner_heap
-	: (heap_id != 0 ? heap_id : shmem_get_heap_id (SHMEM_ID_NO_OWNER));
+	: (heap_id != 0 ? heap_id : shmem_get_heap_id_unlimited (SHMEM_ID_NO_OWNER));
 #else
       UINTPTR origin_heap_id = (meta->owner_heap != NULL) ? (UINTPTR) meta->owner_heap : heap_id;
 #endif

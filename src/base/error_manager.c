@@ -41,13 +41,13 @@
 static inline void *
 er_rt_malloc (size_t sz)
 {
-  return shmem_alloc (SHMEM_ID_ERROR_MGR, sz);
+  return shmem_alloc_unlimited (SHMEM_ID_ERROR_MGR, sz);
 }
 
 static inline char *
 er_rt_strdup (const char *s)
 {
-  return shmem_strdup (SHMEM_ID_ERROR_MGR, s);
+  return shmem_strdup_unlimited (SHMEM_ID_ERROR_MGR, s);
 }
 
 static inline void
@@ -731,7 +731,8 @@ er_call_stack_init (void)
 #if defined(LINUX)
 #if defined (SERVER_MODE)
   fname_table =
-    mht_create_on_heap (shmem_get_heap_id (SHMEM_ID_ERROR_MGR), 0, 100, mht_5strhash, mht_compare_strings_are_equal);
+    mht_create_on_heap (shmem_get_heap_id_unlimited (SHMEM_ID_ERROR_MGR), 0, 100, mht_5strhash,
+			mht_compare_strings_are_equal);
 #else
   fname_table = mht_create (0, 100, mht_5strhash, mht_compare_strings_are_equal);
 #endif

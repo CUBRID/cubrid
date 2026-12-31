@@ -79,7 +79,7 @@ typedef struct flashback_summary_entry
   LOG_LSA start_lsa;
   LOG_LSA end_lsa;
   // *INDENT-OFF*
-  cubmem::unordered_set<OID> classoid_set = cubmem::unordered_set<OID> (shmem_heap_id (SHMEM_ID_CDC));
+  cubmem::unordered_set<OID> classoid_set = cubmem::unordered_set<OID> (shmem_heap_id_unlimited (SHMEM_ID_CDC));
   // *INDENT-ON*
 } FLASHBACK_SUMMARY_ENTRY;
 
@@ -99,9 +99,9 @@ typedef struct flashback_summary_context
   int num_summary;
   int num_class;
   // *INDENT-OFF*
-  cubmem::vector<OID> classoids = cubmem::vector<OID> (shmem_heap_id (SHMEM_ID_CDC));
+  cubmem::vector<OID> classoids = cubmem::vector<OID> (shmem_heap_id_unlimited (SHMEM_ID_CDC));
   cubmem::map<TRANID, FLASHBACK_SUMMARY_ENTRY> summary_list =
-    cubmem::map<TRANID, FLASHBACK_SUMMARY_ENTRY> (shmem_heap_id (SHMEM_ID_CDC));
+    cubmem::map<TRANID, FLASHBACK_SUMMARY_ENTRY> (shmem_heap_id_unlimited (SHMEM_ID_CDC));
   // *INDENT-ON*
 } FLASHBACK_SUMMARY_CONTEXT;
 
@@ -117,8 +117,8 @@ typedef struct flashback_loginfo_context
   INT64 queue_size;		/* total length of the queued entries; can exceed INT_MAX for a huge transaction */
   OID invalid_class;
   // *INDENT-OFF*
-  cubmem::unordered_set<OID> classoid_set = cubmem::unordered_set<OID> (shmem_heap_id (SHMEM_ID_CDC));
-  cubmem::queue<CDC_LOGINFO_ENTRY *> loginfo_queue = cubmem::queue<CDC_LOGINFO_ENTRY *> (shmem_heap_id (SHMEM_ID_CDC));
+  cubmem::unordered_set<OID> classoid_set = cubmem::unordered_set<OID> (shmem_heap_id_unlimited (SHMEM_ID_CDC));
+  cubmem::queue<CDC_LOGINFO_ENTRY *> loginfo_queue = cubmem::queue<CDC_LOGINFO_ENTRY *> (shmem_heap_id_unlimited (SHMEM_ID_CDC));
   // *INDENT-ON*
 } FLASHBACK_LOGINFO_CONTEXT;
 

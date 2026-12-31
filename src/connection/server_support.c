@@ -471,7 +471,7 @@ static void
 css_shutdown_all_conn_except_log_writer (void)
 {
   // *INDENT-OFF*
-  cubmem::unordered_set<CSS_CONN_ENTRY *> requested (shmem_heap_id (SHMEM_ID_CONN_TABLE));
+  cubmem::unordered_set<CSS_CONN_ENTRY *> requested (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
   // *INDENT-ON*
   CSS_CONN_ENTRY *conn;
   bool is_log_writer, has_context, is_closed, remaining;
@@ -680,7 +680,7 @@ css_init_internal (THREAD_ENTRY * thread_p, char *server_name, int name_length, 
   std::size_t max_request_concurrency, max_request_worker;
   std::size_t max_connection_workers;
   std::size_t max_connections;
-  cubmem::string name (shmem_heap_id (SHMEM_ID_CONN_TABLE));
+  cubmem::string name (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
   bool pool_ok = false;
   bool pushed_err = false;
   int status = NO_ERROR;
@@ -1374,7 +1374,7 @@ css_pack_server_name (const char *server_name, int *name_length)
 	  (*name_length)++;
 	}
 
-      packed_name = (char *) shmem_heap_alloc (SHMEM_ID_CONN_TABLE, *name_length);
+      packed_name = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_CONN_TABLE, *name_length);
       if (packed_name == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (*name_length));
@@ -1438,7 +1438,7 @@ css_add_client_version_string (THREAD_ENTRY * thread_p, const char *version_stri
     {
       if (conn->version_string == NULL)
 	{
-	  ver_str = shmem_heap_strdup (SHMEM_ID_CONN_TABLE, version_string);
+	  ver_str = shmem_heap_strdup_unlimited (SHMEM_ID_CONN_TABLE, version_string);
 	  if (ver_str != NULL)
 	    {
 	      conn->version_string = ver_str;
@@ -2326,7 +2326,7 @@ css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_optio
   conn_ref.add_working_task ();
 
   css_server_task *task = cubmem::alloc_new<css_server_task> (
-			    shmem_get_heap_id (SHMEM_ID_CONN_TABLE), conn_ref);
+			    shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), conn_ref);
   if (task == nullptr)
     {
       conn_ref.start_request ();
@@ -2359,7 +2359,7 @@ css_push_external_task (CSS_CONN_ENTRY *conn, cubthread::entry_task *task)
       return false;
     }
   css_server_external_task *ext_task = cubmem::alloc_new<css_server_external_task> (
-					 shmem_get_heap_id (SHMEM_ID_CONN_TABLE), conn, task);
+					 shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), conn, task);
   if (ext_task == nullptr)
     {
       task->retire ();

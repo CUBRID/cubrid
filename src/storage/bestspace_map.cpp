@@ -62,7 +62,7 @@ namespace cubstorage
 	  return nullptr;
 	}
 #endif
-      void *mem = shmem_alloc (SHMEM_ID_BESTSPACE, sizeof (T));
+      void *mem = shmem_alloc_unlimited (SHMEM_ID_BESTSPACE, sizeof (T));
       if (mem == nullptr)
 	{
 	  return nullptr;
@@ -2027,7 +2027,7 @@ namespace cubstorage
   bestspace_sector_table::grow (stripe &s)
   {
     std::size_t nb = s.num_buckets == 0 ? INITIAL_BUCKETS : s.num_buckets * 2, old_nb = s.num_buckets, i;
-    entry **buckets = static_cast<entry **> (shmem_alloc (SHMEM_ID_BESTSPACE, nb * sizeof (entry *)));
+    entry **buckets = static_cast<entry **> (shmem_alloc_unlimited (SHMEM_ID_BESTSPACE, nb * sizeof (entry *)));
     entry **old = s.buckets;
 
     if (buckets == nullptr)
@@ -2321,7 +2321,7 @@ namespace cubstorage
 #endif
     if (new_cap > 0)
       {
-	grown = static_cast<std::uint64_t *> (shmem_realloc (SHMEM_ID_BESTSPACE, list,
+	grown = static_cast<std::uint64_t *> (shmem_realloc_unlimited (SHMEM_ID_BESTSPACE, list,
 					      new_cap * sizeof (std::uint64_t)));
       }
     if (grown == nullptr)

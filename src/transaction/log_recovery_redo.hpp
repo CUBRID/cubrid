@@ -578,7 +578,7 @@ class vpid_lsa_consistency_check
     using vpid_log_lsa_map_t = cubmem::map<vpid_key_t, struct log_lsa>;
 
     std::mutex mtx;
-    vpid_log_lsa_map_t consistency_check_map = vpid_log_lsa_map_t (shmem_heap_id (SHMEM_ID_LOG_RECOVERY));
+    vpid_log_lsa_map_t consistency_check_map = vpid_log_lsa_map_t (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY));
 };
 #endif
 

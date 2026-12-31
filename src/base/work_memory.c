@@ -826,7 +826,7 @@ shmem_evict_start (void)
   cubthread::looper looper = cubthread::looper (std::chrono::seconds (1));
 // *INDENT-OFF*
   cubthread::entry_callable_task *task =
-    cubmem::alloc_new<cubthread::entry_callable_task> (shmem_heap_id (SHMEM_ID_BOOT_CONFIG),
+    cubmem::alloc_new<cubthread::entry_callable_task> (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG),
 						       [] (cubthread::entry &entry_p)
   {
     shmem_evict_execute (entry_p);

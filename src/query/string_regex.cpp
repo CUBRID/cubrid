@@ -376,21 +376,21 @@ namespace cubregex
 
     compiled_regex *new_cr = NULL;
 #if defined (SERVER_MODE)
-    new_cr = cubmem::alloc_new<compiled_regex> (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
+    new_cr = cubmem::alloc_new<compiled_regex> (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META));
     if (new_cr == NULL)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (compiled_regex));
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
     new_cr->type = type;
-    new_cr->compiled = cubmem::alloc_new<compiled_regex_object> (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
+    new_cr->compiled = cubmem::alloc_new<compiled_regex_object> (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META));
     if (new_cr->compiled != NULL)
       {
 	*new_cr->compiled = compiled_regex_object { nullptr };
       }
     if (new_cr->compiled == NULL)
       {
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_XCACHE_META), new_cr);
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META), new_cr);
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (compiled_regex_object));
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }

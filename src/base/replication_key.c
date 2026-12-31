@@ -42,25 +42,25 @@
 static inline void *
 rkey_rt_malloc (size_t sz)
 {
-  return shmem_alloc (SHMEM_ID_CDC, sz);
+  return shmem_alloc_unlimited (SHMEM_ID_CDC, sz);
 }
 
 static inline void *
 rkey_rt_calloc (size_t n, size_t sz)
 {
-  return shmem_calloc (SHMEM_ID_CDC, n, sz);
+  return shmem_calloc_unlimited (SHMEM_ID_CDC, n, sz);
 }
 
 static inline void *
 rkey_rt_realloc (void *p, size_t sz)
 {
-  return shmem_realloc (SHMEM_ID_CDC, p, sz);
+  return shmem_realloc_unlimited (SHMEM_ID_CDC, p, sz);
 }
 
 static inline char *
 rkey_rt_strdup (const char *s)
 {
-  return shmem_strdup (SHMEM_ID_CDC, s);
+  return shmem_strdup_unlimited (SHMEM_ID_CDC, s);
 }
 
 static inline void

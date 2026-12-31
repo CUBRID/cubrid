@@ -312,7 +312,7 @@ locator_allocate_packed (int packed_size)
 
   if (packed_area == NULL)
     {
-      packed_area = (char *) shmem_alloc (SHMEM_ID_COMM_BUF, packed_size);
+      packed_area = (char *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, packed_size);
     }
 
   return packed_area;
@@ -331,7 +331,7 @@ locator_allocate_packed (int packed_size)
 static char *
 locator_reallocate_packed (char *packed, int packed_size)
 {
-  return (char *) shmem_realloc (SHMEM_ID_COMM_BUF, packed, packed_size);
+  return (char *) shmem_realloc_unlimited (SHMEM_ID_COMM_BUF, packed, packed_size);
 }
 
 /*
@@ -448,7 +448,7 @@ locator_allocate_copy_area_by_length (int min_length)
 
   if (copyarea == NULL)
     {
-      copyarea = (LC_COPYAREA *) shmem_alloc (SHMEM_ID_COMM_BUF, min_length + sizeof (*copyarea));
+      copyarea = (LC_COPYAREA *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, min_length + sizeof (*copyarea));
       if (copyarea == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -688,7 +688,7 @@ locator_send_copy_area (LC_COPYAREA * copyarea, char **contents_ptr, int *conten
   *desc_length = DB_ALIGN (LC_AREA_ONEOBJ_PACKED_SIZE, MAX_ALIGNMENT) * mobjs->num_objs;
   if (encode_endian)
     {
-      *desc_ptr = (char *) shmem_alloc (SHMEM_ID_COMM_BUF, *desc_length);
+      *desc_ptr = (char *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, *desc_length);
       if (*desc_ptr == NULL)
 	{
 	  *desc_length = 0;
@@ -1024,7 +1024,7 @@ locator_allocate_lockset (int max_reqobjs, LOCK reqobj_inst_lock, LOCK reqobj_cl
 
   if (lockset == NULL)
     {
-      lockset = (LC_LOCKSET *) shmem_alloc (SHMEM_ID_COMM_BUF, length);
+      lockset = (LC_LOCKSET *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, length);
     }
   if (lockset == NULL)
     {
@@ -1130,7 +1130,7 @@ locator_reallocate_lockset (LC_LOCKSET * lockset, int max_reqobjs)
 
   if (lockset->length < length)
     {
-      lockset = (LC_LOCKSET *) shmem_realloc (SHMEM_ID_COMM_BUF, lockset, length);
+      lockset = (LC_LOCKSET *) shmem_realloc_unlimited (SHMEM_ID_COMM_BUF, lockset, length);
       if (lockset == NULL)
 	{
 	  return NULL;
@@ -1697,7 +1697,7 @@ locator_allocate_lockhint (int max_classes, bool quit_on_errors)
 
   if (lockhint == NULL)
     {
-      lockhint = (LC_LOCKHINT *) shmem_alloc (SHMEM_ID_COMM_BUF, length);
+      lockhint = (LC_LOCKHINT *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, length);
     }
   if (lockhint == NULL)
     {
@@ -1768,7 +1768,7 @@ locator_reallocate_lockhint (LC_LOCKHINT * lockhint, int max_classes)
 
   if (lockhint->length < length)
     {
-      lockhint = (LC_LOCKHINT *) shmem_realloc (SHMEM_ID_COMM_BUF, lockhint, length);
+      lockhint = (LC_LOCKHINT *) shmem_realloc_unlimited (SHMEM_ID_COMM_BUF, lockhint, length);
       if (lockhint == NULL)
 	{
 	  return NULL;

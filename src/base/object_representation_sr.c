@@ -46,25 +46,25 @@
 static inline void *
 or_rt_malloc (size_t sz)
 {
-  return shmem_alloc (SHMEM_ID_CATALOG_REPR, sz);
+  return shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, sz);
 }
 
 static inline void *
 or_rt_calloc (size_t n, size_t sz)
 {
-  return shmem_calloc (SHMEM_ID_CATALOG_REPR, n, sz);
+  return shmem_calloc_unlimited (SHMEM_ID_CATALOG_REPR, n, sz);
 }
 
 static inline void *
 or_rt_realloc (void *p, size_t sz)
 {
-  return shmem_realloc (SHMEM_ID_CATALOG_REPR, p, sz);
+  return shmem_realloc_unlimited (SHMEM_ID_CATALOG_REPR, p, sz);
 }
 
 static inline char *
 or_rt_strdup (const char *s)
 {
-  return shmem_strdup (SHMEM_ID_CATALOG_REPR, s);
+  return shmem_strdup_unlimited (SHMEM_ID_CATALOG_REPR, s);
 }
 
 static inline void

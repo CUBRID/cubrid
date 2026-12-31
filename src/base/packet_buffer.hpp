@@ -93,7 +93,7 @@ namespace cubbase
     std::byte *mem;
 
 #if defined (SERVER_MODE)
-    mem = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, sizeof (T)));
+    mem = static_cast<std::byte *> (shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, sizeof (T)));
     if (mem == nullptr)
       {
 	throw std::bad_alloc ();

@@ -106,7 +106,7 @@ db_json_req_heap_id ()
     {
       return thread_p->private_heap_id;
     }
-  return shmem_get_heap_id (SHMEM_ID_VALUE_AREA);
+  return shmem_get_heap_id_unlimited (SHMEM_ID_VALUE_AREA);
 }
 
 template <typename T, typename... Args>
@@ -865,7 +865,7 @@ JSON_VALIDATOR::JSON_VALIDATOR (const char *schema_raw)
     m_validator (NULL),
     m_is_loaded (false)
 {
-  m_schema_raw = shmem_strdup (SHMEM_ID_DOMAIN_CACHE, schema_raw);
+  m_schema_raw = shmem_strdup_unlimited (SHMEM_ID_DOMAIN_CACHE, schema_raw);
   if (m_schema_raw == NULL)
     {
       throw std::bad_alloc ();	// without the text it would be a validator that accepts everything
@@ -936,7 +936,7 @@ JSON_VALIDATOR::JSON_VALIDATOR (const JSON_VALIDATOR &copy)
     }
   else
     {
-      m_schema_raw = shmem_strdup (SHMEM_ID_DOMAIN_CACHE, copy.m_schema_raw);
+      m_schema_raw = shmem_strdup_unlimited (SHMEM_ID_DOMAIN_CACHE, copy.m_schema_raw);
       if (m_schema_raw == NULL)
 	{
 	  throw std::bad_alloc ();
@@ -954,7 +954,7 @@ void
 JSON_VALIDATOR::generate_schema_validator (void)
 {
 #if defined (SERVER_MODE)
-  m_schema = cubmem::alloc_new<JSON_SCHEMA_DOC> (shmem_get_heap_id (SHMEM_ID_DOMAIN_CACHE), m_document,
+  m_schema = cubmem::alloc_new<JSON_SCHEMA_DOC> (shmem_get_heap_id_unlimited (SHMEM_ID_DOMAIN_CACHE), m_document,
 	     (const char *) nullptr, (rapidjson::SizeType) 0, nullptr, &m_schema_pool);
 #else
   m_schema = new JSON_SCHEMA_DOC (m_document, 0, 0, 0, &m_schema_pool);
@@ -963,7 +963,7 @@ JSON_VALIDATOR::generate_schema_validator (void)
     {
       throw std::bad_alloc ();
     }
-  m_validator = shmem_new (SHMEM_ID_DOMAIN_CACHE, JSON_SCHEMA_VALIDATOR, *m_schema);
+  m_validator = shmem_new_unlimited (SHMEM_ID_DOMAIN_CACHE, JSON_SCHEMA_VALIDATOR, *m_schema);
   if (m_validator == NULL)
     {
       throw std::bad_alloc ();
@@ -2630,7 +2630,7 @@ JSON_TRY
 
   assert (validator == NULL);
 
-  validator = shmem_new (SHMEM_ID_DOMAIN_CACHE, JSON_VALIDATOR, json_schema_raw);
+  validator = shmem_new_unlimited (SHMEM_ID_DOMAIN_CACHE, JSON_VALIDATOR, json_schema_raw);
   if (validator == NULL)
     {
       return db_json_out_of_memory ();
@@ -2652,7 +2652,7 @@ JSON_VALIDATOR *
 db_json_copy_validator (JSON_VALIDATOR *validator)
 JSON_TRY
 {
-  JSON_VALIDATOR *copy = shmem_new (SHMEM_ID_DOMAIN_CACHE, JSON_VALIDATOR, *validator);
+  JSON_VALIDATOR *copy = shmem_new_unlimited (SHMEM_ID_DOMAIN_CACHE, JSON_VALIDATOR, *validator);
   if (copy == NULL)
     {
       db_json_out_of_memory ();

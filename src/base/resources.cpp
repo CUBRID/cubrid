@@ -72,7 +72,7 @@ namespace os::resources
   {
     std::optional<std::tuple<cubmem::set<std::size_t>, cpu_set_t *, std::size_t>> affinity_cpuset ()
     {
-      cubmem::set<std::size_t> cpuset (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+      cubmem::set<std::size_t> cpuset (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
       cpu_set_t *bitmap;
       std::size_t size, bytes;
       std::size_t i, j;
@@ -204,7 +204,7 @@ namespace os::resources
       static context ctx = []() -> context
       {
 	std::optional<cubmem::set<std::size_t>> online;
-	cubmem::set<std::size_t> affinity (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+	cubmem::set<std::size_t> affinity (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
 	cgroup::cpu::context cgroup;
 	cpu_set_t *bitmap;
 	int nprocessors;
@@ -281,7 +281,7 @@ namespace os::resources
 	if (ctx.effective && !ctx.effective->empty ())
 	  {
 	    ctx.adjusted_effective.emplace (
-		    shmem_heap_id (SHMEM_ID_BOOT_CONFIG),
+		    shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG),
 		    ctx.effective->begin (),
 		    std::next (ctx.effective->begin (), std::min (ctx.effective->size (), ctx.adjusted_max))
 	    );
@@ -369,7 +369,7 @@ namespace os::resources
       bool permission_guide_logged;
       bool permission_error;
       int rx_count, tx_count;
-      cubmem::string ifname (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+      cubmem::string ifname (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
       int saved_errno;
       int i, q;
 

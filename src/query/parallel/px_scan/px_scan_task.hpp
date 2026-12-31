@@ -84,9 +84,9 @@ namespace parallel_scan
       m_drain_stop (nullptr),
       m_pre_execution_info (pre_exec_info),
       m_injected_precomps (pre_exec_info != nullptr ? pre_exec_info->heap_id ()
-			   : shmem_heap_id (SHMEM_ID_QUERY_MGR)),
+			   : shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
       m_borrowed_ctes (pre_exec_info != nullptr ? pre_exec_info->heap_id ()
-		       : shmem_heap_id (SHMEM_ID_QUERY_MGR)),
+		       : shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
       m_is_fixed (is_fixed),
       m_is_grouped (is_grouped),
       m_is_cached_scan (is_cached_scan),

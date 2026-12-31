@@ -174,7 +174,7 @@ fi_thread_init (THREAD_ENTRY * thread_p)
 
   if (thread_p->fi_test_array == NULL)
     {
-      thread_p->fi_test_array = (FI_TEST_ITEM *) shmem_alloc (SHMEM_ID_THREAD_MGR, sizeof (fi_Test_array));
+      thread_p->fi_test_array = (FI_TEST_ITEM *) shmem_alloc_unlimited (SHMEM_ID_THREAD_MGR, sizeof (fi_Test_array));
       if (thread_p->fi_test_array == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (fi_Test_array));

@@ -40,8 +40,8 @@
  */
 struct internal_lob_repl_tracking
 {
-  cubmem::vector<cubthread::entry::oos_published_ref> oids { shmem_heap_id (SHMEM_ID_SESSION_TABLE) };
-  cubmem::vector<LOG_LSA> lsas { shmem_heap_id (SHMEM_ID_SESSION_TABLE) };
+  cubmem::vector<cubthread::entry::oos_published_ref> oids { shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE) };
+  cubmem::vector<LOG_LSA> lsas { shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE) };
   std::size_t oid_start = 0;
   std::size_t lsa_start = 0;
 };
@@ -109,7 +109,7 @@ class internal_lob_dml_staging_context : public internal_lob_dml_context
     void unlock_direct_classes (THREAD_ENTRY *thread_p);
     void clear ();
 
-    cubmem::vector<slot_state> m_slots { shmem_heap_id (SHMEM_ID_SESSION_TABLE) };
+    cubmem::vector<slot_state> m_slots { shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE) };
     internal_lob_temp_spool m_spool;	/* non-direct payloads, one slot after another */
     bool m_initialized;
     bool m_finished;

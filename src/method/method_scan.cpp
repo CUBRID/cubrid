@@ -62,7 +62,7 @@ namespace cubscan
 
       if (m_method_group == nullptr) // signature is not initialized
 	{
-	  m_method_group = shmem_new (SHMEM_ID_PL_SERVER, cubmethod::method_invoke_group, sig_array);
+	  m_method_group = shmem_new_unlimited (SHMEM_ID_PL_SERVER, cubmethod::method_invoke_group, sig_array);
 	  if (!m_method_group)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

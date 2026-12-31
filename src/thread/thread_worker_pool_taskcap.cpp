@@ -77,7 +77,7 @@ namespace cubthread
     // Safeguard.
     assert (m_tasks_available > 0);
 
-    capped_task *wrapped = shmem_new (SHMEM_ID_THREAD_MGR, capped_task, *this, task);
+    capped_task *wrapped = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, capped_task, *this, task);
     if (wrapped == nullptr)
       {
 	if (retire_on_fail && task != nullptr)

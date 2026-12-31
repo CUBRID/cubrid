@@ -55,7 +55,7 @@ mvcc_active_tran::initialize ()
       return;
     }
 #if defined (SERVER_MODE)
-  m_bit_area = cubmem::alloc_new_array<unit_type> (shmem_get_heap_id (SHMEM_ID_MVCC), BITAREA_MAX_SIZE, true);
+  m_bit_area = cubmem::alloc_new_array<unit_type> (shmem_get_heap_id_unlimited (SHMEM_ID_MVCC), BITAREA_MAX_SIZE, true);
 #else
   m_bit_area = new unit_type[BITAREA_MAX_SIZE] ();
 #endif
@@ -65,7 +65,7 @@ mvcc_active_tran::initialize ()
 #if defined (SERVER_MODE)
   try
     {
-      m_long_tran_mvccids = cubmem::alloc_new_array<MVCCID> (shmem_get_heap_id (SHMEM_ID_MVCC),
+      m_long_tran_mvccids = cubmem::alloc_new_array<MVCCID> (shmem_get_heap_id_unlimited (SHMEM_ID_MVCC),
 			    m_long_tran_mvccids_capacity, true);
     }
   catch (...)
@@ -571,7 +571,7 @@ mvcc_active_tran::reserve_long_transactions (size_t count)
   /* Replacing the array is safe only when no other thread reads it: logtb_expand_trantable () grows the arrays of
    * the MVCC table and of the transaction descriptors while recovery runs alone. */
 #if defined (SERVER_MODE)
-  new_mvccids = cubmem::alloc_new_array<MVCCID> (shmem_get_heap_id (SHMEM_ID_MVCC), count);
+  new_mvccids = cubmem::alloc_new_array<MVCCID> (shmem_get_heap_id_unlimited (SHMEM_ID_MVCC), count);
 #else
   new_mvccids = new MVCCID[count] ();
 #endif

@@ -409,7 +409,7 @@ db_create_ostk_heap (int chunk_size)
 #if defined (SERVER_MODE)
   if (parent == 0)
     {
-      parent = shmem_heap_id (SHMEM_ID_QUERY_MGR);
+      parent = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
     }
 #endif
   return ostk_create (parent, chunk_size, 0);

@@ -1496,7 +1496,7 @@ namespace parallel_scan
       buildvalue_partial_entry &entry)
   {
     HL_HEAPID saved_heap = (m_qctx == nullptr)
-			   ? db_change_private_heap (thread_p, shmem_heap_id (SHMEM_ID_QUERY_MGR)) : 0;
+			   ? db_change_private_heap (thread_p, shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)) : 0;
     if (entry.has_list_id)
       {
 	qfile_destroy_list (thread_p, &entry.list_id);
@@ -1567,7 +1567,7 @@ namespace parallel_scan
 
 	if (orig_agg_p->list_id->tuple_cnt > 0)
 	  {
-	    QFILE_LIST_ID *list_id_p = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
+	    QFILE_LIST_ID *list_id_p = (QFILE_LIST_ID *) shmem_alloc_unlimited (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
 	    if (list_id_p == nullptr)
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2562,7 +2562,7 @@ namespace parallel_scan
 
 		HL_HEAPID prev_heap = db_change_private_heap (thread_p,
 				      (m_qctx != nullptr) ? workmem_qctx_to_heap_id (m_qctx)
-				      : shmem_heap_id (SHMEM_ID_QUERY_MGR));
+				      : shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
 		if (cur_agg_p->accumulator.value != NULL && !DB_IS_NULL (cur_agg_p->accumulator.value))
 		  {
 		    int err = pr_clone_value (cur_agg_p->accumulator.value, &entry.value);
@@ -2598,7 +2598,7 @@ namespace parallel_scan
 		      {
 			HL_HEAPID saved = (m_qctx == nullptr)
 					  ? db_change_private_heap (thread_p,
-					      shmem_heap_id (SHMEM_ID_QUERY_MGR)) : 0;
+					      shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)) : 0;
 			pr_clear_value (&entry.value);
 			if (m_qctx == nullptr)
 			  {

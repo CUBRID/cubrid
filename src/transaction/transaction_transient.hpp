@@ -48,7 +48,7 @@ struct tx_transient_class_entry
 {
   OID m_class_oid;
   LOG_LSA m_last_modified_lsa;
-  tx_transient_string m_class_name = tx_transient_string (shmem_heap_id (SHMEM_ID_TRAN_TABLE));
+  tx_transient_string m_class_name = tx_transient_string (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE));
 
   tx_transient_class_entry () = default;
   tx_transient_class_entry (const char *class_name, const OID &class_oid, const LOG_LSA &lsa);
@@ -60,7 +60,7 @@ class tx_transient_class_registry
 {
   private:
     using list_type = cubmem::forward_list<tx_transient_class_entry>;
-    list_type m_list = list_type (shmem_heap_id (SHMEM_ID_TRAN_TABLE));
+    list_type m_list = list_type (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE));
 
   public:
     using map_func_type = std::function<void (const tx_transient_class_entry &, bool &)>;

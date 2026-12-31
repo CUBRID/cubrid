@@ -48,7 +48,7 @@ namespace
   make_temp_path_string (const char *s)
   {
 #if defined (SERVER_MODE)
-    return filesys::temp_path_string (shmem_heap_id (SHMEM_ID_BOOT_CONFIG), s);
+    return filesys::temp_path_string (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG), s);
 #else
     return filesys::temp_path_string (s);
 #endif
@@ -57,7 +57,7 @@ namespace
   filesys::temp_path_string unique_tmp_filename (const char *prefix="cub_") //generates an unique filename in tmp folder
   {
 #if defined (SERVER_MODE)
-    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
 #endif
     const char *cubrid_tmp = envvar_get (CUBRID_TMP_ENV);
 #ifdef LINUX

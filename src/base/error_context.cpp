@@ -214,7 +214,7 @@ namespace cuberr
 
     char *new_area = NULL;
 #if defined (SERVER_MODE)
-    new_area = (char *) shmem_heap_alloc (SHMEM_ID_ERROR_MGR, new_size);
+    new_area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_ERROR_MGR, new_size);
 #else
     try
       {
@@ -237,7 +237,7 @@ namespace cuberr
 
   context::context (bool automatic_registration, bool logging)
     : m_base_level (m_logging)
-    , m_stack (shmem_heap_id (SHMEM_ID_ERROR_MGR))
+    , m_stack (shmem_heap_id_unlimited (SHMEM_ID_ERROR_MGR))
     , m_spare_level (m_logging)
     , m_spare_depth (0)
     , m_automatic_registration (automatic_registration)

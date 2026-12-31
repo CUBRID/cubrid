@@ -76,7 +76,7 @@ log_global::log_global ()
 #endif /* SERVER_MODE */
      }
   , group_commit_info LOG_GROUP_COMMIT_INFO_INITIALIZER
-  , writer_info (shmem_new (SHMEM_ID_LOG_MGR, logwr_info))
+  , writer_info (shmem_new_unlimited (SHMEM_ID_LOG_MGR, logwr_info))
   , bg_archive_info ()
   , mvcc_table ()
   , unique_stats_table GLOBAL_UNIQUE_STATS_TABLE_INITIALIZER

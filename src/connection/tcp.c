@@ -1280,7 +1280,7 @@ css_transfer_fd (SOCKET server_fd, SOCKET client_fd, unsigned short rid, CSS_SER
   msg.msg_accrights = (caddr_t) & client_fd;
   msg.msg_accrightslen = sizeof (client_fd);
 #else /* LINUX || AIX */
-  if (cmptr == NULL && (cmptr = (struct cmsghdr *) shmem_alloc (SHMEM_ID_COMM_BUF, CONTROLLEN)) == NULL)
+  if (cmptr == NULL && (cmptr = (struct cmsghdr *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, CONTROLLEN)) == NULL)
     {
       return false;
     }

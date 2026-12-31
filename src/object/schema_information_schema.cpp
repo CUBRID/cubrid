@@ -31,7 +31,7 @@ namespace cubschema
   {
     static const cubmem::vector<cubmem::string> names = [] ()
     {
-      const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+      const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
       const char *const raw_names[] =
       {
 	INFO_SCHEMA_COLUMN_PRIVILEGES_NAME,

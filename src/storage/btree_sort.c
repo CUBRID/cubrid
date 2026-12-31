@@ -124,7 +124,7 @@ static_assert (BTSORT_MAX_PARALLEL <= BTSORT_PX_LEADER_FANIN, "the workers may l
     do {                          \
 	for (int i = 0; i < num; i++) {				\
 	    parallel_query::callable_task * task =		\
-	       shmem_new (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, sort_param->px_worker_manager, \
+	       shmem_new_unlimited (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, sort_param->px_worker_manager, \
 	          [p = &px_sort_param[i]] (THREAD_ENTRY &thrd) { \
 	            if (p->qctx != NULL) { workmem_qctx_attach (p->qctx); } \
 	            auto px_qctx_guard = make_scope_exit ([p] () { \

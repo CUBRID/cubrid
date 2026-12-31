@@ -185,7 +185,7 @@ namespace cubscan
       m_tree_height = get_tree_height (*m_specp->m_root_node);
       m_scan_cursor_depth = 0;
 
-      m_scan_cursor = shmem_new_array (SHMEM_ID_XCACHE_META, cursor, m_tree_height);
+      m_scan_cursor = shmem_new_array_unlimited (SHMEM_ID_XCACHE_META, cursor, m_tree_height);
       if (m_scan_cursor == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

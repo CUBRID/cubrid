@@ -229,7 +229,7 @@ namespace cubpl
   bool
   connection_pool::create_new_connection (int index)
   {
-    connection *conn = shmem_new (SHMEM_ID_PL_SERVER, connection, this, index);
+    connection *conn = shmem_new_unlimited (SHMEM_ID_PL_SERVER, connection, this, index);
     if (conn == nullptr)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (connection));

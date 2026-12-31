@@ -55,8 +55,8 @@ log_rv_redo_context::log_rv_redo_context (const log_lsa &end_redo_lsa, log_reade
   , m_reader_fetch_page_mode { fetch_mode }
 {
   /* redo_task is created and destroyed on the boot leader while execute () runs on parallel redo workers. */
-  m_undo_zip.heap_id = shmem_heap_id (SHMEM_ID_LOG_RECOVERY);
-  m_redo_zip.heap_id = shmem_heap_id (SHMEM_ID_LOG_RECOVERY);
+  m_undo_zip.heap_id = shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY);
+  m_redo_zip.heap_id = shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY);
   log_zip_realloc_if_needed (m_undo_zip, LOGAREA_SIZE);
   log_zip_realloc_if_needed (m_redo_zip, LOGAREA_SIZE);
 }

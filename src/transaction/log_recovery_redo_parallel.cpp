@@ -208,8 +208,8 @@ namespace cublog
     , m_perf_stats_definition { perf_stats_async_definition_init_list }
     , m_perf_stats { perf_stats_is_active_for_async (), m_perf_stats_definition }
     , m_redo_context { copy_context }
-    , m_produce_vec (shmem_heap_id (SHMEM_ID_LOG_RECOVERY))
-    , m_consume_vec (shmem_heap_id (SHMEM_ID_LOG_RECOVERY))
+    , m_produce_vec (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY))
+    , m_consume_vec (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY))
     , m_adding_finished { false }
     , m_started { false }
     , m_unapplied_log_lsa { MAX_LSA }
@@ -626,7 +626,7 @@ namespace cublog
     : m_task_count { a_task_count }
     , m_task_state_bookkeeping { a_task_count }
     , m_worker_pool { nullptr }
-    , m_redo_tasks (shmem_heap_id (SHMEM_ID_LOG_RECOVERY))
+    , m_redo_tasks (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY))
     , m_min_unapplied_log_lsa_calculation { a_do_monitor_min_unapplied_log_lsa, a_start_main_thread_log_lsa, m_redo_tasks }
   {
     assert (a_task_count > 0);
@@ -758,7 +758,7 @@ namespace cublog
       perf_stats_async_definition_init_list
     };
 
-    cubmem::vector<cubperf::stat_value> accum_perf_stat_results (shmem_heap_id (SHMEM_ID_LOG_RECOVERY));
+    cubmem::vector<cubperf::stat_value> accum_perf_stat_results (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY));
     accum_perf_stat_results.resize (definition.get_value_count ());
 
     for (auto &redo_task: m_redo_tasks)
@@ -770,7 +770,7 @@ namespace cublog
     // average
     const std::size_t task_count = m_redo_tasks.size ();
     const std::size_t value_count = accum_perf_stat_results.size ();
-    cubmem::vector<cubperf::stat_value> avg_perf_stat_results (shmem_heap_id (SHMEM_ID_LOG_RECOVERY));
+    cubmem::vector<cubperf::stat_value> avg_perf_stat_results (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY));
     avg_perf_stat_results.resize (value_count, 0);
     for (std::size_t idx = 0; idx < value_count; ++idx)
       {
@@ -881,10 +881,10 @@ namespace cublog
 
   reusable_jobs_stack::reusable_jobs_stack ()
     : m_flush_push_at_count { cublog::PARALLEL_REDO_REUSABLE_JOBS_FLUSH_BACK_COUNT }
-    , m_job_pool (shmem_heap_id (SHMEM_ID_LOG_RECOVERY))
-    , m_pop_jobs (shmem_heap_id (SHMEM_ID_LOG_RECOVERY))
-    , m_push_jobs (shmem_heap_id (SHMEM_ID_LOG_RECOVERY))
-    , m_per_task_push_jobs_vec (shmem_heap_id (SHMEM_ID_LOG_RECOVERY))
+    , m_job_pool (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY))
+    , m_pop_jobs (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY))
+    , m_push_jobs (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY))
+    , m_per_task_push_jobs_vec (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY))
   {
   }
 
@@ -910,7 +910,7 @@ namespace cublog
 	m_push_jobs.reserve (m_job_pool.size ());
 
 	m_per_task_push_jobs_vec.resize (a_push_task_count,
-					 job_container_t (shmem_heap_id (SHMEM_ID_LOG_RECOVERY)));
+					 job_container_t (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY)));
 	for (job_container_t &jobs: m_per_task_push_jobs_vec)
 	  {
 	    jobs.reserve (m_flush_push_at_count);

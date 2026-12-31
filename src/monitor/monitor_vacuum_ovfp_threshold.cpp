@@ -161,7 +161,7 @@ ovfp_threshold::alloc_info_mem()
     }
   else
     {
-      pt = (INDEX_OVFP_INFO *) shmem_alloc (SHMEM_ID_PERFMON, sizeof (INDEX_OVFP_INFO));
+      pt = (INDEX_OVFP_INFO *) shmem_alloc_unlimited (SHMEM_ID_PERFMON, sizeof (INDEX_OVFP_INFO));
       assert (pt != NULL);
     }
   return pt;
@@ -457,15 +457,15 @@ ovfp_threshold_mgr::get_class_name_index_name (THREAD_ENTRY *thread_p, BTID *bti
       if (heap_get_indexinfo_of_btid (thread_p, class_oid, btid, NULL, NULL, NULL, NULL, index_name, NULL) != NO_ERROR)
 	{
 	  sprintf (tmp, "(%d, %d|%d)", btid->root_pageid, btid->vfid.volid, btid->vfid.fileid /* BTID_AS_ARGS(btid) */);
-	  *index_name = shmem_strdup (SHMEM_ID_VACUUM, tmp);
+	  *index_name = shmem_strdup_unlimited (SHMEM_ID_VACUUM, tmp);
 	}
     }
   else
     {
       sprintf (tmp, "(%d|%d|%d)", class_oid->volid, class_oid->pageid, class_oid->slotid/* OID_AS_ARGS(class_oid) */);
-      *class_name = shmem_strdup (SHMEM_ID_VACUUM, tmp);
+      *class_name = shmem_strdup_unlimited (SHMEM_ID_VACUUM, tmp);
       sprintf (tmp, "(%d, %d|%d)", btid->root_pageid,  btid->vfid.volid, btid->vfid.fileid/* BTID_AS_ARGS(btid) */);
-      *index_name = shmem_strdup (SHMEM_ID_VACUUM, tmp);
+      *index_name = shmem_strdup_unlimited (SHMEM_ID_VACUUM, tmp);
     }
 }
 

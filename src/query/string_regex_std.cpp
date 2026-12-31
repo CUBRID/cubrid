@@ -123,7 +123,7 @@ namespace cubregex
 #endif
 #if defined (SERVER_MODE)
 	REFPTR (cub_std_regex, reg) = cr->compiled->std_obj =
-					      cubmem::alloc_new<cub_std_regex> (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
+					      cubmem::alloc_new<cub_std_regex> (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META));
 	if (reg == NULL)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cub_std_regex));

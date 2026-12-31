@@ -1506,8 +1506,8 @@ heap_classrepr_initialize_cache (void)
   heap_Classrepr_cache.num_entries = HEAP_CLASSREPR_MAXCACHE;
 
   heap_Classrepr_cache.area =
-    (HEAP_CLASSREPR_ENTRY *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-					  sizeof (HEAP_CLASSREPR_ENTRY) * heap_Classrepr_cache.num_entries);
+    (HEAP_CLASSREPR_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE,
+						    sizeof (HEAP_CLASSREPR_ENTRY) * heap_Classrepr_cache.num_entries);
   if (heap_Classrepr_cache.area == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1534,7 +1534,8 @@ heap_classrepr_initialize_cache (void)
       OID_SET_NULL (&cache_entry[i].class_oid);
       cache_entry[i].max_reprid = DEFAULT_REPR_INCREMENT;
       cache_entry[i].repr =
-	(OR_CLASSREP **) shmem_alloc (SHMEM_ID_HEAP_CACHE, cache_entry[i].max_reprid * sizeof (OR_CLASSREP *));
+	(OR_CLASSREP **) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE,
+						cache_entry[i].max_reprid * sizeof (OR_CLASSREP *));
       if (cache_entry[i].repr == NULL)
 	{
 	  ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1549,8 +1550,8 @@ heap_classrepr_initialize_cache (void)
   /* initialize hash bucket table */
   heap_Classrepr_cache.num_hash = CLASSREPR_HASH_SIZE;
   heap_Classrepr_cache.hash_table =
-    (HEAP_CLASSREPR_HASH *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-					 heap_Classrepr_cache.num_hash * sizeof (HEAP_CLASSREPR_HASH));
+    (HEAP_CLASSREPR_HASH *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE,
+						   heap_Classrepr_cache.num_hash * sizeof (HEAP_CLASSREPR_HASH));
   if (heap_Classrepr_cache.hash_table == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1569,7 +1570,7 @@ heap_classrepr_initialize_cache (void)
 
   /* initialize hash lock table */
   size = thread_num_total_threads () * sizeof (HEAP_CLASSREPR_LOCK);
-  heap_Classrepr_cache.lock_table = (HEAP_CLASSREPR_LOCK *) shmem_alloc (SHMEM_ID_HEAP_CACHE, size);
+  heap_Classrepr_cache.lock_table = (HEAP_CLASSREPR_LOCK *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, size);
   if (heap_Classrepr_cache.lock_table == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1732,7 +1733,7 @@ heap_classrepr_entry_reset (HEAP_CLASSREPR_ENTRY * cache_entry)
 
       t = cache_entry->repr;
       cache_entry->repr =
-	(OR_CLASSREP **) shmem_alloc (SHMEM_ID_HEAP_CACHE, DEFAULT_REPR_INCREMENT * sizeof (OR_CLASSREP *));
+	(OR_CLASSREP **) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, DEFAULT_REPR_INCREMENT * sizeof (OR_CLASSREP *));
       if (cache_entry->repr == NULL)
 	{
 	  /* shrinking is optional; keep the existing larger pointer array */
@@ -2818,7 +2819,7 @@ search_begin:
 	  cache_entry->last_reprid = NULL_REPRID;
 
 	  cache_entry->repr =
-	    (OR_CLASSREP **) shmem_alloc (SHMEM_ID_HEAP_CACHE, (last_reprid + 1) * sizeof (OR_CLASSREP *));
+	    (OR_CLASSREP **) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, (last_reprid + 1) * sizeof (OR_CLASSREP *));
 	  if (cache_entry->repr == NULL)
 	    {
 	      pthread_mutex_unlock (&cache_entry->mutex);
@@ -3610,7 +3611,7 @@ heap_file_order_cache_get (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_CACHE ** cac
       return error_code;
     }
 
-  cache = (HEAP_FILE_ORDER_CACHE *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (HEAP_FILE_ORDER_CACHE));
+  cache = (HEAP_FILE_ORDER_CACHE *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (HEAP_FILE_ORDER_CACHE));
   if (cache == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (HEAP_FILE_ORDER_CACHE));
@@ -3629,7 +3630,8 @@ heap_file_order_cache_get (THREAD_ENTRY * thread_p, HEAP_FILE_ORDER_CACHE ** cac
     {
       /* the private heap belongs to this thread, and the next call may come on another */
       cache->sectors =
-	(FILE_PARTIAL_SECTOR *) shmem_alloc (SHMEM_ID_HEAP_CACHE, collector.nsects * sizeof (FILE_PARTIAL_SECTOR));
+	(FILE_PARTIAL_SECTOR *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE,
+						       collector.nsects * sizeof (FILE_PARTIAL_SECTOR));
       if (cache->sectors == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -8259,7 +8261,7 @@ heap_scancache_start_modify (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * scan_cach
       if (scan_cache->num_btids > 0)
 	{
 	  shmem_delete (SHMEM_ID_HEAP_CACHE, scan_cache->m_index_stats);
-	  scan_cache->m_index_stats = shmem_new (SHMEM_ID_HEAP_CACHE, multi_index_unique_stats);
+	  scan_cache->m_index_stats = shmem_new_unlimited (SHMEM_ID_HEAP_CACHE, multi_index_unique_stats);
 	  if (scan_cache->m_index_stats == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (multi_index_unique_stats));
@@ -12008,7 +12010,7 @@ heap_get_capacity_parallel (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAP
 
 	/* *INDENT-OFF* */
 	parallel_query::callable_task * task =
-	  shmem_new (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, wm,
+	  shmem_new_unlimited (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, wm,
 			[arg = &args[i]] (THREAD_ENTRY &thrd)
 			{
 			  heap_capacity_parallel_worker (thrd, arg);
@@ -12341,7 +12343,7 @@ heap_get_class_name_alloc_if_diff (THREAD_ENTRY * thread_p, const OID * class_oi
 	  /*
 	   * The names are different.. return a copy that must be freed.
 	   */
-	  *classname_out = shmem_strdup (SHMEM_ID_HEAP_CACHE, classname);
+	  *classname_out = shmem_strdup_unlimited (SHMEM_ID_HEAP_CACHE, classname);
 	  if (*classname_out == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -12947,7 +12949,8 @@ heap_attrinfo_recache_record (THREAD_ENTRY * thread_p, REPR_ID reprid, HEAP_CACH
 	  if (attr_info->fetch_copy.area_size < recdes->length)
 	    {
 	      /* the global heap: the attribute cache may be ended on another thread than the one that read it */
-	      char *area = (char *) shmem_realloc (SHMEM_ID_HEAP_CACHE, attr_info->fetch_copy.data, recdes->length);
+	      char *area =
+		(char *) shmem_realloc_unlimited (SHMEM_ID_HEAP_CACHE, attr_info->fetch_copy.data, recdes->length);
 
 	      if (area == NULL)
 		{
@@ -20590,7 +20593,7 @@ heap_get_indexinfo_of_btid (THREAD_ENTRY * thread_p, const OID * class_oid, cons
 
   if (btnamepp && indexp->btname != NULL)
     {
-      *btnamepp = shmem_strdup (SHMEM_ID_HEAP_CACHE, indexp->btname);
+      *btnamepp = shmem_strdup_unlimited (SHMEM_ID_HEAP_CACHE, indexp->btname);
       if (*btnamepp == NULL)
 	{
 	  goto exit_on_error;
@@ -20766,7 +20769,7 @@ heap_get_referenced_by (THREAD_ENTRY * thread_p, OID * class_oid, const OID * ob
 		  new_max_oid = 10;
 		}
 
-	      oid_ptr = (OID *) shmem_realloc (SHMEM_ID_HEAP_CACHE, *oid_list, new_max_oid * sizeof (OID));
+	      oid_ptr = (OID *) shmem_realloc_unlimited (SHMEM_ID_HEAP_CACHE, *oid_list, new_max_oid * sizeof (OID));
 	      if (oid_ptr == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_max_oid * sizeof (OID));
@@ -20831,7 +20834,9 @@ heap_get_referenced_by (THREAD_ENTRY * thread_p, OID * class_oid, const OID * ob
 			      new_max_oid = 10;
 			    }
 
-			  oid_ptr = (OID *) shmem_realloc (SHMEM_ID_HEAP_CACHE, *oid_list, new_max_oid * sizeof (OID));
+			  oid_ptr =
+			    (OID *) shmem_realloc_unlimited (SHMEM_ID_HEAP_CACHE, *oid_list,
+							     new_max_oid * sizeof (OID));
 			  if (oid_ptr == NULL)
 			    {
 			      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -21408,9 +21413,9 @@ heap_bestspace_audit (THREAD_ENTRY * thread_p, HFID * hfid, bool repair, HEAP_BS
 	      if (orphans == NULL)
 		{
 		  orphans =
-		    (HEAP_BSMAP_AUDIT_PAGE *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-							   HEAP_BSMAP_AUDIT_MAX_ORPHANS *
-							   sizeof (HEAP_BSMAP_AUDIT_PAGE));
+		    (HEAP_BSMAP_AUDIT_PAGE *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE,
+								     HEAP_BSMAP_AUDIT_MAX_ORPHANS *
+								     sizeof (HEAP_BSMAP_AUDIT_PAGE));
 		  if (orphans == NULL)
 		    {
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -22589,7 +22594,7 @@ static DISK_ISVALID
 heap_chkreloc_start (HEAP_CHKALL_RELOCOIDS * chk)
 {
   chk->ht =
-    mht_create_on_heap (shmem_heap_id (SHMEM_ID_HEAP_CACHE), "Validate Relocation entries hash table",
+    mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_HEAP_CACHE), "Validate Relocation entries hash table",
 			HEAP_CHK_ADD_UNFOUND_RELOCOIDS, oid_hash, oid_compare_equals);
   if (chk->ht == NULL)
     {
@@ -22601,7 +22606,8 @@ heap_chkreloc_start (HEAP_CHKALL_RELOCOIDS * chk)
     }
 
   chk->unfound_reloc_oids =
-    (OID *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*chk->unfound_reloc_oids) * HEAP_CHK_ADD_UNFOUND_RELOCOIDS);
+    (OID *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE,
+				   sizeof (*chk->unfound_reloc_oids) * HEAP_CHK_ADD_UNFOUND_RELOCOIDS);
   if (chk->unfound_reloc_oids == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -22863,7 +22869,7 @@ heap_chkreloc_next (THREAD_ENTRY * thread_p, HEAP_CHKALL_RELOCOIDS * chk, PAGE_P
 	      /*
 	       * Add it to hash table
 	       */
-	      forward = (HEAP_CHK_RELOCOID *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (HEAP_CHK_RELOCOID));
+	      forward = (HEAP_CHK_RELOCOID *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (HEAP_CHK_RELOCOID));
 	      if (forward == NULL)
 		{
 		  /*
@@ -23019,7 +23025,7 @@ heap_chkreloc_next (THREAD_ENTRY * thread_p, HEAP_CHKALL_RELOCOIDS * chk, PAGE_P
 		   */
 		  i = (sizeof (*chk->unfound_reloc_oids) * (chk->max_unfound_reloc + HEAP_CHK_ADD_UNFOUND_RELOCOIDS));
 
-		  ptr = shmem_realloc (SHMEM_ID_HEAP_CACHE, chk->unfound_reloc_oids, i);
+		  ptr = shmem_realloc_unlimited (SHMEM_ID_HEAP_CACHE, chk->unfound_reloc_oids, i);
 		  if (ptr == NULL)
 		    {
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) i);
@@ -23111,7 +23117,7 @@ heap_chnguess_initialize (void)
 
   /* Build the hash table from OID to CHN */
   heap_Guesschn_area.ht =
-    mht_create_on_heap (shmem_heap_id (SHMEM_ID_HEAP_CACHE), "Memory hash OID to chn at clients",
+    mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_HEAP_CACHE), "Memory hash OID to chn at clients",
 			HEAP_CHNGUESS_MAXENTRIES, oid_hash, oid_compare_equals);
   if (heap_Guesschn_area.ht == NULL)
     {
@@ -23119,8 +23125,8 @@ heap_chnguess_initialize (void)
     }
 
   heap_Guesschn_area.entries =
-    (HEAP_CHNGUESS_ENTRY *) shmem_alloc (SHMEM_ID_HEAP_CACHE,
-					 sizeof (HEAP_CHNGUESS_ENTRY) * heap_Guesschn_area.num_entries);
+    (HEAP_CHNGUESS_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE,
+						   sizeof (HEAP_CHNGUESS_ENTRY) * heap_Guesschn_area.num_entries);
   if (heap_Guesschn_area.entries == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -23130,7 +23136,8 @@ heap_chnguess_initialize (void)
     }
 
   heap_Guesschn_area.bitindex =
-    (unsigned char *) shmem_alloc (SHMEM_ID_HEAP_CACHE, heap_Guesschn_area.nbytes * heap_Guesschn_area.num_entries);
+    (unsigned char *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE,
+					     heap_Guesschn_area.nbytes * heap_Guesschn_area.num_entries);
   if (heap_Guesschn_area.bitindex == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -23210,7 +23217,7 @@ heap_chnguess_realloc (void)
   heap_Guesschn->num_clients = HEAP_NBYTES_TO_NBITS (heap_Guesschn->nbytes);
 
   heap_Guesschn->bitindex =
-    (unsigned char *) shmem_alloc (SHMEM_ID_HEAP_CACHE, heap_Guesschn->nbytes * heap_Guesschn->num_entries);
+    (unsigned char *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, heap_Guesschn->nbytes * heap_Guesschn->num_entries);
   if (heap_Guesschn->bitindex == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -24453,7 +24460,7 @@ heap_bsmap_load_pages (THREAD_ENTRY * thread_p, const HFID * hfid, PGBUF_WATCHER
     }
   listed = MIN (hdr->bsmap_num_pages, max_pages);
   vpid = hdr->bsmap_first_vpid;
-  *pages = (VPID *) shmem_alloc (SHMEM_ID_BESTSPACE, listed * sizeof (VPID));
+  *pages = (VPID *) shmem_alloc_unlimited (SHMEM_ID_BESTSPACE, listed * sizeof (VPID));
   if (*pages == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (listed * sizeof (VPID)));
@@ -27105,16 +27112,16 @@ heap_bestspace_daemon_init (void)
 
   assert (heap_Bestspace_daemon == NULL);
   heap_Bestspace_daemon_context_manager =
-    cubmem::alloc_new < heap_bestspace_daemon_context_manager > (shmem_get_heap_id (SHMEM_ID_BESTSPACE));
-  task = cubmem::alloc_new < heap_bestspace_daemon_task > (shmem_get_heap_id (SHMEM_ID_BESTSPACE));
+    cubmem::alloc_new < heap_bestspace_daemon_context_manager > (shmem_get_heap_id_unlimited (SHMEM_ID_BESTSPACE));
+  task = cubmem::alloc_new < heap_bestspace_daemon_task > (shmem_get_heap_id_unlimited (SHMEM_ID_BESTSPACE));
   heap_Bestspace_daemon = cubthread::get_manager ()->create_daemon (looper, task, "heap-bestspace",
 								    heap_Bestspace_daemon_context_manager);
   if (heap_Bestspace_daemon == NULL)
     {
       /* no thread entry left: the maps work without the daemon */
       assert (false);
-      cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_BESTSPACE), task);
-      cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_BESTSPACE), heap_Bestspace_daemon_context_manager);
+      cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_BESTSPACE), task);
+      cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_BESTSPACE), heap_Bestspace_daemon_context_manager);
       heap_Bestspace_daemon_context_manager = NULL;
     }
 #endif /* SERVER_MODE */
@@ -27137,7 +27144,7 @@ heap_bestspace_daemon_destroy (void)
     }
   if (heap_Bestspace_daemon_context_manager != NULL)
     {
-      cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_BESTSPACE), heap_Bestspace_daemon_context_manager);
+      cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_BESTSPACE), heap_Bestspace_daemon_context_manager);
       heap_Bestspace_daemon_context_manager = NULL;
     }
 #endif /* SERVER_MODE */
@@ -28246,7 +28253,7 @@ heap_set_autoincrement_value (THREAD_ENTRY * thread_p, HEAP_CACHE_ATTRINFO * att
 		    }
 		}
 
-	      serial_name_local = shmem_strdup (SHMEM_ID_CATALOG_REPR, serial_name);
+	      serial_name_local = shmem_strdup_unlimited (SHMEM_ID_CATALOG_REPR, serial_name);
 	      if (serial_name_local == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (serial_name) + 1);
@@ -36044,7 +36051,7 @@ heap_get_class_info_from_record (THREAD_ENTRY * thread_p, const OID * class_oid,
     {
       const char *name = or_class_name (&recdes);
       size_t name_len = strlen (name) + 1;
-      *classname = shmem_strdup (SHMEM_ID_HEAP_CACHE, name);
+      *classname = shmem_strdup_unlimited (SHMEM_ID_HEAP_CACHE, name);
       if (*classname == NULL)
 	{
 	  (void) heap_scancache_end (thread_p, &scan_cache);
@@ -36071,7 +36078,7 @@ static void *
 heap_hfid_table_entry_alloc (void)
 {
   HEAP_HFID_TABLE_ENTRY *new_entry =
-    (HEAP_HFID_TABLE_ENTRY *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (HEAP_HFID_TABLE_ENTRY));
+    (HEAP_HFID_TABLE_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (HEAP_HFID_TABLE_ENTRY));
 
   if (new_entry == NULL)
     {
@@ -36334,7 +36341,7 @@ heap_vacuum_all_objects (THREAD_ENTRY * thread_p, HEAP_SCANCACHE * upd_scancache
   memset (&worker, 0, sizeof (worker));
   max_num_slots = IO_MAX_PAGE_SIZE / sizeof (SPAGE_SLOT);
   worker.heap_objects =
-    (VACUUM_HEAP_OBJECT *) shmem_alloc (SHMEM_ID_VACUUM, max_num_slots * sizeof (VACUUM_HEAP_OBJECT));
+    (VACUUM_HEAP_OBJECT *) shmem_alloc_unlimited (SHMEM_ID_VACUUM, max_num_slots * sizeof (VACUUM_HEAP_OBJECT));
   if (worker.heap_objects == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

@@ -160,9 +160,9 @@ TEST_CASE ("the block is freed when the constructor throws", "[memory_wrapper]")
   }) < static_cast<std::int64_t> (sizeof (throwing_object<64>) * count / 10));
 }
 
-TEST_CASE ("cubmem::alloc_new and shmem_new keep the alignment of the type", "[memory_wrapper]")
+TEST_CASE ("cubmem::alloc_new and shmem_new_unlimited keep the alignment of the type", "[memory_wrapper]")
 {
-  const HL_HEAPID hid = shmem_get_heap_id (SHMEM_ID_CPP_RUNTIME);
+  const HL_HEAPID hid = shmem_get_heap_id_unlimited (SHMEM_ID_CPP_RUNTIME);
   std::vector<aligned_object *> alloc_objs;
   std::vector<aligned_object *> alloc_arrs;
   std::vector<aligned_object *> shmem_objs;
@@ -172,8 +172,8 @@ TEST_CASE ("cubmem::alloc_new and shmem_new keep the alignment of the type", "[m
     {
       alloc_objs.push_back (cubmem::alloc_new<aligned_object> (hid));
       alloc_arrs.push_back (cubmem::alloc_new_array<aligned_object> (hid, 3));
-      shmem_objs.push_back (shmem_new (SHMEM_ID_CPP_RUNTIME, aligned_object));
-      shmem_arrs.push_back (shmem_new_array (SHMEM_ID_CPP_RUNTIME, aligned_object, 3));
+      shmem_objs.push_back (shmem_new_unlimited (SHMEM_ID_CPP_RUNTIME, aligned_object));
+      shmem_arrs.push_back (shmem_new_array_unlimited (SHMEM_ID_CPP_RUNTIME, aligned_object, 3));
     }
 
   for (int i = 0; i < 64; i++)
@@ -193,9 +193,9 @@ TEST_CASE ("cubmem::alloc_new and shmem_new keep the alignment of the type", "[m
     }
 }
 
-TEST_CASE ("cubmem::alloc_new and shmem_new free the block when the constructor throws", "[memory_wrapper]")
+TEST_CASE ("cubmem::alloc_new and shmem_new_unlimited free the block when the constructor throws", "[memory_wrapper]")
 {
-  const HL_HEAPID hid = shmem_get_heap_id (SHMEM_ID_CPP_RUNTIME);
+  const HL_HEAPID hid = shmem_get_heap_id_unlimited (SHMEM_ID_CPP_RUNTIME);
   const int count = 1000;
 
   CHECK (construct_and_throw (count, [hid] ()
@@ -210,12 +210,12 @@ TEST_CASE ("cubmem::alloc_new and shmem_new free the block when the constructor 
 
   CHECK (construct_and_throw (count, [] ()
   {
-    shmem_delete (SHMEM_ID_CPP_RUNTIME, shmem_new (SHMEM_ID_CPP_RUNTIME, throwing_object<16>, true));
+    shmem_delete (SHMEM_ID_CPP_RUNTIME, shmem_new_unlimited (SHMEM_ID_CPP_RUNTIME, throwing_object<16>, true));
   }) < static_cast<std::int64_t> (sizeof (throwing_object<16>) * count / 10));
 
   CHECK (construct_and_throw (count, [] ()
   {
-    shmem_delete (SHMEM_ID_CPP_RUNTIME, shmem_new (SHMEM_ID_CPP_RUNTIME, throwing_object<64>, true));
+    shmem_delete (SHMEM_ID_CPP_RUNTIME, shmem_new_unlimited (SHMEM_ID_CPP_RUNTIME, throwing_object<64>, true));
   }) < static_cast<std::int64_t> (sizeof (throwing_object<64>) * count / 10));
 
   CHECK (construct_and_throw (count, [hid] ()
@@ -230,7 +230,7 @@ TEST_CASE ("cubmem::alloc_new and shmem_new free the block when the constructor 
   {
     throwing_array_element::s_construct_calls = 0;
     throwing_array_element::s_throw_on = 3;
-    shmem_delete_array (SHMEM_ID_CPP_RUNTIME, shmem_new_array (SHMEM_ID_CPP_RUNTIME, throwing_array_element, 5));
+    shmem_delete_array (SHMEM_ID_CPP_RUNTIME, shmem_new_array_unlimited (SHMEM_ID_CPP_RUNTIME, throwing_array_element, 5));
   }) < static_cast<std::int64_t> (sizeof (throwing_array_element) * 5 * count / 10));
   CHECK (throwing_array_element::s_live_count == 0);
 }

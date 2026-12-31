@@ -961,7 +961,7 @@ boot_make_temp_volume_fullname (char *temp_vol_fullname, VOLID temp_volid)
 
   temp_vol_fullname[0] = '\0';
 
-  alloc_tempath = (char *) shmem_alloc (SHMEM_ID_BOOT_CONFIG, strlen (boot_Db_full_name) + 1);
+  alloc_tempath = (char *) shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, strlen (boot_Db_full_name) + 1);
   if (alloc_tempath == NULL)
     {
       return;
@@ -1165,7 +1165,7 @@ boot_remove_temp_volumes (THREAD_ENTRY * thread_p)
    */
 
   /* Use the directory where the primary volume is located */
-  alloc_tempath = (char *) shmem_alloc (SHMEM_ID_BOOT_CONFIG, strlen (boot_Db_full_name) + 1);
+  alloc_tempath = (char *) shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, strlen (boot_Db_full_name) + 1);
   if (alloc_tempath == NULL)
     {
       return;
@@ -2857,7 +2857,7 @@ error:
   prev_err_msg = (char *) er_msg ();
   if (prev_err_msg != NULL)
     {
-      prev_err_msg = shmem_strdup (SHMEM_ID_BOOT_CONFIG, prev_err_msg);
+      prev_err_msg = shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, prev_err_msg);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_RESTART_SERVER, 1,
 	      prev_err_msg != NULL ? prev_err_msg : "");
       shmem_free_and_init (prev_err_msg);

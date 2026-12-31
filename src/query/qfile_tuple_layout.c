@@ -108,7 +108,8 @@ qfile_type_list_alloc (QFILE_TUPLE_VALUE_TYPE_LIST * type_list, int type_cnt, in
   if (type_cnt > 0)
     {
       type_list->domp =
-	(TP_DOMAIN **) shmem_alloc (SHMEM_ID_LIST_CACHE, type_cnt * (sizeof (TP_DOMAIN *) + sizeof (QFILE_COL_LAYOUT)));
+	(TP_DOMAIN **) shmem_alloc_unlimited (SHMEM_ID_LIST_CACHE,
+					      type_cnt * (sizeof (TP_DOMAIN *) + sizeof (QFILE_COL_LAYOUT)));
       if (type_list->domp == NULL)
 	{
 	  return ER_FAILED;
@@ -247,7 +248,7 @@ qfile_type_list_check (const QFILE_TUPLE_VALUE_TYPE_LIST * type_list)
     }
 
   column_layout_array =
-    (QFILE_COL_LAYOUT *) shmem_alloc (SHMEM_ID_LIST_CACHE, type_list->type_cnt * sizeof (QFILE_COL_LAYOUT));
+    (QFILE_COL_LAYOUT *) shmem_alloc_unlimited (SHMEM_ID_LIST_CACHE, type_list->type_cnt * sizeof (QFILE_COL_LAYOUT));
   if (column_layout_array == NULL)
     {
       return true;		/* cannot check; do not fail the caller for that */

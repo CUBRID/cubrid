@@ -51,7 +51,7 @@ namespace test_lockfree
   test_lf_heap_id (void)
   {
 #if defined (SERVER_MODE)
-    return shmem_get_heap_id (SHMEM_ID_LOCK_TABLE);
+    return shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE);
 #else
     return 0;
 #endif

@@ -2344,7 +2344,7 @@ sync_allocate_sync_stats_chunk (void)
 {
   SYNC_STATS_CHUNK *p;
 
-  p = (SYNC_STATS_CHUNK *) shmem_alloc (SHMEM_ID_THREAD_MGR, sizeof (SYNC_STATS_CHUNK));
+  p = (SYNC_STATS_CHUNK *) shmem_alloc_unlimited (SHMEM_ID_THREAD_MGR, sizeof (SYNC_STATS_CHUNK));
   if (p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SYNC_STATS_CHUNK));

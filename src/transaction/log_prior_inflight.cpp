@@ -309,7 +309,7 @@ namespace
 #if defined (SERVER_MODE)
     if (bypass_limit)
       {
-	shmem_charge_external_no_limit (size);
+	shmem_charge_external_unlimited (size);
       }
     else if (!shmem_try_charge_external (size, true))
       {
@@ -566,7 +566,7 @@ namespace
 	    log_prior_check_can_drain (thread_p);
 #endif
 	    /* Drain once without sleeping; if shared_memory_limit is still full, bypass it immediately via
-	     * shmem_charge_external_no_limit () instead of sleeping up to 10s while holding a page latch. */
+	     * shmem_charge_external_unlimited () instead of sleeping up to 10s while holding a page latch. */
 	    const int drain_spare = (size_class == 0 && !is_critical)
 				    ? log_prior_noncritical_spare_floor ()
 				    : log_prior_spare_count (size_class);
@@ -1097,8 +1097,8 @@ log_prior_inflight_initialize ()
 
   try
     {
-      table = shmem_new (SHMEM_ID_TRAN_TABLE, lockfree::tran::table, cubthread::get_thread_entry_lftransys (),
-			 log_Inflight_no_owner);
+      table = shmem_new_unlimited (SHMEM_ID_TRAN_TABLE, lockfree::tran::table, cubthread::get_thread_entry_lftransys (),
+				   log_Inflight_no_owner);
     }
   catch (const std::bad_alloc &)
     {

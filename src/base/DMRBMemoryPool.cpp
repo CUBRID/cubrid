@@ -32,13 +32,13 @@ namespace cubbase
 {
   DMRBMemoryPool::DMRBMemoryPool (std::size_t capacity)
     : DMRB<false> (capacity)
-    , m_free (shmem_heap_id (SHMEM_ID_COMM_BUF))
+    , m_free (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
   {
   }
 
   DMRBMemoryPool::DMRBMemoryPool ()
     : DMRB<false> ()
-    , m_free (shmem_heap_id (SHMEM_ID_COMM_BUF))
+    , m_free (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
   {
   }
 

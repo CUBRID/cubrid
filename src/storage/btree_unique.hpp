@@ -108,7 +108,7 @@ class multi_index_unique_stats
     void copy_to (multi_index_unique_stats &dest) const;
 
   private:
-    container_type m_stats_map { shmem_heap_id (SHMEM_ID_HEAP_CACHE) };
+    container_type m_stats_map { shmem_heap_id_unlimited (SHMEM_ID_HEAP_CACHE) };
 };
 
 #endif // !_BTREE_UNIQUE_HPP_

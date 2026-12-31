@@ -54,7 +54,7 @@ namespace cubmonitor
 	std::size_t tran_count = NUM_NORMAL_TRANS;
 
 	// all transaction start with invalid sheets
-	s_transaction_sheets = shmem_new_array (SHMEM_ID_PERFMON, transaction_sheet, tran_count);
+	s_transaction_sheets = shmem_new_array_unlimited (SHMEM_ID_PERFMON, transaction_sheet, tran_count);
 	if (s_transaction_sheets == NULL)
 	  {
 	    return;

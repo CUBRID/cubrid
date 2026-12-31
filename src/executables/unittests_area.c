@@ -278,7 +278,9 @@ test_area (AREA_CREATE_INFO * info, int nthreads, void *(*proc) (void *))
   /* initialization */
   area_init ();
 
-  area = area_create_on_heap (shmem_get_heap_id (SHMEM_ID_VALUE_AREA), info->name, info->entry_size, info->alloc_cnt);
+  area =
+    area_create_on_heap (shmem_get_heap_id_unlimited (SHMEM_ID_VALUE_AREA), info->name, info->entry_size,
+			 info->alloc_cnt);
   if (area == NULL)
     {
       return fail ("area create fail");

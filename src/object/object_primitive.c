@@ -1920,7 +1920,8 @@ int
 pr_area_init (void)
 {
   Value_area =
-    area_create_on_heap (shmem_heap_id (SHMEM_ID_VALUE_AREA), "Value containers", sizeof (DB_VALUE), VALUE_AREA_COUNT);
+    area_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_VALUE_AREA), "Value containers", sizeof (DB_VALUE),
+			 VALUE_AREA_COUNT);
   if (Value_area == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -15391,7 +15392,7 @@ pr_get_compression_length (const char *string, int str_length)
   // *INDENT-ON*
 #if defined (SERVER_MODE)
   HL_HEAPID tmp_heap_id = (memseg_is_request_thread () && db_get_request_heap () != 0)
-    ? db_get_request_heap () : shmem_get_heap_id (SHMEM_ID_VALUE_AREA);
+    ? db_get_request_heap () : shmem_get_heap_id_unlimited (SHMEM_ID_VALUE_AREA);
   compressed_string = (char *) memseg_alloc (tmp_heap_id, compress_buffer_size);
 #else
   compressed_string = (char *) malloc (compress_buffer_size);
@@ -15495,7 +15496,7 @@ pr_get_size_and_write_string_to_buffer (struct or_buf *buf, char *val_p, DB_VALU
   // *INDENT-ON*
 #if defined (SERVER_MODE)
   tmp_heap_id = (memseg_is_request_thread () && db_get_request_heap () != 0)
-    ? db_get_request_heap () : shmem_get_heap_id (SHMEM_ID_VALUE_AREA);
+    ? db_get_request_heap () : shmem_get_heap_id_unlimited (SHMEM_ID_VALUE_AREA);
   compressed_string = (char *) memseg_alloc (tmp_heap_id, compress_buffer_size);
 #else
   compressed_string = (char *) malloc (compress_buffer_size);

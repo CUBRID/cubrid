@@ -44,7 +44,7 @@ namespace parallel_query
     /* shared, read-only state of one parallel merge run (owned by the coordinator) */
     struct merge_manager
     {
-      explicit merge_manager (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+      explicit merge_manager (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
 	: m_outputs (heap_id)
       {
       }

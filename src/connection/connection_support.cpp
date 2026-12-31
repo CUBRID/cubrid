@@ -801,7 +801,7 @@ alloc_vector_buffer (void)
   if (css_Vector_buffer == NULL)
     {
       r = pthread_cond_init (&css_Vector_buffer_cond, NULL);
-      css_Vector_buffer = (char *) shmem_alloc (SHMEM_ID_COMM_BUF, CSS_NUM_INTERNAL_VECTOR_BUF * CSS_VECTOR_SIZE);
+      css_Vector_buffer = (char *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, CSS_NUM_INTERNAL_VECTOR_BUF * CSS_VECTOR_SIZE);
 
       if (css_Vector_buffer == NULL)
 	{
@@ -2071,7 +2071,7 @@ css_read_ip_info (IP_INFO **out_ip_info, char *filename)
 
   is_current_db_section = false;
 
-  ip_info = (IP_INFO *) shmem_alloc (SHMEM_ID_CONN_TABLE, sizeof (IP_INFO));
+  ip_info = (IP_INFO *) shmem_alloc_unlimited (SHMEM_ID_CONN_TABLE, sizeof (IP_INFO));
   if (ip_info == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (IP_INFO));
@@ -2081,7 +2081,7 @@ css_read_ip_info (IP_INFO **out_ip_info, char *filename)
 
   ip_info->num_list = 0;
   ip_address_list_buffer_size = INITIAL_IP_NUM * IP_BYTE_COUNT;
-  ip_info->address_list = (unsigned char *) shmem_alloc (SHMEM_ID_CONN_TABLE, ip_address_list_buffer_size);
+  ip_info->address_list = (unsigned char *) shmem_alloc_unlimited (SHMEM_ID_CONN_TABLE, ip_address_list_buffer_size);
 
   if (ip_info->address_list == NULL)
     {
@@ -2139,7 +2139,7 @@ css_read_ip_info (IP_INFO **out_ip_info, char *filename)
       if (address_index >= ip_address_list_buffer_size)
 	{
 	  ip_address_list_buffer_size *= 2;
-	  unsigned char *new_list = (unsigned char *) shmem_realloc (SHMEM_ID_CONN_TABLE, ip_info->address_list,
+	  unsigned char *new_list = (unsigned char *) shmem_realloc_unlimited (SHMEM_ID_CONN_TABLE, ip_info->address_list,
 				    ip_address_list_buffer_size);
 	  if (new_list == NULL)
 	    {

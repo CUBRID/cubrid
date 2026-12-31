@@ -991,7 +991,7 @@ catalog_free_key_list (CATALOG_CLASS_ID_LIST * class_id_list)
 static void *
 catalog_entry_alloc (void)
 {
-  return shmem_alloc (SHMEM_ID_CATALOG_REPR, sizeof (CATALOG_ENTRY));
+  return shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, sizeof (CATALOG_ENTRY));
 }
 
 /*
@@ -4384,7 +4384,7 @@ catalog_get_representation_directory (THREAD_ENTRY * thread_p, OID * class_id_p,
 
   *repr_count_p = item_count;
   buf_size = *repr_count_p * sizeof (REPR_ID);
-  *repr_id_set_p = (REPR_ID *) shmem_alloc (SHMEM_ID_CATALOG_REPR, buf_size);
+  *repr_id_set_p = (REPR_ID *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, buf_size);
   if (*repr_id_set_p == NULL)
     {
       pgbuf_unfix_and_init (thread_p, page_p);

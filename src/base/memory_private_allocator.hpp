@@ -362,7 +362,7 @@ namespace cubmem
   req_heap_id (shmem_id_t fallback_id) noexcept
   {
     HL_HEAPID hid = db_get_request_heap ();
-    return cubmem::heap_id ((hid != 0) ? hid : shmem_get_heap_id_inline (fallback_id));
+    return cubmem::heap_id ((hid != 0) ? hid : shmem_get_heap_id_inline_unlimited (fallback_id));
   }
 
   inline cubmem::heap_id
@@ -375,7 +375,7 @@ namespace cubmem
       }
 #endif
     return cubmem::heap_id ((private_heap_id != 0 && (private_heap_id & MEMSEG_TAG_MASK) == 0)
-			    ? private_heap_id : shmem_get_heap_id_inline (fallback_id));
+			    ? private_heap_id : shmem_get_heap_id_inline_unlimited (fallback_id));
   }
 #else /* !SERVER_MODE */
   inline cubmem::heap_id
@@ -431,7 +431,7 @@ namespace cubmem
   qctx_heap_id (workmem_query_ctx_t *qctx, shmem_id_t fallback_id) noexcept
   {
 #if defined (SERVER_MODE)
-    return (qctx != nullptr) ? cubmem::heap_id (workmem_qctx_to_heap_id (qctx)) : shmem_heap_id (fallback_id);
+    return (qctx != nullptr) ? cubmem::heap_id (workmem_qctx_to_heap_id (qctx)) : shmem_heap_id_unlimited (fallback_id);
 #else
     (void) qctx;
     (void) fallback_id;
@@ -443,7 +443,7 @@ namespace cubmem
   // Ownership rule: a private heap (cubmem::req_heap_id (...), own_heap_id) goes only to a container on the stack of
   // one function, or to a member of an object that itself never leaves one thread. A member of a struct that a task,
   // a queue, a session, or a VAL_DESCR can hold gets workmem_qctx_to_heap_id (qctx), workmem_session_to_heap_id (sheap),
-  // or shmem_heap_id (<OWNER>).
+  // or shmem_heap_id_unlimited (<OWNER>).
   template <typename T>
   struct vector : public std::vector<T, alloc_type<T>>
   {
@@ -1887,7 +1887,7 @@ namespace cubmem
     HL_HEAPID save_id;
 
     // Switch to shared heap for heap cache / sorted bulk insert
-    save_id = db_change_private_heap (NULL, shmem_heap_id (SHMEM_ID_HEAP_CACHE));
+    save_id = db_change_private_heap (NULL, shmem_heap_id_unlimited (SHMEM_ID_HEAP_CACHE));
 
     func (std::forward < Args > (args)...);
 
@@ -1900,14 +1900,14 @@ namespace cubmem
  * SERVER_MODE uses cubmem::alloc_new/alloc_delete on the named shared heap;
  * SA_MODE and CS_MODE keep plain new/delete. */
 #if defined (SERVER_MODE)
-#define shmem_new(id, T, ...)       cubmem::alloc_new<T> (shmem_get_heap_id (id), ##__VA_ARGS__)
-#define shmem_delete(id, p)         cubmem::alloc_delete (shmem_get_heap_id (id), (p))
-#define shmem_new_array(id, T, n)   cubmem::alloc_new_array<T> (shmem_get_heap_id (id), (n))
-#define shmem_delete_array(id, p)   cubmem::alloc_delete_array (shmem_get_heap_id (id), (p))
+#define shmem_new_unlimited(id, T, ...)       cubmem::alloc_new<T> (shmem_get_heap_id_unlimited (id), ##__VA_ARGS__)
+#define shmem_delete(id, p)         cubmem::alloc_delete (shmem_get_heap_id_unlimited (id), (p))
+#define shmem_new_array_unlimited(id, T, n)   cubmem::alloc_new_array<T> (shmem_get_heap_id_unlimited (id), (n))
+#define shmem_delete_array(id, p)   cubmem::alloc_delete_array (shmem_get_heap_id_unlimited (id), (p))
 #else /* !SERVER_MODE */
-#define shmem_new(id, T, ...)       new T (__VA_ARGS__)
+#define shmem_new_unlimited(id, T, ...)       new T (__VA_ARGS__)
 #define shmem_delete(id, p)         delete (p)
-#define shmem_new_array(id, T, n)   new T[n] ()
+#define shmem_new_array_unlimited(id, T, n)   new T[n] ()
 #define shmem_delete_array(id, p)   delete[] (p)
 #endif /* !SERVER_MODE */
 

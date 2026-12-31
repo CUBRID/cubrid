@@ -869,7 +869,7 @@ namespace test_lockfree
       clock_type::time_point init_start = clock_type::now ();
       lockfree::tran::system transys { equalize_width (sp.m_threads),
 #if defined (SERVER_MODE)
-				       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				       0
 #endif
@@ -912,7 +912,7 @@ namespace test_lockfree
       lf_tran_system transys;
       lf_tran_system_init_on_heap (&transys, (int) sp.m_threads,
 #if defined (SERVER_MODE)
-				   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				   0
 #endif
@@ -1752,7 +1752,7 @@ namespace test_lockfree
 	{
 	  lockfree::tran::system transys { 1,
 #if defined (SERVER_MODE)
-					   shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+					   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 					   0
 #endif
@@ -1781,7 +1781,7 @@ namespace test_lockfree
 	  lf_tran_system transys;
 	  lf_tran_system_init_on_heap (&transys, 1,
 #if defined (SERVER_MODE)
-				       shmem_get_heap_id (SHMEM_ID_LOCK_TABLE)
+				       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
 #else
 				       0
 #endif

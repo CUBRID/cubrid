@@ -339,7 +339,7 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
 	}
       else
 	{
-	  query_p = (QMGR_QUERY_ENTRY *) shmem_alloc_refusable (SHMEM_ID_QUERY_MGR, sizeof (QMGR_QUERY_ENTRY));
+	  query_p = (QMGR_QUERY_ENTRY *) shmem_alloc_limited (SHMEM_ID_QUERY_MGR, sizeof (QMGR_QUERY_ENTRY));
 	  if (query_p == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QMGR_QUERY_ENTRY));
@@ -865,12 +865,13 @@ qmgr_allocate_tran_entries (THREAD_ENTRY * thread_p, int num_new_entries)
   tran_entry_size = num_new_entries * sizeof (QMGR_TRAN_ENTRY);
   if (qmgr_Query_table.tran_entries_p == NULL)
     {
-      qmgr_Query_table.tran_entries_p = (QMGR_TRAN_ENTRY *) shmem_alloc (SHMEM_ID_QUERY_MGR, tran_entry_size);
+      qmgr_Query_table.tran_entries_p = (QMGR_TRAN_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_QUERY_MGR, tran_entry_size);
     }
   else
     {
       qmgr_Query_table.tran_entries_p =
-	(QMGR_TRAN_ENTRY *) shmem_realloc (SHMEM_ID_QUERY_MGR, qmgr_Query_table.tran_entries_p, tran_entry_size);
+	(QMGR_TRAN_ENTRY *) shmem_realloc_unlimited (SHMEM_ID_QUERY_MGR, qmgr_Query_table.tran_entries_p,
+						     tran_entry_size);
     }
 
   if (qmgr_Query_table.tran_entries_p == NULL)
@@ -1402,7 +1403,7 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
     }
 
   /* Reserve the cloned QFILE_LIST_ID before execution so DML cannot commit work and then fail allocating it. */
-  prealloc_clone = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, DB_SIZEOF (QFILE_LIST_ID));
+  prealloc_clone = (QFILE_LIST_ID *) shmem_alloc_unlimited (SHMEM_ID_LIST_CACHE, DB_SIZEOF (QFILE_LIST_ID));
   if (prealloc_clone == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) DB_SIZEOF (QFILE_LIST_ID));
@@ -2291,7 +2292,7 @@ qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VAL
   size = DB_ALIGN (sizeof (LOG_BIND_VALUES), MAX_ALIGNMENT);
   max_size = (int) MIN (size + (INT64) ends[count - 1] + count * (INT64) (sizeof (head) + MAX_ALIGNMENT),
 			LOG_BIND_STATEMENT_MAX_KEPT);
-  block = (LOG_BIND_VALUES *) shmem_alloc (SHMEM_ID_TRAN_TABLE, max_size);
+  block = (LOG_BIND_VALUES *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, max_size);
   if (block == NULL)
     {
       return;
@@ -2328,7 +2329,7 @@ qmgr_keep_bind_values_for_logs (THREAD_ENTRY * thread_p, int count, const DB_VAL
 
   if (size < max_size / 2)
     {
-      smaller = (LOG_BIND_VALUES *) shmem_realloc (SHMEM_ID_TRAN_TABLE, block, size);
+      smaller = (LOG_BIND_VALUES *) shmem_realloc_unlimited (SHMEM_ID_TRAN_TABLE, block, size);
       block = (smaller != NULL) ? smaller : block;
     }
   tdes->bind_history[tdes->num_exec_queries - 1] = block;
@@ -3239,7 +3240,8 @@ qmgr_add_modified_class (THREAD_ENTRY * thread_p, const OID * class_oid_p)
   tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
   if (tran_entry_p->modified_classes_p == NULL)
     {
-      tran_entry_p->modified_classes_p = (OID_BLOCK_LIST *) shmem_alloc (SHMEM_ID_QUERY_MGR, sizeof (OID_BLOCK_LIST));
+      tran_entry_p->modified_classes_p =
+	(OID_BLOCK_LIST *) shmem_alloc_unlimited (SHMEM_ID_QUERY_MGR, sizeof (OID_BLOCK_LIST));
       if (tran_entry_p->modified_classes_p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OID_BLOCK_LIST));
@@ -3272,7 +3274,9 @@ qmgr_add_modified_class (THREAD_ENTRY * thread_p, const OID * class_oid_p)
 	{
 	  oid_block_p->oid_array[oid_block_p->last_oid_idx++] = *class_oid_p;
 	}
-      else if ((oid_block_p->next = (OID_BLOCK_LIST *) shmem_alloc (SHMEM_ID_QUERY_MGR, sizeof (OID_BLOCK_LIST))))
+      else
+	if ((oid_block_p->next =
+	     (OID_BLOCK_LIST *) shmem_alloc_unlimited (SHMEM_ID_QUERY_MGR, sizeof (OID_BLOCK_LIST))))
 	{
 	  oid_block_p = oid_block_p->next;
 	  oid_block_p->last_oid_idx = 0;
@@ -3620,7 +3624,7 @@ qmgr_allocate_tempfile_with_buffer_qctx (THREAD_ENTRY * thread_p, workmem_query_
     }
   else
     {
-      tempfile_p = (QMGR_TEMP_FILE *) shmem_alloc (SHMEM_ID_QUERY_MGR, size);
+      tempfile_p = (QMGR_TEMP_FILE *) shmem_alloc_unlimited (SHMEM_ID_QUERY_MGR, size);
       if (tempfile_p != NULL && track_external)
 	{
 	  ext_account = session_get_or_create_workmem_account (thread_p);
@@ -4293,7 +4297,7 @@ qmgr_get_query_error_with_entry (QMGR_QUERY_ENTRY * query_p)
 
   if (errid < 0)
     {
-      p = error_area = (char *) shmem_alloc (SHMEM_ID_QUERY_MGR, 3 * OR_INT_SIZE + strlen (er_msg) + 1);
+      p = error_area = (char *) shmem_alloc_unlimited (SHMEM_ID_QUERY_MGR, 3 * OR_INT_SIZE + strlen (er_msg) + 1);
 
       if (error_area)
 	{
@@ -4339,7 +4343,7 @@ qmgr_set_query_error (THREAD_ENTRY * thread_p, QUERY_ID query_id)
 
 	  if (ptr != NULL)
 	    {
-	      query_p->er_msg = shmem_heap_strdup (SHMEM_ID_QUERY_MGR, ptr);
+	      query_p->er_msg = shmem_heap_strdup_unlimited (SHMEM_ID_QUERY_MGR, ptr);
 	    }
 	  else
 	    {
@@ -4688,7 +4692,7 @@ qmgr_get_sql_id (THREAD_ENTRY * thread_p, char **sql_id_buf, char *query, size_t
       return ER_FAILED;
     }
 
-  ret_buf = (char *) shmem_alloc (SHMEM_ID_QUERY_MGR, sizeof (char) * (QMGR_SQL_ID_LENGTH + 1));
+  ret_buf = (char *) shmem_alloc_unlimited (SHMEM_ID_QUERY_MGR, sizeof (char) * (QMGR_SQL_ID_LENGTH + 1));
   if (ret_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (QMGR_SQL_ID_LENGTH + 1));
@@ -4821,7 +4825,7 @@ qmgr_dblink_add_conn_handle (THREAD_ENTRY * thread_p, int conn_handle, char *con
 
   DBLINK_CONN_ENTRY *dblink_conn_entry;
 
-  dblink_conn_entry = (DBLINK_CONN_ENTRY *) shmem_alloc (SHMEM_ID_DBLINK_2PC, sizeof (DBLINK_CONN_ENTRY));
+  dblink_conn_entry = (DBLINK_CONN_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_DBLINK_2PC, sizeof (DBLINK_CONN_ENTRY));
   if (dblink_conn_entry == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DBLINK_CONN_ENTRY));
@@ -5047,7 +5051,7 @@ qmgr_dblink_add_rewind_conn (THREAD_ENTRY * thread_p, int conn_handle, const cha
   QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
   DBLINK_REWIND_CONN *rewind;
 
-  rewind = (DBLINK_REWIND_CONN *) shmem_alloc (SHMEM_ID_DBLINK_2PC, sizeof (DBLINK_REWIND_CONN));
+  rewind = (DBLINK_REWIND_CONN *) shmem_alloc_unlimited (SHMEM_ID_DBLINK_2PC, sizeof (DBLINK_REWIND_CONN));
   if (rewind == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DBLINK_REWIND_CONN));

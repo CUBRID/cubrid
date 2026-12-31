@@ -80,10 +80,10 @@ namespace cubperf
     : m_stat_count (defs.size ())
     , m_value_count (0)
     , m_stat_defs (nullptr)
-    , m_value_names (shmem_heap_id (SHMEM_ID_PERFMON))
+    , m_value_names (shmem_heap_id_unlimited (SHMEM_ID_PERFMON))
   {
     // copy definitions
-    m_stat_defs = shmem_new_array (SHMEM_ID_PERFMON, stat_definition, defs.size ());
+    m_stat_defs = shmem_new_array_unlimited (SHMEM_ID_PERFMON, stat_definition, defs.size ());
     if (m_stat_defs == nullptr && defs.size () > 0)
       {
 	throw std::bad_alloc ();
@@ -125,7 +125,7 @@ namespace cubperf
 	     def_name_index++)
 	  {
 	    const char *nm = m_stat_defs[stat_index].m_names[def_name_index];
-	    m_value_names.emplace_back (shmem_heap_id (SHMEM_ID_PERFMON), nm != nullptr ? nm : "");
+	    m_value_names.emplace_back (shmem_heap_id_unlimited (SHMEM_ID_PERFMON), nm != nullptr ? nm : "");
 	    value_index++;
 	  }
       }
@@ -139,7 +139,7 @@ namespace cubperf
   statset *
   statset_definition::create_statset (void) const
   {
-    statset *s = shmem_new (SHMEM_ID_PERFMON, statset, get_value_count ());
+    statset *s = shmem_new_unlimited (SHMEM_ID_PERFMON, statset, get_value_count ());
     if (s == nullptr)
       {
 	throw std::bad_alloc ();
@@ -150,7 +150,7 @@ namespace cubperf
   atomic_statset *
   statset_definition::create_atomic_statset (void) const
   {
-    atomic_statset *s = shmem_new (SHMEM_ID_PERFMON, atomic_statset, get_value_count ());
+    atomic_statset *s = shmem_new_unlimited (SHMEM_ID_PERFMON, atomic_statset, get_value_count ());
     if (s == nullptr)
       {
 	throw std::bad_alloc ();

@@ -113,7 +113,7 @@ fileio_asprintf (char **out, const char *fmt, ...)
       va_end (ap_copy);
       return -1;
     }
-  buf = (char *) shmem_heap_alloc (SHMEM_ID_FILE_IO, (size_t) len + 1);
+  buf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_FILE_IO, (size_t) len + 1);
   if (buf == NULL)
     {
       va_end (ap_copy);
@@ -744,7 +744,7 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
   }
 #endif /* SERVER_MODE */
 
-  session_p->bkup.buffer = (char *) shmem_alloc (SHMEM_ID_FILE_IO, session_p->bkup.iosize);
+  session_p->bkup.buffer = (char *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, session_p->bkup.iosize);
   if (session_p->bkup.buffer == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, session_p->bkup.iosize);
@@ -752,7 +752,7 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
       goto error;
     }
 
-  session_p->dbfile.area = (FILEIO_BACKUP_PAGE *) shmem_alloc (SHMEM_ID_FILE_IO, size);
+  session_p->dbfile.area = (FILEIO_BACKUP_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, size);
   if (session_p->dbfile.area == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
@@ -760,7 +760,8 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
       goto error;
     }
 
-  session_p->bkup.bkuphdr = (FILEIO_BACKUP_HEADER *) shmem_alloc (SHMEM_ID_FILE_IO, FILEIO_BACKUP_HEADER_IO_SIZE);
+  session_p->bkup.bkuphdr =
+    (FILEIO_BACKUP_HEADER *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, FILEIO_BACKUP_HEADER_IO_SIZE);
   if (session_p->bkup.bkuphdr == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, FILEIO_BACKUP_HEADER_IO_SIZE);
@@ -1459,7 +1460,7 @@ fileio_allocate_node (FILEIO_QUEUE * queue_p, FILEIO_BACKUP_HEADER * backup_head
     }
 
   /* at here, need to alloc */
-  node_p = (FILEIO_NODE *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_NODE));
+  node_p = (FILEIO_NODE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, sizeof (FILEIO_NODE));
   if (node_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (FILEIO_NODE));
@@ -1469,7 +1470,7 @@ fileio_allocate_node (FILEIO_QUEUE * queue_p, FILEIO_BACKUP_HEADER * backup_head
   node_p->area = NULL;
   node_p->zip_info = NULL;
   size = FILEIO_DBVOLS_IO_PAGE_SIZE (backup_header_p);
-  node_p->area = (FILEIO_BACKUP_PAGE *) shmem_alloc (SHMEM_ID_FILE_IO, size);
+  node_p->area = (FILEIO_BACKUP_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, size);
   if (node_p->area == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
@@ -1484,7 +1485,7 @@ fileio_allocate_node (FILEIO_QUEUE * queue_p, FILEIO_BACKUP_HEADER * backup_head
       buf_size = cubcompress::bound<cubcompress::LZ4> (size);
       // *INDENT-ON*
       zip_info_size = offsetof (FILEIO_ZIP_INFO, zip_page) + sizeof (int) + buf_size;
-      node_p->zip_info = (FILEIO_ZIP_INFO *) shmem_alloc (SHMEM_ID_FILE_IO, zip_info_size);
+      node_p->zip_info = (FILEIO_ZIP_INFO *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, zip_info_size);
       if (node_p->zip_info == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, zip_info_size);
@@ -2122,7 +2123,7 @@ fileio_create_backup_read_tasks (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION 
   cubthread::entry_callable_task **read_tasks = NULL;
   int i;
 
-  read_tasks = (cubthread::entry_callable_task **) shmem_alloc (SHMEM_ID_FILE_IO,
+  read_tasks = (cubthread::entry_callable_task **) shmem_alloc_unlimited (SHMEM_ID_FILE_IO,
 								(size_t) n_threads * sizeof (*read_tasks));
   if (read_tasks == NULL)
     {
@@ -2145,7 +2146,7 @@ fileio_create_backup_read_tasks (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION 
             {
               fileio_read_backup_volume (&thread_ref, session_p);
             };
-          read_tasks[i] = shmem_new (SHMEM_ID_FILE_IO, cubthread::entry_callable_task, exec_f);
+          read_tasks[i] = shmem_new_unlimited (SHMEM_ID_FILE_IO, cubthread::entry_callable_task, exec_f);
           if (read_tasks[i] == NULL)
             {
               er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (**read_tasks));
@@ -3708,8 +3709,8 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
   if (backup_header_p->bkup_iosize > session_p->bkup.iosize)
     {
       {
-	char *new_buf = (char *) shmem_realloc (SHMEM_ID_FILE_IO, session_p->bkup.buffer,
-						backup_header_p->bkup_iosize);
+	char *new_buf = (char *) shmem_realloc_unlimited (SHMEM_ID_FILE_IO, session_p->bkup.buffer,
+							  backup_header_p->bkup_iosize);
 	if (new_buf == NULL)
 	  {
 	    return NULL;
@@ -3734,7 +3735,7 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 
 	  size = MAX (io_pagesize + FILEIO_BACKUP_PAGE_OVERHEAD, FILEIO_BACKUP_FILE_HEADER_PAGE_SIZE);
 	  shmem_free_and_init (session_p->dbfile.area);
-	  session_p->dbfile.area = (FILEIO_BACKUP_PAGE *) shmem_alloc (SHMEM_ID_FILE_IO, size);
+	  session_p->dbfile.area = (FILEIO_BACKUP_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, size);
 	  if (session_p->dbfile.area == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
@@ -4111,7 +4112,7 @@ fileio_fill_hole_during_restore (THREAD_ENTRY * thread_p, int *next_page_id_p, i
 
   if (malloc_io_pgptr == NULL)
     {
-      malloc_io_pgptr = (FILEIO_PAGE *) shmem_alloc (SHMEM_ID_FILE_IO, IO_PAGESIZE);
+      malloc_io_pgptr = (FILEIO_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, IO_PAGESIZE);
       if (malloc_io_pgptr == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_PAGESIZE);
@@ -4543,10 +4544,10 @@ fileio_restore_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_
 			{
 			  unlinked_volinfo.emplace (volid,
 						    std::make_pair (FILEIO_UNLINKED_VOLINFO_STR
-								    (shmem_heap_id (SHMEM_ID_FILE_IO),
+								    (shmem_heap_id_unlimited (SHMEM_ID_FILE_IO),
 								     to_vol_label_p),
 								    FILEIO_UNLINKED_VOLINFO_STR
-								    (shmem_heap_id (SHMEM_ID_FILE_IO),
+								    (shmem_heap_id_unlimited (SHMEM_ID_FILE_IO),
 								     prev_vol_label_p)));
 			}, 2 * PATH_MAX) != NO_ERROR)
 			{
@@ -5291,7 +5292,8 @@ fileio_allocate_backup_info (int which_bkvinf)
   else
     {
       /* allocate one */
-      temp_entry_p = ((FILEIO_BACKUP_INFO_ENTRY *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_BACKUP_INFO_ENTRY)));
+      temp_entry_p =
+	((FILEIO_BACKUP_INFO_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, sizeof (FILEIO_BACKUP_INFO_ENTRY)));
       if (temp_entry_p != NULL)
 	{
 	  temp_entry_p->link = NULL;
@@ -5615,7 +5617,7 @@ fileio_restore_format_unrestored_pages (THREAD_ENTRY * thread_p, FILEIO_RESTORE_
 
       if (format_pages == NULL)
 	{
-	  format_pages = (char *) shmem_alloc (SHMEM_ID_FILE_IO, (size_t) max_run_pages * IO_PAGESIZE);
+	  format_pages = (char *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, (size_t) max_run_pages * IO_PAGESIZE);
 	  if (format_pages == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -5708,7 +5710,8 @@ fileio_page_bitmap_create (int vol_id, int total_pages, const char *vol_label)
   FILEIO_RESTORE_PAGE_BITMAP *page_bitmap;
   int page_bitmap_size;
 
-  page_bitmap = (FILEIO_RESTORE_PAGE_BITMAP *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (FILEIO_RESTORE_PAGE_BITMAP));
+  page_bitmap =
+    (FILEIO_RESTORE_PAGE_BITMAP *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, sizeof (FILEIO_RESTORE_PAGE_BITMAP));
   if (page_bitmap == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (FILEIO_RESTORE_PAGE_BITMAP));
@@ -5722,7 +5725,7 @@ fileio_page_bitmap_create (int vol_id, int total_pages, const char *vol_label)
   page_bitmap->size = page_bitmap_size;
   page_bitmap->npages = total_pages;
   strncpy_bufsize (page_bitmap->vol_label, vol_label);
-  page_bitmap->bitmap = (unsigned char *) shmem_alloc (SHMEM_ID_FILE_IO, page_bitmap_size);
+  page_bitmap->bitmap = (unsigned char *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, page_bitmap_size);
   if (page_bitmap->bitmap == NULL)
     {
       shmem_free_and_init (page_bitmap);

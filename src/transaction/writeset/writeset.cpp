@@ -380,7 +380,7 @@ wset_make_parent_midxkey (DB_VALUE *fk_value, TP_DOMAIN *parent_pk_domain, DB_VA
       return wset_ensure_key_error (NO_ERROR, "child FK and parent PK column counts do not match");
     }
 
-  parent_values = (DB_VALUE *) shmem_alloc (SHMEM_ID_WRITESET, (size_t) column_count * sizeof (*parent_values));
+  parent_values = (DB_VALUE *) shmem_alloc_unlimited (SHMEM_ID_WRITESET, (size_t) column_count * sizeof (*parent_values));
   if (parent_values == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

@@ -41,7 +41,7 @@ namespace cubschema
 {
   static const cubmem::vector<cubmem::string> sm_system_class_names = [] ()
   {
-    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
     const char *const raw_names[] =
     {
       ROOTCLASS_NAME,			// "Rootclass"
@@ -100,7 +100,7 @@ namespace cubschema
 
   static const cubmem::vector<cubmem::string> sm_system_vclass_names = [] ()
   {
-    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
     const char *const raw_names[] =
     {
       CTV_CLASS_NAME,			// "db_class"

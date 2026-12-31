@@ -62,7 +62,7 @@ namespace parallel_scan
   class pre_execution_info
   {
     public:
-      explicit pre_execution_info (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR));
+      explicit pre_execution_info (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
       ~pre_execution_info();
 
       cubmem::heap_id heap_id () const noexcept

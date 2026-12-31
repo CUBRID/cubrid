@@ -25,7 +25,7 @@ namespace cubmonitor
   void
   build_name_vector (perf_string_vec &names, const char *basename, const char *prefix)
   {
-    perf_string name (shmem_heap_id (SHMEM_ID_PERFMON), prefix);
+    perf_string name (shmem_heap_id_unlimited (SHMEM_ID_PERFMON), prefix);
     name.append (basename);
     names.push_back (std::move (name));
   }

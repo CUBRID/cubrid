@@ -2923,7 +2923,7 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
     }
   if (xasl->px_executor)
     {
-      cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_THREAD_MGR), xasl->px_executor);
+      cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), xasl->px_executor);
       xasl->px_executor = NULL;
     }
 #endif // SERVER_MODE
@@ -4348,7 +4348,7 @@ qexec_take_xasl_list_id (xasl_node * xasl, qfile_list_id * prealloc_list_id)
       if (list_id == NULL)
 	{
 	  /* allocate region for list file identifier */
-	  list_id = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
+	  list_id = (QFILE_LIST_ID *) shmem_alloc_unlimited (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
 	  if (list_id == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID));
@@ -9125,7 +9125,7 @@ qexec_gby_px_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, QFILE_LIST
 	    {
 	      // *INDENT-OFF*
 	      task = cubmem::alloc_new<parallel_query::callable_task> (
-		shmem_get_heap_id (SHMEM_ID_THREAD_MGR), mgr, [px, wr, wi] (cubthread::entry & e)
+		shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), mgr, [px, wr, wi] (cubthread::entry & e)
 		{
 		  /* on the account of the statement: its memory counts there, and a stop for the limit is seen */
 		  workmem_worker_guard mem_guard (e.private_heap_id, workmem_heap_get_account (px->leader->private_heap_id),
@@ -30304,7 +30304,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
   /* Reserve the returned list_id before execution so DML cannot succeed and then fail allocating it. */
   if (xasl->list_id != NULL)
     {
-      prealloc_list_id = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
+      prealloc_list_id = (QFILE_LIST_ID *) shmem_alloc_unlimited (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
       if (prealloc_list_id == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID));
@@ -35000,7 +35000,7 @@ qexec_gby_init_group_dim (GROUPBY_STATE * gbstate)
 
 	  if (gbstate->with_rollup && agg->list_id != NULL)
 	    {
-	      aggr->list_id = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
+	      aggr->list_id = (QFILE_LIST_ID *) shmem_alloc_unlimited (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
 	      if (aggr->list_id == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID));
@@ -36625,7 +36625,7 @@ qexec_execute_analytic (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
        * per-worker px_* fields during sort_end_parallelism (mirrors GROUPBY_STATS, which is
        * an embedded struct already present before the sort). The remaining fields are filled
        * at wrapup. */
-      new_stat = (ANALYTIC_STATS *) shmem_alloc (SHMEM_ID_PERFMON, sizeof (ANALYTIC_STATS));
+      new_stat = (ANALYTIC_STATS *) shmem_alloc_unlimited (SHMEM_ID_PERFMON, sizeof (ANALYTIC_STATS));
       if (new_stat != NULL)
 	{
 	  memset (new_stat, 0, sizeof (ANALYTIC_STATS));
@@ -42594,7 +42594,7 @@ qexec_evaluate_aggregates_optimize (THREAD_ENTRY * thread_p, AGGREGATE_TYPE * ag
 
 	  if (agl == NULL)
 	    {
-	      agl = (SCAN_AGL *) shmem_alloc (SHMEM_ID_PERFMON, sizeof (SCAN_AGL));
+	      agl = (SCAN_AGL *) shmem_alloc_unlimited (SHMEM_ID_PERFMON, sizeof (SCAN_AGL));
 	      if (agl == NULL)
 		{
 		  return ER_FAILED;

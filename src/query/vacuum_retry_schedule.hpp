@@ -205,7 +205,7 @@ class vacuum_retry_schedule
     }
 
     cubmem::map<blockid_type, block_state> m_blocks =
-	    cubmem::map<blockid_type, block_state> (shmem_heap_id (SHMEM_ID_VACUUM));
+	    cubmem::map<blockid_type, block_state> (shmem_heap_id_unlimited (SHMEM_ID_VACUUM));
     blockid_type m_untracked_blockid = NULL_BLOCKID;	/* the earliest block that on_interrupted could not record */
     clock::time_point m_untracked_next_run {};
 };

@@ -3127,7 +3127,7 @@ disk_cache_init (void)
 
   assert (disk_Cache == NULL);
 
-  disk_Cache = (DISK_CACHE *) shmem_alloc (SHMEM_ID_DISK_MGR, sizeof (DISK_CACHE));
+  disk_Cache = (DISK_CACHE *) shmem_alloc_unlimited (SHMEM_ID_DISK_MGR, sizeof (DISK_CACHE));
   if (disk_Cache == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DISK_CACHE));
@@ -3307,8 +3307,8 @@ disk_stab_cache_init_vol (VOLID volid, PAGEID sys_lastpage, DKNSECTS nsect_total
   n_units = CEIL_PTVDIV (nsect_max, DISK_STAB_UNIT_BIT_COUNT);
   er_stack_push ();
   memseg_rv_optional_enter ();
-  snap = (DISK_STAB_SNAPSHOT *) shmem_alloc (SHMEM_ID_DISK_MGR, sizeof (DISK_STAB_SNAPSHOT));
-  units = (std::atomic<DISK_STAB_UNIT> *) shmem_alloc (SHMEM_ID_DISK_MGR,
+  snap = (DISK_STAB_SNAPSHOT *) shmem_alloc_unlimited (SHMEM_ID_DISK_MGR, sizeof (DISK_STAB_SNAPSHOT));
+  units = (std::atomic<DISK_STAB_UNIT> *) shmem_alloc_unlimited (SHMEM_ID_DISK_MGR,
 							  (size_t) n_units * sizeof (std::atomic<DISK_STAB_UNIT>));
   memseg_rv_optional_leave ();
   er_stack_pop ();
@@ -3387,8 +3387,8 @@ disk_stab_cache_load_volume_with_header (THREAD_ENTRY * thread_p, VOLID volid, c
   n_units = CEIL_PTVDIV (volheader->nsect_max, DISK_STAB_UNIT_BIT_COUNT);
   er_stack_push ();
   memseg_rv_optional_enter ();
-  snap = (DISK_STAB_SNAPSHOT *) shmem_alloc (SHMEM_ID_DISK_MGR, sizeof (DISK_STAB_SNAPSHOT));
-  units = (std::atomic<DISK_STAB_UNIT> *) shmem_alloc (SHMEM_ID_DISK_MGR,
+  snap = (DISK_STAB_SNAPSHOT *) shmem_alloc_unlimited (SHMEM_ID_DISK_MGR, sizeof (DISK_STAB_SNAPSHOT));
+  units = (std::atomic<DISK_STAB_UNIT> *) shmem_alloc_unlimited (SHMEM_ID_DISK_MGR,
 							  (size_t) n_units * sizeof (std::atomic<DISK_STAB_UNIT>));
   memseg_rv_optional_leave ();
   er_stack_pop ();
@@ -7015,7 +7015,7 @@ xdisk_get_remarks (THREAD_ENTRY * thread_p, INT16 volid)
       return NULL;
     }
 
-  remarks = shmem_strdup (SHMEM_ID_DISK_MGR, disk_vhdr_get_vol_remarks (vhdr));
+  remarks = shmem_strdup_unlimited (SHMEM_ID_DISK_MGR, disk_vhdr_get_vol_remarks (vhdr));
 
   pgbuf_unfix_and_init (thread_p, hdr_pgptr);
 
@@ -7261,7 +7261,7 @@ disk_spacedb (THREAD_ENTRY * thread_p, SPACEDB_ALL * spaceall, SPACEDB_ONEVOL **
 #if defined (SERVER_MODE)
       *spacevols = (SPACEDB_ONEVOL *) db_private_alloc (thread_p, nvols_total * sizeof (SPACEDB_ONEVOL));
 #else
-      *spacevols = (SPACEDB_ONEVOL *) shmem_alloc (SHMEM_ID_DISK_MGR, nvols_total * sizeof (SPACEDB_ONEVOL));
+      *spacevols = (SPACEDB_ONEVOL *) shmem_alloc_unlimited (SHMEM_ID_DISK_MGR, nvols_total * sizeof (SPACEDB_ONEVOL));
 #endif
       if (*spacevols == NULL)
 	{
@@ -7848,7 +7848,8 @@ disk_map_clone_create (THREAD_ENTRY * thread_p, DISK_VOLMAP_CLONE ** disk_map_cl
   int error_code = NO_ERROR;
 
   *disk_map_clone =
-    (DISK_VOLMAP_CLONE *) shmem_calloc (SHMEM_ID_DISK_MGR, disk_Cache->nvols_perm, sizeof (DISK_VOLMAP_CLONE));
+    (DISK_VOLMAP_CLONE *) shmem_calloc_unlimited (SHMEM_ID_DISK_MGR, disk_Cache->nvols_perm,
+						  sizeof (DISK_VOLMAP_CLONE));
   if (*disk_map_clone == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -7872,7 +7873,8 @@ disk_map_clone_create (THREAD_ENTRY * thread_p, DISK_VOLMAP_CLONE ** disk_map_cl
 	}
 
       (*disk_map_clone)[iter].size_map = volheader->nsect_total / CHAR_BIT;
-      (*disk_map_clone)[iter].map = (char *) shmem_alloc (SHMEM_ID_DISK_MGR, (*disk_map_clone)[iter].size_map);
+      (*disk_map_clone)[iter].map =
+	(char *) shmem_alloc_unlimited (SHMEM_ID_DISK_MGR, (*disk_map_clone)[iter].size_map);
       if ((*disk_map_clone)[iter].map == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (*disk_map_clone)[iter].size_map);

@@ -145,7 +145,7 @@ namespace cubconn::connection
 	  css_conn_entry *conn;
 
 	  /* RETURN_TO_POOL */
-	  cubmem::vector<context *> resource { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
+	  cubmem::vector<context *> resource { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 
 	  /* HANDOFF_REPLY */
 	  bool transferred;
@@ -160,7 +160,7 @@ namespace cubconn::connection
 	    uint64_t time_ns;
 	    std::pair<std::size_t, statistics::metrics<statistics::worker>> worker;
 	    using ctx_metric_pair = std::pair<uint64_t, statistics::metrics<statistics::context>>;
-	    cubmem::vector<ctx_metric_pair> contexts { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
+	    cubmem::vector<ctx_metric_pair> contexts { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 	  } statistics;
       };
 
@@ -224,7 +224,7 @@ namespace cubconn::connection
       std::uint32_t m_max_worker;
 
       /* rebalancing, in flight client id set (hand-off - take over) */
-      cubmem::unordered_set<uint64_t> m_migrating { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
+      cubmem::unordered_set<uint64_t> m_migrating { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 
       /* statistics */
       cubmem::vector<worker_statistics> m_statistics;

@@ -239,7 +239,7 @@ static std::atomic<int> oos_Test_fail_reclaim_error { ER_GENERIC_ERROR };
 /* Error-level pushes before a free-space hint update that still throw std::bad_alloc; 0 when disarmed. */
 static std::atomic<int> oos_Test_fail_hint_error_level_pushes { 0 };
 /* Files the synthetic-owner oos_create_file overload created and oos_remove_file has not removed. */
-static cubmem::vector<VFID> oos_Test_created_files (shmem_heap_id (SHMEM_ID_OOS_BESTSPACE));
+static cubmem::vector<VFID> oos_Test_created_files (shmem_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE));
 static std::mutex oos_Test_created_files_mutex;
 static void (*oos_Test_reclaim_fail_stop_hook) (int error) = NULL;
 static std::atomic<void (*) (THREAD_ENTRY *thread_p)> oos_Test_reclaim_postpone_hook { NULL };
@@ -346,7 +346,7 @@ oos_bestspace_initialize (void)
   oos_Bestspace->free_list = NULL;
 
 #if defined (SERVER_MODE)
-  oos_Bestspace->vpid_ht = mht_create_on_heap (shmem_get_heap_id (SHMEM_ID_OOS_BESTSPACE),
+  oos_Bestspace->vpid_ht = mht_create_on_heap (shmem_get_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE),
 			   "OOS best-space vpid hash table",
 			   OOS_BESTSPACE_CACHE_CAPACITY,
 			   oos_hash_vpid, oos_compare_vpid);
@@ -362,7 +362,7 @@ oos_bestspace_initialize (void)
     }
 
 #if defined (SERVER_MODE)
-  oos_Bestspace->vfid_ht = mht_create_on_heap (shmem_get_heap_id (SHMEM_ID_OOS_BESTSPACE),
+  oos_Bestspace->vfid_ht = mht_create_on_heap (shmem_get_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE),
 			   "OOS best-space vfid hash table",
 			   OOS_BESTSPACE_CACHE_CAPACITY,
 			   oos_hash_vfid, oos_compare_vfid);
@@ -460,7 +460,7 @@ oos_stats_add_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid, VPID *vpid, i
     }
   else
     {
-      ent = (OOS_STATS_ENTRY *) shmem_alloc (SHMEM_ID_OOS_BESTSPACE, sizeof (OOS_STATS_ENTRY));
+      ent = (OOS_STATS_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_OOS_BESTSPACE, sizeof (OOS_STATS_ENTRY));
       if (ent == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OOS_STATS_ENTRY));
@@ -1576,7 +1576,7 @@ struct oos_reclaim_lap_state
  * so losing an entry costs one lap, never a page. */
 struct oos_reclaim_file_state
 {
-  cubmem::set<VPID, oos_vpid_order> emptied { shmem_heap_id (SHMEM_ID_OOS_BESTSPACE) };	/* pages that became empty and were not reused or refilled
+  cubmem::set<VPID, oos_vpid_order> emptied { shmem_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE) };	/* pages that became empty and were not reused or refilled
 						 * since; a page leaves only under a latch that proves it
 						 * non-empty or takes it */
   bool unknown = true;		/* emptied may miss an empty page (boot, out of memory, size limit);
@@ -1619,7 +1619,7 @@ static const int oos_Reclaim_lap_budget = OOS_RECLAIM_LAP_BUDGET;
 /* One entry per OOS file used since boot; a missing entry reads as unknown. Guarded by
  * oos_Bestspace->bestspace_mutex. */
 static cubmem::map<VFID, oos_reclaim_file_state, oos_vfid_order>
-oos_Reclaim_states (shmem_heap_id (SHMEM_ID_OOS_BESTSPACE));
+oos_Reclaim_states (shmem_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE));
 /* A single condition variable is sufficient: waiters always re-check their own VFID predicate
  * under bestspace_mutex, and a broadcast lets exactly one waiter per file claim the next step. */
 static pthread_cond_t oos_Reclaim_sweep_cond = PTHREAD_COND_INITIALIZER;
@@ -7235,7 +7235,7 @@ oos_test_exit_after_empty_page_reinit (int exit_code)
 void
 oos_test_remove_created_files (THREAD_ENTRY *thread_p)
 {
-  cubmem::vector<VFID> files (shmem_heap_id (SHMEM_ID_OOS_BESTSPACE));
+  cubmem::vector<VFID> files (shmem_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE));
   {
     std::lock_guard<std::mutex> guard (oos_Test_created_files_mutex);
     files.swap (oos_Test_created_files);

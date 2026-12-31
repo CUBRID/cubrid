@@ -100,26 +100,26 @@ namespace parallel_scan
 
   /* thread-local cache: memoizes check results and breaks circular XASL refs. */
   thread_local cubmem::unordered_map<XASL_NODE *, possible_flags>
-  xasl_check_cache (shmem_heap_id (SHMEM_ID_QUERY_MGR));
+  xasl_check_cache (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
 
   /* cycle guard for the process_* recursion. */
   thread_local cubmem::unordered_set<XASL_NODE *>
-  xasl_processing_set (shmem_heap_id (SHMEM_ID_QUERY_MGR));
+  xasl_processing_set (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
 
   /* sibling_check results, one map per (is_outptr_list, leader_builds). A nested subquery is reached through
    * its regu and through its parent's aptr / dptr link, so without the cache deep nesting costs 2^depth. */
   thread_local cubmem::unordered_map<XASL_NODE *, possible_flags>
   xasl_sibling_check_cache[4] =
   {
-    cubmem::unordered_map<XASL_NODE *, possible_flags> (shmem_heap_id (SHMEM_ID_QUERY_MGR)),
-    cubmem::unordered_map<XASL_NODE *, possible_flags> (shmem_heap_id (SHMEM_ID_QUERY_MGR)),
-    cubmem::unordered_map<XASL_NODE *, possible_flags> (shmem_heap_id (SHMEM_ID_QUERY_MGR)),
-    cubmem::unordered_map<XASL_NODE *, possible_flags> (shmem_heap_id (SHMEM_ID_QUERY_MGR))
+    cubmem::unordered_map<XASL_NODE *, possible_flags> (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
+    cubmem::unordered_map<XASL_NODE *, possible_flags> (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
+    cubmem::unordered_map<XASL_NODE *, possible_flags> (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
+    cubmem::unordered_map<XASL_NODE *, possible_flags> (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
   };
 
   /* blocks whose output rows nobody reads in order: they may scan an ordered list in parallel */
   thread_local cubmem::unordered_set<XASL_NODE *>
-  order_unobserved_set (shmem_heap_id (SHMEM_ID_QUERY_MGR));
+  order_unobserved_set (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
 
   static void
   clear_check_caches ()

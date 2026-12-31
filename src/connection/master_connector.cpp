@@ -112,7 +112,7 @@ namespace cubconn::master
 	return;
       }
 
-    ctx = cubmem::alloc_new<context> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE));
+    ctx = cubmem::alloc_new<context> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
     if (!ctx)
       {
 	er_log_conn (__FILE__, __LINE__, "master::connector: failed to allocate memory\n");
@@ -124,12 +124,12 @@ namespace cubconn::master
      * ctx->m_conn->fd reads back the eventfd (fd is the first member of css_conn_entry).
      */
     ctx->m_conn = reinterpret_cast<css_conn_entry *> (cubmem::alloc_new<int> (
-			  shmem_get_heap_id (SHMEM_ID_CONN_TABLE), m_eventfd));
+			  shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), m_eventfd));
     if (!ctx->m_conn)
       {
 	er_log_conn (__FILE__, __LINE__, "master::connector: failed to allocate memory\n");
 	assert_release (false);
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), ctx);
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx);
 	return;
       }
     if (!m_events.add_descriptor (m_eventfd, EPOLLIN, ctx))
@@ -137,9 +137,9 @@ namespace cubconn::master
 	er_log_conn (__FILE__, __LINE__, "master::connector: add_descriptor failed\n");
 
 	/* m_conn was allocated as an int. it must be released as an int. */
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE),
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE),
 			      reinterpret_cast<int *> (ctx->m_conn));
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), ctx);
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx);
 	assert_release (false);
 	return;
       }
@@ -155,9 +155,9 @@ namespace cubconn::master
       {
 	(void) m_events.remove_descriptor (m_eventfd);
 	/* m_conn is not a real connection entry. see the constructor. */
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE),
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE),
 			      reinterpret_cast<int *> (m_eventfd_context->m_conn));
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), m_eventfd_context);
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), m_eventfd_context);
       }
 
     if (m_eventfd != -1)
@@ -306,14 +306,14 @@ namespace cubconn::master
 	    css_shutdown_socket (ctx->m_conn->fd);
 	    ctx->m_conn->fd = INVALID_SOCKET;
 	  }
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), ctx->m_conn);
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx->m_conn);
       }
     else
       {
 	css_prepare_shutdown_conn (ctx->m_conn);
 	css_free_conn (ctx->m_conn);
       }
-    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), ctx);
+    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx);
 
     return true;
   }
@@ -433,7 +433,7 @@ namespace cubconn::master
   {
     context *ctx;
 
-    ctx = cubmem::alloc_new<context> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE));
+    ctx = cubmem::alloc_new<context> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
     if (!ctx)
       {
 	er_log_conn (__FILE__, __LINE__, "memory allocation failed: %s", strerror (errno));
@@ -1044,11 +1044,11 @@ namespace cubconn::master
 		pre_conn = nullptr;
 	      }
 	    NEXT_STATE (ctx, RecvRequestType);
-	    new_ctx->m_conn = cubmem::alloc_new<css_conn_entry> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE));
+	    new_ctx->m_conn = cubmem::alloc_new<css_conn_entry> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
 	    if (new_ctx->m_conn == nullptr)
 	      {
 		css_shutdown_socket (new_fd);
-		cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 		return result::RefuseConnection;
 	      }
 	    css_initialize_conn (new_ctx->m_conn, new_fd);
@@ -1059,8 +1059,8 @@ namespace cubconn::master
 	      {
 		/* the fd received from master is not registered anywhere. close it here. */
 		css_shutdown_socket (new_fd);
-		cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
-		cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 
 		return result::RefuseConnection;
 	      }
@@ -1082,12 +1082,12 @@ namespace cubconn::master
 		  }
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
 
-		new_ctx->m_conn = cubmem::alloc_new<css_conn_entry> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE));
+		new_ctx->m_conn = cubmem::alloc_new<css_conn_entry> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
 		if (new_ctx->m_conn == nullptr)
 		  {
 		    css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
 		    css_shutdown_socket (new_fd);
-		    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx);
+		    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 		    return result::RefuseConnection;
 		  }
 		css_initialize_conn (new_ctx->m_conn, new_fd);
@@ -1098,8 +1098,8 @@ namespace cubconn::master
 		  {
 		    /* the fd received from master is not registered anywhere. close it here. */
 		    css_shutdown_socket (new_fd);
-		    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
-		    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx);
+		    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
+		    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 
 		    return result::RefuseConnection;
 		  }
@@ -1123,11 +1123,11 @@ namespace cubconn::master
 
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
 
-	    new_ctx->m_conn = cubmem::alloc_new<css_conn_entry> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE));
+	    new_ctx->m_conn = cubmem::alloc_new<css_conn_entry> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
 	    if (new_ctx->m_conn == nullptr)
 	      {
 		css_shutdown_socket (new_fd);
-		cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 		return result::RefuseConnection;
 	      }
 	    css_initialize_conn (new_ctx->m_conn, new_fd);
@@ -1138,8 +1138,8 @@ namespace cubconn::master
 	      {
 		/* the fd received from master is not registered anywhere. close it here. */
 		css_shutdown_socket (new_fd);
-		cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
-		cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 
 		return result::RefuseConnection;
 	      }
@@ -1160,7 +1160,7 @@ namespace cubconn::master
 	  {
 	    css_prepare_shutdown_conn (new_ctx->m_conn);
 	    css_free_conn (new_ctx->m_conn);
-	    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx);
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 
 	    return result::RefuseConnection;
 	  }
@@ -1177,7 +1177,7 @@ namespace cubconn::master
 	  {
 	    css_prepare_shutdown_conn (new_ctx->m_conn);
 	    css_free_conn (new_ctx->m_conn);
-	    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx);
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 
 	    return result::RefuseConnection;
 	  }
@@ -1190,7 +1190,7 @@ namespace cubconn::master
 			 "master::connector->request_new_client: m_events->add_descriptor failed: %s", strerror (errno));
 	    css_prepare_shutdown_conn (new_ctx->m_conn);
 	    css_free_conn (new_ctx->m_conn);
-	    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx);
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 
 	    return result::RefuseConnection;
 	  }
@@ -1213,7 +1213,7 @@ namespace cubconn::master
 		  {
 		    css_shutdown_socket (new_ctx->m_conn->fd);
 		  }
-		cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
 	      }
 	    else
 	      {
@@ -1240,7 +1240,7 @@ namespace cubconn::master
 	  }
 	if (new_ctx != nullptr)
 	  {
-	    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), new_ctx);
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 	  }
 	return result::RefuseConnection;
       }
@@ -1456,11 +1456,11 @@ namespace cubconn::master
 	    css_shutdown_socket (ctx->m_conn->fd);
 	    ctx->m_conn->fd = INVALID_SOCKET;
 	  }
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), ctx->m_conn);
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx->m_conn);
       }
 
     ctx->m_conn = nullptr;
-    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), ctx);
+    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx);
   }
 
   inline bool connector::handle_master_transmission (context *ctx)

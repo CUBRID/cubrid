@@ -67,7 +67,7 @@ namespace parallel_index_scan
   {
     public:
       overflow_chain_pool ()
-	: m_heap_id (shmem_heap_id (SHMEM_ID_QUERY_MGR)),
+	: m_heap_id (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
 	  m_overflow_slots (m_heap_id),
 	  m_next_chain_to_help (0),
 	  m_active_workers (0),
@@ -76,7 +76,7 @@ namespace parallel_index_scan
       }
 
       /* main-thread: reset slot vector to cap. */
-      void init (int parallelism, cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_QUERY_MGR))
+      void init (int parallelism, cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
       {
 	/* Clear variable-length key storage before overwriting slots (reinit / abort-cleanup safety). */
 	for (auto &slot : m_overflow_slots)

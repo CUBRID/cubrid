@@ -504,7 +504,7 @@ logwr_initialize (const char *db_name, const char *log_path, int mode, LOG_PAGEI
   if (logwr_Gl.logpg_area == NULL)
     {
       logwr_Gl.logpg_area_size = log_nbuffers * LOG_PAGESIZE;
-      logwr_Gl.logpg_area = (char *) shmem_alloc (SHMEM_ID_LOG_MGR, logwr_Gl.logpg_area_size);
+      logwr_Gl.logpg_area = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, logwr_Gl.logpg_area_size);
       if (logwr_Gl.logpg_area == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) logwr_Gl.logpg_area_size);
@@ -518,7 +518,8 @@ logwr_initialize (const char *db_name, const char *log_path, int mode, LOG_PAGEI
       int i;
 
       logwr_Gl.max_toflush = log_nbuffers - 1;
-      logwr_Gl.toflush = (LOG_PAGE **) shmem_calloc (SHMEM_ID_LOG_MGR, logwr_Gl.max_toflush, sizeof (logwr_Gl.toflush));
+      logwr_Gl.toflush =
+	(LOG_PAGE **) shmem_calloc_unlimited (SHMEM_ID_LOG_MGR, logwr_Gl.max_toflush, sizeof (logwr_Gl.toflush));
       if (logwr_Gl.toflush == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1372,7 +1373,7 @@ logwr_archive_active_log (void)
     }
 
   /* Create the archive header page */
-  malloc_arv_hdr_pgptr = (LOG_PAGE *) shmem_alloc (SHMEM_ID_LOG_MGR, LOG_PAGESIZE);
+  malloc_arv_hdr_pgptr = (LOG_PAGE *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, LOG_PAGESIZE);
   if (malloc_arv_hdr_pgptr == NULL)
     {
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -2309,7 +2310,7 @@ logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p,
 
   if (entry == NULL)
     {
-      entry = (LOGWR_ENTRY *) shmem_alloc (SHMEM_ID_LOG_MGR, sizeof (LOGWR_ENTRY));
+      entry = (LOGWR_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, sizeof (LOGWR_ENTRY));
       if (entry == NULL)
 	{
 	  pthread_mutex_unlock (&writer_info->wr_list_mutex);
@@ -2778,7 +2779,7 @@ logwr_init_spare_logpg_area (void)
   if (logwr_Spare_logpg_area == NULL)
     {
       size_t sz = (size_t) LOGWR_COPY_LOG_BUFFER_NPAGES * (size_t) LOG_PAGESIZE;
-      logwr_Spare_logpg_area = (char *) shmem_alloc (SHMEM_ID_LOG_MGR, sz);
+      logwr_Spare_logpg_area = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, sz);
       logwr_Spare_in_use = false;
     }
   pthread_mutex_unlock (&logwr_Spare_mutex);
@@ -2822,7 +2823,7 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
 
   logpg_used_size = 0;
   /* Normal allocation first; spare area is the second way only when shared_memory_limit refuses. */
-  logpg_area = (char *) shmem_alloc (SHMEM_ID_LOG_MGR, LOGWR_COPY_LOG_BUFFER_NPAGES * LOG_PAGESIZE);
+  logpg_area = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, LOGWR_COPY_LOG_BUFFER_NPAGES * LOG_PAGESIZE);
   if (logpg_area == NULL)
     {
       pthread_mutex_lock (&logwr_Spare_mutex);

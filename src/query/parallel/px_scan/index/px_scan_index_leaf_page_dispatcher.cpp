@@ -442,7 +442,7 @@ retry:
     if (m_last_key_valid && m_last_key_clear)
       {
 #if defined (SERVER_MODE)
-	HL_HEAPID target_heap = (m_heap_id != 0) ? m_heap_id : shmem_heap_id (SHMEM_ID_QUERY_MGR);
+	HL_HEAPID target_heap = (m_heap_id != 0) ? m_heap_id : shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
 	HL_HEAPID old_heap = db_private_set_heapid_to_thread (NULL, target_heap);
 #endif
 	pr_clear_value (&m_last_key);
@@ -493,7 +493,7 @@ retry:
 	db_make_null (&key);
 #if defined (SERVER_MODE)
 	/* the key outlives this call and any worker may free it: copy to the owner heap (qctx) */
-	HL_HEAPID target_heap = (m_heap_id != 0) ? m_heap_id : shmem_heap_id (SHMEM_ID_QUERY_MGR);
+	HL_HEAPID target_heap = (m_heap_id != 0) ? m_heap_id : shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
 	HL_HEAPID old_heap = db_private_set_heapid_to_thread (NULL, target_heap);
 #endif
 	int err = btree_read_record (thread_p, m_ranges->get_btid_int (), leaf, &rec, &key, &leaf_rec_info,

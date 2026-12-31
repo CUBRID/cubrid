@@ -841,7 +841,7 @@ or_put_varchar_internal (OR_BUF * buf, char *string, int charlen, int align)
       // *INDENT-ON*
 #if defined (SERVER_MODE)
       tmp_heap_id = (memseg_is_request_thread () && db_get_request_heap () != 0)
-	? db_get_request_heap () : shmem_get_heap_id (SHMEM_ID_VALUE_AREA);
+	? db_get_request_heap () : shmem_get_heap_id_unlimited (SHMEM_ID_VALUE_AREA);
       compressed_string = (char *) memseg_alloc (tmp_heap_id, compress_buffer_size);
 #else
       compressed_string = (char *) malloc (compress_buffer_size);
@@ -2178,7 +2178,7 @@ or_unpack_string_alloc (char *ptr, char **string)
     }
   else
     {
-      new_ = (char *) shmem_alloc (SHMEM_ID_SESSION_TABLE, length * sizeof (char));
+      new_ = (char *) shmem_alloc_unlimited (SHMEM_ID_SESSION_TABLE, length * sizeof (char));
       /* need to handle allocation errors */
       if (new_ == NULL)
 	{
@@ -5479,7 +5479,7 @@ or_unpack_recdes (char *buf, RECDES ** recdes)
   buf = or_unpack_int (buf, &length);
 #if defined (SERVER_MODE)
   assert (false);
-  tmp_recdes = (RECDES *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, sizeof (RECDES) + length);
+  tmp_recdes = (RECDES *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, sizeof (RECDES) + length);
 #else
   tmp_recdes = (RECDES *) malloc (sizeof (RECDES) + length);
 #endif
@@ -5579,7 +5579,7 @@ or_unpack_unbound_listid (char *ptr, void **listid_ptr)
    * attr_list.attr_cnt 4, attr_list.attr_id 4 * n
    */
 
-  listid = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
+  listid = (QFILE_LIST_ID *) shmem_alloc_unlimited (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
   if (listid == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID));
@@ -5894,7 +5894,7 @@ or_get_enumeration (OR_BUF * buf, DB_ENUMERATION * enumeration)
       return ER_FAILED;
     }
 
-  enum_vals = (DB_ENUM_ELEMENT *) shmem_alloc (SHMEM_ID_DOMAIN_CACHE, sizeof (DB_ENUM_ELEMENT) * count);
+  enum_vals = (DB_ENUM_ELEMENT *) shmem_alloc_unlimited (SHMEM_ID_DOMAIN_CACHE, sizeof (DB_ENUM_ELEMENT) * count);
   if (enum_vals == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DB_ENUM_ELEMENT) * count);
@@ -5921,7 +5921,7 @@ or_get_enumeration (OR_BUF * buf, DB_ENUMERATION * enumeration)
 
       DB_GET_ENUM_ELEM_DBCHAR (db_enum).info = value.data.ch.info;
       str_size = db_get_string_size (&value);
-      enum_str = (char *) shmem_alloc (SHMEM_ID_DOMAIN_CACHE, str_size + 1);
+      enum_str = (char *) shmem_alloc_unlimited (SHMEM_ID_DOMAIN_CACHE, str_size + 1);
       if (enum_str == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

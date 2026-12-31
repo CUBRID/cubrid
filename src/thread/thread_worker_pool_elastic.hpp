@@ -427,7 +427,7 @@ namespace cubthread
       concurrency_slot_pool m_slots;
       // FIFO is preserved within each class, except that a lock owner may leave from the middle; progress-critical
       // continuations are always selected before regular work.
-      cubmem::deque<wrapped_task> m_blocking_continuation_queue { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      cubmem::deque<wrapped_task> m_blocking_continuation_queue { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
 
       // per core
       std::size_t m_max_concurrency;
@@ -593,13 +593,13 @@ namespace cubthread
     , m_max_regular_worker (max_worker)
     , m_max_lock_owner_worker (0)
     , m_next_progress_check (progress_tracker::clock::now () + PROGRESS_CHECK_INTERVAL)
-    , m_progress_trackers (shmem_heap_id (SHMEM_ID_THREAD_MGR), core_count)
-    , m_stall_expansion_requests (shmem_heap_id (SHMEM_ID_THREAD_MGR), core_count, 0)
-    , m_queue_expansion_requests (shmem_heap_id (SHMEM_ID_THREAD_MGR), core_count, 0)
-    , m_worker_expansion_requests (shmem_heap_id (SHMEM_ID_THREAD_MGR), core_count, 0)
-    , m_slot_shrink_requests (shmem_heap_id (SHMEM_ID_THREAD_MGR), core_count, 0)
-    , m_worker_shrink_requests (shmem_heap_id (SHMEM_ID_THREAD_MGR), core_count, 0)
-    , m_observed_completed_task_counts (shmem_heap_id (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_progress_trackers (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count)
+    , m_stall_expansion_requests (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_queue_expansion_requests (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_worker_expansion_requests (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_slot_shrink_requests (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_worker_shrink_requests (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_observed_completed_task_counts (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
     , m_next_urgent_core (0)
     , m_next_progress_core (0)
     , m_next_queue_core (0)
@@ -1024,7 +1024,7 @@ namespace cubthread
   std::unique_ptr<typename worker_pool::core>
   worker_pool_elastic<Stats>::allocate_core (bool pool_threads)
   {
-    core_elastic *core_p = cubmem::alloc_new<core_elastic> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR),
+    core_elastic *core_p = cubmem::alloc_new<core_elastic> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR),
 			   pool_threads, m_current_worker, m_current_regular_worker,
 			   m_current_lock_owner_worker, m_max_worker, m_max_regular_worker,
 			   m_max_lock_owner_worker);
@@ -1531,9 +1531,9 @@ namespace cubthread
   worker_pool_elastic<Stats>::core_elastic::allocate_worker ()
   {
     void *p = (alignof (worker_elastic) > 16U)
-	      ? shmem_heap_alloc_aligned (SHMEM_ID_THREAD_MGR, alignof (worker_elastic),
-					  sizeof (worker_elastic))
-	      : shmem_heap_alloc (SHMEM_ID_THREAD_MGR, sizeof (worker_elastic));
+	      ? shmem_heap_alloc_aligned_unlimited (SHMEM_ID_THREAD_MGR, alignof (worker_elastic),
+		  sizeof (worker_elastic))
+	      : shmem_heap_alloc_unlimited (SHMEM_ID_THREAD_MGR, sizeof (worker_elastic));
     worker_elastic *w = nullptr;
     try
       {

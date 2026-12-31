@@ -408,7 +408,7 @@ namespace cubconn::connection
 
 	  {
 	    scoped_conn_entry bind_conn (conn);
-	    copy = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, available));
+	    copy = static_cast<std::byte *> (shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, available));
 	  }
 	  if (copy == nullptr)
 	    {
@@ -473,7 +473,7 @@ namespace cubconn::connection
 
 	{
 	  scoped_conn_entry bind_conn (conn);
-	  coalesced = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, pending_size));
+	  coalesced = static_cast<std::byte *> (shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, pending_size));
 	}
 	if (coalesced == nullptr)
 	  {
@@ -683,8 +683,8 @@ namespace cubconn::connection
     m_entry (nullptr),
     m_index (index),
     m_notified (false),
-    m_queue { message_queue (cubmem::heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))),
-	      message_queue (cubmem::heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))) }
+    m_queue { message_queue (cubmem::heap_allocator<message> (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))),
+	      message_queue (cubmem::heap_allocator<message> (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))) }
   {
     std::size_t i;
 
@@ -766,10 +766,10 @@ namespace cubconn::connection
 	    /* m_conn is not a real connection entry. see eventfd_register (). */
 	    if (m_eventfd_contexts[i]->m_conn)
 	      {
-		cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE),
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE),
 				      reinterpret_cast<int *> (m_eventfd_contexts[i]->m_conn));
 	      }
-	    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), m_eventfd_contexts[i]);
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), m_eventfd_contexts[i]);
 	  }
       }
 
@@ -1428,7 +1428,7 @@ retry:
     context *ctx;
     css_conn_entry *conn;
 
-    ctx = cubmem::alloc_new<context> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE));
+    ctx = cubmem::alloc_new<context> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
     if (!ctx)
       {
 	er_log_conn (__FILE__, __LINE__, "connection::worker->eventfd_register: failed to allocate memory\n");
@@ -1438,12 +1438,12 @@ retry:
     /* the eventfd has no connection entry. keep the descriptor itself in m_conn so that
      * ctx->m_conn->fd reads back the eventfd (fd is the first member of css_conn_entry).
      */
-    conn = reinterpret_cast<css_conn_entry *> (cubmem::alloc_new<int> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE),
+    conn = reinterpret_cast<css_conn_entry *> (cubmem::alloc_new<int> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE),
 	   fd));
     if (!conn)
       {
 	er_log_conn (__FILE__, __LINE__, "connection::worker->eventfd_register: failed to allocate memory\n");
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), ctx);
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx);
 	return false;
       }
     ctx->m_conn = conn;
@@ -1452,8 +1452,8 @@ retry:
       {
 	er_log_conn (__FILE__, __LINE__, "connection::worker->eventfd_register: add_descriptor failed\n");
 
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), reinterpret_cast<int *> (conn));
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), ctx);
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), reinterpret_cast<int *> (conn));
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx);
 	return false;
       }
 

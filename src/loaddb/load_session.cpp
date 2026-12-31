@@ -1407,7 +1407,7 @@ namespace cubload
 	return error;
       }
 
-    stream_out = shmem_new (SHMEM_ID_SESSION_TABLE, internal_lob_load_stream_session, ring, slot);
+    stream_out = shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, internal_lob_load_stream_session, ring, slot);
     if (stream_out == NULL)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,

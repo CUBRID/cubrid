@@ -122,7 +122,7 @@ internal_lob_stream_session_create (THREAD_ENTRY *thread_p, const char *config, 
       return NULL;
     }
 
-  session = shmem_new (SHMEM_ID_SESSION_TABLE, internal_lob_stream_session);
+  session = shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, internal_lob_stream_session);
   if (session == NULL)
     {
       *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -252,7 +252,7 @@ internal_lob_read_source_create (THREAD_ENTRY *thread_p, const char *config, int
     }
 #endif /* SERVER_MODE */
 
-  source = shmem_new (SHMEM_ID_SESSION_TABLE, internal_lob_read_source);
+  source = shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, internal_lob_read_source);
   if (source == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (internal_lob_read_source));

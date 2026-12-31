@@ -36,7 +36,7 @@ namespace cubpl
   inline cubmem::heap_id
   pl_heap_id () noexcept
   {
-    return shmem_heap_id (SHMEM_ID_PL_SERVER);
+    return shmem_heap_id_unlimited (SHMEM_ID_PL_SERVER);
   }
 
   using pl_str = cubmem::string;

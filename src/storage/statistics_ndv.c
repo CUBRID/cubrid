@@ -314,8 +314,8 @@ stats_alloc_partition_ndv (CLASS_ATTR_NDV * class_attr_ndv, int part_cnt, int at
   class_attr_ndv->part_oids = (OID *) db_private_alloc (NULL, (size_t) part_cnt * sizeof (OID));
   class_attr_ndv->part_ndv = (INT64 *) db_private_alloc (NULL, ndv_size);
 #else
-  class_attr_ndv->part_oids = (OID *) shmem_alloc (SHMEM_ID_CATALOG_REPR, (size_t) part_cnt * sizeof (OID));
-  class_attr_ndv->part_ndv = (INT64 *) shmem_alloc (SHMEM_ID_CATALOG_REPR, ndv_size);
+  class_attr_ndv->part_oids = (OID *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, (size_t) part_cnt * sizeof (OID));
+  class_attr_ndv->part_ndv = (INT64 *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, ndv_size);
 #endif
   if (class_attr_ndv->part_oids == NULL || class_attr_ndv->part_ndv == NULL)
     {

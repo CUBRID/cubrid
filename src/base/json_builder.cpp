@@ -94,7 +94,7 @@ namespace
    */
   struct key_index
   {
-    cubmem::vector<rapidjson::SizeType> cells { shmem_heap_id (SHMEM_ID_QUERY_MGR) };
+    cubmem::vector<rapidjson::SizeType> cells { shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR) };
     size_t used = 0;
   };
 
@@ -149,7 +149,7 @@ namespace
   struct json_arena
   {
     pool_type pool;
-    cubmem::vector<node_impl *> nodes { shmem_heap_id (SHMEM_ID_QUERY_MGR) };
+    cubmem::vector<node_impl *> nodes { shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR) };
     long owned = 0;
 
     ~json_arena ()
@@ -216,7 +216,7 @@ namespace
     try
       {
 	a->nodes.reserve (a->nodes.size () < a->nodes.capacity () ? 0 : 2 * a->nodes.size () + 16);
-	n = shmem_new (SHMEM_ID_QUERY_MGR, node_impl);
+	n = shmem_new_unlimited (SHMEM_ID_QUERY_MGR, node_impl);
       }
     catch (const std::bad_alloc &)
       {
@@ -387,7 +387,7 @@ namespace
       {
 	if (object->index == NULL)
 	  {
-	    object->index = shmem_new (SHMEM_ID_QUERY_MGR, key_index);
+	    object->index = shmem_new_unlimited (SHMEM_ID_QUERY_MGR, key_index);
 	  }
 	if (object->index != NULL)
 	  {
@@ -782,7 +782,7 @@ trace_json_dumps (const trace_json_t *node)
 	  return NULL;
 	}
 
-      return shmem_strdup (SHMEM_ID_PERFMON, sb.GetString ());
+      return shmem_strdup_unlimited (SHMEM_ID_PERFMON, sb.GetString ());
     }
   catch (const std::bad_alloc &)
     {

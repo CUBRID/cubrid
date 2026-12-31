@@ -55,7 +55,7 @@ namespace cubbase
 
     private:
       /* see string_utility.hpp */
-      cubmem::unordered_set<std::string_view, lowercase_hash, lowercase_compare> m_identifiers { shmem_heap_id (
+      cubmem::unordered_set<std::string_view, lowercase_hash, lowercase_compare> m_identifiers { shmem_heap_id_unlimited (
 		SHMEM_ID_BOOT_CONFIG)
       };
   };

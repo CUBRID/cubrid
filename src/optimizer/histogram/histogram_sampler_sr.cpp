@@ -257,7 +257,7 @@ namespace
       cubmem::heap_id heap_id () const noexcept
       {
 	return (m_qctx != NULL) ? cubmem::heap_id (workmem_qctx_to_heap_id (m_qctx))
-	       : shmem_heap_id (SHMEM_ID_QUERY_MGR);
+	       : shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
       }
 
     private:

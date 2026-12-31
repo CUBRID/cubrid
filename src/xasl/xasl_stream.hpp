@@ -105,8 +105,8 @@ bool xasl_stream_compare (const cubxasl::json_table::spec_node &first, const cub
 struct xasl_stmt_info
 {
   int stmt_flags = 0;			// XASL_STMT_*
-  cubmem::vector<OID> class_oids { shmem_heap_id (SHMEM_ID_XCACHE_META) };	// class_oid_list, and read_class_oid_list; empty when sent by the server
-  cubmem::vector<OID> write_class_oids { shmem_heap_id (SHMEM_ID_XCACHE_META) };	// the IX ones of class_oid_list, and write_class_oid_list
+  cubmem::vector<OID> class_oids { shmem_heap_id_unlimited (SHMEM_ID_XCACHE_META) };	// class_oid_list, and read_class_oid_list; empty when sent by the server
+  cubmem::vector<OID> write_class_oids { shmem_heap_id_unlimited (SHMEM_ID_XCACHE_META) };	// the IX ones of class_oid_list, and write_class_oid_list
 };
 typedef struct xasl_stmt_info XASL_STMT_INFO;
 

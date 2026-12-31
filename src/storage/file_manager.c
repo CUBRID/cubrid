@@ -9641,7 +9641,7 @@ file_tempcache_init (void)
 
   /* allocate transaction temporary files lists */
   memsize = ntrans * sizeof (FILE_TEMPCACHE_TRAN_ENTRY);
-  file_Tempcache.tran_files = (FILE_TEMPCACHE_TRAN_ENTRY *) shmem_alloc (SHMEM_ID_FILE_MGR, memsize);
+  file_Tempcache.tran_files = (FILE_TEMPCACHE_TRAN_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_FILE_MGR, memsize);
   if (file_Tempcache.tran_files == NULL)
     {
       pthread_mutex_destroy (&file_Tempcache.mutex);
@@ -9690,7 +9690,8 @@ file_tempcache_expand (int total_indices)
     }
 
   memsize = ntrans * sizeof (FILE_TEMPCACHE_TRAN_ENTRY);
-  new_tran_files = (FILE_TEMPCACHE_TRAN_ENTRY *) shmem_realloc (SHMEM_ID_FILE_MGR, file_Tempcache.tran_files, memsize);
+  new_tran_files =
+    (FILE_TEMPCACHE_TRAN_ENTRY *) shmem_realloc_unlimited (SHMEM_ID_FILE_MGR, file_Tempcache.tran_files, memsize);
   if (new_tran_files == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
@@ -9815,7 +9816,7 @@ file_tempcache_alloc_entry (FILE_TEMPCACHE_ENTRY ** entry)
     }
   else
     {
-      *entry = (FILE_TEMPCACHE_ENTRY *) shmem_alloc (SHMEM_ID_FILE_MGR, sizeof (FILE_TEMPCACHE_ENTRY));
+      *entry = (FILE_TEMPCACHE_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_FILE_MGR, sizeof (FILE_TEMPCACHE_ENTRY));
       if (*entry == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (FILE_TEMPCACHE_ENTRY));

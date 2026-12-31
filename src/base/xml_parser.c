@@ -36,7 +36,7 @@
 static inline void *
 xml_malloc (size_t sz)
 {
-  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
 }
 
 static inline void

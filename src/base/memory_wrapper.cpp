@@ -222,9 +222,9 @@ wrapped_operator_new (size_t size, size_t alignment)
 
   if (alignment == 0)
     {
-      return shmem_heap_alloc_throwing (SHMEM_ID_CPP_RUNTIME, size);
+      return shmem_heap_alloc_unlimited_throwing (SHMEM_ID_CPP_RUNTIME, size);
     }
-  return shmem_heap_alloc_aligned_throwing (SHMEM_ID_CPP_RUNTIME, alignment, size);
+  return shmem_heap_alloc_aligned_unlimited_throwing (SHMEM_ID_CPP_RUNTIME, alignment, size);
 }
 
 static void *

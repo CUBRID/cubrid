@@ -88,7 +88,7 @@ namespace cubconn::connection
 #endif
 
       /* components */
-      cubmem::vector<std::unique_ptr<worker>> m_workers { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
+      cubmem::vector<std::unique_ptr<worker>> m_workers { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
       std::shared_ptr<coordinator> m_coordinator;
 
       std::shared_ptr<thread_watcher> m_watcher;

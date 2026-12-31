@@ -198,7 +198,7 @@ namespace cubconn
 	assert_release (false);
       }
 
-    ptr = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, SIZE_HEADER + m_size));
+    ptr = static_cast<std::byte *> (shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, SIZE_HEADER + m_size));
     if (!ptr)
       {
 	return result::Error;
@@ -283,7 +283,7 @@ namespace cubconn
 
     if (SIZE_HEADER + m_size > m_bufsize)
       {
-	ptr = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, SIZE_HEADER + m_size));
+	ptr = static_cast<std::byte *> (shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, SIZE_HEADER + m_size));
 	if (!ptr)
 	  {
 	    return result::Error;

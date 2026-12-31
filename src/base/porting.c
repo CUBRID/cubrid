@@ -2091,7 +2091,7 @@ shmem_memstream_reserve (SHMEM_MEMSTREAM_COOKIE * c, size_t need)
 	}
       new_cap *= 2;
     }
-  char *new_buf = (char *) shmem_heap_realloc (SHMEM_ID_COMM_BUF, c->buf, new_cap);
+  char *new_buf = (char *) shmem_heap_realloc_unlimited (SHMEM_ID_COMM_BUF, c->buf, new_cap);
   if (new_buf == NULL)
     {
       errno = ENOMEM;
@@ -2206,7 +2206,7 @@ shmem_open_memstream (char **ptr, size_t * sizeloc)
     shmem_memstream_close
   };
   SHMEM_MEMSTREAM_COOKIE *c =
-    (SHMEM_MEMSTREAM_COOKIE *) shmem_heap_calloc (SHMEM_ID_COMM_BUF, 1, sizeof (SHMEM_MEMSTREAM_COOKIE));
+    (SHMEM_MEMSTREAM_COOKIE *) shmem_heap_calloc_unlimited (SHMEM_ID_COMM_BUF, 1, sizeof (SHMEM_MEMSTREAM_COOKIE));
   if (c == NULL)
     {
       *ptr = NULL;

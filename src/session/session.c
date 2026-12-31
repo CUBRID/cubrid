@@ -321,7 +321,7 @@ session_state_alloc (void)
 {
   SESSION_STATE *state;
 
-  state = (SESSION_STATE *) shmem_alloc_refusable (SHMEM_ID_SESSION_TABLE, sizeof (SESSION_STATE));
+  state = (SESSION_STATE *) shmem_alloc_limited (SHMEM_ID_SESSION_TABLE, sizeof (SESSION_STATE));
   if (state != NULL)
     {
       /* the mutexes, the condition and stream_handles_p live as long as the entry: the lock-free freelist may uninit
@@ -919,7 +919,7 @@ session_control_daemon_init ()
 
   cubthread::looper looper = cubthread::looper (std::chrono::seconds (1));
   cubthread::entry_callable_task *daemon_task =
-    cubmem::alloc_new<cubthread::entry_callable_task> (shmem_get_heap_id (SHMEM_ID_SESSION_TABLE),
+    cubmem::alloc_new<cubthread::entry_callable_task> (shmem_get_heap_id_unlimited (SHMEM_ID_SESSION_TABLE),
 						       [] (cubthread::entry &entry_p)
   {
     session_control_daemon_execute (entry_p);

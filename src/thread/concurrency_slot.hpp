@@ -92,7 +92,7 @@ namespace cubthread
       void unsubscribe (void *identifier, concurrency_slot_subscriber *sub);
 
       using sub_vec = thr_sh_vec<concurrency_slot_subscriber *>;
-      cubmem::map<void *, sub_vec> m_subscribers { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      cubmem::map<void *, sub_vec> m_subscribers { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       std::mutex m_mutex;
   };
 

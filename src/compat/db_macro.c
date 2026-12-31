@@ -98,7 +98,7 @@ valcnv_choose_heap (void)
 	  return hid;
 	}
     }
-  return shmem_get_heap_id (SHMEM_ID_VALUE_AREA);
+  return shmem_get_heap_id_unlimited (SHMEM_ID_VALUE_AREA);
 }
 
 static inline void

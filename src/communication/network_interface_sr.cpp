@@ -173,7 +173,7 @@ static bool
 net_make_reply_deleter (std::function<void ()> &out_deleter, Fn &&fn, bool invoke_on_fail = true)
 {
   using decay_fn = typename std::decay<Fn>::type;
-  decay_fn *boxed = shmem_new (SHMEM_ID_COMM_BUF, decay_fn, std::forward<Fn> (fn));
+  decay_fn *boxed = shmem_new_unlimited (SHMEM_ID_COMM_BUF, decay_fn, std::forward<Fn> (fn));
   if (boxed == NULL)
     {
       if (invoke_on_fail)
@@ -2790,7 +2790,7 @@ sqst_histogram_build_by_reservoir (THREAD_ENTRY *thread_p, unsigned int rid, cha
 	  send_len += blob_lens[i];
 	}
     }
-  send_buf = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, (size_t) send_len);
+  send_buf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, (size_t) send_len);
   if (send_buf != NULL)
     {
       char *sp = send_buf;
@@ -3156,7 +3156,7 @@ slog_find_lob_locator (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 
   (void) or_unpack_string_nocopy (request, &locator);
 
-  real_locator = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, ES_MAX_URI_LEN + 1));
+  real_locator = static_cast<std::byte *> (shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, ES_MAX_URI_LEN + 1));
   if (real_locator == NULL)
     {
       state = LOB_UNKNOWN;
@@ -3781,7 +3781,7 @@ stde_get_data_keys (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
     {
       area_size = 3 * or_packed_stream_length (TDE_DATA_KEY_LENGTH);
 
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_size);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_size);
       if (area == NULL)
 	{
 	  (void) return_error_to_client (thread_p, rid);
@@ -3858,7 +3858,7 @@ stde_get_mk_file_path (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 
   area_size = or_packed_string_length (mk_path, &pathlen);
 
-  area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_size);
+  area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_size);
   if (area == NULL)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -4352,7 +4352,7 @@ stran_server_get_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, cha
   ptr = or_unpack_int (request, &gtrid);
   ptr = or_unpack_int (ptr, &size);
 
-  buffer = shmem_heap_alloc (SHMEM_ID_COMM_BUF, size);
+  buffer = shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, size);
   if (buffer == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
@@ -4683,7 +4683,7 @@ sboot_register_client (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 		   + OR_INT_SIZE	/* db_charset */
 		   + or_packed_string_length (server_credential.db_lang, &strlen4) /* db_lang */ );
 
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_size);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_size);
       if (area == NULL)
 	{
 	  (void) return_error_to_client (thread_p, rid);
@@ -5886,7 +5886,7 @@ sbtree_find_multi_uniques (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
     {
       /* area size is (int:number of OIDs) + size of packed OIDs */
       area_size = OR_INT_SIZE + (found * sizeof (OID));
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_size);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_size);
       if (area == NULL)
 	{
 	  error = ER_FAILED;
@@ -6116,7 +6116,7 @@ sdk_remarks (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen
   else
     {
       area_length = or_packed_string_length (remark, &strlen);
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_length);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_length);
       if (area == NULL)
 	{
 	  (void) return_error_to_client (thread_p, rid);
@@ -6180,7 +6180,7 @@ sdk_vlabel (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   else
     {
       area_length = or_packed_string_length (vol_fullname, &strlen);
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_length);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_length);
       if (area == NULL)
 	{
 	  (void) return_error_to_client (thread_p, rid);
@@ -6229,7 +6229,7 @@ sqfile_get_list_file_page (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   int page_size;
   int error = NO_ERROR;
 
-  aligned_page_buf = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, IO_MAX_PAGE_SIZE);
+  aligned_page_buf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, IO_MAX_PAGE_SIZE);
   if (aligned_page_buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_MAX_PAGE_SIZE);
@@ -6433,7 +6433,7 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	  reply_buffer_size += force_recompile ? OR_INT_SIZE : 0;
 	  assert (reply_buffer_size > 0);
 
-	  reply_buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_buffer_size);
+	  reply_buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, reply_buffer_size);
 	  if (reply_buffer == NULL)
 	    {
 	      reply_buffer_size = 0;
@@ -6818,7 +6818,7 @@ null_list:
 		  page_size = (offset + QFILE_GET_TUPLE_LENGTH (page_ptr + offset));
 		}
 
-	      aligned_page_buf = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, page_size);
+	      aligned_page_buf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, page_size);
 	      if (aligned_page_buf == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) page_size);
@@ -6855,7 +6855,7 @@ null_list:
   if (0 < replydata_size)
     {
       /* pack list file id as a reply data */
-      replydata = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, replydata_size);
+      replydata = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, replydata_size);
       if (replydata != NULL)
 	{
 	  (void) or_pack_listid (replydata, list_id);
@@ -7151,7 +7151,7 @@ net_exec_log_end (THREAD_ENTRY *thread_p, NET_EXEC_LOG *exec_log, EXECUTION_INFO
 
       if (response_time >= exec_log->trace_slow_msec)
 	{
-	  *queryinfo_string = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, QUERY_INFO_BUF_SIZE);
+	  *queryinfo_string = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, QUERY_INFO_BUF_SIZE);
 	  if (*queryinfo_string != NULL)
 	    {
 	      *queryinfo_string_length =
@@ -7492,7 +7492,7 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	    }
 
 	  /* to free page_ptr early */
-	  aligned_page_buf = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, page_size);
+	  aligned_page_buf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, page_size);
 	  if (aligned_page_buf != NULL)
 	    {
 	      memcpy (aligned_page_buf, page_ptr, page_size);
@@ -7529,7 +7529,7 @@ sqmgr_prepare_and_execute_query (THREAD_ENTRY *thread_p, unsigned int rid, char 
 
       if (listid_length > 0)
 	{
-	  list_data = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, listid_length);
+	  list_data = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, listid_length);
 	  if (list_data == NULL)
 	    {
 	      listid_length = 0;
@@ -7834,7 +7834,7 @@ sqmgr_get_xasl_stmt_info (THREAD_ENTRY *thread_p, unsigned int rid, char *reques
   else if (found)
     {
       reply_buffer_size = xasl_stmt_info_get_packed_size (stmt_info);
-      reply_buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_buffer_size);
+      reply_buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, reply_buffer_size);
       if (reply_buffer == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) reply_buffer_size);
@@ -8118,7 +8118,7 @@ sserial_get_current_value (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   else
     {
       buffer_length = or_db_value_size (&cur_val);
-      buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, buffer_length);
+      buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, buffer_length);
       if (buffer == NULL)
 	{
 	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -8192,7 +8192,7 @@ sserial_get_next_value (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   else
     {
       buffer_length = or_db_value_size (&next_val);
-      buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, buffer_length);
+      buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, buffer_length);
       if (buffer == NULL)
 	{
 	  buffer_length = 0;
@@ -9446,7 +9446,7 @@ xcallback_console_print (THREAD_ENTRY *thread_p, char *print_str)
   ptr = or_pack_int (ptr, NO_ERROR);
   ptr = or_pack_int (ptr, data_len);
 
-  databuf = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, data_len);
+  databuf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, data_len);
   if (databuf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) data_len);
@@ -9517,7 +9517,7 @@ xio_send_user_prompt_to_client (THREAD_ENTRY *thread_p, FILEIO_REMOTE_PROMPT_TYP
   ptr = or_pack_int (ptr, (int) prompt_id);
   ptr = or_pack_int (ptr, prompt_length);
 
-  databuf = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, prompt_length);
+  databuf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, prompt_length);
   if (databuf == NULL)
     {
       return ER_FAILED;
@@ -9747,7 +9747,7 @@ sbtree_get_min_or_max_key (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   else if (!DB_IS_NULL (&key))
     {
       buffer_length = or_db_value_size (&key);
-      buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, buffer_length);
+      buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, buffer_length);
       if (buffer == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -9816,7 +9816,7 @@ sbtree_get_key_type (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
     {
       /* Send key type to client */
       reply_data_size = or_packed_domain_size (key_type, 0);
-      reply_data = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_data_size);
+      reply_data = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, reply_data_size);
       if (reply_data == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -9899,7 +9899,7 @@ sqp_get_server_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       buffer_length += OR_VALUE_ALIGNED_SIZE (&lt_dbval);
     }
 
-  buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, buffer_length);
+  buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, buffer_length);
   if (buffer == NULL)
     {
       success = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -10019,7 +10019,7 @@ sprm_server_get_force_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char
   else
     {
       area_size = sysprm_packed_assign_values_length (change_values, 0);
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_size);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_size);
       if (area == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size);
@@ -10079,7 +10079,7 @@ sprm_server_obtain_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char *r
   if (rc == PRM_ERR_NO_ERROR)
     {
       reply_data_size = sysprm_packed_assign_values_length (prm_values, 0);
-      reply_data = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_data_size);
+      reply_data = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, reply_data_size);
       if (reply_data == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) reply_data_size);
@@ -10822,7 +10822,7 @@ ses_posix_create_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr;
 
-  new_path = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, PATH_MAX);
+  new_path = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, PATH_MAX);
   if (new_path == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -10939,7 +10939,7 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_unpack_int64 (ptr, &tmp_int64);
   count = (size_t) tmp_int64;
 
-  buf = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, count);
+  buf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, count);
   if (buf == NULL)
     {
       css_send_abort_to_client (thread_p->conn_entry, rid);
@@ -11021,7 +11021,7 @@ ses_posix_copy_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   ptr = or_unpack_string_nocopy (request, &src_path);
   ptr = or_unpack_string_nocopy (ptr, &metaname);
 
-  new_path = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, PATH_MAX);
+  new_path = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, PATH_MAX);
   if (new_path == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -11079,7 +11079,7 @@ ses_posix_rename_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   ptr = or_unpack_string_nocopy (request, &src_path);
   ptr = or_unpack_string_nocopy (ptr, &metaname);
 
-  new_path = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, PATH_MAX);
+  new_path = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, PATH_MAX);
   if (new_path == NULL)
     {
       ret = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -11335,7 +11335,7 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
       /* session secret */
       area_size += or_packed_stream_length (SESSION_SECRET_SIZE);
 
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_size);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_size);
       if (area != NULL)
 	{
 	  ptr = or_pack_int (area, id);
@@ -11547,7 +11547,7 @@ ssession_get_last_insert_id (THREAD_ENTRY *thread_p, unsigned int rid, char *req
 
   data_size = OR_VALUE_ALIGNED_SIZE (&lid);
 
-  data_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, data_size);
+  data_reply = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, data_size);
   if (data_reply == NULL)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -11723,7 +11723,7 @@ ssession_get_prepared_statement (THREAD_ENTRY *thread_p, unsigned int rid, char 
     {
       reply_size += XASL_NODE_HEADER_SIZE;	/* xasl node header */
     }
-  data_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_size);
+  data_reply = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, reply_size);
   if (data_reply == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) reply_size);
@@ -12002,7 +12002,7 @@ ssession_get_session_variable (THREAD_ENTRY *thread_p, unsigned int rid, char *r
     }
 
   size = or_db_value_size (&result);
-  data_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, size);
+  data_reply = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, size);
   if (data_reply != NULL)
     {
       or_pack_db_value (data_reply, &result);
@@ -12221,7 +12221,7 @@ sinternal_lob_read (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
       const int sizes_size = count * OR_INT_SIZE;
       const int contents_size = internal_lob_read_small_values_bytes (count, texts.data (), text_sizes.data ());
 
-      data = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, (size_t) sizes_size + contents_size);
+      data = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, (size_t) sizes_size + contents_size);
       if (data == NULL)
 	{
 	  err = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -12587,7 +12587,7 @@ sboot_get_locales_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 
   size += 2 * OR_INT_SIZE;	/* collation_cnt, locales_cnt */
 
-  data_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, size);
+  data_reply = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, size);
   if (data_reply != NULL)
     {
       ptr = or_pack_int (data_reply, collation_cnt);
@@ -12689,7 +12689,7 @@ sboot_get_timezone_checksum (THREAD_ENTRY *thread_p, unsigned int rid, char *req
 
   size += or_packed_string_length (tzd->checksum, &len_str);
 
-  data_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, size);
+  data_reply = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, size);
 
   if (data_reply != NULL)
     {
@@ -12932,7 +12932,7 @@ netsr_spacedb (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reql
     {
       /* success. pack space info */
       data_reply_length = or_packed_spacedb_size (all, vols, filesp);
-      data_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, data_reply_length);
+      data_reply = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, data_reply_length);
       if (data_reply == NULL)
 	{
 	  data_reply_length = 0;
@@ -13084,7 +13084,7 @@ sloaddb_install_class (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
 
   if (buf_sz > 0)
     {
-      mem_cls_name = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, cls_name.length () + 1);
+      mem_cls_name = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, cls_name.length () + 1);
       if (mem_cls_name == NULL)
 	{
 	  buf_sz = 0;
@@ -13172,7 +13172,7 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 
   if (reply_data_size > 0)
     {
-      mem_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_data_size);
+      mem_reply = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, reply_data_size);
       if (mem_reply == NULL)
 	{
 	  size_t alloc_size = (size_t) reply_data_size;
@@ -13242,7 +13242,7 @@ sloaddb_fetch_status (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
 
   if (buffer_size > 0)
     {
-      mem_buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, buffer_size);
+      mem_buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, buffer_size);
       if (mem_buffer == NULL)
 	{
 	  buffer_size = 0;
@@ -13364,7 +13364,7 @@ sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   /* start packing result */
   /* buffer_size is (int:number of OIDs) + size of packed OIDs */
   buffer_size = OR_INT_SIZE + (oid_cnt * sizeof (OID));
-  buffer = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, buffer_size);
+  buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, buffer_size);
   if (buffer == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, buffer_size);
@@ -13520,7 +13520,7 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 
   if (reply_data_size > 0)
     {
-      mem_reply = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_data_size);
+      mem_reply = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, reply_data_size);
       if (mem_reply == NULL)
 	{
 	  size_t alloc_size = (size_t) reply_data_size;
@@ -14309,7 +14309,7 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
       /* calloc, not malloc: on an early exit (below) the error path frees every
        * slot up to num_extraction_user, including ones a failed strdup() never
        * reached -- those must start out NULL, not uninitialized heap. */
-      extraction_user = (char **) shmem_heap_alloc (SHMEM_ID_CDC, num_extraction_user * sizeof (char *));
+      extraction_user = (char **) shmem_heap_alloc_unlimited (SHMEM_ID_CDC, num_extraction_user * sizeof (char *));
       if (extraction_user == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (char *) * num_extraction_user);
@@ -14330,7 +14330,7 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	      goto error;
 	    }
 
-	  extraction_user[i] = shmem_heap_strdup (SHMEM_ID_CDC, dummy_user);
+	  extraction_user[i] = shmem_heap_strdup_unlimited (SHMEM_ID_CDC, dummy_user);
 	  if (extraction_user[i] == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, strlen (dummy_user));
@@ -14371,7 +14371,7 @@ scdc_start_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
 	  goto error;
 	}
 
-      extraction_classoids = (UINT64 *) shmem_heap_alloc (SHMEM_ID_CDC, sizeof (UINT64) * num_extraction_class);
+      extraction_classoids = (UINT64 *) shmem_heap_alloc_unlimited (SHMEM_ID_CDC, sizeof (UINT64) * num_extraction_class);
       if (extraction_classoids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -14974,7 +14974,7 @@ sflashback_get_summary (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   if (area_size64 <= INT_MAX)
     {
       area_size = (int) area_size64;
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_size);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_size);
     }
   if (area == NULL)
     {
@@ -15034,7 +15034,7 @@ error:
 
   if (error_code == ER_FLASHBACK_INVALID_CLASS)
     {
-      char *mem_classname = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, strlen (classname) + 1);
+      char *mem_classname = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, strlen (classname) + 1);
       if (mem_classname == NULL)
 	{
 	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -15061,7 +15061,7 @@ error:
     }
   else if (error_code == ER_FLASHBACK_INVALID_TIME)
     {
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, OR_INT64_SIZE);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, OR_INT64_SIZE);
       if (area == NULL)
 	{
 	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -15238,7 +15238,7 @@ sflashback_get_loginfo (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   if (area_size64 <= INT_MAX)
     {
       area_size = (int) area_size64;
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_size);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_size);
     }
   if (area == NULL)
     {
@@ -15301,7 +15301,7 @@ error:
 
   if (error_code == ER_FLASHBACK_SCHEMA_CHANGED)
     {
-      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, OR_OID_SIZE);
+      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, OR_OID_SIZE);
       if (area == NULL)
 	{
 	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -15370,7 +15370,7 @@ splcsql_compile (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int re
   int ext_blk_size = ext_blk.get_size ();
   if (ext_blk_size > 0)
     {
-      mem_ext_blk = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, ext_blk_size);
+      mem_ext_blk = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, ext_blk_size);
       if (mem_ext_blk == NULL)
 	{
 	  error = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -15516,7 +15516,7 @@ smmon_get_server_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
       size += OR_INT64_SIZE;
     }
 
-  buffer_a = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, size + MAX_ALIGNMENT);
+  buffer_a = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, size + MAX_ALIGNMENT);
   if (buffer_a == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
@@ -15633,7 +15633,7 @@ stdes_set_query_start_info (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
     {
       if (sql_user_text)
 	{
-	  new_text = shmem_heap_strdup (SHMEM_ID_TRAN_TABLE, sql_user_text);
+	  new_text = shmem_heap_strdup_unlimited (SHMEM_ID_TRAN_TABLE, sql_user_text);
 	}
 
       /* tranlist copies the text under TR_TABLE_CS read mode, so swap it in write mode and free the old one after */
@@ -16346,7 +16346,7 @@ stream_read_buffer (int max, int *error_code)
       return NULL;
     }
 
-  buf = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, (size_t) stream_read_bound (max));
+  buf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, (size_t) stream_read_bound (max));
   if (buf == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) stream_read_bound (max));

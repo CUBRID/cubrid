@@ -274,7 +274,7 @@ spage_save_head::~spage_save_head ()
 static inline void *
 spage_save_alloc (size_t size)
 {
-  return shmem_alloc (SHMEM_ID_FILE_IO, size);
+  return shmem_alloc_unlimited (SHMEM_ID_FILE_IO, size);
 }
 
 /*

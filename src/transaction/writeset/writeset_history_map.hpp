@@ -63,7 +63,7 @@ class wset_history_map
   private:
     using map_type = tbb::concurrent_hash_map<LOG_WSET_HASH, LOG_WSET_SLOTS, tbb::tbb_hash_compare<LOG_WSET_HASH>,
 	  cubmem::heap_allocator<std::pair<const LOG_WSET_HASH, LOG_WSET_SLOTS>>>;
-    /* Constructed lazily in init () so static wset_History never reads shmem_heap_id before boot. */
+    /* Constructed lazily in init () so static wset_History never reads shmem_heap_id_unlimited before boot. */
     std::optional<map_type> m_map;
 };
 

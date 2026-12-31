@@ -79,12 +79,12 @@ namespace cubconn::master
       context m_context;
 
       /* to open unix domain socket */
-      cubmem::string m_unixpath { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
+      cubmem::string m_unixpath { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
       SOCKET m_unixsocket;
 
       /* to reestablish the connection with master */
       master_state m_master_state;
-      cubmem::string m_server_name { shmem_heap_id (SHMEM_ID_CONN_TABLE) };
+      cubmem::string m_server_name { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
       int m_master_port;
 
       /* true once this server has been registered to master. a failure before that is a startup failure */

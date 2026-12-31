@@ -763,7 +763,7 @@ lock_group::enter (THREAD_ENTRY *thread_p, LK_GROUP_REQUEST request, const LK_RE
   if (release != NULL && pgbuf_has_perm_pages_fixed (thread_p))
     {
       /* allocated before the mutex, under which no other lock is taken */
-      handed = (LK_PENDING_RELEASE *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (LK_PENDING_RELEASE));
+      handed = (LK_PENDING_RELEASE *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, sizeof (LK_PENDING_RELEASE));
       if (handed != NULL)
 	{
 	  *handed = *release;

@@ -236,12 +236,12 @@ namespace cubpl
   server_manager::server_manager (const char *db_name)
     : m_db_name (pl_heap_id (), db_name)
   {
-    m_server_monitor_task = shmem_new (SHMEM_ID_PL_SERVER, server_monitor_task, this, m_db_name);
+    m_server_monitor_task = shmem_new_unlimited (SHMEM_ID_PL_SERVER, server_monitor_task, this, m_db_name);
 #if defined (SERVER_MODE)
     m_monitor_helper_daemon = nullptr;
 #endif
-    m_connection_pool = shmem_new (SHMEM_ID_PL_SERVER, connection_pool, server_manager::CONNECTION_POOL_SIZE,
-				   m_db_name);
+    m_connection_pool = shmem_new_unlimited (SHMEM_ID_PL_SERVER, connection_pool, server_manager::CONNECTION_POOL_SIZE,
+			m_db_name);
     if (m_server_monitor_task == nullptr || m_connection_pool == nullptr)
       {
 	shmem_delete (SHMEM_ID_PL_SERVER, m_connection_pool);
@@ -265,7 +265,7 @@ namespace cubpl
 
     if (m_connection_pool)
       {
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_PL_SERVER), m_connection_pool);
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_PL_SERVER), m_connection_pool);
 	m_connection_pool = nullptr;
       }
 #endif
@@ -372,7 +372,7 @@ namespace cubpl
   void
   server_monitor_task::retire ()
   {
-    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_PL_SERVER), this);
+    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_PL_SERVER), this);
   }
 #endif
 
@@ -621,8 +621,8 @@ namespace cubpl
 
     if (m_sys_conn_pool == nullptr)
       {
-	m_sys_conn_pool = shmem_new (SHMEM_ID_PL_SERVER, connection_pool, 5, m_db_name, pl_server_port_from_info (),
-				     true);
+	m_sys_conn_pool = shmem_new_unlimited (SHMEM_ID_PL_SERVER, connection_pool, 5, m_db_name, pl_server_port_from_info (),
+					       true);
 	if (m_sys_conn_pool == nullptr)
 	  {
 	    return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -668,7 +668,7 @@ exit:
     int error = ER_FAILED;
     if (m_bootstrap_request == nullptr)
       {
-	m_bootstrap_request = shmem_new (SHMEM_ID_PL_SERVER, bootstrap_request, m_manager->get_pl_ctx_params ());
+	m_bootstrap_request = shmem_new_unlimited (SHMEM_ID_PL_SERVER, bootstrap_request, m_manager->get_pl_ctx_params ());
 	if (m_bootstrap_request == nullptr)
 	  {
 	    return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -770,7 +770,7 @@ pl_server_init (const char *db_name)
 
   try
     {
-      pl_server_manager = shmem_new (SHMEM_ID_PL_SERVER, cubpl::server_manager, db_name);
+      pl_server_manager = shmem_new_unlimited (SHMEM_ID_PL_SERVER, cubpl::server_manager, db_name);
     }
   catch (const std::bad_alloc &)
     {

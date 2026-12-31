@@ -62,7 +62,7 @@
 #define NUM_DIGIT(VAL)              (size_t)(log10 (VAL) + 1)
 
 #if !defined (MALLOC)
-#define MALLOC(SIZE)            shmem_alloc (SHMEM_ID_CONN_TABLE, (SIZE))
+#define MALLOC(SIZE)            shmem_alloc_unlimited (SHMEM_ID_CONN_TABLE, (SIZE))
 #define FREE_MEM(PTR)           \
         do {                    \
           if (PTR) {            \
@@ -114,7 +114,7 @@ static struct hostent *hostent_Cache[MAX_NUM_HOSTS];
 static
   cubmem::unordered_map <
 cubmem::string, int >
-user_host_Map (shmem_heap_id (SHMEM_ID_CONN_TABLE));
+user_host_Map (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
 
 static struct hostent *hostent_alloc (const char *ipaddr, const char *hostname);
 static int load_hosts_file (void);
@@ -153,7 +153,7 @@ hostent_alloc (const char *ipaddr, const char *hostname)
       goto return_phase;
     }
 
-  hp->h_name = shmem_strdup (SHMEM_ID_CONN_TABLE, hostname);
+  hp->h_name = shmem_strdup_unlimited (SHMEM_ID_CONN_TABLE, hostname);
   if (hp->h_name == NULL)
     {
       FREE_MEM (hp);
@@ -236,7 +236,7 @@ host_lookup_internal (const char *hostname, struct sockaddr *saddr, LOOKUP_TYPE 
 
   /* Look up in the user_host_Map */
   /* The case which is looking up the IP addr and checking the hostname or IP addr in the hash map */
-  const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_CONN_TABLE);
+  const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE);
   if (lookup_type == HOSTNAME_TO_IPADDR)
     {
       auto it = user_host_Map.find (cubmem::string (hid, hostname_u));
@@ -463,7 +463,7 @@ getaddrinfo_uhost (char *node, char *service, struct addrinfo *hints, struct add
     }
 
   memset (addrp, 0, sizeof (addrinfo));
-  if ((addrp->ai_canonname = shmem_strdup (SHMEM_ID_CONN_TABLE, hp->h_name)) == NULL)
+  if ((addrp->ai_canonname = shmem_strdup_unlimited (SHMEM_ID_CONN_TABLE, hp->h_name)) == NULL)
     {
       freeaddrinfo_uhost (addrp);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (struct sockaddr));
@@ -835,7 +835,7 @@ end:
 static int
 add_user_host_map (const char *ipaddr, const char *hostname, int cache_idx)
 {
-  const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_CONN_TABLE);
+  const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE);
   cubmem::string host_key (hid, hostname);
   cubmem::string ip_key (hid, ipaddr);
 

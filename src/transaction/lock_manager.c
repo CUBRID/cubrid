@@ -170,7 +170,7 @@ struct lk_config
         { \
           if (wait_for == wait_for_buf) \
             { \
-              t = (int *) shmem_heap_alloc (SHMEM_ID_LOCK_TABLE, sizeof (int) * max_waits * 2); \
+              t = (int *) shmem_heap_alloc_unlimited (SHMEM_ID_LOCK_TABLE, sizeof (int) * max_waits * 2); \
               if (t != NULL) \
                 { \
                   memcpy (t, wait_for, sizeof (int) * max_waits); \
@@ -178,7 +178,7 @@ struct lk_config
             } \
           else \
             { \
-              t = (int *) shmem_heap_realloc (SHMEM_ID_LOCK_TABLE, wait_for, sizeof (int) * max_waits * 2); \
+              t = (int *) shmem_heap_realloc_unlimited (SHMEM_ID_LOCK_TABLE, wait_for, sizeof (int) * max_waits * 2); \
             } \
           if (t != NULL) \
             { \
@@ -997,7 +997,7 @@ lock_create_mvccid_search_key (MVCCID mvccid)
 static void *
 lock_alloc_entry (void)
 {
-  return shmem_alloc_refusable (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY));
+  return shmem_alloc_limited (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY));
 }
 
 static int
@@ -1056,7 +1056,7 @@ lk_res::~lk_res ()
 static void *
 lock_alloc_resource (void)
 {
-  LK_RES *res_ptr = (LK_RES *) shmem_alloc_refusable (SHMEM_ID_LOCK_TABLE, sizeof (LK_RES));
+  LK_RES *res_ptr = (LK_RES *) shmem_alloc_limited (SHMEM_ID_LOCK_TABLE, sizeof (LK_RES));
   if (res_ptr != NULL)
     {
       placement_new (res_ptr);
@@ -1410,7 +1410,7 @@ lock_initialize_tran_lock_table (void)
   /* allocate memory space for transaction lock table */
   lk_Gl.num_tran_indices = MAX_NTRAN_INDICES;
   lk_Gl.tran_lock_table =
-    (LK_TRAN_LOCK *) shmem_alloc (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_TRAN_LOCK * lk_Gl.num_tran_indices);
+    (LK_TRAN_LOCK *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_TRAN_LOCK * lk_Gl.num_tran_indices);
   if (lk_Gl.tran_lock_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1455,7 +1455,7 @@ lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
 
   for (j = 0; j < lk_Gl.config.tran_local_pool_max_size; j++)
     {
-      entry = (LK_ENTRY *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY));
+      entry = (LK_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY));
       if (entry == NULL)
 	{
 	  while (pool != NULL)
@@ -1540,7 +1540,7 @@ lock_expand_tran_lock_slots (int total_indices)
   int i;			/* loop variable */
   int error_code;
 
-  new_table = (LK_TRAN_LOCK *) shmem_alloc (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_TRAN_LOCK * total_indices);
+  new_table = (LK_TRAN_LOCK *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_TRAN_LOCK * total_indices);
   if (new_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1736,7 +1736,8 @@ lock_initialize_deadlock_detection (void)
   gettimeofday (&lk_Gl.last_deadlock_run, NULL);
 
   /* allocate transaction WFG node table */
-  lk_Gl.TWFG_node = (LK_WFG_NODE *) shmem_alloc (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_WFG_NODE * lk_Gl.num_tran_indices);
+  lk_Gl.TWFG_node =
+    (LK_WFG_NODE *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_WFG_NODE * lk_Gl.num_tran_indices);
   if (lk_Gl.TWFG_node == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1753,7 +1754,7 @@ lock_initialize_deadlock_detection (void)
     }
 
   lk_Gl.TWFG_edge_storage =
-    (LK_WFG_EDGE *) shmem_alloc (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_WFG_EDGE * lk_Gl.config.mid_twfg_edge_count);
+    (LK_WFG_EDGE *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_WFG_EDGE * lk_Gl.config.mid_twfg_edge_count);
   if (lk_Gl.TWFG_edge_storage == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1763,8 +1764,8 @@ lock_initialize_deadlock_detection (void)
     }
 
   lk_Gl.victims =
-    (LK_DEADLOCK_VICTIM *) shmem_alloc (SHMEM_ID_LOCK_TABLE,
-					SIZEOF_LK_DEADLOCK_VICTIM * lk_Gl.config.max_deadlock_victims);
+    (LK_DEADLOCK_VICTIM *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE,
+						  SIZEOF_LK_DEADLOCK_VICTIM * lk_Gl.config.max_deadlock_victims);
   if (lk_Gl.victims == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1808,7 +1809,8 @@ lock_expand_twfg_node (int total_indices)
   LK_WFG_NODE *new_node;	/* grown node table */
   int i;			/* loop variable */
 
-  new_node = (LK_WFG_NODE *) shmem_realloc (SHMEM_ID_LOCK_TABLE, lk_Gl.TWFG_node, SIZEOF_LK_WFG_NODE * total_indices);
+  new_node =
+    (LK_WFG_NODE *) shmem_realloc_unlimited (SHMEM_ID_LOCK_TABLE, lk_Gl.TWFG_node, SIZEOF_LK_WFG_NODE * total_indices);
   if (new_node == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -6291,8 +6293,9 @@ lock_add_WFG_edge (int from_tran_index, int to_tran_index, int holder_flag, INT6
 	}
       else if (lk_Gl.max_TWFG_edge == lk_Gl.config.mid_twfg_edge_count)
 	{
-	  LK_WFG_EDGE *new_edge = (LK_WFG_EDGE *) shmem_alloc (SHMEM_ID_LOCK_TABLE,
-							       SIZEOF_LK_WFG_EDGE * lk_Gl.config.max_twfg_edge_count);
+	  LK_WFG_EDGE *new_edge = (LK_WFG_EDGE *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE,
+									 SIZEOF_LK_WFG_EDGE *
+									 lk_Gl.config.max_twfg_edge_count);
 	  if (new_edge == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -6566,7 +6569,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
   num_WFG_nodes = tot_WFG_nodes;
   if (num_WFG_nodes > 20)
     {
-      tran_index_set = (int *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (int) * num_WFG_nodes);
+      tran_index_set = (int *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, sizeof (int) * num_WFG_nodes);
       if (tran_index_set == NULL)
 	{
 	  num_WFG_nodes = 20;
@@ -6619,7 +6622,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
       num_tran_in_cycle++;
     }
 
-  cycle_info_string = (char *) shmem_alloc (SHMEM_ID_LOCK_TABLE, unit_size * num_tran_in_cycle);
+  cycle_info_string = (char *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, unit_size * num_tran_in_cycle);
 
   if (cycle_info_string != NULL)
     {
@@ -6767,7 +6770,8 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 
       log_num_entries = 0;
       log_entries =
-	(LK_DEADLOCK_LOG_ENTRY *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (LK_DEADLOCK_LOG_ENTRY) * log_max_entries);
+	(LK_DEADLOCK_LOG_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE,
+							 sizeof (LK_DEADLOCK_LOG_ENTRY) * log_max_entries);
 
       if (log_entries != NULL)
 	{
@@ -7614,7 +7618,7 @@ lock_deadlock_detect_daemon_init ()
   assert (lock_Deadlock_detect_daemon == NULL);
 
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (100));
-  cubthread::entry_callable_task *daemon_task = shmem_new (SHMEM_ID_LOCK_TABLE, cubthread::entry_callable_task, deadlock_detect_task_execute);
+  cubthread::entry_callable_task *daemon_task = shmem_new_unlimited (SHMEM_ID_LOCK_TABLE, cubthread::entry_callable_task, deadlock_detect_task_execute);
 
   // create deadlock detect daemon thread
   lock_Deadlock_detect_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "deadlock-detect");
@@ -8043,7 +8047,8 @@ lock_transient_scope_start (THREAD_ENTRY * thread_p)
   if (scope - 1 > tran_lock->transient.outer_size)
     {
       size = MAX (8, 2 * tran_lock->transient.outer_size);
-      grown = (int *) shmem_realloc (SHMEM_ID_LOCK_TABLE, tran_lock->transient.outer_total, size * sizeof (int));
+      grown =
+	(int *) shmem_realloc_unlimited (SHMEM_ID_LOCK_TABLE, tran_lock->transient.outer_total, size * sizeof (int));
       if (grown == NULL)
 	{
 	  tran_lock->transient.uncounted_from = scope;
@@ -8267,8 +8272,8 @@ lock_count_transient (LK_TRAN_TRANSIENT * transient, LK_ENTRY * entry_ptr)
 	{
 	  size = MAX (8, 2 * transient->overlap_size);
 	  grown =
-	    (LK_TRANSIENT_OVERLAP *) shmem_realloc (SHMEM_ID_LOCK_TABLE, transient->overlap,
-						    size * sizeof (LK_TRANSIENT_OVERLAP));
+	    (LK_TRANSIENT_OVERLAP *) shmem_realloc_unlimited (SHMEM_ID_LOCK_TABLE, transient->overlap,
+							      size * sizeof (LK_TRANSIENT_OVERLAP));
 	  if (grown == NULL)
 	    {
 	      return;
@@ -12007,7 +12012,7 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
 
       /* allocate momory space for saving exclusive lock information */
       acqlocks->locks =
-	(LK_ACQ_LOCK *) shmem_alloc_refusable (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks);
+	(LK_ACQ_LOCK *) shmem_alloc_limited (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks);
       if (acqlocks->locks == NULL)
 	{
 	  size_t req_bytes = SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks;

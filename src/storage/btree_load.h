@@ -409,7 +409,7 @@ static inline HL_HEAPID
 bt_load_effective_hid (HL_HEAPID qctx_hid)
 {
 #if defined (SERVER_MODE)
-  return (qctx_hid != 0) ? qctx_hid : shmem_get_heap_id_inline (SHMEM_ID_FILE_MGR);
+  return (qctx_hid != 0) ? qctx_hid : shmem_get_heap_id_inline_unlimited (SHMEM_ID_FILE_MGR);
 #else
   return qctx_hid;
 #endif

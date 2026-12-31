@@ -218,7 +218,7 @@ struct mvcc_info
   MVCCID recent_snapshot_lowest_active_mvccid;
 
   // *INDENT-OFF*
-  cubmem::vector<MVCCID> sub_ids = cubmem::vector<MVCCID> (shmem_heap_id (SHMEM_ID_MVCC));		/* MVCC sub-transaction ID array */
+  cubmem::vector<MVCCID> sub_ids = cubmem::vector<MVCCID> (shmem_heap_id_unlimited (SHMEM_ID_MVCC));		/* MVCC sub-transaction ID array */
   // *INDENT-ON*
   bool is_sub_active;		/* true in case that sub-transaction is running */
 

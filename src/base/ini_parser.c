@@ -32,13 +32,13 @@
 static inline void *
 ini_calloc (size_t n, size_t sz)
 {
-  return shmem_calloc (SHMEM_ID_BOOT_CONFIG, n, sz);
+  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
 }
 
 static inline char *
 ini_strdup (const char *s)
 {
-  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+  return shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, s);
 }
 
 static inline void

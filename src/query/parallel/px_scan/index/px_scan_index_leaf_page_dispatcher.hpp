@@ -65,7 +65,7 @@ namespace parallel_index_scan
       void init (key_range_list *ranges, bool release, HL_HEAPID heap_id = 0)
       {
 	clear_last_key ();
-	m_heap_id = (heap_id != 0) ? heap_id : shmem_heap_id (SHMEM_ID_QUERY_MGR);
+	m_heap_id = (heap_id != 0) ? heap_id : shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
 	m_ranges = ranges;
 	m_release = release;
 	VPID_SET_NULL (&m_current_leaf_vpid);

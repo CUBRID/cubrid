@@ -47,8 +47,8 @@ namespace cubmonitor
   //////////////////////////////////////////////////////////////////////////
   monitor::monitor ()
     : m_total_statistics_count (0)
-    , m_all_names (shmem_heap_id (SHMEM_ID_PERFMON))
-    , m_registrations (shmem_heap_id (SHMEM_ID_PERFMON))
+    , m_all_names (shmem_heap_id_unlimited (SHMEM_ID_PERFMON))
+    , m_registrations (shmem_heap_id_unlimited (SHMEM_ID_PERFMON))
   {
 
   }
@@ -86,7 +86,7 @@ namespace cubmonitor
   statistic_value *
   monitor::allocate_statistics_buffer (void) const
   {
-    return shmem_new_array (SHMEM_ID_PERFMON, statistic_value, get_statistics_count ());
+    return shmem_new_array_unlimited (SHMEM_ID_PERFMON, statistic_value, get_statistics_count ());
   }
 
   void

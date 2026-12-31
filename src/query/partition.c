@@ -544,7 +544,7 @@ partition_free_cache_entry (PARTITION_CACHE_ENTRY * entry)
   HL_HEAPID old_heap;
 
   /* change private heap */
-  old_heap = db_change_private_heap (NULL, shmem_heap_id (SHMEM_ID_PARTITION_CACHE));
+  old_heap = db_change_private_heap (NULL, shmem_heap_id_unlimited (SHMEM_ID_PARTITION_CACHE));
 
   if (entry != NULL)
     {
@@ -630,7 +630,7 @@ partition_pruning_context_to_cache_entry (PRUNING_CONTEXT * pinfo)
 
   assert (pinfo != NULL);
 
-  entry_p = (PARTITION_CACHE_ENTRY *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, sizeof (PARTITION_CACHE_ENTRY));
+  entry_p = (PARTITION_CACHE_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_PARTITION_CACHE, sizeof (PARTITION_CACHE_ENTRY));
   if (entry_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PARTITION_CACHE_ENTRY));
@@ -651,7 +651,8 @@ partition_pruning_context_to_cache_entry (PRUNING_CONTEXT * pinfo)
 
   entry_p->count = pinfo->count;
 
-  entry_p->partitions = (OR_PARTITION *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, entry_p->count * sizeof (OR_PARTITION));
+  entry_p->partitions =
+    (OR_PARTITION *) shmem_alloc_unlimited (SHMEM_ID_PARTITION_CACHE, entry_p->count * sizeof (OR_PARTITION));
   if (entry_p->partitions == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -662,7 +663,7 @@ partition_pruning_context_to_cache_entry (PRUNING_CONTEXT * pinfo)
 
   /* Change private heap to partition-cache shared heap for entry_p allocated values. These values outlast the current
    * thread heap */
-  old_heap_id = db_change_private_heap (pinfo->thread_p, shmem_heap_id (SHMEM_ID_PARTITION_CACHE));
+  old_heap_id = db_change_private_heap (pinfo->thread_p, shmem_heap_id_unlimited (SHMEM_ID_PARTITION_CACHE));
   for (i = 0; i < entry_p->count; i++)
     {
       COPY_OID (&entry_p->partitions[i].class_oid, &pinfo->partitions[i].class_oid);
@@ -882,7 +883,7 @@ partition_cache_init (THREAD_ENTRY * thread_p)
 
 #if defined (SERVER_MODE)
   db_Partition_Ht =
-    mht_create_on_heap (shmem_get_heap_id (SHMEM_ID_PARTITION_CACHE), PARTITION_CACHE_NAME,
+    mht_create_on_heap (shmem_get_heap_id_unlimited (SHMEM_ID_PARTITION_CACHE), PARTITION_CACHE_NAME,
 			PARTITION_CACHE_SIZE, oid_hash, oid_compare_equals);
 #else
   db_Partition_Ht = mht_create (PARTITION_CACHE_NAME, PARTITION_CACHE_SIZE, oid_hash, oid_compare_equals);
@@ -1087,7 +1088,7 @@ pruningset_to_spec_list (PRUNING_CONTEXT * pinfo, const PRUNING_BITSET * pruned)
 	}
     }
 
-  spec = (PARTITION_SPEC_TYPE *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, cnt * sizeof (PARTITION_SPEC_TYPE));
+  spec = (PARTITION_SPEC_TYPE *) shmem_alloc_unlimited (SHMEM_ID_PARTITION_CACHE, cnt * sizeof (PARTITION_SPEC_TYPE));
   if (spec == NULL)
     {
       assert (false);
@@ -2053,7 +2054,7 @@ partition_lookup_build (PRUNING_CONTEXT * pinfo, const OR_PARTITION * partitions
     }
   domain = pinfo->partition_pred->func_regu->domain;
 
-  lookup = (PARTITION_LOOKUP *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, sizeof (PARTITION_LOOKUP));
+  lookup = (PARTITION_LOOKUP *) shmem_alloc_unlimited (SHMEM_ID_PARTITION_CACHE, sizeof (PARTITION_LOOKUP));
   if (lookup == NULL)
     {
       /* no error: pruning compares the value with the partitions one by one */
@@ -2072,7 +2073,7 @@ partition_lookup_build (PRUNING_CONTEXT * pinfo, const OR_PARTITION * partitions
   if (pinfo->partition_type == DB_PARTITION_RANGE)
     {
       lookup->bounds =
-	(PARTITION_RANGE_BOUND *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, n * sizeof (PARTITION_RANGE_BOUND));
+	(PARTITION_RANGE_BOUND *) shmem_alloc_unlimited (SHMEM_ID_PARTITION_CACHE, n * sizeof (PARTITION_RANGE_BOUND));
       lookup->bound_count = n;
       built = lookup->bounds != NULL && partition_range_lookup_order (pinfo, domain, partitions, lookup->bounds, n);
     }
@@ -2094,7 +2095,8 @@ partition_lookup_build (PRUNING_CONTEXT * pinfo, const OR_PARTITION * partitions
       if (size >= PARTITION_LIST_LOOKUP_MIN_VALUES)
 	{
 	  lookup->values =
-	    (PARTITION_LIST_VALUE *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, size * sizeof (PARTITION_LIST_VALUE));
+	    (PARTITION_LIST_VALUE *) shmem_alloc_unlimited (SHMEM_ID_PARTITION_CACHE,
+							    size * sizeof (PARTITION_LIST_VALUE));
 	  built = lookup->values != NULL
 	    && partition_list_lookup_order (pinfo, domain, partitions, n, lookup->values, &lookup->value_count,
 					    &lookup->null_pos)
@@ -4406,13 +4408,13 @@ partition_take_partition_predicate (PRUNING_CONTEXT * pinfo, OR_PARTITION * mast
 	{
 	  return partition_load_partition_predicate (pinfo, master);
 	}
-      pred = (PARTITION_PRED *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, sizeof (PARTITION_PRED));
+      pred = (PARTITION_PRED *) shmem_alloc_unlimited (SHMEM_ID_PARTITION_CACHE, sizeof (PARTITION_PRED));
       if (pred == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PARTITION_PRED));
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
-      old_heap = db_change_private_heap (pinfo->thread_p, shmem_heap_id (SHMEM_ID_PARTITION_CACHE));
+      old_heap = db_change_private_heap (pinfo->thread_p, shmem_heap_id_unlimited (SHMEM_ID_PARTITION_CACHE));
       error = partition_unpack_partition_predicate (pinfo, master, true);
       (void) db_change_private_heap (pinfo->thread_p, old_heap);
       if (error != NO_ERROR)
@@ -4453,7 +4455,7 @@ partition_free_pred (THREAD_ENTRY * thread_p, PARTITION_PRED * pred)
       thread_p = thread_get_thread_entry_info ();
     }
 
-  old_heap = db_change_private_heap (thread_p, shmem_heap_id (SHMEM_ID_PARTITION_CACHE));
+  old_heap = db_change_private_heap (thread_p, shmem_heap_id_unlimited (SHMEM_ID_PARTITION_CACHE));
   (void) qexec_clear_partition_expression (thread_p, pred->pred->func_regu, true);
   free_xasl_unpack_info (thread_p, pred->unpack_info);
   (void) db_change_private_heap (thread_p, old_heap);
@@ -5081,7 +5083,7 @@ partition_prune_spec_for_row (THREAD_ENTRY * thread_p, val_descr * vd, xasl_node
   if (pinfo == NULL)
     {
       /* malloc as spec->parts: a parallel clone is cleared on another thread */
-      pinfo = (PRUNING_CONTEXT *) shmem_alloc (SHMEM_ID_PARTITION_CACHE, sizeof (PRUNING_CONTEXT));
+      pinfo = (PRUNING_CONTEXT *) shmem_alloc_unlimited (SHMEM_ID_PARTITION_CACHE, sizeof (PRUNING_CONTEXT));
       if (pinfo == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (PRUNING_CONTEXT));

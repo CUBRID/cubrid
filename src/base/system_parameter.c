@@ -108,25 +108,25 @@
 static inline void *
 sysprm_rt_malloc (size_t sz)
 {
-  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
 }
 
 static inline void *
 sysprm_rt_calloc (size_t n, size_t sz)
 {
-  return shmem_calloc (SHMEM_ID_BOOT_CONFIG, n, sz);
+  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
 }
 
 static inline void *
 sysprm_rt_realloc (void *p, size_t sz)
 {
-  return shmem_realloc (SHMEM_ID_BOOT_CONFIG, p, sz);
+  return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
 }
 
 static inline char *
 sysprm_rt_strdup (const char *s)
 {
-  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+  return shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, s);
 }
 
 static inline void
@@ -7228,11 +7228,11 @@ sysprm_read_ha_node_lists (const char *db_name, char *node_list, size_t node_siz
   /* the ini parser works in static buffers: one reader at a time. The lists the files gave are kept with the
    * stamps of the files they were read from */
   static std::mutex ini_mutex;
-  static cubmem::string cached_db_name (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
-  static cubmem::string cached_conf_stamp (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
-  static cubmem::string cached_ha_conf_stamp (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
-  static cubmem::string cached_node_list (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
-  static cubmem::string cached_replica_list (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+  static cubmem::string cached_db_name (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
+  static cubmem::string cached_conf_stamp (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
+  static cubmem::string cached_ha_conf_stamp (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
+  static cubmem::string cached_node_list (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
+  static cubmem::string cached_replica_list (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
   static bool cache_valid = false;
   std::lock_guard < std::mutex > lock (ini_mutex);
 

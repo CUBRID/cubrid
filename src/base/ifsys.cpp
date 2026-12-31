@@ -35,13 +35,13 @@
 static inline void *
 ifsys_malloc (size_t sz)
 {
-  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
 }
 
 static inline void *
 ifsys_realloc (void *p, size_t sz)
 {
-  return shmem_realloc (SHMEM_ID_BOOT_CONFIG, p, sz);
+  return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
 }
 
 static inline void
@@ -64,7 +64,7 @@ namespace cubbase
 
   cubmem::vector<cubmem::string> ifsys::list_entries (const char *path)
   {
-    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
     cubmem::vector<cubmem::string> out (hid);
     struct dirent *e;
     DIR *dir;
@@ -89,7 +89,7 @@ namespace cubbase
 
   cubmem::vector<cubmem::string> ifsys::list_dirs_with_prefix (const char *path, std::string_view prefix)
   {
-    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
     cubmem::vector<cubmem::string> out (hid);
     struct dirent *e;
     DIR *dir;
@@ -122,7 +122,7 @@ namespace cubbase
 
   cubmem::string ifsys::read_one_line (const char *path)
   {
-    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
     cubmem::string s (hid);
     FILE *file = std::fopen (path, "r");
     char buf[256];
@@ -321,7 +321,7 @@ namespace cubbase
 
   cubmem::string ifsys::auto_select_primary_iface ()
   {
-    const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_BOOT_CONFIG);
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
     cubmem::vector<cubmem::string> ifs = list_entries ("/sys/class/net");
     unsigned long long best_score = 0;
     unsigned long long score;

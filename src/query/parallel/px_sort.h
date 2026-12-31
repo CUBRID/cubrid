@@ -41,7 +41,7 @@
     do {                          \
 	for (int i = 0; i < num; i++) {				\
 	    parallel_query::callable_task * task =		\
-	       cubmem::alloc_new<parallel_query::callable_task> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR), sort_param->px_worker_manager, std::	\
+	       cubmem::alloc_new<parallel_query::callable_task> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), sort_param->px_worker_manager, std::	\
 	          bind (function, std::placeholders::_1, &px_sort_param[i]));	\
 	    if (task == NULL) {					\
 	        er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (parallel_query::callable_task)); \

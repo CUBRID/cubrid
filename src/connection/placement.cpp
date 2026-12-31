@@ -157,7 +157,7 @@ namespace cubconn::connection::placement
   move rebalance (const worker_connections_vec &workers, const migrating_set &migrating,
 		  streaks &streaks)
   {
-    cubmem::vector<load> loads (shmem_heap_id (SHMEM_ID_CONN_TABLE));
+    cubmem::vector<load> loads (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
     std::size_t lo, hi, n_lo, n_hi, i;
     std::uint64_t id;
 

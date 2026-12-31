@@ -988,7 +988,7 @@ scan_alloc_oid_list (BTREE_ISCAN_OID_LIST ** oid_list_p)
   assert (oid_list_p != NULL && *oid_list_p == NULL);
 
   /* Allocate OID list entry. */
-  *oid_list_p = (BTREE_ISCAN_OID_LIST *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, sizeof (BTREE_ISCAN_OID_LIST));
+  *oid_list_p = (BTREE_ISCAN_OID_LIST *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, sizeof (BTREE_ISCAN_OID_LIST));
   if (*oid_list_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (BTREE_ISCAN_OID_LIST));
@@ -997,7 +997,7 @@ scan_alloc_oid_list (BTREE_ISCAN_OID_LIST ** oid_list_p)
 
   /* Allocate OID list buffer. */
   (*oid_list_p)->capacity = ISCAN_OID_BUFFER_CAPACITY / OR_OID_SIZE;
-  (*oid_list_p)->oidp = (OID *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, (*oid_list_p)->capacity * OR_OID_SIZE);
+  (*oid_list_p)->oidp = (OID *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, (*oid_list_p)->capacity * OR_OID_SIZE);
   if ((*oid_list_p)->oidp == NULL)
     {
       /* Could not allocate memory. */
@@ -4187,7 +4187,7 @@ scan_open_list_scan (THREAD_ENTRY * thread_p, SCAN_ID * scan_id,
 	  workmem_query_ctx_t *hls_qctx =
 	    (scan_id->vd != NULL && scan_id->vd->xasl_state != NULL) ? scan_id->vd->xasl_state->qctx : NULL;
 	  HL_HEAPID hls_heap_id =
-	    (hls_qctx != NULL) ? workmem_qctx_to_heap_id (hls_qctx) : shmem_get_heap_id (SHMEM_ID_QUERY_MGR);
+	    (hls_qctx != NULL) ? workmem_qctx_to_heap_id (hls_qctx) : shmem_get_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
 	  llsidp->hlsid.memory.hash_table =
 	    mht_create_hls_on_heap (hls_heap_id, "Hash List Scan", llsidp->list_id->tuple_cnt, NULL, NULL);
 #else
@@ -7886,8 +7886,8 @@ scan_bitmap_table::init (int entries, int buckets, struct workmem_query_ctx *qct
     }
   else
     {
-      e = (scan_bitmap_entry *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, e_bytes);
-      b = (std::uint16_t *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, b_bytes);
+      e = (scan_bitmap_entry *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, e_bytes);
+      b = (std::uint16_t *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, b_bytes);
     }
   if (e == nullptr || b == nullptr)
     {

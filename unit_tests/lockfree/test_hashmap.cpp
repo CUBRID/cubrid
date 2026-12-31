@@ -44,7 +44,7 @@ namespace test_lockfree
   test_lf_heap_id (void)
   {
 #if defined (SERVER_MODE)
-    return shmem_get_heap_id (SHMEM_ID_LOCK_TABLE);
+    return shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE);
 #else
     return 0;
 #endif
@@ -54,7 +54,7 @@ namespace test_lockfree
   test_lf_tran_system_init (LF_TRAN_SYSTEM *sys, int max_threads)
   {
 #if defined (SERVER_MODE)
-    return lf_tran_system_init_on_heap (sys, max_threads, shmem_get_heap_id (SHMEM_ID_LOCK_TABLE));
+    return lf_tran_system_init_on_heap (sys, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE));
 #else
     return lf_tran_system_init (sys, max_threads);
 #endif

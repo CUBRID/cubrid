@@ -1065,7 +1065,7 @@ log_2pc_set_global_tran_info (THREAD_ENTRY * thread_p, int gtrid, void *info, in
 		}
 
 	      /* Set the global transaction information. If already set, overwrite it. */
-	      void *new_info = shmem_alloc (SHMEM_ID_TRAN_2PC, size);
+	      void *new_info = shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC, size);
 	      void *old_info;
 
 	      if (new_info == NULL)
@@ -2127,7 +2127,7 @@ log_2pc_read_prepare (THREAD_ENTRY * thread_p, int acquire_locks, log_tdes * tde
 
   if (tdes->gtrinfo.info_length > 0)
     {
-      tdes->gtrinfo.info_data = shmem_alloc (SHMEM_ID_TRAN_2PC, tdes->gtrinfo.info_length);
+      tdes->gtrinfo.info_data = shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC, tdes->gtrinfo.info_length);
       if (tdes->gtrinfo.info_data == NULL)
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_2pc_read_prepare");
@@ -2155,7 +2155,8 @@ log_2pc_read_prepare (THREAD_ENTRY * thread_p, int acquire_locks, log_tdes * tde
 	  /* Read and re-acquire in batches: the array is as large as the transaction's lock set, which is not bounded
 	   * by anything the record itself carries. */
 	  locks =
-	    (LK_ACQ_LOCK *) shmem_alloc (SHMEM_ID_TRAN_2PC, MIN (remaining, LOG_2PC_LOCK_CHUNK) * sizeof (LK_ACQ_LOCK));
+	    (LK_ACQ_LOCK *) shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC,
+						   MIN (remaining, LOG_2PC_LOCK_CHUNK) * sizeof (LK_ACQ_LOCK));
 	  if (locks == NULL)
 	    {
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_2pc_read_prepare");
@@ -2209,7 +2210,7 @@ log_2pc_read_prepare (THREAD_ENTRY * thread_p, int acquire_locks, log_tdes * tde
 
   if (tdes->gtrinfo.info_length > 0)
     {
-      tdes->gtrinfo.info_data = shmem_alloc (SHMEM_ID_TRAN_2PC, tdes->gtrinfo.info_length);
+      tdes->gtrinfo.info_data = shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC, tdes->gtrinfo.info_length);
       if (tdes->gtrinfo.info_data == NULL)
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_2pc_read_prepare");
@@ -2237,7 +2238,8 @@ log_2pc_read_prepare (THREAD_ENTRY * thread_p, int acquire_locks, log_tdes * tde
 	  /* Read and re-acquire in batches: the array is as large as the transaction's lock set, which is not bounded
 	   * by anything the record itself carries. */
 	  locks =
-	    (LK_ACQ_LOCK *) shmem_alloc (SHMEM_ID_TRAN_2PC, MIN (remaining, LOG_2PC_LOCK_CHUNK) * sizeof (LK_ACQ_LOCK));
+	    (LK_ACQ_LOCK *) shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC,
+						   MIN (remaining, LOG_2PC_LOCK_CHUNK) * sizeof (LK_ACQ_LOCK));
 	  if (locks == NULL)
 	    {
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_2pc_read_prepare");
@@ -2429,7 +2431,7 @@ log_2pc_alloc_coord_info (log_tdes * tdes, int num_particps, int particp_id_leng
   LOG_2PC_COORDINATOR *coord;
 
   /* Initialize the coordinator information */
-  coord = (LOG_2PC_COORDINATOR *) shmem_alloc (SHMEM_ID_TRAN_2PC, sizeof (LOG_2PC_COORDINATOR));
+  coord = (LOG_2PC_COORDINATOR *) shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC, sizeof (LOG_2PC_COORDINATOR));
   if (coord == NULL)
     {
       return NULL;
@@ -2587,7 +2589,7 @@ log_2pc_recovery_start (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * log_
   num_particps = start_2pc->num_particps;
   particp_id_length = start_2pc->particp_id_length;
 
-  block_particps_ids = shmem_alloc (SHMEM_ID_TRAN_2PC, particp_id_length * num_particps);
+  block_particps_ids = shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC, particp_id_length * num_particps);
   if (block_particps_ids == NULL)
     {
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_2pc_recovery_analysis_info");
@@ -2675,7 +2677,7 @@ log_2pc_expand_ack_list (THREAD_ENTRY * thread_p, int *ack_list, int *ack_count,
 	  *size_ack_list = 10;
 
 	  size = (*size_ack_list) * sizeof (int);
-	  ack_list = (int *) shmem_alloc (SHMEM_ID_TRAN_2PC, size);
+	  ack_list = (int *) shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC, size);
 	  if (ack_list == NULL)
 	    {
 	      /* Out of memory */
@@ -2688,7 +2690,7 @@ log_2pc_expand_ack_list (THREAD_ENTRY * thread_p, int *ack_list, int *ack_count,
 	  /* expand ack list by 30% */
 	  *size_ack_list = ((int) (((float) (*size_ack_list) * 1.30) + 0.5));
 	  size = (*size_ack_list) * sizeof (int);
-	  ack_list = (int *) shmem_realloc (SHMEM_ID_TRAN_2PC, ack_list, size);
+	  ack_list = (int *) shmem_realloc_unlimited (SHMEM_ID_TRAN_2PC, ack_list, size);
 	  if (ack_list == NULL)
 	    {
 	      /* Out of memory */
@@ -3343,7 +3345,8 @@ log_2pc_dblink_collect_row (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg)
       int capacity = (prepared->capacity == 0) ? 4 : prepared->capacity * 2;
 
       participants =
-	(DBLINK_CONN_INFO *) shmem_realloc (SHMEM_ID_TRAN_2PC, participants, capacity * sizeof (DBLINK_CONN_INFO));
+	(DBLINK_CONN_INFO *) shmem_realloc_unlimited (SHMEM_ID_TRAN_2PC, participants,
+						      capacity * sizeof (DBLINK_CONN_INFO));
       if (participants == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, capacity * sizeof (DBLINK_CONN_INFO));
@@ -4276,7 +4279,8 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
   if (log_2pc_Num_heuristics > 0)
     {
       heuristics =
-	(LOG_2PC_HEURISTIC *) shmem_alloc (SHMEM_ID_TRAN_2PC, log_2pc_Num_heuristics * sizeof (LOG_2PC_HEURISTIC));
+	(LOG_2PC_HEURISTIC *) shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC,
+						     log_2pc_Num_heuristics * sizeof (LOG_2PC_HEURISTIC));
       if (heuristics == NULL)
 	{
 	  pthread_mutex_unlock (&log_2pc_Heuristic_mutex);
@@ -4335,7 +4339,7 @@ xlog_2pc_get_pack_global_tran_info (THREAD_ENTRY * thread_p, char **buffer_p, in
 #if defined (SERVER_MODE)
   buffer = (char *) db_private_alloc (thread_p, size);
 #else
-  buffer = (char *) shmem_alloc (SHMEM_ID_TRAN_2PC, size);
+  buffer = (char *) shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC, size);
 #endif
   if (buffer == NULL)
     {

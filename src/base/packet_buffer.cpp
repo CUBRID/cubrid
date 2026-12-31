@@ -29,9 +29,9 @@ namespace cubbase
 {
   packet_buffer::packet_buffer ()
     : m_iovmax (8)
-    , m_header (shmem_heap_id (SHMEM_ID_COMM_BUF))
-    , m_buf (shmem_heap_id (SHMEM_ID_COMM_BUF))
-    , m_heap (shmem_heap_id (SHMEM_ID_COMM_BUF))
+    , m_header (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
+    , m_buf (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
+    , m_heap (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
   {
     m_buf.reserve (8);
     m_heap.reserve (8);
@@ -41,9 +41,9 @@ namespace cubbase
 
   packet_buffer::packet_buffer (int size)
     : m_iovmax (size)
-    , m_header (shmem_heap_id (SHMEM_ID_COMM_BUF))
-    , m_buf (shmem_heap_id (SHMEM_ID_COMM_BUF))
-    , m_heap (shmem_heap_id (SHMEM_ID_COMM_BUF))
+    , m_header (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
+    , m_buf (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
+    , m_heap (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
   {
     m_buf.reserve (size);
     m_heap.reserve (size);

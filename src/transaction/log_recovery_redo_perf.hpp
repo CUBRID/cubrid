@@ -177,7 +177,7 @@ namespace cublog
   {
     if (m_stats_set != nullptr)
       {
-	cubmem::vector<cubperf::stat_value> perf_stat_values (shmem_heap_id (SHMEM_ID_LOG_RECOVERY));
+	cubmem::vector<cubperf::stat_value> perf_stat_values (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY));
 	perf_stat_values.resize (m_definition.get_value_count (), 0LL);
 	m_definition.get_stat_values_with_converted_timers<std::chrono::milliseconds> (
 		*m_stats_set, perf_stat_values.data ());

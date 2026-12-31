@@ -195,7 +195,7 @@ extern "C" {
 	  {
 	    cnt++;
 	  }
-	dst_part = (PARTITION_SPEC_TYPE *) shmem_calloc (SHMEM_ID_PARTITION_CACHE, cnt, sizeof (PARTITION_SPEC_TYPE));
+	dst_part = (PARTITION_SPEC_TYPE *) shmem_calloc_unlimited (SHMEM_ID_PARTITION_CACHE, cnt, sizeof (PARTITION_SPEC_TYPE));
 	if (dst_part == nullptr)
 	  {
 	    /* statistics only: the query goes on without them */
@@ -248,14 +248,14 @@ extern "C" {
       }
     for (const SCAN_AGL *agl = src->agl; agl != nullptr; agl = agl->next)
       {
-	SCAN_AGL *copy = (SCAN_AGL *) shmem_alloc (SHMEM_ID_PERFMON, sizeof (SCAN_AGL));
+	SCAN_AGL *copy = (SCAN_AGL *) shmem_alloc_unlimited (SHMEM_ID_PERFMON, sizeof (SCAN_AGL));
 
 	if (copy == nullptr)
 	  {
 	    return;
 	  }
 	copy->next = nullptr;
-	copy->agg_index_name = shmem_strdup (SHMEM_ID_PERFMON, agl->agg_index_name);
+	copy->agg_index_name = shmem_strdup_unlimited (SHMEM_ID_PERFMON, agl->agg_index_name);
 	if (copy->agg_index_name == nullptr)
 	  {
 	    shmem_free (copy);
@@ -275,7 +275,7 @@ extern "C" {
       }
     for (; src != nullptr; src = src->next)
       {
-	ANALYTIC_STATS *copy = (ANALYTIC_STATS *) shmem_alloc (SHMEM_ID_PERFMON, sizeof (ANALYTIC_STATS));
+	ANALYTIC_STATS *copy = (ANALYTIC_STATS *) shmem_alloc_unlimited (SHMEM_ID_PERFMON, sizeof (ANALYTIC_STATS));
 
 	if (copy == nullptr)
 	  {

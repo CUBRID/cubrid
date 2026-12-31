@@ -945,7 +945,7 @@ xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id_p, un
 
   size += tot_key_info_size;	/* key_type, pkeys[] of BTREE_STATS */
 
-  start_p = buf_p = (char *) shmem_alloc (SHMEM_ID_CATALOG_REPR, size);
+  start_p = buf_p = (char *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, size);
   if (buf_p == NULL)
     {
       goto exit_on_error;

@@ -274,18 +274,18 @@ extern void *workmem_session_alloc (workmem_session_heap_t * sheap, size_t size)
 extern void *workmem_session_realloc (workmem_session_heap_t * sheap, void *ptr, size_t new_size);
 extern void workmem_session_free (workmem_session_heap_t * sheap, void *ptr);
 
-extern UINTPTR shmem_get_heap_id (shmem_id_t id);
+extern UINTPTR shmem_get_heap_id_unlimited (shmem_id_t id);
 #if defined (SERVER_MODE)
 extern void *const g_shmem_heap_ptrs[SHMEM_ID_COUNT];
 
 static inline UINTPTR
-shmem_get_heap_id_inline (shmem_id_t id)
+shmem_get_heap_id_inline_unlimited (shmem_id_t id)
 {
   return ((UINTPTR) g_shmem_heap_ptrs[id]) | MEMSEG_EXT_TAG_BIT;
 }
 #endif
-extern void *shmem_heap_alloc (shmem_id_t id, size_t size);
-extern void *shmem_heap_alloc_aligned (shmem_id_t id, size_t alignment, size_t size);
+extern void *shmem_heap_alloc_unlimited (shmem_id_t id, size_t size);
+extern void *shmem_heap_alloc_aligned_unlimited (shmem_id_t id, size_t alignment, size_t size);
 /*
  * Under a positive shared_memory_limit, only these paths may refuse:
  * (a) work-starting admission gates (shmem_admit_request ()),
@@ -293,16 +293,16 @@ extern void *shmem_heap_alloc_aligned (shmem_id_t id, size_t alignment, size_t s
  * (c) a single allocation >= SHMEM_LARGE_REFUSE_THRESHOLD (1 MiB), except when the caller holds a page, csect or topop.
  * Every other allocation is counted in held_bytes, wakes eviction, and is never refused; *_no_limit () also skips (c).
  */
-extern void *shmem_heap_alloc_refusable (shmem_id_t id, size_t size);
-extern void *shmem_heap_calloc_refusable (shmem_id_t id, size_t num, size_t size);
-extern void *shmem_heap_realloc_refusable (shmem_id_t id, void *ptr, size_t new_size);
-extern char *shmem_heap_strdup_refusable (shmem_id_t id, const char *str);
+extern void *shmem_heap_alloc_limited (shmem_id_t id, size_t size);
+extern void *shmem_heap_calloc_limited (shmem_id_t id, size_t num, size_t size);
+extern void *shmem_heap_realloc_limited (shmem_id_t id, void *ptr, size_t new_size);
+extern char *shmem_heap_strdup_limited (shmem_id_t id, const char *str);
 extern bool shmem_admit_request (size_t est_bytes);
-extern void *shmem_heap_alloc_throwing (shmem_id_t id, size_t size);
-extern void *shmem_heap_alloc_aligned_throwing (shmem_id_t id, size_t alignment, size_t size);
-extern void *shmem_heap_calloc (shmem_id_t id, size_t num, size_t size);
-extern void *shmem_heap_realloc (shmem_id_t id, void *ptr, size_t new_size);
-extern char *shmem_heap_strdup (shmem_id_t id, const char *str);
+extern void *shmem_heap_alloc_unlimited_throwing (shmem_id_t id, size_t size);
+extern void *shmem_heap_alloc_aligned_unlimited_throwing (shmem_id_t id, size_t alignment, size_t size);
+extern void *shmem_heap_calloc_unlimited (shmem_id_t id, size_t num, size_t size);
+extern void *shmem_heap_realloc_unlimited (shmem_id_t id, void *ptr, size_t new_size);
+extern char *shmem_heap_strdup_unlimited (shmem_id_t id, const char *str);
 extern void shmem_heap_free (void *ptr);
 #if defined (SERVER_MODE)
 extern void shmem_tcache_flush (shmem_tcache_t * tc);
@@ -323,7 +323,7 @@ extern void shmem_set_evict_tid (uint64_t tid);
 extern uint64_t shmem_self_tid (void);
 extern bool shmem_try_charge_external (size_t bytes, bool allow_reclaim);
 /* Counts external bytes in held_bytes without refusing (used after drain-wait on paths that cannot fail safely). */
-extern void shmem_charge_external_no_limit (size_t bytes);
+extern void shmem_charge_external_unlimited (size_t bytes);
 extern void shmem_uncharge_external (size_t bytes);
 extern int64_t shmem_get_held_bytes (void);
 extern size_t shmem_get_reserve_bytes (void);
@@ -657,9 +657,9 @@ namespace cubmem
 
 #if defined (SERVER_MODE)
 #if defined (__cplusplus)
-#define shmem_heap_id(id)        cubmem::heap_id (shmem_get_heap_id_inline (id))
+#define shmem_heap_id_unlimited(id)        cubmem::heap_id (shmem_get_heap_id_inline_unlimited (id))
 #else
-#define shmem_heap_id(id)        shmem_get_heap_id_inline (id)
+#define shmem_heap_id_unlimited(id)        shmem_get_heap_id_inline_unlimited (id)
 #endif
 #if !defined (WINDOWS)
 extern bool mmon_disabled;
@@ -673,34 +673,34 @@ extern "C"
 #if defined (__cplusplus)
 }
 #endif
-extern void *shmem_heap_alloc_mmon (shmem_id_t id, size_t size, const char *file, int line);
-extern void *shmem_heap_calloc_mmon (shmem_id_t id, size_t num, size_t size, const char *file, int line);
-extern void *shmem_heap_realloc_mmon (shmem_id_t id, void *ptr, size_t new_size, const char *file, int line);
-extern char *shmem_heap_strdup_mmon (shmem_id_t id, const char *str, const char *file, int line);
+extern void *shmem_heap_alloc_unlimited_mmon (shmem_id_t id, size_t size, const char *file, int line);
+extern void *shmem_heap_calloc_unlimited_mmon (shmem_id_t id, size_t num, size_t size, const char *file, int line);
+extern void *shmem_heap_realloc_unlimited_mmon (shmem_id_t id, void *ptr, size_t new_size, const char *file, int line);
+extern char *shmem_heap_strdup_unlimited_mmon (shmem_id_t id, const char *str, const char *file, int line);
 extern void *memseg_alloc_mmon (UINTPTR heap_id, size_t size, const char *file, int line);
 
-#define shmem_alloc(id, size) \
-  (__builtin_expect (mmon_disabled, 1) ? shmem_heap_alloc ((id), (size)) \
-   : shmem_heap_alloc_mmon ((id), (size), __FILE__, __LINE__))
-#define shmem_calloc(id, n, sz) \
-  (__builtin_expect (mmon_disabled, 1) ? shmem_heap_calloc ((id), (n), (sz)) \
-   : shmem_heap_calloc_mmon ((id), (n), (sz), __FILE__, __LINE__))
-#define shmem_realloc(id, p, sz) \
-  (__builtin_expect (mmon_disabled, 1) ? shmem_heap_realloc ((id), (p), (sz)) \
-   : shmem_heap_realloc_mmon ((id), (p), (sz), __FILE__, __LINE__))
-#define shmem_strdup(id, s) \
-  (__builtin_expect (mmon_disabled, 1) ? shmem_heap_strdup ((id), (s)) \
-   : shmem_heap_strdup_mmon ((id), (s), __FILE__, __LINE__))
+#define shmem_alloc_unlimited(id, size) \
+  (__builtin_expect (mmon_disabled, 1) ? shmem_heap_alloc_unlimited ((id), (size)) \
+   : shmem_heap_alloc_unlimited_mmon ((id), (size), __FILE__, __LINE__))
+#define shmem_calloc_unlimited(id, n, sz) \
+  (__builtin_expect (mmon_disabled, 1) ? shmem_heap_calloc_unlimited ((id), (n), (sz)) \
+   : shmem_heap_calloc_unlimited_mmon ((id), (n), (sz), __FILE__, __LINE__))
+#define shmem_realloc_unlimited(id, p, sz) \
+  (__builtin_expect (mmon_disabled, 1) ? shmem_heap_realloc_unlimited ((id), (p), (sz)) \
+   : shmem_heap_realloc_unlimited_mmon ((id), (p), (sz), __FILE__, __LINE__))
+#define shmem_strdup_unlimited(id, s) \
+  (__builtin_expect (mmon_disabled, 1) ? shmem_heap_strdup_unlimited ((id), (s)) \
+   : shmem_heap_strdup_unlimited_mmon ((id), (s), __FILE__, __LINE__))
 #else /* WINDOWS */
-#define shmem_alloc(id, size)    shmem_heap_alloc ((id), (size))
-#define shmem_calloc(id, n, sz)  shmem_heap_calloc ((id), (n), (sz))
-#define shmem_realloc(id, p, sz) shmem_heap_realloc ((id), (p), (sz))
-#define shmem_strdup(id, s)      shmem_heap_strdup ((id), (s))
+#define shmem_alloc_unlimited(id, size)    shmem_heap_alloc_unlimited ((id), (size))
+#define shmem_calloc_unlimited(id, n, sz)  shmem_heap_calloc_unlimited ((id), (n), (sz))
+#define shmem_realloc_unlimited(id, p, sz) shmem_heap_realloc_unlimited ((id), (p), (sz))
+#define shmem_strdup_unlimited(id, s)      shmem_heap_strdup_unlimited ((id), (s))
 #endif /* WINDOWS */
-#define shmem_alloc_refusable(id, size)   shmem_heap_alloc_refusable ((id), (size))
-#define shmem_calloc_refusable(id, n, sz) shmem_heap_calloc_refusable ((id), (n), (sz))
-#define shmem_realloc_refusable(id, p, sz) shmem_heap_realloc_refusable ((id), (p), (sz))
-#define shmem_strdup_refusable(id, s)     shmem_heap_strdup_refusable ((id), (s))
+#define shmem_alloc_limited(id, size)   shmem_heap_alloc_limited ((id), (size))
+#define shmem_calloc_limited(id, n, sz) shmem_heap_calloc_limited ((id), (n), (sz))
+#define shmem_realloc_limited(id, p, sz) shmem_heap_realloc_limited ((id), (p), (sz))
+#define shmem_strdup_limited(id, s)     shmem_heap_strdup_limited ((id), (s))
 #define shmem_free(p)            shmem_heap_free ((void *) (p))
 #define shmem_free_and_init(p) \
   do { \
@@ -709,18 +709,18 @@ extern void *memseg_alloc_mmon (UINTPTR heap_id, size_t size, const char *file, 
   } while (0)
 #else /* !SERVER_MODE */
 #if defined (__cplusplus)
-#define shmem_heap_id(id)        cubmem::heap_id ((UINTPTR) 0)
+#define shmem_heap_id_unlimited(id)        cubmem::heap_id ((UINTPTR) 0)
 #else
-#define shmem_heap_id(id)        ((UINTPTR) 0)
+#define shmem_heap_id_unlimited(id)        ((UINTPTR) 0)
 #endif
-#define shmem_alloc(id, size)    malloc (size)
-#define shmem_calloc(id, n, sz)  calloc ((n), (sz))
-#define shmem_realloc(id, p, sz) realloc ((p), (sz))
-#define shmem_alloc_refusable(id, size)   malloc (size)
-#define shmem_calloc_refusable(id, n, sz) calloc ((n), (sz))
-#define shmem_realloc_refusable(id, p, sz) realloc ((p), (sz))
-#define shmem_strdup_refusable(id, s)     strdup (s)
-#define shmem_strdup(id, s)      strdup (s)
+#define shmem_alloc_unlimited(id, size)    malloc (size)
+#define shmem_calloc_unlimited(id, n, sz)  calloc ((n), (sz))
+#define shmem_realloc_unlimited(id, p, sz) realloc ((p), (sz))
+#define shmem_alloc_limited(id, size)   malloc (size)
+#define shmem_calloc_limited(id, n, sz) calloc ((n), (sz))
+#define shmem_realloc_limited(id, p, sz) realloc ((p), (sz))
+#define shmem_strdup_limited(id, s)     strdup (s)
+#define shmem_strdup_unlimited(id, s)      strdup (s)
 #define shmem_free(p)            free ((void *) (p))
 #define shmem_free_and_init(p)   free_and_init (p)
 #endif /* !SERVER_MODE */

@@ -8173,7 +8173,7 @@ sort_merge_queue_try_dispatch (SORT_MERGE_QUEUE_CTX * qctx)
       ctx = &qctx->px_sort_param[pool_idx];
       /* *INDENT-OFF* */
       task =
-	shmem_new (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, qctx->sort_param->px_worker_manager,
+	shmem_new_unlimited (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, qctx->sort_param->px_worker_manager,
 		      [ctx, qctx] (THREAD_ENTRY &thrd)
 		      {
 			sort_merge_nruns_queue_cb (thrd, ctx, qctx);
@@ -9627,7 +9627,7 @@ sort_run_add_new (FILE_CONTENTS * file_contents, int num_pages)
     {
       new_total_elements = ((int) (((float) file_contents->num_slots * SORT_EXPAND_DYN_ARRAY_RATIO) + 0.5));
       /* from malloc: a parallel worker adds the runs and the leader frees the array */
-      new_num_pages = (int *) shmem_alloc_refusable (SHMEM_ID_FILE_MGR, new_total_elements * sizeof (int));
+      new_num_pages = (int *) shmem_alloc_limited (SHMEM_ID_FILE_MGR, new_total_elements * sizeof (int));
       if (new_num_pages == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_total_elements * sizeof (int));

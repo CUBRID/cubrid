@@ -183,7 +183,7 @@ namespace
 	return NULL;
       }
     echo_session *session =
-	    shmem_new (SHMEM_ID_SESSION_TABLE, echo_session, echo_get_be (config + 4, 8), (int) delay_ms);
+	    shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, echo_session, echo_get_be (config + 4, 8), (int) delay_ms);
     if (session == NULL)
       {
 	*error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -209,7 +209,7 @@ namespace
 	return NULL;
       }
     echo_source *source =
-	    shmem_new (SHMEM_ID_SESSION_TABLE, echo_source, length, (int) echo_get_be (config + 12, 4));
+	    shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, echo_source, length, (int) echo_get_be (config + 12, 4));
     if (source == NULL)
       {
 	*error_code = ER_OUT_OF_VIRTUAL_MEMORY;

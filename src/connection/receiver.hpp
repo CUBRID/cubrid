@@ -82,10 +82,10 @@ namespace cubconn
       int m_tmpsize;
 
       /* allocated from heap */
-      cubmem::vector<std::byte *> m_allocated { shmem_heap_id (SHMEM_ID_COMM_BUF) };
+      cubmem::vector<std::byte *> m_allocated { shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF) };
 
       /* output */
-      cubmem::vector<cubbase::span<std::byte>> m_result { shmem_heap_id (SHMEM_ID_COMM_BUF) };
+      cubmem::vector<cubbase::span<std::byte>> m_result { shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF) };
 
       result to_result (ssize_t bytes, int errid);
 

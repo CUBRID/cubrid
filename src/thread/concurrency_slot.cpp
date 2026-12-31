@@ -85,7 +85,7 @@ namespace cubthread
 
     auto &subs = m_subscribers.emplace (identifier,
 					thr_sh_vec<concurrency_slot_subscriber *> (
-					    shmem_heap_id (SHMEM_ID_THREAD_MGR))).first->second;
+					    shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR))).first->second;
     if (std::find (subs.begin (), subs.end (), sub) == subs.end ())
       {
 	subs.push_back (sub);
@@ -223,7 +223,7 @@ namespace cubthread
     , m_surplus_since ()
     , m_slot_count (0)
     , m_target_count (0)
-    , m_wait_queue (shmem_heap_id (SHMEM_ID_THREAD_MGR))
+    , m_wait_queue (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR))
     , m_slotless_wait_count (0)
     , m_mutex (&mtx)
   {
@@ -240,7 +240,7 @@ namespace cubthread
 
     for (i = 0; i < concurrency; i++)
       {
-	concurrency_slot *slot = cubmem::alloc_new<concurrency_slot> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR), this);
+	concurrency_slot *slot = cubmem::alloc_new<concurrency_slot> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), this);
 	if (slot == nullptr)
 	  {
 	    throw std::bad_alloc ();
@@ -275,7 +275,7 @@ namespace cubthread
       {
 	for (i = m_slot_count; i < concurrency; i++)
 	  {
-	    concurrency_slot *raw = cubmem::alloc_new<concurrency_slot> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR), this);
+	    concurrency_slot *raw = cubmem::alloc_new<concurrency_slot> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), this);
 	    if (raw == nullptr)
 	      {
 		break;
@@ -345,7 +345,7 @@ namespace cubthread
     assert (ulock.owns_lock ());
 
     std::unique_ptr<concurrency_slot> slot (
-	    cubmem::alloc_new<concurrency_slot> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR), this));
+	    cubmem::alloc_new<concurrency_slot> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), this));
     if (!slot)
       {
 	return nullptr;
@@ -579,7 +579,7 @@ namespace cubthread
       concurrency_slot_pool::borrow_surplus_slots (const std::chrono::time_point<std::chrono::steady_clock> &now)
   {
     constexpr auto threshold = std::chrono::milliseconds (2000);
-    thr_sh_vec<std::unique_ptr<concurrency_slot>> slots (shmem_heap_id (SHMEM_ID_THREAD_MGR));
+    thr_sh_vec<std::unique_ptr<concurrency_slot>> slots (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
 
     std::unique_lock<std::mutex> ulock (*m_mutex);
 
@@ -814,7 +814,7 @@ namespace cubthread
 
     static_cast<concurrency_slot_daemon *> (m_publisher)->traverse_subscribers ([this] (void *identifier, auto subs)
     {
-      thr_sh_vec<std::unique_ptr<concurrency_slot>> slots (shmem_heap_id (SHMEM_ID_THREAD_MGR));
+      thr_sh_vec<std::unique_ptr<concurrency_slot>> slots (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
 
       assert (!subs.empty ());
 
@@ -874,7 +874,7 @@ namespace cubthread
   void
   concurrency_slot_daemon_task::lend_to_slot_waiters (thr_sh_vec<concurrency_slot_subscriber *> &subs)
   {
-    thr_sh_vec<std::size_t> spares (shmem_heap_id (SHMEM_ID_THREAD_MGR));
+    thr_sh_vec<std::size_t> spares (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
 
     for (concurrency_slot_subscriber *sub : subs)
       {
@@ -980,7 +980,7 @@ namespace cubthread
   concurrency_slot_daemon_task::distribute_slots (thr_sh_vec<std::unique_ptr<concurrency_slot>> &slots,
       thr_sh_vec<concurrency_slot_subscriber *> &subs)
   {
-    thr_sh_vec<std::pair<concurrency_slot_pool *, float>> scores (shmem_heap_id (SHMEM_ID_THREAD_MGR));
+    thr_sh_vec<std::pair<concurrency_slot_pool *, float>> scores (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
     std::size_t i = 0;
 
     for (auto &sub : subs)
@@ -1136,7 +1136,7 @@ namespace cubthread
     // that lands just before its deadline is deferred to the next iteration (an effective 50-100 ms cadence).
     looper loop = looper (std::chrono::milliseconds (50));
     concurrency_slot_daemon_task *daemon_task =
-	    cubmem::alloc_new<concurrency_slot_daemon_task> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR), this);
+	    cubmem::alloc_new<concurrency_slot_daemon_task> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), this);
     if (daemon_task == nullptr)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (concurrency_slot_daemon_task));

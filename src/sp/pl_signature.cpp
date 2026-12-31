@@ -493,7 +493,7 @@ namespace cubpl
     if (num_sigs > 0)
       {
 #if defined (SERVER_MODE)
-	sigs = cubmem::alloc_new_array<pl_signature> (shmem_get_heap_id (SHMEM_ID_PL_SERVER), num_sigs);
+	sigs = cubmem::alloc_new_array<pl_signature> (shmem_get_heap_id_unlimited (SHMEM_ID_PL_SERVER), num_sigs);
 #elif defined(MMON_DEBUG_LEVEL)
 	sigs = new  pl_signature [num_sigs];
 #else

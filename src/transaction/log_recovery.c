@@ -3273,7 +3273,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 #if defined (SERVER_MODE)
 	  area = memseg_alloc (thread_p->own_heap_id, size);
 #else
-	  area = shmem_alloc (SHMEM_ID_LOG_RECOVERY, size);
+	  area = shmem_alloc_unlimited (SHMEM_ID_LOG_RECOVERY, size);
 #endif
 	  if (area == NULL)
 	    {
@@ -4000,7 +4000,7 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
   cublog::reusable_jobs_stack reusable_jobs;
   // *INDENT-OFF*
 #if defined (SERVER_MODE)
-  auto redo_del = [] (cublog::redo_parallel * p) { cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_LOG_RECOVERY), p); };
+  auto redo_del = [] (cublog::redo_parallel * p) { cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY), p); };
   std::unique_ptr<cublog::redo_parallel, decltype (redo_del)> parallel_recovery_redo (nullptr, redo_del);
 #else
   std::unique_ptr<cublog::redo_parallel> parallel_recovery_redo;
@@ -4014,7 +4014,7 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
   {
     reusable_jobs.initialize (log_recovery_redo_parallel_count);
       // *INDENT-OFF*
-      parallel_recovery_redo.reset (cubmem::alloc_new<cublog::redo_parallel> (shmem_get_heap_id (SHMEM_ID_LOG_RECOVERY), log_recovery_redo_parallel_count, false, MAX_LSA, redo_context));
+      parallel_recovery_redo.reset (cubmem::alloc_new<cublog::redo_parallel> (shmem_get_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY), log_recovery_redo_parallel_count, false, MAX_LSA, redo_context));
       // *INDENT-ON*
   }
   catch (const std::bad_alloc &)
@@ -4432,7 +4432,7 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 
 			const int num_particps = start_2pc->num_particps;	/* Number of participating sites */
 			const int particp_id_length = start_2pc->particp_id_length;	/* Length of particp_ids block */
-			void *block_particps_ids = shmem_alloc (SHMEM_ID_TRAN_2PC, particp_id_length * num_particps);	/* A block of participant ids */
+			void *block_particps_ids = shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC, particp_id_length * num_particps);	/* A block of participant ids */
 			if (block_particps_ids == NULL)
 			  {
 			    /* Out of memory */
@@ -4461,8 +4461,8 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 			 * already been received. we need to continue reading the log */
 
 			if ((tdes->coord->ack_received =
-			     (bool *) shmem_alloc (SHMEM_ID_TRAN_2PC,
-						   sizeof (bool) * tdes->coord->num_particps)) == NULL)
+			     (bool *) shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC,
+							     sizeof (bool) * tdes->coord->num_particps)) == NULL)
 			  {
 			    /* Out of memory */
 			    LSA_SET_NULL (&log_Gl.unique_stats_table.curr_rcv_rec_lsa);
@@ -5945,7 +5945,7 @@ log_recovery_notpartof_volumes (THREAD_ENTRY * thread_p)
    */
 
   /* Use the directory where the primary volume is located */
-  alloc_extpath = (char *) shmem_alloc (SHMEM_ID_LOG_RECOVERY, PATH_MAX);
+  alloc_extpath = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_RECOVERY, PATH_MAX);
   if (alloc_extpath != NULL)
     {
       ext_path = fileio_get_directory_path (alloc_extpath, log_Db_fullname);
@@ -6073,7 +6073,7 @@ log_recovery_resetlog (THREAD_ENTRY * thread_p, const LOG_LSA * new_append_lsa, 
       arv_num = arv_num + 1;
 
       catmsg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_RESETLOG_DUE_INCOMPLTE_MEDIA_RECOVERY);
-      catmsg_dup = shmem_strdup (SHMEM_ID_LOG_RECOVERY, catmsg);
+      catmsg_dup = shmem_strdup_unlimited (SHMEM_ID_LOG_RECOVERY, catmsg);
       if (catmsg_dup != NULL)
 	{
 	  log_recovery_notpartof_archives (thread_p, arv_num, catmsg_dup);

@@ -1484,7 +1484,7 @@ stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
     }
 
 #if defined (SERVER_MODE)
-  sig = cubmem::alloc_new < PL_SIGNATURE_TYPE > (shmem_get_heap_id (SHMEM_ID_PL_SERVER));
+  sig = cubmem::alloc_new < PL_SIGNATURE_TYPE > (shmem_get_heap_id_unlimited (SHMEM_ID_PL_SERVER));
 #elif defined(MMON_DEBUG_LEVEL)
   sig = new PL_SIGNATURE_TYPE;
 #else
@@ -1533,7 +1533,7 @@ stx_restore_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr)
     }
 
 #if defined (SERVER_MODE)
-  sig_array = cubmem::alloc_new < PL_SIGNATURE_ARRAY_TYPE > (shmem_get_heap_id (SHMEM_ID_PL_SERVER));
+  sig_array = cubmem::alloc_new < PL_SIGNATURE_ARRAY_TYPE > (shmem_get_heap_id_unlimited (SHMEM_ID_PL_SERVER));
 #elif defined(MMON_DEBUG_LEVEL)
   sig_array = new PL_SIGNATURE_ARRAY_TYPE;
 #else

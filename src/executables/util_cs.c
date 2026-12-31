@@ -5616,7 +5616,7 @@ flashback (UTIL_FUNCTION_ARG * arg)
   int num_item = 5;
   char *loginfo_list = NULL;
 
-  FLASHBACK_SUMMARY_INFO_MAP summary_info (shmem_heap_id (SHMEM_ID_CDC));
+  FLASHBACK_SUMMARY_INFO_MAP summary_info (shmem_heap_id_unlimited (SHMEM_ID_CDC));
   FLASHBACK_SUMMARY_INFO *summary_entry = NULL;
 
   bool need_shutdown = false;

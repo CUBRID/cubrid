@@ -10538,7 +10538,7 @@ btree_capacity_run_workers (THREAD_ENTRY * thread_p, const BTREE_CAPACITY_SCAN_C
        * not (libstdc++ gates the small-object buffer on is_trivially_copyable), and would allocate
        * through the THROWING ::operator new -- the one path this function must not have. */
 /* *INDENT-OFF* */
-      task = shmem_new (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, wm, [worker_arg_p] (cubthread::entry &thread_ref) { btree_capacity_parallel_worker (thread_ref, worker_arg_p); });
+      task = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, parallel_query::callable_task, wm, [worker_arg_p] (cubthread::entry &thread_ref) { btree_capacity_parallel_worker (thread_ref, worker_arg_p); });
 /* *INDENT-ON* */
       if (task == NULL)
 	{
@@ -23634,7 +23634,7 @@ btree_rv_noderec_dump (FILE * fp, int length, void *data)
   Node_Type = *(INT16 *) ((char *) data + OFFS1);
   rec.type = *(INT16 *) ((char *) data + OFFS2);
   rec.area_size = DB_PAGESIZE;
-  rec.data = (char *) shmem_alloc (SHMEM_ID_FILE_MGR, DB_PAGESIZE);
+  rec.data = (char *) shmem_alloc_unlimited (SHMEM_ID_FILE_MGR, DB_PAGESIZE);
   if (rec.data == NULL)
     {
       return;
@@ -31467,7 +31467,7 @@ btree_range_scan_alloc_matched_idx (BTREE_SCAN * bts)
 	}
       else
 	{
-	  bts->attid_idxs.keyflt_attid_idx = (int *) shmem_alloc (SHMEM_ID_FILE_MGR, cnt * sizeof (int));
+	  bts->attid_idxs.keyflt_attid_idx = (int *) shmem_alloc_unlimited (SHMEM_ID_FILE_MGR, cnt * sizeof (int));
 	  if (bts->attid_idxs.keyflt_attid_idx)
 	    {
 	      bts->attid_idxs.keyflt_attid_idx[0] = -1;
@@ -31507,7 +31507,7 @@ btree_range_scan_alloc_matched_idx (BTREE_SCAN * bts)
 	}
       else
 	{
-	  bts->attid_idxs.readval_attid_idx = (int *) shmem_alloc (SHMEM_ID_FILE_MGR, cnt * sizeof (int));
+	  bts->attid_idxs.readval_attid_idx = (int *) shmem_alloc_unlimited (SHMEM_ID_FILE_MGR, cnt * sizeof (int));
 	  if (bts->attid_idxs.readval_attid_idx)
 	    {
 	      bts->attid_idxs.readval_attid_idx[0] = -1;

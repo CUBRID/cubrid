@@ -1856,7 +1856,7 @@ namespace parallel_scan
 #if defined (SERVER_MODE)
 	HL_HEAPID qctx_hid = (m_vd != nullptr && m_vd->xasl_state != nullptr && m_vd->xasl_state->qctx != nullptr)
 			     ? workmem_qctx_to_heap_id (m_vd->xasl_state->qctx)
-			     : shmem_get_heap_id (SHMEM_ID_QUERY_MGR);
+			     : shmem_get_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
 #else
 	HL_HEAPID qctx_hid = 0;
 #endif

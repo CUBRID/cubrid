@@ -38,7 +38,7 @@ namespace
   cubmem::vector<VFID>
   make_heaps (std::initializer_list<VFID> init = {})
   {
-    return cubmem::vector<VFID> (shmem_heap_id (SHMEM_ID_VACUUM), init);
+    return cubmem::vector<VFID> (shmem_heap_id_unlimited (SHMEM_ID_VACUUM), init);
   }
 }
 

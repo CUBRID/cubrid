@@ -212,7 +212,7 @@ namespace cubthread
       static constexpr std::uint64_t SUBMISSION_COUNT_MASK = ~SUBMISSION_STOP_FLAG;
 
       // core variables
-      cubmem::vector<std::unique_ptr<core>> m_cores { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      cubmem::vector<std::unique_ptr<core>> m_cores { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
 
       // the number of workers
       std::size_t m_pool_size;
@@ -353,12 +353,12 @@ namespace cubthread
       void try_execute_task (worker_impl *worker_p, wrapped_task &&task_ref);
 
       // support reading from snapshot
-      cubmem::vector<std::unique_ptr<worker>> m_workers { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      cubmem::vector<std::unique_ptr<worker>> m_workers { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       mutable std::size_t m_workers_readers;
       mutable std::condition_variable m_workers_readers_cv;
 
-      cubmem::vector<worker *> m_available_workers { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
-      cubmem::deque<wrapped_task> m_task_queue { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      cubmem::vector<worker *> m_available_workers { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
+      cubmem::deque<wrapped_task> m_task_queue { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
 
       // guards the members in core
       mutable std::mutex m_core_mutex;
@@ -389,7 +389,7 @@ namespace cubthread
 
     private:
       const core_impl *m_core;
-      cubmem::vector<worker *> m_snapshot { shmem_heap_id (SHMEM_ID_THREAD_MGR) };
+      cubmem::vector<worker *> m_snapshot { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
   };
 
   // worker_pool_impl<Stats>::core_impl::worker_impl
@@ -902,7 +902,7 @@ namespace cubthread
   {
     if constexpr (Stats == stats_t::on)
       {
-	const cubmem::heap_id hid = shmem_heap_id (SHMEM_ID_THREAD_MGR);
+	const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR);
 	cubmem::vector<cubperf::stat_value> statset (hid, stats::get_count (), 0);
 	cubmem::string msg (hid);
 	char num_buf[32];
@@ -967,7 +967,7 @@ namespace cubthread
   std::unique_ptr<typename worker_pool::core>
   worker_pool_impl<Stats>::allocate_core (bool pool_threads)
   {
-    core_impl *core_p = cubmem::alloc_new<core_impl> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR), pool_threads);
+    core_impl *core_p = cubmem::alloc_new<core_impl> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), pool_threads);
     if (core_p == nullptr)
       {
 	throw std::bad_alloc ();
@@ -1372,7 +1372,7 @@ namespace cubthread
   std::unique_ptr<typename worker_pool::core::worker>
   worker_pool_impl<Stats>::core_impl::allocate_worker ()
   {
-    worker_impl *worker_p = cubmem::alloc_new<worker_impl> (shmem_get_heap_id (SHMEM_ID_THREAD_MGR));
+    worker_impl *worker_p = cubmem::alloc_new<worker_impl> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
     if (worker_p == nullptr)
       {
 	throw std::bad_alloc ();
@@ -1456,7 +1456,7 @@ namespace cubthread
   {
     assert (ulock.owns_lock ());
 
-    cubmem::vector<worker *> snapshot (shmem_heap_id (SHMEM_ID_THREAD_MGR));
+    cubmem::vector<worker *> snapshot (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
 
     snapshot.reserve (m_workers.size ());
     // fix

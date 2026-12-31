@@ -41,25 +41,25 @@
 static inline void *
 uca_rt_malloc (size_t sz)
 {
-  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
 }
 
 static inline void *
 uca_rt_calloc (size_t n, size_t sz)
 {
-  return shmem_calloc (SHMEM_ID_BOOT_CONFIG, n, sz);
+  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
 }
 
 static inline void *
 uca_rt_realloc (void *p, size_t sz)
 {
-  return shmem_realloc (SHMEM_ID_BOOT_CONFIG, p, sz);
+  return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
 }
 
 static inline char *
 uca_rt_strdup (const char *s)
 {
-  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+  return shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, s);
 }
 
 static inline void
@@ -210,7 +210,7 @@ static UCA_WEIGHT_KEY_LIST *weight_key_list;
 /* prefix indexes of the weight_key_list entries, by L1 weight. An index is built at its first search */
 /* *INDENT-OFF* */
 static cubmem::unordered_map<UCA_W, cubmem::vector<UCA_CE_PREFIX_INDEX>>
-  ce_prefix_indexes (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+  ce_prefix_indexes (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
 /* *INDENT-ON* */
 
 static int logical_pos_cp[MAX_LOGICAL_POS];
@@ -2479,7 +2479,7 @@ exit:
 static cubmem::string
 make_ce_prefix (const UCA_COLL_CE_LIST * ce_list, const int num, const int lvl)
 {
-  cubmem::string prefix (shmem_heap_id (SHMEM_ID_BOOT_CONFIG));
+  cubmem::string prefix (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
   int ce_index, level_index;
 
   assert (num >= 0 && num <= MAX_UCA_EXP_CE);
@@ -2570,7 +2570,7 @@ has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
   if (it == ce_prefix_indexes.end ())
     {
       it = ce_prefix_indexes.emplace (weight_index,
-				      cubmem::vector<UCA_CE_PREFIX_INDEX> (shmem_heap_id (SHMEM_ID_BOOT_CONFIG))).first;
+				      cubmem::vector<UCA_CE_PREFIX_INDEX> (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG))).first;
     }
   cubmem::vector<UCA_CE_PREFIX_INDEX> &indexes = it->second;
 
@@ -2587,7 +2587,7 @@ has_key_with_ce_sublist (const UCA_COLL_CE_LIST * uca_item, const int lvl)
   if (index == NULL)
     {
       indexes.push_back ({uca_item->num, lvl,
-			  cubmem::unordered_map<cubmem::string, int> (shmem_heap_id (SHMEM_ID_BOOT_CONFIG))});
+			  cubmem::unordered_map<cubmem::string, int> (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG))});
       index = &indexes.back ();
 
       for (i = 0; i < weight_key_list[weight_index].list_count; i++)

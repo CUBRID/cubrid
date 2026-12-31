@@ -445,7 +445,7 @@ locator_initialize (THREAD_ENTRY * thread_p)
   else
     {
       locator_Mht_classnames =
-	mht_create_on_heap (shmem_heap_id (SHMEM_ID_HEAP_CACHE), "Memory hash Classname to OID",
+	mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_HEAP_CACHE), "Memory hash Classname to OID",
 			    CLASSNAME_CACHE_SIZE, mht_1strhash, mht_compare_strings_are_equal);
     }
 
@@ -478,14 +478,14 @@ locator_initialize (THREAD_ENTRY * thread_p)
       assert (classname != NULL);
       assert (strlen (classname) < DB_MAX_IDENTIFIER_LENGTH);
 
-      entry = ((LOCATOR_CLASSNAME_ENTRY *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*entry)));
+      entry = ((LOCATOR_CLASSNAME_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (*entry)));
       if (entry == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*entry));
 	  goto error;
 	}
 
-      entry->e_name = shmem_strdup (SHMEM_ID_HEAP_CACHE, (char *) classname);
+      entry->e_name = shmem_strdup_unlimited (SHMEM_ID_HEAP_CACHE, (char *) classname);
       if (entry->e_name == NULL)
 	{
 	  shmem_free_and_init (entry);
@@ -697,7 +697,8 @@ start:
 		   * There is a possibility of returning to this top LSA
 		   * (savepoint). Save the action.. just in case
 		   */
-		  old_action = (LOCATOR_CLASSNAME_ACTION *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
+		  old_action =
+		    (LOCATOR_CLASSNAME_ACTION *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
 
 		  if (old_action == NULL)
 		    {
@@ -766,7 +767,7 @@ start:
     }
   else
     {
-      entry = (LOCATOR_CLASSNAME_ENTRY *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*entry));
+      entry = (LOCATOR_CLASSNAME_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (*entry));
       if (entry == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*entry));
@@ -774,7 +775,7 @@ start:
 	  return LC_CLASSNAME_ERROR;
 	}
 
-      entry->e_name = shmem_strdup (SHMEM_ID_HEAP_CACHE, (char *) classname);
+      entry->e_name = shmem_strdup_unlimited (SHMEM_ID_HEAP_CACHE, (char *) classname);
       if (entry->e_name == NULL)
 	{
 	  shmem_free_and_init (entry);
@@ -1017,7 +1018,8 @@ start:
 	       * There is a possibility of returning to this top LSA (savepoint).
 	       * Save the action.. just in case
 	       */
-	      old_action = (LOCATOR_CLASSNAME_ACTION *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
+	      old_action =
+		(LOCATOR_CLASSNAME_ACTION *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
 	      if (old_action == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*old_action));
@@ -1397,7 +1399,7 @@ locator_permoid_class_name (THREAD_ENTRY * thread_p, const char *classname, cons
 	   * There is a possibility of returning to this top LSA (savepoint).
 	   * Save the action.. just in case
 	   */
-	  old_action = (LOCATOR_CLASSNAME_ACTION *) shmem_alloc (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
+	  old_action = (LOCATOR_CLASSNAME_ACTION *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
 	  if (old_action == NULL)
 	    {
 	      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -12958,7 +12960,7 @@ locator_eval_filter_predicate (THREAD_ENTRY * thread_p, BTID * btid, OR_PREDICAT
 	}
 
       /* use filter-predicate cache shared heap for memory allocation */
-      old_pri_heap_id = db_change_private_heap (thread_p, shmem_heap_id (SHMEM_ID_FPCACHE_META));
+      old_pri_heap_id = db_change_private_heap (thread_p, shmem_heap_id_unlimited (SHMEM_ID_FPCACHE_META));
       results[i] = (*filter_eval_func) (thread_p, pred_filter->pred, NULL, inst_oids[i]);
       if (results[i] == V_ERROR)
 	{
@@ -12976,7 +12978,7 @@ end:
     {
       heap_attrinfo_end (thread_p, pred_filter->cache_pred);
       /* Except for db_value regu variable, all regu variables from pred expression are cleared. */
-      old_pri_heap_id = db_change_private_heap (thread_p, shmem_heap_id (SHMEM_ID_FPCACHE_META));
+      old_pri_heap_id = db_change_private_heap (thread_p, shmem_heap_id_unlimited (SHMEM_ID_FPCACHE_META));
       qexec_clear_pred_context (thread_p, pred_filter, false);
       (void) db_change_private_heap (thread_p, old_pri_heap_id);
     }
@@ -14496,7 +14498,7 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 
   isid.oid_list = &oid_list;
   isid.oid_list->oid_cnt = 0;
-  isid.oid_list->oidp = (OID *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, ISCAN_OID_BUFFER_CAPACITY);
+  isid.oid_list->oidp = (OID *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, ISCAN_OID_BUFFER_CAPACITY);
   if (isid.oid_list->oidp == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) ISCAN_OID_BUFFER_SIZE);
@@ -14783,7 +14785,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
    * Step 1) Check if all instances of all the heaps are in the unique btree.
    */
 
-  scan_cache = (HEAP_SCANCACHE *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, num_classes * sizeof (HEAP_SCANCACHE));
+  scan_cache = (HEAP_SCANCACHE *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, num_classes * sizeof (HEAP_SCANCACHE));
   if (scan_cache == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_classes * sizeof (HEAP_SCANCACHE));
@@ -14982,7 +14984,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 
   isid.oid_list = &oid_list;
   isid.oid_list->oid_cnt = 0;
-  isid.oid_list->oidp = (OID *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, ISCAN_OID_BUFFER_CAPACITY);
+  isid.oid_list->oidp = (OID *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, ISCAN_OID_BUFFER_CAPACITY);
   if (isid.oid_list->oidp == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) ISCAN_OID_BUFFER_SIZE);
@@ -15385,7 +15387,7 @@ locator_check_class (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * peek, HF
 	  break;
 	}
 
-      attrids = (ATTR_ID *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, n_attrs * sizeof (ATTR_ID));
+      attrids = (ATTR_ID *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, n_attrs * sizeof (ATTR_ID));
       if (attrids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, n_attrs * sizeof (ATTR_ID));
@@ -15400,7 +15402,7 @@ locator_check_class (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * peek, HF
 	  break;
 	}
 
-      attrs_prefix_length = (int *) shmem_alloc (SHMEM_ID_SCAN_OID_POOL, n_attrs * sizeof (int));
+      attrs_prefix_length = (int *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, n_attrs * sizeof (int));
       if (attrs_prefix_length == NULL)
 	{
 	  shmem_free_and_init (attrids);
@@ -15725,7 +15727,7 @@ locator_guess_sub_classes (THREAD_ENTRY * thread_p, LC_LOCKHINT ** lockhint_subc
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error;
     }
-  oid_list = (OID *) shmem_alloc (SHMEM_ID_CATALOG_REPR, sizeof (*oid_list) * max_oid_list);
+  oid_list = (OID *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, sizeof (*oid_list) * max_oid_list);
   if (oid_list == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*oid_list) * max_oid_list);

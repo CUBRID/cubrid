@@ -39,7 +39,7 @@ log_postpone_block_alloc (cubmem::block &b, size_t size)
 {
   if (b.ptr == NULL || b.dim == 0)
     {
-      char *ptr = (char *) shmem_heap_alloc (SHMEM_ID_TRAN_TABLE, size);
+      char *ptr = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_TRAN_TABLE, size);
       if (ptr == NULL)
 	{
 	  throw cubmem::bad_block_alloc (size);
@@ -53,7 +53,7 @@ log_postpone_block_alloc (cubmem::block &b, size_t size)
     }
   else
     {
-      char *new_ptr = (char *) shmem_heap_realloc (SHMEM_ID_TRAN_TABLE, b.ptr, size);
+      char *new_ptr = (char *) shmem_heap_realloc_unlimited (SHMEM_ID_TRAN_TABLE, b.ptr, size);
       if (new_ptr == NULL)
 	{
 	  throw cubmem::bad_block_alloc (size);
@@ -85,7 +85,7 @@ log_postpone_cache::log_postpone_cache ()
   , m_is_redo_data_buf_full (false)
   , m_max_cache_entries (static_cast<std::size_t> (prm_get_integer_value (PRM_ID_LOG_POSTPONE_CACHE_SIZE)))
   , m_cursor (0)
-  , m_cache_entries (shmem_heap_id (SHMEM_ID_LOG_RECOVERY), m_max_cache_entries)
+  , m_cache_entries (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY), m_max_cache_entries)
 {
 }
 

@@ -30,19 +30,19 @@
 static inline void *
 da_malloc (size_t sz)
 {
-  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
 }
 
 static inline void *
 da_calloc (size_t n, size_t sz)
 {
-  return shmem_calloc (SHMEM_ID_BOOT_CONFIG, n, sz);
+  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
 }
 
 static inline void *
 da_realloc (void *p, size_t sz)
 {
-  return shmem_realloc (SHMEM_ID_BOOT_CONFIG, p, sz);
+  return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
 }
 
 static inline void

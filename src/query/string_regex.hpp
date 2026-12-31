@@ -76,7 +76,7 @@ namespace cubregex
     compiled_regex ()
       : type (LIB_NONE)
       , compiled {nullptr}
-      , pattern (shmem_heap_id (SHMEM_ID_XCACHE_META))
+      , pattern (shmem_heap_id_unlimited (SHMEM_ID_XCACHE_META))
       , flags (0)
       , codeset (INTL_CODESET_NONE)
     {

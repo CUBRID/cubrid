@@ -187,7 +187,7 @@ void
 mvcctable::initialize ()
 {
   m_current_trans_status.initialize ();
-  m_trans_status_history = shmem_new_array (SHMEM_ID_MVCC, mvcc_trans_status, HISTORY_MAX_SIZE);
+  m_trans_status_history = shmem_new_array_unlimited (SHMEM_ID_MVCC, mvcc_trans_status, HISTORY_MAX_SIZE);
   for (size_t idx = 0; idx < HISTORY_MAX_SIZE; idx++)
     {
       m_trans_status_history[idx].initialize ();
@@ -211,7 +211,7 @@ mvcctable::alloc_transaction_lowest_active ()
       // either first time or transaction table size has changed
       lowest_active_mvccid_type *new_arr = NULL;
 #if defined (SERVER_MODE)
-      new_arr = cubmem::alloc_new_array<lowest_active_mvccid_type> (shmem_get_heap_id (SHMEM_ID_MVCC), new_size);
+      new_arr = cubmem::alloc_new_array<lowest_active_mvccid_type> (shmem_get_heap_id_unlimited (SHMEM_ID_MVCC), new_size);
 #else
       new_arr = new lowest_active_mvccid_type[new_size] ();
 #endif

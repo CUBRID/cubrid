@@ -36,13 +36,13 @@
 #include "memory_wrapper.hpp"
 
 std::mutex systb_Mutex;
-cubmem::forward_list<log_tdes *> systb_Free_tdes_list (shmem_heap_id (SHMEM_ID_TRAN_TABLE));
-cubmem::forward_list<log_tdes *> systb_Claimed_nodes (shmem_heap_id (
+cubmem::forward_list<log_tdes *> systb_Free_tdes_list (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE));
+cubmem::forward_list<log_tdes *> systb_Claimed_nodes (shmem_heap_id_unlimited (
 	    SHMEM_ID_TRAN_TABLE));	// their list nodes: to give a tdes back needs no memory
 TRANID systb_Next_tranid = LOG_SYSTEM_WORKER_FIRST_TRANID;
 
 // recovery - simulate the system workers from runtime
-cubmem::map<TRANID, log_tdes *> systb_System_tdes (shmem_heap_id (SHMEM_ID_TRAN_TABLE));
+cubmem::map<TRANID, log_tdes *> systb_System_tdes (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE));
 
 static log_tdes *
 systdes_create_tdes ()
@@ -50,9 +50,9 @@ systdes_create_tdes ()
 #if defined (SERVER_MODE)
   auto tdes_del = [] (log_tdes * p)
   {
-    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_TRAN_TABLE), p);
+    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_TRAN_TABLE), p);
   };
-  std::unique_ptr<log_tdes, decltype (tdes_del)> tdes (cubmem::alloc_new<log_tdes> (shmem_get_heap_id (
+  std::unique_ptr<log_tdes, decltype (tdes_del)> tdes (cubmem::alloc_new<log_tdes> (shmem_get_heap_id_unlimited (
 	      SHMEM_ID_TRAN_TABLE)), tdes_del);
 #else
   std::unique_ptr<log_tdes> tdes (new log_tdes ());	// does not throw, see memory_wrapper.hpp
@@ -221,7 +221,7 @@ log_system_tdes::rv_simulate_system_tdes (TRANID trid)
   else
     {
       cubthread::entry &thread_r = cubthread::get_entry ();
-      log_system_tdes *tdes = shmem_new (SHMEM_ID_TRAN_TABLE, log_system_tdes, it->second);
+      log_system_tdes *tdes = shmem_new_unlimited (SHMEM_ID_TRAN_TABLE, log_system_tdes, it->second);
       if (tdes == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (log_system_tdes));

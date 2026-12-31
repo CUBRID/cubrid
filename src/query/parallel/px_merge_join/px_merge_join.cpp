@@ -227,7 +227,7 @@ namespace parallel_query
 
 	for (int i = 0; i < range_cnt; i++)
 	  {
-	    merge_task *task = shmem_new (SHMEM_ID_THREAD_MGR, merge_task, task_mgr, &manager, i);
+	    merge_task *task = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, merge_task, task_mgr, &manager, i);
 	    if (task == nullptr)
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (merge_task));

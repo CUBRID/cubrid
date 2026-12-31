@@ -125,7 +125,7 @@ namespace parallel_query_execute
   class trace_context
   {
     public:
-      explicit trace_context (cubmem::heap_id heap_id = shmem_heap_id (SHMEM_ID_PERFMON))
+      explicit trace_context (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_PERFMON))
 	: m_mutex ()
 	, m_px_stats_heap_id (heap_id)
       {

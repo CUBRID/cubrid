@@ -53,19 +53,19 @@
 static inline void *
 cfg_malloc (size_t sz)
 {
-  return shmem_alloc (SHMEM_ID_BOOT_CONFIG, sz);
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
 }
 
 static inline void *
 cfg_calloc (size_t n, size_t sz)
 {
-  return shmem_calloc (SHMEM_ID_BOOT_CONFIG, n, sz);
+  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
 }
 
 static inline char *
 cfg_strdup (const char *s)
 {
-  return shmem_strdup (SHMEM_ID_BOOT_CONFIG, s);
+  return shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, s);
 }
 
 static inline void

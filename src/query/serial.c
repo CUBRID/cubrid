@@ -3644,7 +3644,8 @@ serial_entry::~serial_entry ()
 static void *
 serial_cache_entry_alloc (void)
 {
-  SERIAL_CACHE_ENTRY *entry = (SERIAL_CACHE_ENTRY *) shmem_alloc (SHMEM_ID_CATALOG_REPR, sizeof (SERIAL_CACHE_ENTRY));
+  SERIAL_CACHE_ENTRY *entry =
+    (SERIAL_CACHE_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, sizeof (SERIAL_CACHE_ENTRY));
   if (entry == NULL)
     {
       return NULL;
