@@ -38,6 +38,33 @@
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+/* Keeps the order of a UNION ALL branch that sorts by a column its select list does not show: the block that drops the
+ * column reads the sorted list serially. */
+static void
+keep_union_branch_order (XASL_NODE *xasl)
+{
+  if (xasl->type == UNION_PROC)
+    {
+      if (xasl->option != Q_DISTINCT && xasl->orderby_list == nullptr)
+	{
+	  keep_union_branch_order (xasl->proc.union_.left);
+	  keep_union_branch_order (xasl->proc.union_.right);
+	}
+    }
+  else if (xasl->type == CTE_PROC)
+    {
+      /* NULL if the condition of the body is always false */
+      if (xasl->proc.cte.non_recursive_part != nullptr)
+	{
+	  keep_union_branch_order (xasl->proc.cte.non_recursive_part);
+	}
+    }
+  else if (xasl->spec_list != nullptr && ACCESS_SPEC_IS_FLAGED (xasl->spec_list, ACCESS_SPEC_FLAG_HIDDEN_SORT_KEY))
+    {
+      ACCESS_SPEC_SET_FLAG (xasl->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
+    }
+}
+
 namespace parallel_scan
 {
   /* modes: list_merge (fast, workers merge partial lists) | row_by_row (fallback) | buildvalue_opt (agg-only selects; blocked by ROWNUM in row_by_row). */
@@ -1407,6 +1434,17 @@ namespace parallel_scan
 	     || (block_list_spec && specp->type == TARGET_LIST);
     };
 
+    if (block_list_spec)
+      {
+	for (ACCESS_SPEC_TYPE *specp = arg->spec_list; specp; specp = specp->next)
+	  {
+	    if (specp->type == TARGET_LIST)
+	      {
+		keep_union_branch_order (specp->s.list_node.xasl_node);
+	      }
+	  }
+      }
+
     /* a groupby skip that runs in parallel keeps the group order its ORDER BY skipped: the leader merges in key order;
      * otherwise the list keeps the scan order when ORDER BY was skipped or its sort is skipped at run time */
     const bool block_all_specs = (XASL_IS_FLAGED (arg, XASL_SKIP_ORDERBY_LIST) && !is_groupby_skip_parallel (arg))
@@ -1647,34 +1685,14 @@ is_unordered_list_source (const XASL_NODE *src)
 
   if (src->type == CTE_PROC)
     {
-      return src->proc.cte.recursive_part == nullptr && is_unordered_list_source (src->proc.cte.non_recursive_part);
+      /* a body whose condition is always false has no plan, and no rows */
+      return src->proc.cte.non_recursive_part == nullptr
+	     || (src->proc.cte.recursive_part == nullptr
+		 && is_unordered_list_source (src->proc.cte.non_recursive_part));
     }
 
   return is_plain_scan_block (src) && src->instnum_val == nullptr && src->spec_list->type == TARGET_CLASS
 	 && src->spec_list->access == ACCESS_METHOD_SEQUENTIAL && src->spec_list->next == nullptr;
-}
-
-/* Keeps the order of a UNION ALL branch that sorts by a column its select list does not show: the block that drops the
- * column reads the sorted list serially. */
-static void
-keep_union_branch_order (XASL_NODE *xasl)
-{
-  if (xasl->type == UNION_PROC)
-    {
-      if (xasl->option != Q_DISTINCT && xasl->orderby_list == nullptr)
-	{
-	  keep_union_branch_order (xasl->proc.union_.left);
-	  keep_union_branch_order (xasl->proc.union_.right);
-	}
-    }
-  else if (xasl->type == CTE_PROC)
-    {
-      keep_union_branch_order (xasl->proc.cte.non_recursive_part);
-    }
-  else if (xasl->spec_list != nullptr && ACCESS_SPEC_IS_FLAGED (xasl->spec_list, ACCESS_SPEC_FLAG_HIDDEN_SORT_KEY))
-    {
-      ACCESS_SPEC_SET_FLAG (xasl->spec_list, ACCESS_SPEC_FLAG_NO_PARALLEL_SCAN);
-    }
 }
 
 /* Keeps the scan of a list serial where the block returns its rows as they are, so that they reach the client in the
