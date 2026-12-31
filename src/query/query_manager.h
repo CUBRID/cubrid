@@ -35,6 +35,8 @@
 #include "list_file.h"
 #include "storage_common.h"
 #include "thread_compat.hpp"
+#include "runtime_memory.h"
+#include "work_memory.h"
 
 // forward definitions
 struct xasl_cache_ent;
@@ -86,6 +88,9 @@ struct qmgr_temp_file
   QMGR_TEMP_FILE_MEMBUF_TYPE membuf_type;
   bool preserved;		/* if temp file is preserved */
   bool tde_encrypted;		/* whether the file of temp_vfid has to be encrypted when flushing (TDE) */
+  rtmem_query_ctx_t *qctx;	/* non-NULL when allocated from query_ctx */
+  rtmem_query_account_t *ext_account;	/* refcounted session account for holdable temp files */
+  size_t alloc_bytes;		/* total bytes allocated for this temp file + membuf */
 };
 
 /*
@@ -142,10 +147,12 @@ struct qmgr_query_entry
 						 * the stream its parallel workers unpack again (NULL for a cached
 						 * clone) */
   unsigned int alloc_no;	/* incremented on every retrieval from the free list (qmgr_allocate_query_entry()) */
+  rtmem_query_ctx_t *qctx;	/* query-lifetime runtime memory context */
 };
 
 extern QMGR_QUERY_ENTRY *qmgr_get_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int trans_ind);
 extern bool qmgr_is_query_ended_with_tran (THREAD_ENTRY * thread_p, QUERY_ID query_id, int tran_index);
+extern rtmem_query_ctx_t *qmgr_get_query_ctx (THREAD_ENTRY * thread_p, QUERY_ID query_id);
 extern int qmgr_allocate_tran_entries (THREAD_ENTRY * thread_p, int trans_cnt);
 extern void qmgr_dump (void);
 extern int qmgr_initialize (THREAD_ENTRY * thread_p);
@@ -185,7 +192,7 @@ extern bool qmgr_is_query_interrupted (THREAD_ENTRY * thread_p, QUERY_ID query_i
 
 extern void qmgr_set_query_error (THREAD_ENTRY * thread_p, QUERY_ID query_id);
 extern void qmgr_setup_empty_list_file (char *page_buf);
-extern int qmgr_get_temp_file_membuf_pages (QMGR_TEMP_FILE * temp_file_p);
+extern int qmgr_get_key_buffer_pages (void);
 extern int qmgr_get_sql_id (THREAD_ENTRY * thread_p, char **sql_id_buf, char *query, size_t sql_len);
 extern struct drand48_data *qmgr_get_rand_buf (THREAD_ENTRY * thread_p);
 extern QUERY_ID qmgr_get_current_query_id (THREAD_ENTRY * thread_p);
@@ -204,4 +211,9 @@ extern void qmgr_dblink_partial_abort (THREAD_ENTRY * thread_p, const LOG_LSA * 
 extern bool qmgr_dblink_is_partial_abort_kept (THREAD_ENTRY * thread_p);
 extern void qmgr_dblink_set_conn_dml (THREAD_ENTRY * thread_p, int conn_handle, bool has_dml);
 extern bool qmgr_dblink_conn_has_dml (THREAD_ENTRY * thread_p, int conn_handle);
+extern int qmgr_dblink_find_rewind_conn (THREAD_ENTRY * thread_p, const char *conn_url, const char *user_name,
+					 const char *password);
+extern int qmgr_dblink_add_rewind_conn (THREAD_ENTRY * thread_p, int conn_handle, const char *conn_url,
+					const char *user_name, const char *password);
+extern bool qmgr_dblink_release_rewind_conn (THREAD_ENTRY * thread_p, int conn_handle);
 #endif /* _QUERY_MANAGER_H_ */

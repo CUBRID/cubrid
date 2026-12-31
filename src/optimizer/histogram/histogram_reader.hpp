@@ -165,6 +165,14 @@ namespace hist
 	return mcv_total_freq_;
       }
 
+      /* take the two sums a reader of the same blob computed, instead of going over every bucket and MCV again */
+      void set_aggregates (std::int64_t nonmcv_distinct, double mcv_total_freq) noexcept
+      {
+	nonmcv_distinct_ = nonmcv_distinct;
+	mcv_total_freq_ = mcv_total_freq;
+	aggregates_ready_ = true;
+      }
+
       std::int64_t bucket_cumulative (std::int32_t i) const;
       std::int64_t bucket_approx_ndv (std::uint32_t i) const;
 

@@ -86,6 +86,7 @@ struct scopes
   unsigned short correlation_level;
   /* how far up the stack was a name found? */
   short location;		/* for outer join */
+  bool is_same_level;		/* specs of the same query level as the previous scope, only looked up after it */
 };
 
 typedef struct pt_bind_names_arg PT_BIND_NAMES_ARG;
@@ -191,6 +192,7 @@ static bool pt_resolve_method_type (PARSER_CONTEXT * parser, PT_NODE * node);
 static PT_NODE *pt_make_method_call (PARSER_CONTEXT * parser, PT_NODE * node, PT_BIND_NAMES_ARG * bind_arg);
 static PT_NODE *pt_resolve_method (PARSER_CONTEXT * parser, PT_NODE * node, PT_BIND_NAMES_ARG * bind_arg);
 static PT_NODE *pt_resolve_stored_procedure (PARSER_CONTEXT * parser, PT_NODE * node, PT_BIND_NAMES_ARG * bind_arg);
+static const char *pt_routine_name_for_lookup (PARSER_CONTEXT * parser, const char *name, MOP sp_mop);
 
 static PT_NODE *pt_find_entity_in_scopes (PARSER_CONTEXT * parser, SCOPES * scopes, UINTPTR spec_id);
 static PT_NODE *pt_find_outer_entity_in_scopes (PARSER_CONTEXT * parser, SCOPES * scopes, UINTPTR spec_id,
@@ -219,6 +221,8 @@ static PT_NODE *pt_bind_name_to_spec (PARSER_CONTEXT * parser, PT_NODE * node, v
 static PT_NODE *pt_resolve_natural_join (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_parent, int *continue_walk);
 
 static void pt_resolve_natural_join_internal (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_NODE * join_rhs);
+
+static PT_NODE *pt_find_natural_join_rhs (PT_NODE * join_lhs);
 
 static bool pt_natural_join_attrs_have_name (NATURAL_JOIN_ATTR_INFO * attrs, const char *attr_name);
 
@@ -267,7 +271,10 @@ static void pt_resolve_group_having_alias_pt_sort_spec (PARSER_CONTEXT * parser,
 
 static void pt_resolve_group_having_alias_pt_name (PARSER_CONTEXT * parser, PT_NODE ** node_p, PT_NODE * select_list);
 
-static void pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * select_list);
+static int pt_get_operator_precedence (PT_OP_TYPE op);
+static void pt_parenthesize_alias_expr (PT_NODE * parent, PT_NODE * expr, PT_NODE * arg, bool is_left);
+static void pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * parent,
+						   PT_NODE * select_list);
 
 static void pt_resolve_group_having_alias_internal (PARSER_CONTEXT * parser, PT_NODE ** node_p, PT_NODE * select_list);
 
@@ -335,13 +342,20 @@ private:
 	return true;
       }
 
-    while (m_nm_alloc <= (m_nm_used + len))
+    int new_alloc = m_nm_alloc;
+    while (new_alloc <= (m_nm_used + len))
       {
-	m_nm_alloc += 1024;
+	new_alloc += 1024;
       }
 
-    m_nm_buf = (char *) (m_nm_buf ? realloc (m_nm_buf, m_nm_alloc) : malloc (m_nm_alloc));
-    return (m_nm_buf != NULL);
+    char *new_buf = (char *) realloc (m_nm_buf, new_alloc);
+    if (new_buf == NULL)
+      {
+	return false;
+      }
+    m_nm_buf = new_buf;
+    m_nm_alloc = new_alloc;
+    return true;
   }
 
   bool alloc_attr_buffer ()
@@ -359,8 +373,15 @@ private:
       {
 	if (m_attr_alloc <= m_attr_used)
 	  {
-	    m_attr = (S_REMOTE_COL_ATTR *) realloc (m_attr, sizeof (S_REMOTE_COL_ATTR) * (m_attr_used + incr_size));
-	    m_attr_alloc = m_attr_used + incr_size;
+	    int new_alloc = m_attr_used + incr_size;
+	    S_REMOTE_COL_ATTR *new_attr =
+	      (S_REMOTE_COL_ATTR *) realloc (m_attr, new_alloc * sizeof (S_REMOTE_COL_ATTR));
+	    if (new_attr == NULL)
+	      {
+		return false;
+	      }
+	    m_attr = new_attr;
+	    m_attr_alloc = new_alloc;
 	  }
       }
 
@@ -662,8 +683,8 @@ pt_eval_value_path (PARSER_CONTEXT * parser, PT_NODE * path)
 	  tmp->line_number = path->line_number;
 	  tmp->column_number = path->column_number;
 	  /* NOTE node IS NO LONGER TYPE PT_NAME! */
-	  pr_clear_value (&val);
 	}
+      pr_clear_value (&val);
       return tmp;
     }
   else
@@ -992,7 +1013,10 @@ pt_bind_name_or_path_in_scope (PARSER_CONTEXT * parser, PT_BIND_NAMES_ARG * bind
 	      /* give up; it is resolved as an alias of the select list, which comes before a column of an outer query */
 	      break;
 	    }
-	  level++;
+	  if (scope->next == NULL || !scope->next->is_same_level)
+	    {
+	      level++;
+	    }
 	}
       if (node && er_errid () == ER_OBJ_INVALID_ATTRIBUTE)
 	{
@@ -2299,6 +2323,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
   void *save_etc = NULL;
   PT_NODE *method_name_node = NULL;
   const char *method_name;
+  MOP sp_mop = NULL;
 
   if (!node || !parser || pt_has_error (parser))
     {
@@ -2312,6 +2337,7 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
   scopestack.specs = NULL;
   scopestack.correlation_level = 0;
   scopestack.location = 0;
+  scopestack.is_same_level = false;
 
   /* prepend local scope to scopestack and then bind names */
   switch (node->node_type)
@@ -2443,7 +2469,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	      && node->info.query.q.select.list->type_enum == PT_TYPE_STAR)
 	    {
 	      PT_NODE *next = node->info.query.q.select.list->next;
-	      int star_pos = node->info.query.q.select.list->buffer_pos;
+	      int star_start = node->info.query.q.select.list->buffer_pos_start;
+	      int star_end = node->info.query.q.select.list->buffer_pos;
 
 	      /* To consider 'select *, xxx ...', release "*" node only. */
 	      node->info.query.q.select.list->next = NULL;
@@ -2463,8 +2490,8 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		    }
 		  if (spec != NULL)
 		    {
-		      pt_record_static_sql_star (parser, PT_SS_STAR_ALL, star_pos, node->info.query.q.select.list,
-						 true);
+		      pt_record_static_sql_star (parser, PT_SS_STAR_ALL, star_start, star_end, -1, -1,
+						 node->info.query.q.select.list, true);
 		    }
 		}
 
@@ -2564,8 +2591,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 			      star_attrs = pt_resolve_star (parser, node->info.query.q.select.from, attr);
 			      if (parser->flag.is_parsing_static_sql)
 				{
-				  pt_record_static_sql_star (parser, PT_SS_STAR_QUALIFIED, attr->buffer_pos, star_attrs,
-							     false);
+				  /* "*" recorded by the grammar, and the qualifier before it */
+				  const PT_STATIC_SQL_RANGE *star =
+				    pt_find_static_sql_range (parser, PT_SS_RANGE_STAR, attr);
+
+				  pt_record_static_sql_star (parser, PT_SS_STAR_QUALIFIED, star ? star->start : -1,
+							     star ? star->end : -1, attr->buffer_pos_start,
+							     attr->buffer_pos, star_attrs, false);
 				}
 			    }
 			  else
@@ -3435,9 +3467,11 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 
 	  if (parser->flag.is_parsing_static_sql && node->info.insert.spec->info.spec.entity_name != NULL)
 	    {
-	      pt_record_static_sql_star (parser, PT_SS_INSERT_COLUMNS,
-					 node->info.insert.spec->info.spec.entity_name->buffer_pos,
-					 node->info.insert.attr_list, false);
+	      /* the empty column list recorded by the grammar */
+	      const PT_STATIC_SQL_RANGE *columns = pt_find_static_sql_range (parser, PT_SS_RANGE_INSERT_COLUMNS, node);
+
+	      pt_record_static_sql_star (parser, PT_SS_INSERT_COLUMNS, columns ? columns->start : -1,
+					 columns ? columns->end : -1, -1, -1, node->info.insert.attr_list, false);
 	    }
 	}
 
@@ -3483,9 +3517,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	  if (PT_IS_SELECT (value_list))
 	    {
 	      /* Some assignments may reference attributes from the select query that need to be resolved too. Add the
-	       * specs from the select statement as a scope in the stack. */
+	       * specs from the select statement as a scope in the stack. A subquery of an assignment runs for a row of
+	       * both, so the scope is at the level of the target. */
 	      extended_scope.next = bind_arg->scopes->next;
 	      extended_scope.specs = value_list->info.query.q.select.from;
+	      extended_scope.correlation_level = 0;
+	      extended_scope.location = 0;
+	      extended_scope.is_same_level = true;
 	      scopestack.correlation_level = 0;
 	      scopestack.location = 0;
 	      bind_arg->scopes->next = &extended_scope;
@@ -3578,8 +3616,13 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 		  node->info.merge.flags |= PT_MERGE_INFO_INSERT_COLUMNS_FILLED;
 		  if (parser->flag.is_parsing_static_sql)
 		    {
-		      pt_record_static_sql_star (parser, PT_SS_MERGE_INSERT_COLUMNS, -1,
-						 node->info.merge.insert.attr_list, false);
+		      /* the empty column list recorded by the grammar */
+		      const PT_STATIC_SQL_RANGE *columns =
+			pt_find_static_sql_range (parser, PT_SS_RANGE_MERGE_INSERT_COLUMNS, node);
+
+		      pt_record_static_sql_star (parser, PT_SS_MERGE_INSERT_COLUMNS, columns ? columns->start : -1,
+						 columns ? columns->end : -1, -1, -1, node->info.merge.insert.attr_list,
+						 false);
 		    }
 		}
 	      /* resolve DEFAULT clauses */
@@ -3702,8 +3745,27 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	{
 	  method_name = PT_NAME_ORIGINAL (method_name_node);
 	}
-      if (!node->info.method_call.on_call_target && jsp_is_exist_stored_procedure (method_name))
+
+      sp_mop = NULL;
+      if (!node->info.method_call.on_call_target)
 	{
+	  (void) jsp_resolve_routine (method_name, &sp_mop);
+	  if (!jsp_is_lookup_failure (er_errid ()))
+	    {
+	      er_clear ();
+	    }
+	}
+
+      if (sp_mop != NULL)
+	{
+	  const char *lookup_name = pt_routine_name_for_lookup (parser, method_name, sp_mop);
+	  if (lookup_name != method_name)
+	    {
+	      method_name = lookup_name;
+	      method_name_node->info.name.original = method_name;
+	      method_name_node->info.name.resolved = NULL;
+	    }
+
 	  method_name_node->info.name.spec_id = (UINTPTR) method_name_node;
 	  node->info.method_call.method_type = (PT_MISC_TYPE) jsp_get_sp_type (method_name);
 	  method_name_node->info.name.meta_class = PT_METHOD;
@@ -3841,19 +3903,21 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
     case PT_DOT_:
       {
 	PT_NODE *temp;
-	bool is_user_schema_routine;
+	bool is_one_dot_routine, is_two_dot_routine;
 
 	/* pt_bind_name_or_path_in_scope () frees node when it binds a qualified column such as ta.ca, and returns NULL if
-	 * a later outer join check fails, so decide whether node is a user schema routine call before the call */
-	is_user_schema_routine = (node->info.dot.arg1 != NULL && node->info.dot.arg2 != NULL
-				  && PT_CHECK_USER_SCHEMA_PROCEDURE_OR_FUNCTION (node));
+	 * a later outer join check fails, so decide whether node is a routine call before the call */
+	is_one_dot_routine = (node->info.dot.arg1 != NULL && node->info.dot.arg2 != NULL
+			      && PT_IS_ONE_DOT_GENERIC_FUNCTION (node));
+	is_two_dot_routine = (node->info.dot.arg1 != NULL && node->info.dot.arg2 != NULL
+			      && PT_IS_TWO_DOT_GENERIC_FUNCTION (node));
 
 	temp = pt_bind_name_or_path_in_scope (parser, bind_arg, node);
 	if (temp)
 	  {
 	    node = temp;
 	  }
-	else if (is_user_schema_routine)
+	else if (is_one_dot_routine)
 	  {
 	    /*
 	     * when (dot.arg1->node_type == PT_NAME) && (dot.arg2->node_type == PT_FUNCTION),
@@ -3862,24 +3926,116 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	    pt_reset_error (parser);
 
 	    /*
-	     * jsp_is_exist_stored_procedure() could not be checked in pt_set_user_specified_name(), so it was checked in pt_bind_names().
-	     * Created a temporary node in name.original to join user_schema(dot.arg1) and sp_name(dot.arg2).
+	     * the stored procedure reading could not be checked in pt_set_user_specified_name(), so it is checked in pt_bind_names().
+	     * Created a temporary node in name.original to join the qualifier (dot.arg1) and sp_name(dot.arg2).
+	     * The qualifier is a user name, or the name of a package of the current user (see jsp_resolve_routine ()).
 	     */
 	    char downcase_owner_name[DB_MAX_USER_LENGTH];
 	    downcase_owner_name[0] = '\0';
 	    char *generic_name = NULL;
+	    const char *owner_name = node->info.dot.arg1->info.name.original;
+	    const char *routine_name = node->info.dot.arg2->info.function.generic_name;
 
-	    sm_downcase_name (node->info.dot.arg1->info.name.original, downcase_owner_name, DB_MAX_USER_LENGTH);
-	    generic_name = pt_append_string (parser, downcase_owner_name, ".");
-	    generic_name = pt_append_string (parser, generic_name, node->info.dot.arg2->info.function.generic_name);
-	    node->info.dot.arg2->info.function.generic_name = generic_name;
-	    node->info.dot.arg1->info.name.original = generic_name;
-
-	    if (jsp_is_exist_stored_procedure (node->info.dot.arg2->info.function.generic_name))
+	    /*
+	     * The parser bounds an identifier by DB_MAX_IDENTIFIER_LENGTH, which is far more than
+	     * this buffer holds. sm_downcase_name () asserts that its input fits instead of checking
+	     * it, so a qualifier too long to be a user name must not reach it: a debug build aborts
+	     * and a release build writes past the buffer. Such a qualifier can still be a package name,
+	     * and it is kept as written: jsp_resolve_routine () bounds and downcases the name.
+	     */
+	    bool owner_fits = (intl_identifier_lower_string_size (owner_name) < DB_MAX_USER_LENGTH);
+	    if (owner_fits)
 	      {
+		sm_downcase_name (owner_name, downcase_owner_name, DB_MAX_USER_LENGTH);
+		generic_name = pt_append_string (parser, downcase_owner_name, ".");
+	      }
+	    else
+	      {
+		/* Not downcased here. The name is only looked up: jsp_resolve_routine () downcases it, or refuses it
+		 * if it is too long. It is not left in the node either: the qualifier is kept as written, so that
+		 * the error of binding it reports it as written, and a routine found is named by its unique name
+		 * (see pt_routine_name_for_lookup ()). */
+		generic_name = pt_append_string (parser, owner_name, ".");
+	      }
+	    generic_name = pt_append_string (parser, generic_name, routine_name);
+
+	    sp_mop = NULL;
+	    (void) jsp_resolve_routine (generic_name, &sp_mop);
+	    if (!jsp_is_lookup_failure (er_errid ()))
+	      {
+		er_clear ();
+	      }
+
+	    if (owner_fits)
+	      {
+		node->info.dot.arg2->info.function.generic_name = generic_name;
+		node->info.dot.arg1->info.name.original = generic_name;
+	      }
+
+	    if (sp_mop != NULL)
+	      {
+		node->info.dot.arg2->info.function.generic_name =
+		  pt_routine_name_for_lookup (parser, generic_name, sp_mop);
+
 		node1 = pt_resolve_stored_procedure (parser, node->info.dot.arg2, bind_arg);
 		if (node1 == NULL)
 		  {
+		    /* the statement in the error message is printed from this node: put back the names as written */
+		    node->info.dot.arg1->info.name.original = owner_name;
+		    node->info.dot.arg2->info.function.generic_name = routine_name;
+		    *continue_walk = PT_STOP_WALK;
+		    return node;
+		  }
+		PT_NODE_COPY_NUMBER_OUTERLINK (node1, node);
+
+		PT_NODE_INIT_OUTERLINK (node);
+		parser_free_tree (parser, node);
+		node = node1;	/* return the new node */
+		/* don't revisit leaves */
+		*continue_walk = PT_LIST_WALK;
+	      }
+	  }
+	else if (is_two_dot_routine)
+	  {
+	    /* <user>.<package>.<routine> (...), parsed as ((<user>.<package>).<routine> (...)) */
+	    PT_NODE *qualifier = node->info.dot.arg1;
+	    const char *routine_name = node->info.dot.arg2->info.function.generic_name;
+	    char *generic_name = pt_append_string (parser, qualifier->info.dot.arg1->info.name.original, ".");
+
+	    generic_name = pt_append_string (parser, generic_name, qualifier->info.dot.arg2->info.name.original);
+	    generic_name = pt_append_string (parser, generic_name, ".");
+	    generic_name = pt_append_string (parser, generic_name, routine_name);
+
+	    sp_mop = NULL;
+	    (void) jsp_resolve_routine (generic_name, &sp_mop);
+	    if (!jsp_is_lookup_failure (er_errid ()))
+	      {
+		er_clear ();
+	      }
+
+	    if (sp_mop == NULL)
+	      {
+		/* not a routine: report the error of binding the path. Keep the node, from which the statement in the
+		 * error message is printed. */
+		if (pt_has_error (parser))
+		  {
+		    *continue_walk = PT_STOP_WALK;
+		    return node;
+		  }
+	      }
+	    else
+	      {
+		/* pt_bind_name_or_path_in_scope () failed to bind the path */
+		pt_reset_error (parser);
+
+		node->info.dot.arg2->info.function.generic_name =
+		  pt_routine_name_for_lookup (parser, generic_name, sp_mop);
+
+		node1 = pt_resolve_stored_procedure (parser, node->info.dot.arg2, bind_arg);
+		if (node1 == NULL)
+		  {
+		    /* the statement in the error message is printed from this node: put back the name as written */
+		    node->info.dot.arg2->info.function.generic_name = routine_name;
 		    *continue_walk = PT_STOP_WALK;
 		    return node;
 		  }
@@ -3926,7 +4082,6 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
     case PT_FUNCTION:
       if (node->info.function.function_type == PT_GENERIC)
 	{
-	  MOP sp_mop = NULL;
 	  char sp_unique_name[SM_MAX_IDENTIFIER_LENGTH + 1];
 	  node->info.function.function_type = pt_find_function_type (node->info.function.generic_name);
 
@@ -3948,7 +4103,22 @@ pt_bind_names (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
 	       * nodes PT_FUNCTION.  If so, pt_make_stored_procedure() and pt_make_method_call() will
 	       * translate it into a method_call.
 	       */
-	      sp_mop = jsp_find_stored_procedure (node->info.function.generic_name, DB_AUTH_NONE);
+	      sp_mop = NULL;
+	      if (strchr (node->info.function.generic_name, '.'))
+		{
+		  /*
+		   * One name with a dot is a unique name, as a resolved routine is printed: [<user>.<routine>] or
+		   * [<user>.<package>.<routine>], in the definitions of views and triggers for example. It names that
+		   * routine, so <a>.<b> is not read as <package>.<routine> of the current user here. A name written
+		   * as <a>.<b> is a PT_DOT_, which has been looked up by jsp_resolve_routine () before it gets here.
+		   */
+		  sp_mop = jsp_find_stored_procedure (node->info.function.generic_name);
+		}
+	      else
+		{
+		  (void) jsp_resolve_routine (node->info.function.generic_name, &sp_mop);
+		}
+
 	      if (sp_mop != NULL)
 		{
 		  sp_unique_name[0] = '\0';
@@ -8810,7 +8980,6 @@ pt_resolve_star (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * attr)
       else if (spec->info.spec.join_type == PT_JOIN_SEMI || spec->info.spec.join_type == PT_JOIN_ANTI)
 	{
 	  /* SELECT * : SEMI / ANTI inner columns are not part of the output (right columns are not referenceable) */
-	  prev_spec = spec;
 	  spec = spec->next;
 	  continue;
 	}
@@ -9248,19 +9417,27 @@ static int
 pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   PT_HINT_ENUM hint;
+  PT_HINT_ENUM *hint_flags = NULL;
   PT_NODE **leading = NULL, **use_nl = NULL, **use_idx = NULL;
   PT_NODE **use_merge = NULL, **index_ss = NULL, **index_ls = NULL;
+  PT_NODE **index_ss_asc = NULL, **index_ss_desc = NULL;
   PT_NODE **no_use_hash = NULL, **use_hash = NULL;
   PT_NODE *spec_list = NULL;
+  const PT_HINT_ENUM ss_hints[] = { PT_HINT_INDEX_SS, PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC };
+  PT_NODE **ss_lists[3];
+  int i;
 
   switch (node->node_type)
     {
     case PT_SELECT:
       hint = node->info.query.q.select.hint;
+      hint_flags = &node->info.query.q.select.hint;
       leading = &node->info.query.q.select.leading;
       use_nl = &node->info.query.q.select.use_nl;
       use_idx = &node->info.query.q.select.use_idx;
       index_ss = &node->info.query.q.select.index_ss;
+      index_ss_asc = &node->info.query.q.select.index_ss_asc;
+      index_ss_desc = &node->info.query.q.select.index_ss_desc;
       index_ls = &node->info.query.q.select.index_ls;
       use_merge = &node->info.query.q.select.use_merge;
       no_use_hash = &node->info.query.q.select.no_use_hash;
@@ -9269,9 +9446,13 @@ pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     case PT_DELETE:
       hint = node->info.delete_.hint;
+      hint_flags = &node->info.delete_.hint;
       leading = &node->info.delete_.leading_hint;
       use_nl = &node->info.delete_.use_nl_hint;
       use_idx = &node->info.delete_.use_idx_hint;
+      index_ss = &node->info.delete_.index_ss_hint;
+      index_ss_asc = &node->info.delete_.index_ss_asc_hint;
+      index_ss_desc = &node->info.delete_.index_ss_desc_hint;
       use_merge = &node->info.delete_.use_merge_hint;
       no_use_hash = &node->info.delete_.no_use_hash_hint;
       use_hash = &node->info.delete_.use_hash_hint;
@@ -9279,9 +9460,13 @@ pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
       break;
     case PT_UPDATE:
       hint = node->info.update.hint;
+      hint_flags = &node->info.update.hint;
       leading = &node->info.update.leading_hint;
       use_nl = &node->info.update.use_nl_hint;
       use_idx = &node->info.update.use_idx_hint;
+      index_ss = &node->info.update.index_ss_hint;
+      index_ss_asc = &node->info.update.index_ss_asc_hint;
+      index_ss_desc = &node->info.update.index_ss_desc_hint;
       use_merge = &node->info.update.use_merge_hint;
       no_use_hash = &node->info.update.no_use_hash_hint;
       use_hash = &node->info.update.use_hash_hint;
@@ -9321,18 +9506,24 @@ pt_resolve_hint (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
     }
 
-  /* *index_ss == NULL means apply index skip scan to each table */
-  if ((hint & PT_HINT_INDEX_SS) && *index_ss != NULL)
+  /* a NULL list applies the index skip scan hint to each table */
+  ss_lists[0] = index_ss;
+  ss_lists[1] = index_ss_asc;
+  ss_lists[2] = index_ss_desc;
+  for (i = 0; i < 3; i++)
     {
-      if (pt_resolve_hint_args (parser, index_ss, spec_list, DISCARD_NO_MATCH) != NO_ERROR)
+      if ((hint & ss_hints[i]) && *ss_lists[i] != NULL)
 	{
-	  goto exit_on_error;
-	}
+	  if (pt_resolve_hint_args (parser, ss_lists[i], spec_list, DISCARD_NO_MATCH) != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
 
-      /* clear hint if no matched any item */
-      if (*index_ss == NULL)
-	{
-	  node->info.query.q.select.hint = (PT_HINT_ENUM) (node->info.query.q.select.hint & ~PT_HINT_INDEX_SS);
+	  /* clear hint if no matched any item */
+	  if (*ss_lists[i] == NULL)
+	    {
+	      *hint_flags &= ~ss_hints[i];
+	    }
 	}
     }
 
@@ -9432,6 +9623,14 @@ exit_on_error:
     {
       parser_free_tree (parser, *index_ss);
     }
+  if (index_ss_asc != NULL && *index_ss_asc != NULL)
+    {
+      parser_free_tree (parser, *index_ss_asc);
+    }
+  if (index_ss_desc != NULL && *index_ss_desc != NULL)
+    {
+      parser_free_tree (parser, *index_ss_desc);
+    }
   if (index_ls != NULL && *index_ls != NULL)
     {
       parser_free_tree (parser, *index_ls);
@@ -9456,6 +9655,8 @@ exit_on_error:
       node->info.query.q.select.use_nl = NULL;
       node->info.query.q.select.use_idx = NULL;
       node->info.query.q.select.index_ss = NULL;
+      node->info.query.q.select.index_ss_asc = NULL;
+      node->info.query.q.select.index_ss_desc = NULL;
       node->info.query.q.select.index_ls = NULL;
       node->info.query.q.select.use_merge = NULL;
       node->info.query.q.select.no_use_hash = NULL;
@@ -9468,6 +9669,9 @@ exit_on_error:
       node->info.delete_.use_merge_hint = NULL;
       node->info.delete_.no_use_hash_hint = NULL;
       node->info.delete_.use_hash_hint = NULL;
+      node->info.delete_.index_ss_hint = NULL;
+      node->info.delete_.index_ss_asc_hint = NULL;
+      node->info.delete_.index_ss_desc_hint = NULL;
       break;
     case PT_UPDATE:
       node->info.update.leading_hint = NULL;
@@ -9476,6 +9680,9 @@ exit_on_error:
       node->info.update.use_merge_hint = NULL;
       node->info.update.no_use_hash_hint = NULL;
       node->info.update.use_hash_hint = NULL;
+      node->info.update.index_ss_hint = NULL;
+      node->info.update.index_ss_asc_hint = NULL;
+      node->info.update.index_ss_desc_hint = NULL;
       break;
     default:
       break;
@@ -9972,6 +10179,7 @@ pt_quick_resolve_names (PARSER_CONTEXT * parser, PT_NODE ** spec_p, PT_NODE ** n
   scopestack.specs = spec;
   scopestack.correlation_level = 0;
   scopestack.location = 0;
+  scopestack.is_same_level = false;
 
   bind_arg.scopes = &scopestack;
   spec_frame.next = bind_arg.spec_frames;
@@ -10600,6 +10808,7 @@ pt_natural_join_is_common_attr (PARSER_CONTEXT * parser, PT_NODE * join_lhs, PT_
  *     columns merged together are those of a run of consecutive specs in which
  *     every spec after the first is a natural join sharing attr_name with the
  *     spec before it (the pairs pt_resolve_natural_join_internal () joins).
+ *     A SEMI / ANTI JOIN inner is skipped, as its columns are not in the join result.
  *     The merged column takes the value of the left column (inner and left
  *     outer join), or of the right column (right outer join).
  *
@@ -10618,11 +10827,16 @@ pt_natural_join_merged_column_spec (PARSER_CONTEXT * parser, PT_NODE * from, PT_
   PT_NODE *spec, *prev = NULL, *rep = NULL;
   bool found = false;
 
-  for (spec = from; spec != NULL; prev = spec, spec = spec->next)
+  for (spec = from; spec != NULL; spec = spec->next)
     {
       if (spec->node_type != PT_SPEC)
 	{
 	  break;
+	}
+
+      if (spec->info.spec.join_type == PT_JOIN_SEMI || spec->info.spec.join_type == PT_JOIN_ANTI)
+	{
+	  continue;
 	}
 
       if (prev != NULL && pt_natural_join_is_common_attr (parser, prev, spec, attr_name))
@@ -10652,6 +10866,8 @@ pt_natural_join_merged_column_spec (PARSER_CONTEXT * parser, PT_NODE * from, PT_
 	{
 	  break;
 	}
+
+      prev = spec;
     }
 
   return (found && rep != NULL) ? rep : target;
@@ -10770,6 +10986,42 @@ pt_natural_join_merge_star_columns (PARSER_CONTEXT * parser, PT_NODE * from, PT_
 }
 
 /*
+ * pt_find_natural_join_rhs () - Find the natural join spec whose left operand is join_lhs.
+ *     The columns of a SEMI / ANTI JOIN inner are not in the join result, so a natural join
+ *     right after the inner joins the spec before it.
+ *   return: the natural join spec, or NULL if there is none
+ *   join_lhs(in):
+ */
+static PT_NODE *
+pt_find_natural_join_rhs (PT_NODE * join_lhs)
+{
+  PT_NODE *spec;
+
+  if (join_lhs == NULL || join_lhs->info.spec.join_type == PT_JOIN_SEMI
+      || join_lhs->info.spec.join_type == PT_JOIN_ANTI)
+    {
+      return NULL;
+    }
+
+  for (spec = join_lhs->next; spec != NULL; spec = spec->next)
+    {
+      if (spec->node_type != PT_SPEC)
+	{
+	  break;
+	}
+
+      if (spec->info.spec.join_type == PT_JOIN_SEMI || spec->info.spec.join_type == PT_JOIN_ANTI)
+	{
+	  continue;
+	}
+
+      return spec->info.spec.natural ? spec : NULL;
+    }
+
+  return NULL;
+}
+
+/*
  * pt_resolve_natural_join () - Resolve natural join into inner/outer join.
  *   return:
  *   parser(in):
@@ -10790,10 +11042,10 @@ pt_resolve_natural_join (PARSER_CONTEXT * parser, PT_NODE * node, void *chk_pare
     }
 
   join_lhs = node;
-  join_rhs = node->next;
+  join_rhs = pt_find_natural_join_rhs (node);
 
   /* there is a natural join */
-  if (join_rhs != NULL && join_rhs->node_type == PT_SPEC && join_rhs->info.spec.natural == true)
+  if (join_rhs != NULL)
     {
       pt_resolve_natural_join_internal (parser, join_lhs, join_rhs);
     }
@@ -11148,14 +11400,180 @@ pt_resolve_group_having_alias_pt_name (PARSER_CONTEXT * parser, PT_NODE ** node_
 }
 
 /*
+ * pt_get_operator_precedence () - how tightly an operator binds its operands in the printed text
+ *   return: a larger number binds tighter; PT_PRECEDENCE_NONE if op is printed as a function call, CASE and so on, which
+ *	     delimits its operands by itself
+ *   op(in):
+ *
+ * Note: the order follows the grammar, from expression_strcat to factor_ (csql_grammar.y). The operators of predicates
+ *       and of logical expressions are not told apart: one of them inside another is always put in parentheses.
+ */
+#define PT_PRECEDENCE_NONE 0
+#define PT_PRECEDENCE_PREDICATE 1
+
+static int
+pt_get_operator_precedence (PT_OP_TYPE op)
+{
+  switch (op)
+    {
+    case PT_AND:
+    case PT_OR:
+    case PT_XOR:
+    case PT_NOT:
+    case PT_IS:
+    case PT_IS_NOT:
+    case PT_EXISTS:
+    case PT_BETWEEN:
+    case PT_NOT_BETWEEN:
+    case PT_BETWEEN_AND:
+    case PT_LIKE:
+    case PT_NOT_LIKE:
+    case PT_LIKE_ESCAPE:
+    case PT_RLIKE:
+    case PT_NOT_RLIKE:
+    case PT_RLIKE_BINARY:
+    case PT_NOT_RLIKE_BINARY:
+    case PT_IS_IN:
+    case PT_IS_NOT_IN:
+    case PT_IS_NULL:
+    case PT_IS_NOT_NULL:
+    case PT_EQ:
+    case PT_EQ_SOME:
+    case PT_EQ_ALL:
+    case PT_NULLSAFE_EQ:
+    case PT_NE:
+    case PT_NE_SOME:
+    case PT_NE_ALL:
+    case PT_GE:
+    case PT_GE_SOME:
+    case PT_GE_ALL:
+    case PT_GT:
+    case PT_GT_SOME:
+    case PT_GT_ALL:
+    case PT_LT:
+    case PT_LT_SOME:
+    case PT_LT_ALL:
+    case PT_LE:
+    case PT_LE_SOME:
+    case PT_LE_ALL:
+    case PT_SETEQ:
+    case PT_SETNEQ:
+    case PT_SUBSET:
+    case PT_SUBSETEQ:
+    case PT_SUPERSET:
+    case PT_SUPERSETEQ:
+    case PT_DEFINE_VARIABLE:
+      return PT_PRECEDENCE_PREDICATE;
+
+    case PT_STRCAT:
+      return 2;
+
+    case PT_BIT_OR:
+      return 3;
+
+    case PT_BIT_AND:
+      return 4;
+
+    case PT_BITSHIFT_LEFT:
+    case PT_BITSHIFT_RIGHT:
+      return 5;
+
+    case PT_PLUS:
+    case PT_MINUS:
+      return 6;
+
+    case PT_TIMES:
+    case PT_DIVIDE:
+    case PT_DIV:
+    case PT_MOD:
+      return 7;
+
+    case PT_BIT_XOR:
+      return 8;
+
+    case PT_UNARY_MINUS:
+    case PT_BIT_NOT:
+    case PT_PRIOR:
+    case PT_QPRIOR:
+    case PT_CONNECT_BY_ROOT:
+      return 9;
+
+    default:
+      return PT_PRECEDENCE_NONE;
+    }
+}
+
+/*
+ * pt_parenthesize_alias_expr () - put parentheses around the expression that replaced an alias, if the text of the outer
+ *				   expression would be read in another order without them
+ *   return:
+ *   parent(in): the expression that has expr as its operand, or NULL
+ *   expr(in): the outer expression
+ *   arg(in/out): the operand of expr that replaced an alias
+ *   is_left(in): true if arg is the left operand of a binary operator
+ *
+ * Note: with k as an alias of b - a, b - k is b - (b - a). A view and the plan cache use the printed text.
+ *       The parentheses are left out where they change nothing: ORDER BY and GROUP BY expressions are matched to the
+ *       select list by their text, so k + 1 has to print the same as b - a + 1.
+ */
+static void
+pt_parenthesize_alias_expr (PT_NODE * parent, PT_NODE * expr, PT_NODE * arg, bool is_left)
+{
+  int outer, inner;
+
+  if (arg == NULL || arg->node_type != PT_EXPR)
+    {
+      return;
+    }
+
+  /* the operand and the search value of DECODE and of a simple CASE are kept in the comparison of arg3, but they are
+   * printed as decode(operand, value, ... and case operand when value ..., without the comparison operator */
+  if (parent != NULL && expr == parent->info.expr.arg3
+      && (parent->info.expr.op == PT_DECODE
+	  || (parent->info.expr.op == PT_CASE && parent->info.expr.qualifier == PT_SIMPLE_CASE)))
+    {
+      return;
+    }
+
+  /* the same operator on the right of ||, &, | and ^ gives the same value in either order */
+  if (!is_left && expr->info.expr.op == arg->info.expr.op
+      && (expr->info.expr.op == PT_STRCAT || expr->info.expr.op == PT_BIT_AND || expr->info.expr.op == PT_BIT_OR
+	  || expr->info.expr.op == PT_BIT_XOR))
+    {
+      return;
+    }
+
+  outer = pt_get_operator_precedence (expr->info.expr.op);
+  inner = pt_get_operator_precedence (arg->info.expr.op);
+  if (outer == PT_PRECEDENCE_NONE || inner == PT_PRECEDENCE_NONE)
+    {
+      return;
+    }
+
+  /* unary - takes a unary operator after it without parentheses: -~a is read as -(~a). ~, PRIOR and CONNECT_BY_ROOT
+   * take a primary, so ~(-a) keeps them. The printer puts -(-a) for - -a itself. */
+  if (expr->info.expr.op == PT_UNARY_MINUS && inner == outer)
+    {
+      return;
+    }
+
+  /* the binary operators are left-associative; predicates are not associative */
+  if (inner < outer || (inner == outer && (!is_left || inner == PT_PRECEDENCE_PREDICATE)))
+    {
+      arg->info.expr.paren_type = 1;
+    }
+}
+
+/*
  * pt_resolve_group_having_alias_pt_expr () -
  *   return:
  *   parser(in):
  *   node(in/out):
+ *   parent(in): the expression that has node as its operand, or NULL
  *   select_list(in):
  */
 static void
-pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * select_list)
+pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * parent, PT_NODE * select_list)
 {
   if (node == NULL || node->node_type != PT_EXPR)
     {
@@ -11166,10 +11584,11 @@ pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, 
   if (node->info.expr.arg1 != NULL && node->info.expr.arg1->node_type == PT_NAME)
     {
       pt_resolve_group_having_alias_pt_name (parser, &node->info.expr.arg1, select_list);
+      pt_parenthesize_alias_expr (parent, node, node->info.expr.arg1, node->info.expr.arg2 != NULL);
     }
   else if (node->info.expr.arg1 != NULL && node->info.expr.arg1->node_type == PT_EXPR)
     {
-      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg1, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg1, node, select_list);
     }
   else
     {
@@ -11180,10 +11599,11 @@ pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, 
   if (node->info.expr.arg2 != NULL && node->info.expr.arg2->node_type == PT_NAME)
     {
       pt_resolve_group_having_alias_pt_name (parser, &node->info.expr.arg2, select_list);
+      pt_parenthesize_alias_expr (parent, node, node->info.expr.arg2, false);
     }
   else if (node->info.expr.arg2 != NULL && node->info.expr.arg2->node_type == PT_EXPR)
     {
-      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg2, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg2, node, select_list);
     }
   else
     {
@@ -11194,10 +11614,11 @@ pt_resolve_group_having_alias_pt_expr (PARSER_CONTEXT * parser, PT_NODE * node, 
   if (node->info.expr.arg3 != NULL && node->info.expr.arg3->node_type == PT_NAME)
     {
       pt_resolve_group_having_alias_pt_name (parser, &node->info.expr.arg3, select_list);
+      pt_parenthesize_alias_expr (parent, node, node->info.expr.arg3, false);
     }
   else if (node->info.expr.arg3 != NULL && node->info.expr.arg3->node_type == PT_EXPR)
     {
-      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg3, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, node->info.expr.arg3, node, select_list);
     }
   else
     {
@@ -11224,7 +11645,7 @@ pt_resolve_group_having_alias_internal (PARSER_CONTEXT * parser, PT_NODE ** node
       pt_resolve_group_having_alias_pt_name (parser, node_p, select_list);
       break;
     case PT_EXPR:
-      pt_resolve_group_having_alias_pt_expr (parser, *node_p, select_list);
+      pt_resolve_group_having_alias_pt_expr (parser, *node_p, NULL, select_list);
       break;
     case PT_SORT_SPEC:
       pt_resolve_group_having_alias_pt_sort_spec (parser, *node_p, select_list);
@@ -12377,6 +12798,37 @@ pt_resolve_method (PARSER_CONTEXT * parser, PT_NODE * node, PT_BIND_NAMES_ARG * 
       return new_node;		/* it is a method call */
     }
 }				/* pt_resolve_method */
+
+/*
+ * pt_routine_name_for_lookup () - the name by which the later steps look up a routine found by name
+ *   return: name if it finds the routine by itself, otherwise the unique name of the routine
+ *   parser(in):
+ *   name(in): the name as written
+ *   sp_mop(in): the routine found by jsp_resolve_routine ()
+ *
+ * Note: the later steps (e.g. jsp_get_return_type (), jsp_make_pl_signature ()) read <a>.<b> only as
+ *       <user>.<routine>. A routine found as <package>.<routine> must be named by its unique name then.
+ *       Otherwise the name is kept as written, which is how the statement is printed.
+ */
+static const char *
+pt_routine_name_for_lookup (PARSER_CONTEXT * parser, const char *name, MOP sp_mop)
+{
+  char unique_name[SM_MAX_IDENTIFIER_LENGTH + 1];
+
+  if (jsp_find_stored_procedure (name) == sp_mop)
+    {
+      return name;
+    }
+  if (!jsp_is_lookup_failure (er_errid ()))
+    {
+      er_clear ();
+    }
+
+  unique_name[0] = '\0';
+  jsp_get_unique_name (sp_mop, unique_name, sizeof (unique_name));
+
+  return (unique_name[0] != '\0') ? pt_append_string (parser, NULL, unique_name) : name;
+}
 
 /*
  * pt_resolve_stored_procedure () - creates and resolves the PT_METHOD_CALL node for java sp
@@ -13765,8 +14217,30 @@ pt_set_attr_list_types (PARSER_CONTEXT * parser, PT_NODE * as_attr_list, PT_MISC
 	  return;
 	}
 
-      /* select_list attributes must match derived columns in number */
+      /* select_list attributes must match derived columns in number. Derived columns match the attributes by position,
+       * so hidden attributes after the last derived column, for ORDER BY or for the sort specs of analytic functions,
+       * need no derived columns: a view read as a derived table or a derived table whose unused columns were removed
+       * has none for them when the statement is resolved again, e.g. to execute it with the values of its host
+       * variables bound (CBRD-29396) */
       attr_cnt = pt_length_of_select_list (select_list, INCLUDE_HIDDEN_COLUMNS);
+      if (col_cnt < attr_cnt)
+	{
+	  PT_NODE *att;
+	  int i;
+
+	  for (att = select_list, i = 0; att && i < col_cnt; att = att->next, i++)
+	    {
+	      ;
+	    }
+	  while (att && att->flag.is_hidden_column)
+	    {
+	      att = att->next;
+	    }
+	  if (att == NULL)
+	    {
+	      attr_cnt = col_cnt;
+	    }
+	}
       if (col_cnt != attr_cnt)
 	{
 	  PT_ERRORmf3 (parser, parent_spec, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_ATT_CNT_NE_DERIVED_C,
@@ -14047,7 +14521,7 @@ pt_print_pl_host_expr (PARSER_CONTEXT * parser, PT_NODE * node)
  *   label(in): its label
  *
  * Note: only a copy that the parser made of the name has the same place; a different name there is not expected,
- *	 and gets its own host variable (the text edits then overlap, and the statement is printed from the tree)
+ *	 and gets its own host variable (the text edits then overlap, and making the text fails)
  */
 static int
 pt_find_static_sql_host_var (const PARSER_CONTEXT * parser, const PT_NODE * name_node, const char *label)
@@ -14112,12 +14586,11 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
   parser->host_variables = larger_host_variables;
   parser->host_var_expected_domains = larger_host_var_expected_domains;
 
-  /* keep the end and the label of the replaced name or path expression in the source text
+  /* keep the place and the label of the replaced name or path expression in the source text
    * for the text edits of the static SQL (see pt_collect_static_sql_edits ()) and for the copies of the name
-   * (see pt_find_static_sql_host_var ()).
-   * without them the text could still be printed from the tree, but the copies would get their own index and lose
-   * their bind positions, so it is an error as for the host variables */
-  if (pt_record_static_sql_host_var (parser, parser->host_var_count, name_node->buffer_pos, label) != NO_ERROR)
+   * (see pt_find_static_sql_host_var ()) */
+  if (pt_record_static_sql_host_var (parser, parser->host_var_count, pt_static_sql_name_start (name_node),
+				     name_node->buffer_pos, label) != NO_ERROR)
     {
       PT_ERRORm (parser, name_node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
       return -1;
@@ -14132,11 +14605,12 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
 }
 
 /*
- * pt_record_static_sql_host_var () - keep the end and the label in the text of the PL/CSQL variable that a host
+ * pt_record_static_sql_host_var () - keep the place and the label in the text of the PL/CSQL variable that a host
  *				       variable of a static SQL replaces
  *   return: NO_ERROR, or ER_OUT_OF_VIRTUAL_MEMORY
  *   parser(in):
  *   index(in): index of the host variable
+ *   start(in): start of the name or the path expression in the original text, -1 if unknown
  *   end(in): end of the name or the path expression in the original text, -1 if unknown
  *   label(in): the name or the path expression, NULL if unknown
  *
@@ -14145,7 +14619,7 @@ pt_add_static_sql_host_var (PARSER_CONTEXT * parser, PT_NODE * name_node, const 
  *	 host variables written in the text ("?"), so that the entries cover host_var_count
  */
 int
-pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, const char *label)
+pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int start, int end, const char *label)
 {
   if (index >= parser->static_sql_host_var_count)
     {
@@ -14157,6 +14631,7 @@ pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, cons
 	}
       for (int i = parser->static_sql_host_var_count; i <= index; i++)
 	{
+	  larger[i].start = -1;
 	  larger[i].end = -1;
 	  larger[i].label = NULL;
 	}
@@ -14166,6 +14641,9 @@ pt_record_static_sql_host_var (PARSER_CONTEXT * parser, int index, int end, cons
 
   if (end >= 0 || label != NULL)
     {
+      /* a name made by the parser without its place in the text (see parser_new_node ()) */
+      assert (label == NULL || (start >= 0 && start < end));
+      parser->static_sql_host_vars[index].start = start;
       parser->static_sql_host_vars[index].end = end;
       parser->static_sql_host_vars[index].label = label;
     }
@@ -14503,8 +14981,8 @@ pt_gather_dblink_colums (PARSER_CONTEXT * parser, PT_NODE * query_stmt)
 	      /* pt_resolve_natural_join () runs after this and derives the join columns from
 	       * the spec's column list, so a natural-join participant needs every visible
 	       * column (star), not only the ones the statement references.  The flag is on
-	       * the right-hand spec; the preceding spec is the left-hand side. */
-	      if (spec->info.spec.natural || (spec->next && spec->next->info.spec.natural))
+	       * the right-hand spec. */
+	      if (spec->info.spec.natural || pt_find_natural_join_rhs (spec) != NULL)
 		{
 		  check_for_already_exists (parser, &lkcol, lkcol.tbl_name_node->info.name.original, NULL);
 		}

@@ -1409,7 +1409,13 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
       if (stmt_type == CUBRID_STMT_COMMIT_WORK
 	  || (args->periodic_commit && (executed_cnt % args->periodic_commit == 0)))
 	{
-	  db_commit_transaction ();
+	  error = db_commit_transaction ();
+	  if (error < 0)
+	    {
+	      ldr_print_error_msg (last_statement_line_no, base_line, file_name);
+	      db_close_session (session);
+	      break;
+	    }
 	  print_log_msg (args->verbose_commit, "%8d statements executed. Commit transaction at line %d\n", executed_cnt,
 			 base_line + last_statement_line_no);
 	  *start_line = base_line + last_statement_line_no + 1;
@@ -1419,6 +1425,14 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
     }
 
 end:
+  if (error >= 0)
+    {
+      error = db_commit_transaction ();
+      if (error < 0)
+	{
+	  ldr_print_error_msg (last_statement_line_no, base_line, file_name);
+	}
+    }
   if (error < 0)
     {
       db_abort_transaction ();
@@ -1431,7 +1445,6 @@ end:
       print_log_msg (1, "Total %8d statements executed.\n", executed_cnt);
       logddl_set_msg ("Total %8d statements executed.", executed_cnt);
       fflush (stdout);
-      db_commit_transaction ();
     }
 
   if (save_client_type == DB_CLIENT_TYPE_ADMIN_LOADDB_COMPAT_UNDER_11_2

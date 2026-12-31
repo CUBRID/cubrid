@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <new>
+#include <signal.h>
 #include <string>
 #include <stdarg.h>
 #include <stdio.h>
@@ -114,19 +115,29 @@ static internal_lob_sidecar_map ldr_internal_lob_sidecar;
  * not belong in CHECK_ERR (): er_filter_errid () clears the errid of an error it does
  * ignore, so a code that has already passed one filter - ldr_convert_value () runs its
  * own - arrives bare for a good reason, and asking again there would call an ignored
- * error an unreported one.
+ * error an unreported one. An error of a stopped load can be bare too, see CHECK_ERR ().
  */
 #define ENSURE_ERR_SET(inner_err)                                       \
   do {                                                                  \
-    if ((inner_err) != NO_ERROR && er_errid () == NO_ERROR) {           \
+    if ((inner_err) != NO_ERROR && er_errid () == NO_ERROR              \
+        && !ldr_Driver->is_stopped ()) {                                \
       assert (false);                                                   \
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);   \
     }                                                                   \
   } while (0)
 
+/*
+ * CHECK_ERR says the error and leaves, unless --error-control-file ignores it. Once the load
+ * is stopped it only leaves: the transaction is over, what there was to say has been said, and
+ * the context may be gone, so an ignored error must not let the caller go on either.
+ */
 #define CHECK_ERR(err, expr)                                            \
   do {                                                                  \
     int inner_err = (expr);                                             \
+    if (inner_err != NO_ERROR && ldr_Driver->is_stopped ()) {           \
+      err = inner_err;                                                  \
+      goto error_exit;                                                  \
+    }                                                                   \
     if (FILTER_OUT_ERR_INTERNAL(err, inner_err) != NO_ERROR) {          \
       display_error(0);                                                 \
       goto error_exit;                                                  \
@@ -193,6 +204,19 @@ static internal_lob_sidecar_map ldr_internal_lob_sidecar;
     if (inner_err != NO_ERROR && err == NO_ERROR) {                     \
       skip_current_instance = true;                                     \
     }                                                                   \
+  } while (0)
+
+/*
+ * CHECK_COMMIT commits. A lack of memory rolls the transaction back, all rows since the last commit
+ * with it, so --error-control-file, which skips one row for an error, cannot ignore it.
+ */
+#define CHECK_COMMIT(err)                                               \
+  do {                                                                  \
+    if ((err = db_commit_transaction ()) == ER_OUT_OF_VIRTUAL_MEMORY) { \
+      display_error(0);                                                 \
+      goto error_exit;                                                  \
+    }                                                                   \
+    CHECK_ERR (err, err);                                               \
   } while (0)
 
 #define CHECK_PTR(err, expr)                                            \
@@ -585,11 +609,8 @@ static LDR_POST_INTERRUPT_HANDLER ldr_post_interrupt_handler = NULL;
  *               LDR_STOP_AND_COMMIT_INTERRUPT
  */
 
-static int ldr_Load_interrupted = LDR_NO_INTERRUPT;
+static volatile sig_atomic_t ldr_Load_interrupted = LDR_NO_INTERRUPT;
 static int ldr_Interrupt_type = LDR_NO_INTERRUPT;
-
-static jmp_buf *ldr_Jmp_buf_ptr = NULL;
-static jmp_buf ldr_Jmp_buf;	/* Jump buffer for loader to jump to if we have an interrupt */
 
 /*
  * Id_map
@@ -997,7 +1018,7 @@ error_exit:
   {
     /* do not display duplicate error msg */
     int err = er_filter_errid (false);
-    if (ldr_destroy (ldr_Current_context, 0) && err == NO_ERROR)
+    if (ldr_destroy (ldr_Current_context, 0) && err == NO_ERROR && !ldr_Driver->is_stopped ())
       {
 	display_error (-1);
       }
@@ -1237,6 +1258,11 @@ error_exit:
   {
     int err = NO_ERROR;
 
+    if (ldr_Driver->is_stopped ())
+      {
+	return;
+      }
+
     CHECK_SKIP ();
     if (ldr_Current_context->valid)
       {
@@ -1326,12 +1352,11 @@ error_exit:
 	if (ldr_Current_context->validation_only)
 	  {
 	    /*
-	     * The syntax-checking walk does not stop at a refused row: ldr_abort () has no jump
-	     * buffer to leave the parse through until the loading walk registers one. Count the
-	     * row, so ldr_sa_load () does not go on to load a file it has just refused, and clear
-	     * the error the row has already reported. Left set, process_line () takes it for an
-	     * error raised outside the rows, prints it again for every row after this one and
-	     * checks none of them.
+	     * The syntax-checking walk does not stop at a refused row: ldr_abort () stops the
+	     * parse in the loading walk only. Count the row, so ldr_sa_load () does not go on to
+	     * load a file it has just refused, and clear the error the row has already reported.
+	     * Left set, process_line () takes it for an error raised outside the rows, prints it
+	     * again for every row after this one and checks none of them.
 	     *
 	     * The count is per row, not per message: a row with two bad values prints both
 	     * and counts 1. The rows of a class that cannot take rows count once between
@@ -2290,8 +2315,8 @@ ldr_clear_and_free_context (LDR_CONTEXT *context)
  *    This can be called by an upper level when an error is detected
  *    and we need to reset the internal loader state.
  *    Call this when serious errors are encountered and we need to
- *    stop immediately.  Probably we could longjmp out of parser here to
- *    avoid parsing the rest of the file.
+ *    stop immediately. The caller has to return an error at once: the
+ *    descriptors of the context are freed.
  */
 static void
 ldr_internal_error (LDR_CONTEXT *context)
@@ -2770,7 +2795,7 @@ ldr_act_elem (LDR_CONTEXT *context, const char *str, size_t len, data_type type)
 	   * and the macro's other branch reads attrs[next_attr].att->domain.
 	   * On a %constructor line's argument that att is NULL.
 	   */
-	  cubload::cast_elem_to_set_domain (context->set_domain, &tempval);
+	  CHECK_ERR (err, cubload::cast_elem_to_set_domain (context->set_domain, &tempval));
 	  break;
 	}
       if ((err = set_add_element (context->collection, &tempval)) == ER_SET_DOMAIN_CONFLICT)
@@ -3682,9 +3707,12 @@ ldr_act_class_attr (LDR_CONTEXT *context, const char *str, size_t len, data_type
 	}
       else if (tp_value_cast (&src_val, &dest_val, domain, false))
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+	  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_DOMAIN_CONFLICT, 1, ldr_attr_name (context));
+	    }
 	  /* The row level, so this one says the engine's message itself. */
-	  CHECK_PARSE_ERR (err, ER_OBJ_DOMAIN_CONFLICT, context, TP_DOMAIN_TYPE (domain), str);
+	  CHECK_PARSE_ERR (err, er_errid (), context, TP_DOMAIN_TYPE (domain), str);
 	}
       CHECK_ERR (err, ldr_sink_class_object (context, context->attrs[context->next_attr].att, val));
     }
@@ -5176,6 +5204,7 @@ ldr_class_oid_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE 
   if (context->attrs[context->next_attr].ref_class == NULL)
     {
       ldr_internal_error (context);
+      err = ER_FAILED;
       goto error_exit;
     }
 
@@ -5247,6 +5276,7 @@ ldr_oid_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
   if (context->attrs[context->next_attr].ref_class == NULL)
     {
       ldr_internal_error (context);
+      err = ER_FAILED;
       goto error_exit;
     }
 
@@ -5628,6 +5658,8 @@ check_commit (LDR_CONTEXT *context)
   /* Check interrupt flag */
   if (ldr_Load_interrupted)
     {
+      print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
+
       if (ldr_Load_interrupted == LDR_STOP_AND_ABORT_INTERRUPT)
 	{
 	  CHECK_ERR (err, db_abort_transaction ());
@@ -5640,7 +5672,7 @@ check_commit (LDR_CONTEXT *context)
 	  if (context->cls != NULL)
 	    {
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
-	      CHECK_ERR (err, db_commit_transaction ());
+	      CHECK_COMMIT (err);
 	      ldr_Lob_pending.clear ();
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
 	      /* The current object is committed but not yet counted */
@@ -5657,14 +5689,9 @@ check_commit (LDR_CONTEXT *context)
 	  (*ldr_post_interrupt_handler) (committed_instances);
 	}
 
-      if (ldr_Jmp_buf_ptr != NULL)
-	{
-	  longjmp (*ldr_Jmp_buf_ptr, 1);
-	}
-      else
-	{
-	  return (err);
-	}
+      /* the transaction is over; the error keeps the callers from counting the current object */
+      ldr_Driver->stop ();
+      return ER_FAILED;
     }
 
   if (context->args->periodic_commit)
@@ -5677,7 +5704,7 @@ check_commit (LDR_CONTEXT *context)
 	      print_log_msg (context->args->verbose, "%s",
 			     msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 	      CHECK_ERR (err, ldr_assign_all_perm_oids ());
-	      CHECK_ERR (err, db_commit_transaction ());
+	      CHECK_COMMIT (err);
 	      ldr_Lob_pending.clear ();
 	      Last_committed_line = ldr_Driver->get_scanner ().lineno () - 1;
 	      context->commit_counter = context->args->periodic_commit;
@@ -5904,7 +5931,10 @@ ldr_act_init_context (LDR_CONTEXT *context, const char *class_name, size_t len)
   err = ldr_finish_context (context);
   if (err != NO_ERROR)
     {
-      display_error (-1);
+      if (!ldr_Driver->is_stopped ())
+	{
+	  display_error (-1);
+	}
       return;
     }
   if (class_name)
@@ -6441,6 +6471,16 @@ ldr_act_add_attr (LDR_CONTEXT *context, const char *attr_name, size_t len)
       // However, since it is already the default, we leave this trace as a comment.
       break;
 
+    case DB_TYPE_ENUMERATION:
+      /*
+       * An integer picks the element by its index: a cast into the enumeration, as a
+       * string is, not a parse as one. An index the enumeration does not have says the
+       * domain conflict alone, as it does for a string, in CS mode and from a binary
+       * section, where nothing names the token.
+       */
+      ldr_store_cast (attdesc, LDR_INT, false, false);
+      break;
+
     default:
       break;
     }
@@ -6734,6 +6774,7 @@ construct_instance (LDR_CONTEXT *context, MOP *obj_ptr)
     {
       CHECK_ERR (err, ER_GENERIC_ERROR);
       ldr_internal_error (context);
+      err = ER_FAILED;
     }
 
 error_exit:
@@ -7043,6 +7084,10 @@ ldr_act_add_argument (LDR_CONTEXT *context, const char *name)
 	      arg = classobj_find_method_arg (&sig->args, context->arg_count, 0);
 	      /* This is called to setup the LDR_ATTDESC structure */
 	      ldr_act_add_attr (context, name, strlen (name));
+	      if (ldr_Driver->is_stopped ())
+		{
+		  goto error_exit;
+		}
 	      index = add_argument (context);
 	      if (index >= 0)
 		{
@@ -7589,10 +7634,20 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 	  /* make sure signals are caught */
 	  util_arm_signal_handlers (ldr_signal_handler, ldr_signal_handler);
 
-	  /* register function to call and jmp environment to longjmp to after aborting or committing. */
+	  /* register function to call after aborting or committing. From here on ldr_abort () stops the parse. */
 	  ldr_register_post_interrupt_handler ();
 
-	  if (setjmp (ldr_Jmp_buf) != 0)
+	  if (!args->table_name.empty ())
+	    {
+	      ldr_Driver->get_class_installer ().install_class (args->table_name.c_str ());
+	    }
+
+	  if (!is_emptyfile && !ldr_Driver->is_stopped ())
+	    {
+	      ldr_Driver->parse (object_file);
+	    }
+
+	  if (ldr_Driver->is_stopped ())
 	    {
 	      /* We have had an interrupt, the transaction should have been already been aborted or committed by
 	       * the loader. If Total_objects_loaded is -1 an error occurred during rollback or commit. */
@@ -7614,15 +7669,6 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 	    }
 	  else
 	    {
-	      if (!args->table_name.empty ())
-		{
-		  ldr_Driver->get_class_installer ().install_class (args->table_name.c_str ());
-		}
-
-	      if (!is_emptyfile)
-		{
-		  ldr_Driver->parse (object_file);
-		}
 	      ldr_stats (&errors, &objects, &defaults, &lastcommit, &fails);
 
 	      if (errors)
@@ -7660,28 +7706,40 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 				 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_COMMITTING));
 
 		  /* commit the transaction and then update statistics */
-		  if (!db_commit_transaction ())
+		  if (db_commit_transaction () != NO_ERROR)
 		    {
-		      if (!args->disable_statistics)
+		      /* rolled back: the rows after the last periodic commit are gone */
+		      print_log_msg (1, "%s\n", db_error_string (3));
+		      util_log_write_errstr ("%s\n", db_error_string (3));
+		      if (lastcommit > 0)
 			{
-			  if (args->verbose)
-			    {
-			      print_log_msg (1,
-					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-								   LOADDB_MSG_UPDATING_STATISTICS));
-			    }
-			  if (!ldr_update_statistics ())
-			    {
-			      /*
-			       * would it be faster to update statistics
-			       * before the first commit and just have a
-			       * single commit ?
-			       */
-			      print_log_msg ((int) args->verbose,
-					     "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
-								   LOADDB_MSG_COMMITTING));
-			      (void) db_commit_transaction ();
-			    }
+			  print_log_msg (1,
+					 msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+							 LOADDB_MSG_LAST_COMMITTED_LINE), lastcommit);
+			}
+		      db_abort_transaction ();
+		      *status = 3;
+		    }
+		  else if (!args->disable_statistics)
+		    {
+		      if (args->verbose)
+			{
+			  print_log_msg (1,
+					 "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+							       LOADDB_MSG_UPDATING_STATISTICS));
+			}
+		      if (!ldr_update_statistics ())
+			{
+			  /*
+			   * would it be faster to update statistics
+			   * before the first commit and just have a
+			   * single commit ?
+			   */
+			  print_log_msg ((int) args->verbose,
+					 "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB,
+							       LOADDB_MSG_COMMITTING));
+			  /* the rows are committed: a failure here loses only the statistics */
+			  (void) db_commit_transaction ();
 			}
 		    }
 		}
@@ -7720,7 +7778,6 @@ exit:
 void static
 ldr_register_post_interrupt_handler ()
 {
-  ldr_Jmp_buf_ptr = &ldr_Jmp_buf;
   ldr_post_interrupt_handler = &ldr_get_num_of_inserted_objects;
 }
 
@@ -7808,22 +7865,30 @@ ldr_update_statistics (void)
 }
 
 /*
- * ldr_abort - immediately error exit function
+ * ldr_abort - abort the transaction and, in the loading walk, stop the load
  *    return: void
+ * Note:
+ *    This returns to the caller, which has to return to the parser without loading, counting or
+ *    reporting anything more. The grammar ends the parse there. The syntax-checking walk goes on.
  */
 static void
 ldr_abort (void)
 {
+  if (ldr_Driver->is_stopped ())
+    {
+      /* a caller on the way back to the parser: the transaction is over, and it may have been committed */
+      return;
+    }
+
   db_abort_transaction ();
 
   if (ldr_post_interrupt_handler != NULL)
     {
       (*ldr_post_interrupt_handler) (-1);
-    }
 
-  if (ldr_Jmp_buf_ptr != NULL)
-    {
-      longjmp (*ldr_Jmp_buf_ptr, 1);
+      /* an invalid context takes no attribute and no value, so what is left of the line is ignored */
+      ldr_Current_context->valid = false;
+      ldr_Driver->stop ();
     }
 }
 
@@ -7951,6 +8016,11 @@ ldr_act_add_class_all_attrs (const char *class_name)
   for (SM_ATTRIBUTE *att = class_->ordered_attributes; att != NULL; att = att->order_link)
     {
       ldr_act_add_attr (ldr_Current_context, att->header.name, strlen (att->header.name));
+      if (ldr_Driver->is_stopped ())
+	{
+	  /* the abort may have freed the class that att belongs to */
+	  return ER_FAILED;
+	}
     }
 
   return NO_ERROR;
@@ -7985,12 +8055,13 @@ ldr_json_elem (LDR_CONTEXT *context, const char *str, size_t len, DB_VALUE *val)
 /*
  * ldr_signal_handler - signal handler registered via util_arm_signal_handlers
  *    return: void
+ *
+ * Note: The signal can come at any point, so the handler only sets a flag. check_commit () reports it.
  */
 static void
 ldr_signal_handler (void)
 {
   ldr_Load_interrupted = ldr_Interrupt_type;
-  print_log_msg (1, "%s", msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_LOADDB, LOADDB_MSG_SIG1));
 }
 
 /*

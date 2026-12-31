@@ -49,6 +49,8 @@ When adding a new source file under `src/`:
 - **Error-code interfaces vs. throwing STL/C++ operations**:
   - Engine interfaces use negative error codes in `src/base/error_code.h` (`NO_ERROR = 0`) and report errors with `er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CODE, ...)`. Do not let C++ exceptions escape across C-style engine interfaces.
   - Prefer `.cpp` files for new STL-heavy code. Whenever calling throwing STL operations (in `.cpp` or C++-compiled `.c`), catch exceptions at or before the C-interface boundary and translate them via `er_set (...)` and an error-code return (see `src/storage/heap_file.c`, `src/optimizer/histogram/histogram_sampler_sr.cpp`, and `src/query/string_regex_std.cpp`).
+  - `src/base/alloc_error.hpp` does that translation: `cubmem::catch_alloc_error (f)` runs `f` and turns `std::bad_alloc`, `cubmem::bad_block_alloc` and `std::length_error` into `ER_OUT_OF_VIRTUAL_MEMORY` with `er_set`; `cubmem::new_nothrow<T> (ARG_FILE_LINE, ...)` returns NULL with the error set, in every build mode. In a `SERVER_MODE` file that includes `memory_wrapper.hpp`, plain `new T` returns NULL instead of throwing, but it throws in `SA_MODE`, `CS_MODE`, ASan builds and headers: check for NULL and catch, or use `new_nothrow`.
+  - Never let a throwing operation run while a page latch, lock, critical section, mutex or system operation is held unless it is caught right there: an exception unwinding through C-style frames skips their release. Allocate before acquiring them where possible.
   - The error context is per thread (`cuberr::context`): an `er_set` on a worker thread is not visible to the thread answering the client. In parallel query workers (`src/query/parallel/`), propagate errors explicitly via `parallel_query::err_messages_with_lock::move_top_error_message_to_this ()` (`src/query/parallel/px_interrupt.hpp`), and swap them into the requester's context after `wait_workers ()`.
 - **Adding a new error code**: before you add an `ER_*` code, read [Adding a New Error Code](base/AGENTS.md#adding-a-new-error-code) in `src/base/AGENTS.md`.
 - **`ER_QPROC_INVALID_XASLNODE`** makes the client drop its `xasl_id` and recompile (`src/compat/db_vdb.c`); do not raise it for unrelated "cannot happen" checks.
@@ -65,11 +67,11 @@ When adding a new source file under `src/`:
   ```
 
 - **`memory_wrapper.hpp` include order** (`.github/workflows/check.yml`, `memory-monitor-check` job):
-  - Applies to `.c`/`.cpp` files whose basename appears in `cubrid/CMakeLists.txt`: `src/base/memory_monitor_sr.cpp`, `src/base/memory_monitor_api.cpp`, and `src/base/memory_wrapper.cpp` are exempt, and `src/heaplayers/lea_heap.c` is exempt from the position and comment checks.
+  - Applies to `.c`/`.cpp` files whose basename appears in `cubrid/CMakeLists.txt`: `src/base/memory_monitor_sr.cpp`, `src/base/memory_monitor_api.cpp`, and `src/base/memory_wrapper.cpp` are exempt.
   - Place `#include "memory_wrapper.hpp"` as the last `^#include` line (including conditional includes inside `#if` blocks), with exact comment `// XXX: SHOULD BE THE LAST INCLUDE HEADER` (no trailing space) on the immediately preceding line.
   - **Checked exception**: `src/debugging/strict_warnings_on.hpp` and `src/debugging/strict_warnings_off.hpp` may follow `memory_wrapper.hpp`.
-  - Keep `memory_wrapper.hpp` out of header files (`.h`/`.hpp`); use `src/base/memory_cwrapper.h` in headers when allocation wrappers are needed.
-- **Third-party allocator**: leave `src/heaplayers/lea_heap.c` untouched unless the task requires it (`src/heaplayers/` is excluded from `cppcheck` in `.github/workflows/check.yml`).
+  - Keep `memory_wrapper.hpp` out of header files (`.h`/`.hpp`); its macros do not work there, so define a function that allocates or frees memory in a source file.
+- **Macros named `strlen` or `pthread_mutex_*`** (same CI job): define them after the last `#include` of the file.
 - **Conventions & static analysis**: new `.c` files include `"config.h"` first; new headers use the guard style of their neighboring headers (`#ifndef _FILENAME_H_` / `_FILENAME_HPP_`, or `#pragma once`). Do not retrofit untouched legacy files. Avoid inline `cppcheck` suppressions without justification in the PR.
 - **printf-style variadic functions**: declare them (logging wrappers included) with `__attribute__ ((format (printf, fmt_idx, first_arg_idx)))` so `-Wformat` checks callers; every build fails on `-Wformat-security` and `release` builds treat all format warnings as errors.
 
