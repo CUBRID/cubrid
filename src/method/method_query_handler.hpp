@@ -99,6 +99,7 @@ namespace cubmethod
       std::string get_sql_stmt () const;
       int get_statement_type () const;
       bool is_execute_prepare () const;
+      bool is_call_before_sp_ddl () const;
       std::string get_user_name () const;
       bool is_in_only_bind () const;
       int get_prepare_flag () const;
@@ -198,6 +199,9 @@ namespace cubmethod
 
       /* of the result columns of the PREPARE, a column untyped there counted only (db_get_column_signature ()) */
       UINT64 m_column_signature;
+
+      /* jsp_sp_ddl_version () at the last compile */
+      unsigned int m_sp_ddl_version;
 
       /* results */
       prepare_info m_prepare_info;
