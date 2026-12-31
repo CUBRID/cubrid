@@ -4151,8 +4151,8 @@ btree_get_disk_size_of_key (DB_VALUE * key)
  *   key(in):
  *   has_overflow_key(out): true if either of them is an overflow key
  *
- * Note: the non-leaf key is longer than the leaf key for BIT, whose non-leaf keys are VARBIT and have a length in front.
- *	 A prefix of a compressed string can be longer than both: btree_find_split_point () checks it with max_key_len.
+ * Note: a separator takes more space than its key in two cases. The non-leaf keys of BIT are VARBIT and have a length in
+ *	 front. A VARCHAR key is compressed when it is long, but its prefix is not when that is short.
  */
 static int
 btree_get_key_len_to_insert (BTID_INT * btid_int, DB_VALUE * key, bool * has_overflow_key)
@@ -4166,6 +4166,12 @@ btree_get_key_len_to_insert (BTID_INT * btid_int, DB_VALUE * key, bool * has_ove
 
       btid_int->nonleaf_key_type->type->setval (&sep_key, key, false);
       sep_len = btree_get_disk_size_of_key (&sep_key);
+    }
+  else if (TP_DOMAIN_TYPE (btid_int->key_type) == DB_TYPE_VARCHAR
+	   && db_get_string_size (key) >= OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+    {
+      /* the longest prefix that is not compressed */
+      sep_len = MAX (key_len, or_varchar_length (OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION - 1));
     }
 
   *has_overflow_key = MAX (key_len, sep_len) >= BTREE_MAX_KEYLEN_INPAGE;
@@ -17804,7 +17810,8 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
 	    }
 	  if (btree_get_disk_size_of_key (prefix_key) > max_key_len)
 	    {
-	      /* a long string is compressed in the index but its short prefix is not, so the prefix can be the longer */
+	      /* a deletion splits a leaf without btree_get_key_len_to_insert (), and a prefix that is compressed can still
+	       * be longer than the key */
 	      pr_clear_value (prefix_key);
 	      use_next_key = true;
 	    }
