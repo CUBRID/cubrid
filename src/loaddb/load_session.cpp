@@ -1282,10 +1282,22 @@ namespace cubload
 	    }
 
 	  // like load_batch: the pool may be full of other sessions' jobs, which never notify us, so poll
-	  while (!worker_manager_try_task (task))
+	  bool alloc_failed = false;
+	  for (;;)
 	    {
+	      auto try_status = worker_manager_try_task (task);
+	      if (try_status == cubthread::worker_pool_task_capper::try_task_status::ACCEPTED)
+		{
+		  break;
+		}
+	      if (try_status == cubthread::worker_pool_task_capper::try_task_status::ALLOC_FAILED)
+		{
+		  alloc_failed = true;
+		  break;
+		}
 	      if (is_failed ())
 		{
+		  ulock.unlock ();
 		  task->discard_unaccepted ();
 		  load_delete (m_heap_id, task);
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INVALID_STATE, 0);
@@ -1294,6 +1306,18 @@ namespace cubload
 
 	      const std::chrono::milliseconds WAIT_MS { 10 };
 	      m_cond_var.wait_for (ulock, WAIT_MS);
+	    }
+	  if (alloc_failed)
+	    {
+	      ulock.unlock ();
+	      task->discard_unaccepted ();
+	      load_delete (m_heap_id, task);
+	      fail ();
+	      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (load_task));
+		}
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
 
 	  ++m_active_task_count;
@@ -1455,12 +1479,14 @@ namespace cubload
 	  }
       }
 
+    bool alloc_failed = false;
     std::unique_lock<std::mutex> ulock (m_mutex);
     auto pred = [&] () -> bool
     {
-      is_batch_accepted = worker_manager_try_task (task);
-      if (is_batch_accepted)
+      auto try_status = worker_manager_try_task (task);
+      if (try_status == cubthread::worker_pool_task_capper::try_task_status::ACCEPTED)
 	{
+	  is_batch_accepted = true;
 	  ++m_active_task_count;
 	  ++m_unretired_task_count;
 	  if (use_temp_batch)
@@ -1468,10 +1494,24 @@ namespace cubload
 	      m_temp_task = NULL;
 	    }
 	}
-      else if (!use_temp_batch)
+      else if (try_status == cubthread::worker_pool_task_capper::try_task_status::ALLOC_FAILED)
 	{
-	  m_temp_task = task;
-	  use_temp_batch = true;
+	  alloc_failed = true;
+	  is_batch_accepted = false;
+	  if (use_temp_batch)
+	    {
+	      m_temp_task = NULL;
+	    }
+	  return true;
+	}
+      else
+	{
+	  is_batch_accepted = false;
+	  if (!use_temp_batch)
+	    {
+	      m_temp_task = task;
+	      use_temp_batch = true;
+	    }
 	}
 
       return !m_collected_stats.empty () || is_batch_accepted;
@@ -1488,6 +1528,19 @@ namespace cubload
 	    break;
 	  }
 	// go back to waiting
+      }
+
+    if (alloc_failed)
+      {
+	ulock.unlock ();
+	static_cast<load_task *> (task)->discard_unaccepted ();
+	load_delete (m_heap_id, static_cast<load_task *> (task));
+	fail ();
+	if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (load_task));
+	  }
+	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
 
     fetch_status (status, true);

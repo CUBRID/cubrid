@@ -98,7 +98,7 @@ namespace cubload
     context.conn_entry = NULL;
   }
 
-  bool
+  cubthread::worker_pool_task_capper::try_task_status
   worker_manager_try_task (cubthread::entry_task *task)
   {
     assert (g_worker_pool != NULL);

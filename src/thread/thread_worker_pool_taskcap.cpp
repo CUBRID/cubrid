@@ -41,7 +41,7 @@ namespace cubthread
     m_tasks_available = m_max_tasks = worker_pool->get_pool_size ();
   }
 
-  bool
+  worker_pool_task_capper::try_task_status
   worker_pool_task_capper::try_task (task<entry> *task)
   {
     std::unique_lock<std::mutex> ulock (m_mutex);
@@ -49,11 +49,11 @@ namespace cubthread
     if (m_tasks_available == 0)
       {
 	// is full
-	return false;
+	return try_task_status::FULL;
       }
 
-    execute (task);
-    return true;
+    /* Do not call task->retire () under m_mutex or a caller-held mutex (e.g. loaddb session::m_mutex). */
+    return execute (task, ulock, false);
   }
 
   void
@@ -68,11 +68,11 @@ namespace cubthread
     // Make sure we have the lock.
     assert (ulock.owns_lock ());
 
-    execute (task);
+    (void) execute (task, ulock, true);
   }
 
-  void
-  worker_pool_task_capper::execute (task<entry> *task)
+  worker_pool_task_capper::try_task_status
+  worker_pool_task_capper::execute (task<entry> *task, std::unique_lock<std::mutex> &ulock, bool retire_on_fail)
   {
     // Safeguard.
     assert (m_tasks_available > 0);
@@ -80,15 +80,35 @@ namespace cubthread
     capped_task *wrapped = shmem_new (SHMEM_ID_THREAD_MGR, capped_task, *this, task);
     if (wrapped == nullptr)
       {
-	if (task != nullptr)
+	if (retire_on_fail && task != nullptr)
 	  {
+	    ulock.unlock ();
 	    task->retire ();
 	  }
-	return;
+	return try_task_status::ALLOC_FAILED;
       }
 
     m_tasks_available--;
-    m_worker_pool->execute (wrapped);
+    try
+      {
+	m_worker_pool->execute (wrapped);
+      }
+    catch (const std::bad_alloc &)
+      {
+	m_tasks_available++;
+	ulock.unlock ();
+	if (!retire_on_fail)
+	  {
+	    wrapped->release_nested_task ();
+	  }
+	shmem_delete (SHMEM_ID_THREAD_MGR, wrapped);
+	if (retire_on_fail)
+	  {
+	    throw;
+	  }
+	return try_task_status::ALLOC_FAILED;
+      }
+    return try_task_status::ACCEPTED;
   }
 
   void worker_pool_task_capper::end_task ()
@@ -116,7 +136,16 @@ namespace cubthread
 
   worker_pool_task_capper::capped_task::~capped_task ()
   {
-    m_nested_task->retire ();
+    if (m_nested_task != nullptr)
+      {
+	m_nested_task->retire ();
+      }
+  }
+
+  void
+  worker_pool_task_capper::capped_task::release_nested_task ()
+  {
+    m_nested_task = nullptr;
   }
 
   void
