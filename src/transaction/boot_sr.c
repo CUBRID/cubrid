@@ -2863,7 +2863,8 @@ error:
   if (prev_err_msg != NULL)
     {
       prev_err_msg = shmem_strdup (SHMEM_ID_BOOT_CONFIG, prev_err_msg);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_RESTART_SERVER, 1, prev_err_msg);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_BO_UNABLE_TO_RESTART_SERVER, 1,
+	      prev_err_msg != NULL ? prev_err_msg : "");
       shmem_free_and_init (prev_err_msg);
     }
   else

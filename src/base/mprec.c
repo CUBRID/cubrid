@@ -177,6 +177,10 @@ _DEFUN (Balloc, (ptr, k), struct _reent * ptr _AND int k)
       struct _Bigint **new_list = (struct _Bigint **) realloc (ptr->_freelist,
 							       new_k * sizeof (struct _Bigint *));
 #endif
+      if (new_list == NULL)
+	{
+	  return NULL;
+	}
       memset (&new_list[ptr->_max_k], 0, (new_k - ptr->_max_k) * sizeof (struct _Bigint *));
       ptr->_freelist = new_list;
       ptr->_max_k = new_k;
