@@ -23789,13 +23789,6 @@ parser_make_expression (PARSER_CONTEXT * parser, PT_OP_TYPE OP, PT_NODE * arg1, 
       expr->info.expr.arg2 = arg2;
       expr->info.expr.arg3 = arg3;
 
-      if (parser_instnum_check == 1 && !pt_instnum_compatibility (expr))
-	{
-	  PT_ERRORmf2 (parser, expr, MSGCAT_SET_PARSER_SEMANTIC,
-		       MSGCAT_SEMANTIC_INSTNUM_COMPATIBILITY_ERR,
-		       "INST_NUM() or ROWNUM", "INST_NUM() or ROWNUM");
-	}
-
       if (parser_groupbynum_check == 1 && !pt_groupbynum_compatibility (expr))
 	{
 	  PT_ERRORmf2 (parser, expr, MSGCAT_SET_PARSER_SEMANTIC,

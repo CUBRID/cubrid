@@ -946,14 +946,15 @@ pt_make_connect_by_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NO
 			     &select_xasl->ordbynum_val);
   where = parser_copy_tree_list (parser, select_node->info.query.q.select.after_cb_filter);
 
-  pt_split_if_instnum (parser, where, &if_part, &instnum_part);
+  /* first set 'etc' field for pseudo-columns, operators and function nodes, to support them in after_connect_by_pred and in
+   * instnum_pred */
+  pt_set_level_node_etc (parser, where, &select_xasl->level_val);
+  pt_set_isleaf_node_etc (parser, where, &select_xasl->isleaf_val);
+  pt_set_iscycle_node_etc (parser, where, &select_xasl->iscycle_val);
+  pt_set_connect_by_operator_node_etc (parser, where, select_xasl);
+  pt_set_qprior_node_etc (parser, where, select_xasl);
 
-  /* first set 'etc' field for pseudo-columns, operators and function nodes, to support them in after_connect_by_pred */
-  pt_set_level_node_etc (parser, if_part, &select_xasl->level_val);
-  pt_set_isleaf_node_etc (parser, if_part, &select_xasl->isleaf_val);
-  pt_set_iscycle_node_etc (parser, if_part, &select_xasl->iscycle_val);
-  pt_set_connect_by_operator_node_etc (parser, if_part, select_xasl);
-  pt_set_qprior_node_etc (parser, if_part, select_xasl);
+  pt_split_if_instnum (parser, where, &if_part, &instnum_part);
 
   while (from)
     {
@@ -3300,26 +3301,24 @@ pt_split_access_if_instnum (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * w
     {
       next = where->next;
       where->next = NULL;
-      if (pt_table_compatible (parser, where, spec) == ENTITY_COMPATIBLE)
+
+      /* check for instnum_predicate first: it may read the table too */
+      inst_num = false;
+      (void) parser_walk_tree (parser, where, pt_check_instnum_pre, NULL, pt_check_instnum_post, &inst_num);
+      if (inst_num)
+	{
+	  where->next = *instnum_part;
+	  *instnum_part = where;
+	}
+      else if (pt_table_compatible (parser, where, spec) == ENTITY_COMPATIBLE)
 	{
 	  where->next = *access_part;
 	  *access_part = where;
 	}
       else
 	{
-	  /* check for instnum_predicate */
-	  inst_num = false;
-	  (void) parser_walk_tree (parser, where, pt_check_instnum_pre, NULL, pt_check_instnum_post, &inst_num);
-	  if (inst_num)
-	    {
-	      where->next = *instnum_part;
-	      *instnum_part = where;
-	    }
-	  else
-	    {
-	      where->next = *if_part;
-	      *if_part = where;
-	    }
+	  where->next = *if_part;
+	  *if_part = where;
 	}
       where = next;
     }
@@ -16186,6 +16185,12 @@ pt_instnum_to_key_limit (PARSER_CONTEXT * parser, QO_PLAN * plan, XASL_NODE * xa
       return NO_ERROR;
     }
 
+  /* a bound that changes from row to row limits no keys */
+  if (xasl->instnum_flag & XASL_INSTNUM_FLAG_READS_ROW)
+    {
+      return NO_ERROR;
+    }
+
   limit_infop = qo_get_key_limit_from_instnum (parser, plan, xasl);
   if (!limit_infop)
     {
@@ -20993,6 +20998,7 @@ pt_gen_simple_plan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * pl
       /* make sure all scan_ptrs are found before putting correlated subqueries from the select list on the last
        * (inner) scan_ptr. because they may be correlated to specs later in the from list. */
       pt_set_dptr (parser, select_node->info.query.q.select.list, lastxasl, 0);
+      pt_set_dptr (parser, instnum_part, lastxasl, MATCH_ALL);
 
       xasl->val_list = pt_to_val_list (parser, from->info.spec.id);
 
@@ -38433,22 +38439,71 @@ pt_fix_buildlist_aggregate_cume_dist_percent_rank (PARSER_CONTEXT * parser, PT_N
 }
 
 /*
+ * pt_find_block_column_pre () - find a column of the block whose plan is generated
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(out): bool, set when one is found
+ *   continue_walk(out):
+ *
+ * Note: a number in the condition of CASE, DECODE or IF counts too, as in rownum <= case when rownum < 5 then 10 else 3 end:
+ *	 the bound changes with the row, and qo_validate_regu_var_for_limit () does not look into the condition. So do LEVEL
+ *	 and the other values of a hierarchical query.
+ *	 A subquery is searched too, as it can read the block. A column of an outer block is constant while the block runs.
+ */
+static PT_NODE *
+pt_find_block_column_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if ((node->node_type == PT_NAME && node->info.name.spec_id != 0
+       && pt_find_table_info (node->info.name.spec_id, parser->symbols->table_info) != NULL)
+      || ((PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_CASE) || PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_DECODE)
+	   || PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_IF)) && pt_term_has_inst_num (parser, node))
+      || (PT_IS_EXPR_NODE (node) && PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op)))
+    {
+      *(bool *) arg = true;
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
  * pt_to_instnum_pred () -
  *
  * return : XASL
  * parser (in)  :
  * xasl (in) :
  * pred (in)
+ *
+ * Note: a term that reads a column too can be false for one row and true for a later one, so the scan does not stop at the
+ *	 first row that fails.
  */
 XASL_NODE *
 pt_to_instnum_pred (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * pred)
 {
   int flag = 0;
+  PT_NODE *term, *node, *save_next;
 
   if (xasl && pred)
     {
+      bool has_column = false;
+
       xasl->instnum_pred = pt_to_pred_expr_with_arg (parser, pred, &flag);
-      if (flag & PT_PRED_ARG_INSTNUM_CONTINUE)
+      for (term = pred; term != NULL && !has_column; term = term->next)
+	{
+	  /* the planner points to the terms in WHERE, where the next one follows: search this one only */
+	  node = term;
+	  CAST_POINTER_TO_NODE (node);
+	  save_next = node->next;
+	  node->next = NULL;
+	  (void) parser_walk_tree (parser, node, pt_find_block_column_pre, &has_column, NULL, NULL);
+	  node->next = save_next;
+	}
+      if (has_column)
+	{
+	  xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_CONTINUE | XASL_INSTNUM_FLAG_READS_ROW;
+	}
+      else if (flag & PT_PRED_ARG_INSTNUM_CONTINUE)
 	{
 	  xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_CONTINUE;
 	}

@@ -386,6 +386,12 @@ qo_conjunct_is_unnestable (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * cn
       return false;
     }
 
+  /* the ON would read the row number before the row has one */
+  if (pt_term_has_inst_num (parser, cnf_node))
+    {
+      return false;
+    }
+
   /* pt_cnf () pushes negation into the operator (pt_negate_op ()), so the only NOT still standing wraps
    * EXISTS, the one form with no negated opcode of its own */
   if (cnf_node->info.expr.op == PT_NOT)
