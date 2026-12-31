@@ -4877,8 +4877,13 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	  (void) lk_Gl.m_obj_hash_table.find_or_insert (thread_p, search_key, res_ptr);
 	  if (res_ptr == NULL)
 	    {
-	      assert (false);
-	      return ER_FAILED;
+	      if (er_errid () == NO_ERROR)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock resource");
+		}
+	      ret_val = LK_NOTGRANTED_DUE_ERROR;
+	      state = LK_S_DONE;
+	      break;
 	    }
 	  /* Find or insert also locks the resource mutex. */
 	  is_res_mutex_locked = true;
