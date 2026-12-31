@@ -41,7 +41,6 @@ namespace test_memalloc
 
   custom_thread_entry::custom_thread_entry ()
     : m_thread_entry()
-    , m_rc_track_id (0)
   {
     cubthread::set_thread_local_entry (m_thread_entry);
 

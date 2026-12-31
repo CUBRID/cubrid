@@ -191,7 +191,11 @@ namespace
   {
     public:
       explicit missing_tdes_call (THREAD_ENTRY *thread_p)
-	: m_thread_p (thread_p), m_saved_index (LOG_FIND_THREAD_TRAN_INDEX (thread_p))
+	:
+#if defined (SERVER_MODE)
+	m_thread_p (thread_p),
+#endif
+	m_saved_index (LOG_FIND_THREAD_TRAN_INDEX (thread_p))
       {
 	LOG_SET_CURRENT_TRAN_INDEX (m_thread_p, NULL_TRAN_INDEX);
 	er_clear ();
@@ -219,7 +223,9 @@ namespace
 	  }
       }
 
+#if defined (SERVER_MODE)
       THREAD_ENTRY *m_thread_p;
+#endif
       const int m_saved_index;
       bool m_active = true;
   };

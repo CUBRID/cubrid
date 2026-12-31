@@ -73,10 +73,6 @@
 
 #define GETSIZE_PATH            "getsize"
 
-#if defined(LINUX) || defined(ALPHA_LINUX)
-static char *skip_token (char *p);
-#endif
-
 #if defined(WINDOWS)
 #define IS_COUNTER_VALUE_PTR_NULL()                                     \
         (cntvalue_pid == NULL || cntvalue_workset == NULL ||            \
@@ -297,16 +293,6 @@ getsize (int pid)
   total_mem_kb = rss + swap;
 
   return total_mem_kb;
-}
-
-static char *
-skip_token (char *p)
-{
-  while (isspace (*p))
-    p++;
-  while (*p && !isspace (*p))
-    p++;
-  return p;
 }
 #elif defined(OSF1)
 int

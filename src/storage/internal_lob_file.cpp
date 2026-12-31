@@ -139,15 +139,6 @@ internal_lob_reverse_writer_clear (INTERNAL_LOB_REVERSE_WRITER &writer)
   writer.finished = false;
 }
 
-/* One implementation of the locator token, shared with CAS and the client primitives so every reader
- * classifies a locator text the same way. See internal_lob_marker_locator_token (). */
-static unsigned long long
-internal_lob_locator_token (const INTERNAL_LOB_LOCATOR &locator, bool adopted)
-{
-  return internal_lob_marker_locator_token (locator.oid.volid, locator.oid.pageid, locator.oid.slotid,
-	 locator.length, oos_pack_identity_stamp (locator.identity_stamp), adopted);
-}
-
 static int
 internal_lob_format_locator_string (const INTERNAL_LOB_LOCATOR &locator, char *buf, size_t buf_size, bool adopted)
 {

@@ -162,7 +162,9 @@ static bool boot_Set_client_at_exit = false;
 static int boot_Process_id = -1;
 
 static int boot_client (int tran_index, int lock_wait, TRAN_ISOLATION tran_isolation);
+#if defined(SA_MODE)
 static int install_system_metadata (void);
+#endif /* SA_MODE */
 static void boot_shutdown_client_at_exit (void);
 static int boot_shutdown_client_internal (bool is_er_final, bool finalize_modules);
 static bool boot_finish_client_transaction (void);
@@ -192,10 +194,14 @@ static void boot_restart_failure_cleanup (DB_INFO * db,
 					  bool dl_initialized,
 #endif
 					  bool is_createdb);
+#if defined(CS_MODE)
 static int boot_connect_to_server (BOOT_CLIENT_CREDENTIAL * client_credential, DB_INFO * db);
+#endif /* CS_MODE */
 
+#if defined(SA_MODE)
 static int boot_check_and_fill_db_path_info (BOOT_CLIENT_CREDENTIAL * client_credential,
 					     BOOT_DB_PATH_INFO * db_path_info);
+#endif /* SA_MODE */
 static void boot_check_and_fill_connection_info (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_createdb);
 static DB_INFO *boot_build_db_info (BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH_INFO * db_path_info,
 				    int *ret_error_code);
@@ -228,6 +234,7 @@ boot_client (int tran_index, int lock_wait, TRAN_ISOLATION tran_isolation)
   return NO_ERROR;
 }
 
+#if defined(SA_MODE)
 static int
 install_system_metadata (void)
 {
@@ -258,7 +265,7 @@ install_system_metadata (void)
 
   return error;
 }
-
+#endif /* SA_MODE */
 
 static int
 boot_client_common (BOOT_CLIENT_CREDENTIAL * client_credential, const char *lang_charset, bool is_createdb)
@@ -393,6 +400,7 @@ boot_client_common (BOOT_CLIENT_CREDENTIAL * client_credential, const char *lang
   return NO_ERROR;
 }
 
+#if defined(SA_MODE)
 static int
 boot_check_and_fill_db_path_info (BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH_INFO * db_path_info)
 {
@@ -464,6 +472,7 @@ boot_check_and_fill_db_path_info (BOOT_CLIENT_CREDENTIAL * client_credential, BO
 
   return NO_ERROR;
 }
+#endif /* SA_MODE */
 
 static void
 boot_check_and_fill_connection_info (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_createdb)

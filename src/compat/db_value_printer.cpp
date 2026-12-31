@@ -84,19 +84,6 @@ namespace
   }
 
   //--------------------------------------------------------------------------------
-  void describe_real (string_buffer &buf, double value, int precision)
-  {
-    char tbuf[24];
-
-    snprintf (tbuf, sizeof (tbuf), db_value_printer::DECIMAL_FORMAT, precision, value);
-    if (strstr (tbuf, "Inf"))
-      {
-	snprintf (tbuf, sizeof (tbuf), db_value_printer::DECIMAL_FORMAT, precision, (value > 0 ? FLT_MAX : -FLT_MAX));
-      }
-    buf (tbuf);
-  }
-
-  //--------------------------------------------------------------------------------
   /*
    * exact_precision () - the fewest digits from FLT_DIG or DBL_DIG that read back to the same value
    *   return: the precision for "%.*e" if exponent, or for "%.*g"

@@ -224,8 +224,6 @@ STATIC_INLINE int boot_db_parm_update_heap (THREAD_ENTRY * thread_p) __attribute
 
 static int boot_after_copydb (THREAD_ENTRY * thread_p);
 
-static int boot_generate_tde_keys (THREAD_ENTRY * thread_p);
-
 /*
  * bo_server) -set server's status, UP or DOWN
  *   return: void

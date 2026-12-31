@@ -778,7 +778,6 @@ logddl_write_end ()
       logddl_write ();
     }
 
-ddl_log_free:
   logddl_free (false);
 }
 

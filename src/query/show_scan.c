@@ -79,7 +79,9 @@ struct show_request
   END_SCAN_FUNC end_func;	/* end scan function */
 };
 
+#if defined (SERVER_MODE)
 const size_t THREAD_SCAN_COLUMN_COUNT = 27;
+#endif /* SERVER_MODE */
 
 static SCAN_CODE showstmt_array_next_scan (THREAD_ENTRY * thread_p, int cursor, DB_VALUE ** out_values, int out_cnt,
 					   void *ptr);
