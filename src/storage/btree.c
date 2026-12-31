@@ -4151,8 +4151,8 @@ btree_get_disk_size_of_key (DB_VALUE * key)
  *   key(in):
  *   has_overflow_key(out): true if either of them is an overflow key
  *
- * Note: a separator is not longer than its key in the non-leaf key domain. That is longer than the leaf key for BIT,
- *	 whose non-leaf keys are VARBIT and have a length in front.
+ * Note: the non-leaf key is longer than the leaf key for BIT, whose non-leaf keys are VARBIT and have a length in front.
+ *	 A prefix of a compressed string can be longer than both: btree_find_split_point () checks it with max_key_len.
  */
 static int
 btree_get_key_len_to_insert (BTID_INT * btid_int, DB_VALUE * key, bool * has_overflow_key)
