@@ -4914,8 +4914,9 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	      if (entry_ptr == NULL)
 		{
 		  assert (is_res_mutex_locked);
-		  pthread_mutex_unlock (&res_ptr->res_mutex);
 		  lock_set_no_entry_error ();
+		  /* nobody else has a lock on it */
+		  (void) lock_remove_resource (thread_p, res_ptr);
 		  ret_val = LK_NOTGRANTED_DUE_ERROR;
 		  state = LK_S_DONE;
 		  break;

@@ -710,14 +710,23 @@ lf_freelist_alloc_block (LF_FREELIST * freelist)
   assert (freelist != NULL && freelist->entry_desc != NULL);
   edesc = freelist->entry_desc;
 
+  /* the error of a refusal goes when a part of the block is there */
+  er_stack_push ();
+
   /* allocate a block */
   for (i = 0; i < freelist->block_size; i++)
     {
       new_entry = edesc->f_alloc ();
       if (new_entry == NULL)
 	{
+	  if (head != NULL)
+	    {
+	      /* a short block is still usable */
+	      break;
+	    }
 	  /* we use a decoy size since we don't know it */
 	  shmem_set_alloc_error (ARG_FILE_LINE, (size_t) 1);
+	  er_stack_pop_and_keep_error ();
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
 
@@ -732,6 +741,8 @@ lf_freelist_alloc_block (LF_FREELIST * freelist)
 	}
     }
 
+  er_stack_pop ();
+
   /* append block to freelist */
   do
     {
@@ -741,8 +752,8 @@ lf_freelist_alloc_block (LF_FREELIST * freelist)
   while (!ATOMIC_CAS_ADDR (&freelist->available, top, tail));
 
   /* increment allocated count */
-  ATOMIC_INC_32 (&freelist->alloc_cnt, freelist->block_size);
-  ATOMIC_INC_32 (&freelist->available_cnt, freelist->block_size);
+  ATOMIC_INC_32 (&freelist->alloc_cnt, i);
+  ATOMIC_INC_32 (&freelist->available_cnt, i);
 
   /* operation successful, block appended */
   return NO_ERROR;
