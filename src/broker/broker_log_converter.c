@@ -164,8 +164,9 @@ log_converter (FILE * infp, FILE * outfp)
 		  in_execute = 0;
 		}
 	    }
-	  else if (strncmp (msg_p, "bind ", 5) == 0)
+	  else if (in_execute == 1 && strncmp (msg_p, "bind ", 5) == 0)
 	    {
+	      /* a value written for an execution that is not converted would be bound to the next query */
 	      bind_len = t_string_bind_len (linebuf_tstr);
 	      if (log_bind_value (msg_p, bind_len, lineno, outfp) < 0)
 		goto error;
