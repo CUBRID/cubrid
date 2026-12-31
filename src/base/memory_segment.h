@@ -286,6 +286,8 @@ shmem_get_heap_id_inline (shmem_id_t id)
 #endif
 extern void *shmem_heap_alloc (shmem_id_t id, size_t size);
 extern void *shmem_heap_alloc_aligned (shmem_id_t id, size_t alignment, size_t size);
+extern void *shmem_heap_alloc_no_limit (shmem_id_t id, size_t size);
+extern void *shmem_heap_alloc_aligned_no_limit (shmem_id_t id, size_t alignment, size_t size);
 extern void *shmem_heap_calloc (shmem_id_t id, size_t num, size_t size);
 extern void *shmem_heap_realloc (shmem_id_t id, void *ptr, size_t new_size);
 extern char *shmem_heap_strdup (shmem_id_t id, const char *str);
@@ -523,6 +525,8 @@ extern void workmem_heap_destroy (UINTPTR heap_id);
 /* Core allocation / reallocation / free entry points (work for all tagged heap IDs) */
 extern void *memseg_alloc (UINTPTR heap_id, size_t size);
 extern void *memseg_alloc_aligned (UINTPTR heap_id, size_t alignment, size_t size);
+extern void *memseg_alloc_no_limit (UINTPTR heap_id, size_t size);
+extern void *memseg_alloc_aligned_no_limit (UINTPTR heap_id, size_t alignment, size_t size);
 extern void *memseg_realloc (UINTPTR heap_id, void *ptr, size_t new_size);
 /* Returns true if ptr was freed from a thread-local heap (for optdebug rc_track), false otherwise. */
 extern bool memseg_free (UINTPTR heap_id, void *ptr);

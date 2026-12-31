@@ -246,6 +246,103 @@ namespace cubmem
     return a.get_heapid () != b.get_heapid ();
   }
 
+  /* Shared-heap allocator that stays accounted in held_bytes/memmon but bypasses shared_memory_limit refusal,
+   * for containers that become permanently corrupted on push OOM (e.g., tbb::concurrent_queue). */
+  template <typename T>
+  class unbounded_heap_allocator
+  {
+    public:
+      using value_type = T;
+      using pointer = T *;
+      using const_pointer = const T *;
+      using reference = T &;
+      using const_reference = const T &;
+      using size_type = size_t;
+      using difference_type = ptrdiff_t;
+      using propagate_on_container_move_assignment = std::true_type;
+      using propagate_on_container_swap = std::true_type;
+
+      template <typename U>
+      struct rebind
+      {
+	using other = unbounded_heap_allocator<U>;
+      };
+
+      explicit unbounded_heap_allocator (HL_HEAPID heap_id) noexcept
+	: m_heap_id (heap_id)
+      {
+      }
+
+      template <typename U>
+      unbounded_heap_allocator (const unbounded_heap_allocator<U> &other) noexcept
+	: m_heap_id (other.get_heapid ())
+      {
+      }
+
+      size_type max_size () const noexcept
+      {
+	return SIZE_MAX / sizeof (T);
+      }
+
+      template <typename U, typename... Args>
+      void construct (U *p, Args &&... args)
+      {
+	::new (const_cast<void *> (static_cast<const volatile void *> (p))) U (std::forward<Args> (args)...);
+      }
+
+      template <typename U>
+      void destroy (U *p) noexcept
+      {
+	p->~U ();
+      }
+
+      T *allocate (size_t count)
+      {
+	if (count > SIZE_MAX / sizeof (T))
+	  {
+	    throw std::bad_alloc ();
+	  }
+	size_t bytes = count * sizeof (T);
+	void *p = (alignof (T) > 16U) ? memseg_alloc_aligned_no_limit (m_heap_id, alignof (T), bytes)
+		  : memseg_alloc_no_limit (m_heap_id, bytes);
+	if (p == nullptr && bytes > 0)
+	  {
+	    throw std::bad_alloc ();
+	  }
+	return static_cast<T *> (p);
+      }
+
+      void deallocate (T *p, size_t) noexcept
+      {
+	if (p != nullptr)
+	  {
+	    (void) memseg_free (m_heap_id, const_cast<void *> (static_cast<const void *> (p)));
+	  }
+      }
+
+      HL_HEAPID get_heapid () const noexcept
+      {
+	return m_heap_id;
+      }
+
+    private:
+      HL_HEAPID m_heap_id;
+  };
+
+  template <typename T, typename U>
+  inline bool
+  operator== (const unbounded_heap_allocator<T> &a, const unbounded_heap_allocator<U> &b) noexcept
+  {
+    return a.get_heapid () == b.get_heapid ();
+  }
+
+  template <typename T, typename U>
+  inline bool
+  operator!= (const unbounded_heap_allocator<T> &a, const unbounded_heap_allocator<U> &b) noexcept
+  {
+    return a.get_heapid () != b.get_heapid ();
+  }
+
   /* Over-aligned, exception-safe object allocation/deallocation on any tagged HL_HEAPID (Owners 1..5). */
   template <typename T, typename... Args>
   inline T *

@@ -211,7 +211,7 @@ namespace cubconn::connection
       /* this is a multi-producer single-consumer queue, so */
       /* data can be put into the queue from anywhere, but  */
       /* consumption must happen from only one thread.	    */
-      using message_queue = tbb::concurrent_queue<message, cubmem::heap_allocator<message>>;
+      using message_queue = tbb::concurrent_queue<message, cubmem::unbounded_heap_allocator<message>>;
       message_queue m_queue;
       /* use a counter to ensure that the handler only processes	*/
       /* requests currently in the queue. this is essential to prevent	*/

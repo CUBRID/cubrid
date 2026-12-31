@@ -54,7 +54,7 @@ namespace cubconn::connection
     m_watcher (watcher),
     m_core (core),
     m_stop (false),
-    m_queue (cubmem::heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))),
+    m_queue (cubmem::unbounded_heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))),
     m_max_worker (max_worker),
     m_statistics (shmem_heap_id (SHMEM_ID_CONN_TABLE), max_worker),
     m_contexts (shmem_heap_id (SHMEM_ID_CONN_TABLE), max_worker,
