@@ -142,7 +142,8 @@ extern UINTPTR private_heap_id;
 #define WORKMEM_SESSION_SMALL_KEEP_BYTES ((size_t) 1024U * 1024U)	/* 1 MiB idle segments kept */
 #define SHMEM_COLD_SHARDS       1U
 #define SHMEM_HOT_SHARDS        8U
-#define SHMEM_MAX_TOTAL_SHARDS  192U
+/* room for the case that every heap has SHMEM_HOT_SHARDS, so a row of g_shared_heaps cannot pass the end */
+#define SHMEM_MAX_TOTAL_SHARDS  ((uint32_t) SHMEM_ID_COUNT * SHMEM_HOT_SHARDS)
 
 #define MEMSEG_L1_SIZE             (1U << 16)
 #define MEMSEG_L2_SIZE             (1U << 16)
@@ -8154,7 +8155,7 @@ shmem_init_shards (void)
   for (size_t i = 0; i < (size_t) SHMEM_ID_COUNT; i++)
     {
       shmem_heap_t *h = &g_shared_heaps[i];
-      assert (next_idx + h->n_shards <= SHMEM_MAX_TOTAL_SHARDS);
+      assert (h->n_shards <= SHMEM_HOT_SHARDS);
       h->shard_base_idx = next_idx;
       h->tcache_slot = -1;
       for (uint32_t s = 0; s < h->n_shards; s++)
