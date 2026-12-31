@@ -368,6 +368,10 @@ namespace cubmem
   inline cubmem::heap_id
   req_heap_id (HL_HEAPID private_heap_id, shmem_id_t fallback_id) noexcept
   {
+    if (private_heap_id == MEMSEG_EMERGENCY_SYS_HEAP_ID)
+      {
+	return cubmem::heap_id (private_heap_id);
+      }
 #if !defined (NDEBUG)
     if (private_heap_id == MEMSEG_SYS_MALLOC_ID)
       {

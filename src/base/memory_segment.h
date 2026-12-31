@@ -186,7 +186,7 @@ typedef bool (*workmem_tran_eligible_cb_t) (int tran_index, uint32_t session_id)
 static inline bool
 workmem_is_qctx_heap_id (UINTPTR heap_id)
 {
-  return (heap_id > MEMSEG_SYS_MALLOC_ID) && ((heap_id & MEMSEG_ARENA_TAG_BITS) == MEMSEG_QCTX_TAG_BIT);
+  return (heap_id > MEMSEG_EMERGENCY_SYS_HEAP_ID) && ((heap_id & MEMSEG_ARENA_TAG_BITS) == MEMSEG_QCTX_TAG_BIT);
 }
 
 static inline UINTPTR

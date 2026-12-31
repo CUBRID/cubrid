@@ -10552,6 +10552,10 @@ memseg_alloc_tagged (UINTPTR heap_id, size_t size)
     {
       return memseg_alloc_slow (heap_id, size);
     }
+  if (__builtin_expect (heap_id == MEMSEG_EMERGENCY_SYS_HEAP_ID, 0))
+    {
+      return memseg_alloc_slow (heap_id, size);
+    }
 #if !defined (NDEBUG)
   if (__builtin_expect (heap_id == MEMSEG_SYS_MALLOC_ID, 0))
     {
