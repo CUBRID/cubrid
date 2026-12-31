@@ -135,6 +135,10 @@ static int server_port = -1;
 static int call_cnt = 0;
 static bool is_prepare_call[MAX_CALL_COUNT] = { false, };
 
+/* Counts the stored routine DDL of this client, committed or not.
+ * A CALL compiled at another count may hold the old parameter modes. */
+static CUB_THREAD_LOCAL unsigned int sp_ddl_version = 0;
+
 static SP_TYPE_ENUM jsp_map_pt_misc_to_sp_type (PT_MISC_TYPE pt_enum);
 static SP_MODE_ENUM jsp_map_pt_misc_to_sp_mode (PT_MISC_TYPE pt_enum);
 static PT_MISC_TYPE jsp_map_sp_type_to_pt_misc (SP_TYPE_ENUM sp_type);
@@ -189,6 +193,42 @@ jsp_find_pkg (const char *unique_name)
   AU_RESTORE (save);
 
   return mop;
+}
+
+/*
+ * jsp_sp_ddl_version
+ *   return: the count of the stored routine DDL of this client, plus its local schema version
+ *           and its schema undo epoch
+ *
+ * Note: a rollback, a partial one included, can undo a stored routine DDL that a CALL was compiled
+ *       after. A stored routine DDL marks the transaction as a class change does.
+ *       So the schema undo epoch counts that rollback, and the CALL is compiled again.
+ *       A rollback in a transaction without such a change does not count.
+ *       The local schema version moves on a class DDL, a GRANT, a REVOKE and a user change.
+ *       A CALL compiled before them is compiled again once as well.
+ *       A CALL compiled without the EXECUTE privilege skips the check of its OUT arguments.
+ *       A GRANT moves the local schema version, so the CALL is compiled again and checked.
+ *       A stored routine DDL does not move it: the object templates of a running statement
+ *       would be refused then, e.g. a REPLACE whose DELETE trigger changes a routine owner.
+ */
+unsigned int
+jsp_sp_ddl_version (void)
+{
+  return sp_ddl_version + sm_local_schema_version () + (unsigned int) tran_get_schema_undo_epoch ();
+}
+
+/*
+ * jsp_bump_sp_ddl_version
+ *
+ * Note: called before the change, so a failed or rolled back DDL also counts.
+ *       A handler compiled before it is then only compiled once more.
+ */
+void
+jsp_bump_sp_ddl_version (void)
+{
+  sp_ddl_version++;
+  /* a rollback of this transaction moves the schema undo epoch then */
+  tran_set_schema_changed ();
 }
 
 /*
@@ -531,7 +571,7 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 	  PT_ERRORc (parser, node, er_msg ());
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
-      /* A missing procedure or EXECUTE privilege is reported when the statement runs. */
+      /* A missing procedure is reported when the statement runs. */
       er_clear ();
       return NO_ERROR;
     }
@@ -539,12 +579,12 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
   int save;
   AU_SAVE_AND_DISABLE (save);
 
-  if (jsp_check_execute_authorization (mop_p) != NO_ERROR)
-    {
-      er_clear ();
-      AU_RESTORE (save);
-      return NO_ERROR;
-    }
+  /* Read the dirty version, as the execution does. The statement's snapshot is built before
+   * the wait for the lock on the procedure row, so it may not see what the other transaction
+   * committed. An argument row it does not see is marked deleted in the workspace. The
+   * execution then fails on it. */
+  LC_FETCH_VERSION_TYPE read_fetch_instance_version = TM_TRAN_READ_FETCH_VERSION ();
+  db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
 
   /* If the catalog cannot be read, the check is skipped and the statement fails when it runs. */
   int error = NO_ERROR;
@@ -601,6 +641,15 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 	      continue;
 	    }
 
+	  /* The EXECUTE privilege only decides whether to show this error. It is not checked for
+	   * a valid call. Reading it locks the grants of the user until the transaction ends. */
+	  if (jsp_check_execute_authorization (mop_p) != NO_ERROR)
+	    {
+	      /* A missing EXECUTE privilege is reported when the statement runs. */
+	      er_clear ();
+	      break;
+	    }
+
 	  /* Show the unique name from the catalog, as jsp_check_out_param_in_query does. */
 	  char unique_name[DB_MAX_IDENTIFIER_LENGTH + 1] = { '\0' };
 	  const char *shown_name = jsp_get_unique_name (mop_p, unique_name, DB_MAX_IDENTIFIER_LENGTH);
@@ -635,6 +684,7 @@ jsp_check_out_args_of_call (PARSER_CONTEXT *parser, PT_NODE *node)
 	}
     }
 
+  db_set_read_fetch_instance_version (read_fetch_instance_version);
   AU_RESTORE (save);
   return error;
 }
@@ -923,6 +973,7 @@ jsp_get_call_params (PARSER_CONTEXT *parser, PT_NODE *node, DB_TYPE &return_type
   DB_SET *param_set;
   int save, num_args = 0, i;
   bool readable = false;
+  LC_FETCH_VERSION_TYPE read_fetch_instance_version;
   const char *name = jsp_pl_call_name (parser, node);
 
   params.clear ();
@@ -937,6 +988,11 @@ jsp_get_call_params (PARSER_CONTEXT *parser, PT_NODE *node, DB_TYPE &return_type
 
   AU_SAVE_AND_DISABLE (save);
   er_stack_push ();
+
+  /* Read the dirty version, for the same reason as jsp_check_out_args_of_call (). The EXECUTE
+   * privilege stays in the cache, and the execution uses it. */
+  read_fetch_instance_version = TM_TRAN_READ_FETCH_VERSION ();
+  db_set_read_fetch_instance_version (LC_FETCH_DIRTY_VERSION);
 
   mop_p = jsp_find_stored_procedure (name);
   if (mop_p == NULL || jsp_check_execute_authorization (mop_p) != NO_ERROR
@@ -1003,7 +1059,17 @@ jsp_get_call_params (PARSER_CONTEXT *parser, PT_NODE *node, DB_TYPE &return_type
 end:
   pr_clear_value (&elem);
   pr_clear_value (&args);
-  er_stack_pop ();
+  db_set_read_fetch_instance_version (read_fetch_instance_version);
+  if (!readable && er_stmt_fail_get () != NO_ERROR)
+    {
+      /* The request must fail with this error, such as a lock timeout. If the error is lost,
+       * the caller reports the default mode and type of each marker as a success. */
+      er_stack_pop_and_keep_error ();
+    }
+  else
+    {
+      er_stack_pop ();
+    }
   AU_RESTORE (save);
 
   if (!readable)
@@ -3816,6 +3882,8 @@ jsp_create_package (PARSER_CONTEXT *parser, PT_NODE *statement)
   CHECK_MODIFICATION_ERROR ();
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
 
+  jsp_bump_sp_ddl_version ();
+
   // get unique_name, owner_name, and owner
   {
     unique_name = PT_NODE_PKG_NAME (statement);
@@ -4061,6 +4129,8 @@ jsp_alter_package (PARSER_CONTEXT *parser, PT_NODE *statement)
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
   assert (statement->info.pkg.recompile || statement->info.pkg.owner || statement->info.pkg.comment);
 
+  jsp_bump_sp_ddl_version ();
+
   unique_name = PT_NODE_PKG_NAME (statement);
   sm_downcase_name (unique_name, downcased, DB_MAX_IDENTIFIER_LENGTH + 1);
   unique_name = downcased;
@@ -4244,6 +4314,8 @@ jsp_drop_package (PARSER_CONTEXT *parser, PT_NODE *statement)
 
   CHECK_MODIFICATION_ERROR ();
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
+
+  jsp_bump_sp_ddl_version ();
 
   // validate all packages before setting a savepoint
   for (PT_NODE *name_node = statement->info.pkg.name; name_node != NULL; name_node = name_node->next)
@@ -4565,6 +4637,8 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
 
   CHECK_MODIFICATION_ERROR ();
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));    // unreachable here if it is true
+
+  jsp_bump_sp_ddl_version ();
 
   sp_info.is_system_generated = is_system_generated;
 
@@ -5393,6 +5467,8 @@ drop_stored_procedure (const char *name, SP_TYPE_ENUM expected_type, bool allow_
   int err;
   char unique_name[DB_MAX_IDENTIFIER_LENGTH + 1];
   unique_name[0] = '\0';
+
+  jsp_bump_sp_ddl_version ();
 
   AU_SAVE_AND_DISABLE (save);
 

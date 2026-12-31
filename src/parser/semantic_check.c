@@ -324,6 +324,7 @@ static void pt_check_vacuum (PARSER_CONTEXT * parser, PT_NODE * node);
 
 static PT_NODE *pt_find_number_and_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static void pt_check_number_terms (PARSER_CONTEXT * parser, PT_NODE * cond, bool is_orderby_for);
+static PT_NODE *pt_permit_number_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_check_where (PARSER_CONTEXT * parser, PT_NODE * node);
 
@@ -21273,28 +21274,44 @@ pt_find_number_and_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 }
 
 /*
+ * pt_term_has_number_and_column () - does one term hold a number function and a value of the row it numbers?
+ *   return: true if it does; the terms it links with next are not searched
+ *   parser(in):
+ *   term(in):
+ *   is_orderby_for(in): look for ORDERBY_NUM (), not for ROWNUM and INST_NUM ()
+ */
+bool
+pt_term_has_number_and_column (PARSER_CONTEXT * parser, PT_NODE * term, bool is_orderby_for)
+{
+  PT_NUMBER_TERM_INFO info = { is_orderby_for, false, false };
+  PT_NODE *next = term->next;
+
+  term->next = NULL;
+  (void) parser_walk_tree (parser, term, pt_find_number_and_column, &info, NULL, NULL);
+  term->next = next;
+
+  return info.has_number && info.has_column;
+}
+
+/*
  * pt_check_number_terms () - refuse each term of a condition that holds a number function and a value of the row
  *   return: void
  *   parser(in):
  *   cond(in): search condition of a block, or its ORDER BY ... FOR condition
  *   is_orderby_for(in): true for ORDER BY ... FOR
  *
- * Note: a term with a column is evaluated in the scan, where ROWNUM is still the number of the rows before this one. A
- *	 FOR term is evaluated after the sort, where a column is the one of the last row scanned. The grammar refuses
- *	 only the mixes it sees in the operands of an expression (pt_instnum_compatibility ()), not one in the
+ * Note: a FOR term is evaluated after the sort, where a column is the one of the last row scanned. The grammar refuses
+ *	 only the mixes it sees in the operands of an expression (pt_orderbynum_compatibility ()), not one in the
  *	 arguments of a function, in the condition of CASE, DECODE and IF, or with a correlated subquery.
+ *	 A term of WHERE is checked for a block with an analytic function only (pt_check_number_with_column ()).
  */
 static void
 pt_check_number_terms (PARSER_CONTEXT * parser, PT_NODE * cond, bool is_orderby_for)
 {
-  PT_NUMBER_TERM_INFO info;
-  PT_NODE *term, *next;
-  const char *func_name = is_orderby_for ? "ORDERBY_NUM()" : "INST_NUM() or ROWNUM";
+  PT_NODE *term;
 
-  for (term = cond; term != NULL; term = next)
+  for (term = cond; term != NULL; term = term->next)
     {
-      next = term->next;
-
       if (PT_IS_EXPR_NODE_WITH_OPERATOR (term, PT_AND))
 	{
 	  pt_check_number_terms (parser, term->info.expr.arg1, is_orderby_for);
@@ -21302,20 +21319,46 @@ pt_check_number_terms (PARSER_CONTEXT * parser, PT_NODE * cond, bool is_orderby_
 	  continue;
 	}
 
-      info.is_orderby_for = is_orderby_for;
-      info.has_number = false;
-      info.has_column = false;
-
-      term->next = NULL;
-      (void) parser_walk_tree (parser, term, pt_find_number_and_column, &info, NULL, NULL);
-      term->next = next;
-
-      if (info.has_number && info.has_column)
+      if (pt_term_has_number_and_column (parser, term, is_orderby_for))
 	{
-	  PT_ERRORmf2 (parser, term, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INSTNUM_COMPATIBILITY_ERR,
-		       func_name, func_name);
+	  if (is_orderby_for)
+	    {
+	      PT_ERRORmf2 (parser, term, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INSTNUM_COMPATIBILITY_ERR,
+			   "ORDERBY_NUM()", "ORDERBY_NUM()");
+	    }
+	  else
+	    {
+	      PT_ERRORm (parser, term, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INSTNUM_COLUMN_WITH_ANALYTIC_ERR);
+	    }
 	}
     }
+}
+
+/*
+ * pt_permit_number_pre () - let the numbers of a search condition stand beside columns and subqueries
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(out):
+ *
+ * Note: pt_instnum_compatibility () marks a number that is an operand beside one, in every clause, and
+ *	 pt_semantic_check_local () refuses the marked ones. The mark stays in the select list and in ORDER BY ... FOR.
+ */
+static PT_NODE *
+pt_permit_number_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (PT_IS_QUERY (node))
+    {
+      /* its own conditions are checked when the walk of the statement reaches it */
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if (PT_IS_INSTNUM (node))
+    {
+      PT_EXPR_INFO_CLEAR_FLAG (node, PT_EXPR_INFO_INSTNUM_NC);
+    }
+
+  return node;
 }
 
 /*
@@ -21326,8 +21369,10 @@ pt_check_number_terms (PARSER_CONTEXT * parser, PT_NODE * cond, bool is_orderby_
  *   arg(in):
  *   continue_walk(in):
  *
- * Note: GROUPBY_NUM () is not checked, HAVING evaluates it with the columns of its group. Neither is the WHERE of a
- *	 hierarchical query, it is evaluated after the rows are numbered.
+ * Note: a term of WHERE with a number is evaluated on the joined row, once the row has its number, so it may read columns
+ *	 too. In a block with an analytic function it is evaluated after the last sort of the functions, where the columns
+ *	 of the row are gone; a hierarchical query is left as it was. GROUPBY_NUM () is not checked, HAVING evaluates it
+ *	 with the columns of its group.
  */
 static PT_NODE *
 pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -21335,7 +21380,8 @@ pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
   switch (node->node_type)
     {
     case PT_SELECT:
-      if (node->info.query.q.select.connect_by == NULL)
+      (void) parser_walk_tree (parser, node->info.query.q.select.where, pt_permit_number_pre, NULL, NULL, NULL);
+      if (node->info.query.q.select.connect_by == NULL && pt_has_analytic (parser, node))
 	{
 	  pt_check_number_terms (parser, node->info.query.q.select.where, false);
 	}
@@ -21343,17 +21389,17 @@ pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
       break;
 
     case PT_DELETE:
-      pt_check_number_terms (parser, node->info.delete_.search_cond, false);
+      (void) parser_walk_tree (parser, node->info.delete_.search_cond, pt_permit_number_pre, NULL, NULL, NULL);
       break;
 
     case PT_UPDATE:
-      pt_check_number_terms (parser, node->info.update.search_cond, false);
+      (void) parser_walk_tree (parser, node->info.update.search_cond, pt_permit_number_pre, NULL, NULL, NULL);
       pt_check_number_terms (parser, node->info.update.orderby_for, true);
       break;
 
     case PT_MERGE:
-      pt_check_number_terms (parser, node->info.merge.update.search_cond, false);
-      pt_check_number_terms (parser, node->info.merge.insert.search_cond, false);
+      (void) parser_walk_tree (parser, node->info.merge.update.search_cond, pt_permit_number_pre, NULL, NULL, NULL);
+      (void) parser_walk_tree (parser, node->info.merge.insert.search_cond, pt_permit_number_pre, NULL, NULL, NULL);
       break;
 
     default:

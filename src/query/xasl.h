@@ -597,6 +597,7 @@ struct cte_proc_node
 #define XASL_INSTNUM_FLAG_SCAN_LAST_STOP    0x08
 #define XASL_INSTNUM_FLAG_EVAL_DEFER	    0x10
 #define XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC	    0x20
+#define XASL_INSTNUM_FLAG_READS_ROW	    0x40	/* instnum_pred reads a value of the row besides the number */
 
 /*
  * Macros for buildlist block
@@ -1537,6 +1538,7 @@ struct xasl_node
   bool is_single_tuple;		/* single tuple subquery? */
   bool iscan_oid_order;
   DB_BIGINT instnum_lower_bound;	/* instnum_pred is false up to this INST_NUM () (qexec_init_instnum_val) */
+  DB_BIGINT instnum_upper_bound;	/* and false after this one, DB_BIGINT_MAX if unknown (qexec_init_instnum_val) */
 
   SCAN_OPERATION_TYPE scan_op_type;	/* scan type */
   int upd_del_class_cnt;	/* number of classes affected by update or delete (used only in case of UPDATE or

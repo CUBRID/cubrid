@@ -4235,6 +4235,8 @@ tzc_export_timezone_dot_c (const TZ_DATA * tzd, const char *timezones_dot_c_file
   fprintf (fp, "#include <stddef.h>\n");
 #endif
   fprintf (fp, "#include \"timezone_lib_common.h\"\n\n");
+  /* the loader finds the const objects below by name, and a C++ compiler does not export them */
+  fprintf (fp, "#if defined (__cplusplus)\n#error \"compile this file as C\"\n#endif\n\n");
 
   /* countries */
   fprintf (fp, "%s const int tz_country_count = %d;\n", SHLIB_EXPORT_PREFIX, tzd->country_count);

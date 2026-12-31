@@ -3828,6 +3828,7 @@ struct pt_trace_info
 struct pt_with_clause_info
 {
   int recursive;
+  bool nested_checked;		/* pt_resolve_cte_specs () looked for a WITH clause below the definitions */
   PT_NODE *cte_definition_list;	/* PT_CTE (list) */
 };
 

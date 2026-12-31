@@ -85,6 +85,8 @@ extern "C"
   extern PT_NODE **parser_parse_file (PARSER_CONTEXT * parser, FILE * file);
 
   extern PT_NODE *parser_create_node (const PARSER_CONTEXT * parser);
+  extern UINT64 parser_tree_change_count (const PARSER_CONTEXT * parser);
+  extern void parser_note_tree_change (const PARSER_CONTEXT * parser);
   extern PT_NODE *parser_new_node (PARSER_CONTEXT * parser, PT_NODE_TYPE node);
   extern PT_NODE *parser_init_node (PT_NODE * node, PT_NODE_TYPE node_type);
   extern PT_NODE *parser_reinit_node (PT_NODE * node);
@@ -307,6 +309,8 @@ extern "C"
 
   extern PT_NODE *pt_cnf (PARSER_CONTEXT * parser, PT_NODE * node);
   extern PT_NODE *pt_cnf_where (PARSER_CONTEXT * parser, PT_NODE * node);
+  extern PT_NODE *pt_cnf_where_no_mix (PARSER_CONTEXT * parser, PT_NODE * node);
+  extern bool pt_term_has_number_and_column (PARSER_CONTEXT * parser, PT_NODE * term, bool is_orderby_for);
 
   extern PT_NODE *pt_sort_in_desc_order (PT_NODE * vlist);
 
@@ -624,6 +628,7 @@ extern "C"
   extern bool pt_has_order_sensitive_agg (PARSER_CONTEXT * parser, PT_NODE * node);
   extern bool pt_has_inst_or_orderby_num (PARSER_CONTEXT * parser, PT_NODE * node);
   extern bool pt_has_inst_num (PARSER_CONTEXT * parser, PT_NODE * node);
+  extern bool pt_term_has_inst_num (PARSER_CONTEXT * parser, PT_NODE * term);
   extern bool pt_has_expr_of_inst_in_sel_list (PARSER_CONTEXT * parser, PT_NODE * select_list);
   extern bool pt_has_inst_in_where_and_select_list (PARSER_CONTEXT * parser, PT_NODE * node);
   extern bool pt_has_having_with_predicate (PARSER_CONTEXT * parser, PT_NODE * node);
