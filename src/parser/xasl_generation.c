@@ -38443,7 +38443,8 @@ pt_fix_buildlist_aggregate_cume_dist_percent_rank (PARSER_CONTEXT * parser, PT_N
  *   return: node
  *   parser(in):
  *   node(in):
- *   arg(out): int, XASL_INSTNUM_FLAG_READS_ROW is set for a column, XASL_INSTNUM_FLAG_BOUND_VARIES for a class attribute
+ *   arg(out): int, XASL_INSTNUM_FLAG_READS_ROW is set for a column, XASL_INSTNUM_FLAG_BOUND_VARIES for a name for which
+ *	      pt_is_attr () is false (a class attribute and others)
  *   continue_walk(out):
  *
  * Note: a column of an outer block is constant while the block runs.
