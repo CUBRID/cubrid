@@ -49,6 +49,7 @@
 #include <vector>
 
 #include "log_manager.h"
+#include "alloc_error.hpp"
 #include "schema_system_catalog_constants.h"
 
 #include "btree.h"
@@ -19992,6 +19993,7 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   int num_log_info = 0;
   int total_length = 0;
+  int error_code = NO_ERROR;
 
   char ctime_buf[CTIME_MAX];
 
@@ -20066,9 +20068,9 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
   while (cdc_Gl.loginfo_queue->is_empty () == false && (num_log_info < cdc_Gl.consumer.max_log_item))
     {
       /* *INDENT-OFF* */
-      if (cdc_Gl.loginfo_queue->consume (consume) == false)
+      if (cdc_Gl.loginfo_queue->peek (consume) == false)
         {
-          /* consume failed, queue is blocked by producer */
+          /* queue is blocked by producer */
           continue;
         }
       /* *INDENT-ON* */
@@ -20082,6 +20084,19 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 						total_length + consume->length + MAX_ALIGNMENT);
 	      if (temp_log_infos == NULL)
 		{
+		  /* The entry stays in the queue for the next request: the client must not miss it. The request sends
+		   * what it has, and fails when it has nothing: a client in the middle of a LOB value asks again at once
+		   * after a reply without items. */
+		  if (num_log_info == 0)
+		    {
+		      /* *INDENT-OFF* */
+		      error_code = cubmem::ensure_out_of_memory_error (consume->length);
+		      /* *INDENT-ON* */
+		    }
+		  else
+		    {
+		      er_clear ();
+		    }
 		  goto end;
 		}
 	      else
@@ -20089,6 +20104,10 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 		  log_infos = temp_log_infos;
 		}
 	    }
+
+	  /* no other thread consumes while the session is locked: this takes the entry read above */
+	  (void) cdc_Gl.loginfo_queue->consume (consume);
+
 	  memcpy (PTR_ALIGN (log_infos + total_length, MAX_ALIGNMENT), PTR_ALIGN (consume->log_info, MAX_ALIGNMENT),
 		  consume->length);
 
@@ -20128,6 +20147,16 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	      break;
 	    }
 	}
+      else
+	{
+	  /* the client has it already */
+	  (void) cdc_Gl.loginfo_queue->consume (consume);
+	  if (consume->log_info != NULL)
+	    {
+	      shmem_free_and_init (consume->log_info);
+	    }
+	  shmem_free_and_init (consume);
+	}
 
       end = (int) time (NULL);
       if ((end - begin) >= cdc_Gl.consumer.extraction_timeout)
@@ -20160,7 +20189,7 @@ end:
     ("cdc_make_loginfo : consume the log info entry in the queue and send to the requester.\nnumber of loginfos:(%d), total length of loginfos:(%d), next LOG_LSA to consume:(%lld | %d).",
      cdc_Gl.consumer.num_log_info, cdc_Gl.consumer.log_info_size, LSA_AS_ARGS (&cdc_Gl.consumer.next_lsa));
 
-  return NO_ERROR;
+  return error_code;
 }
 
 int

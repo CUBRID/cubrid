@@ -67,6 +67,8 @@ namespace lockfree
       // IMPORTANT!
       //   Element argument may change even if consume fails.
       //   Using its value after failed consumption is not safe.
+      inline bool peek (T &element);                  // read the next element but leave it in the queue; returns false
+      // when there is none. Only while no other thread consumes: the next consume () takes the same element.
       inline bool produce (const T &element);         // produce an element to queue; returns false on fail
       inline void force_produce (const T &element);   // force produce (loop until successful)
 
@@ -330,6 +332,21 @@ namespace lockfree
   circular_queue<T>::get_consumer_cursor ()
   {
     return m_consume_cursor;
+  }
+
+  template<class T>
+  inline bool
+  circular_queue<T>::peek (T &element)
+  {
+    cursor_type cc = load_cursor (m_consume_cursor);
+
+    if (test_empty_cursors (load_cursor (m_produce_cursor), cc) || is_blocked (cc))
+      {
+	return false;
+      }
+
+    element = load_data (cc);
+    return true;
   }
 
   template<class T>
