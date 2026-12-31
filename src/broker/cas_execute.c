@@ -496,8 +496,8 @@ ux_set_session_id (const SESSION_ID session_id)
   db_set_session_id (session_id);
 }
 
-int
-ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_err_msg)
+static int
+ux_database_connect_internal (char *db_name, char *db_user, char *db_passwd, char **db_err_msg, bool allow_retry)
 {
   int err_code, client_type;
   char *p = NULL;
@@ -630,9 +630,13 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
       err_code = au_login (db_user, db_passwd, true);
       if (err_code < 0)
 	{
+	  if (!allow_retry)
+	    {
+	      goto connect_error;
+	    }
 	  ux_database_shutdown_for_reconnect ();
 
-	  return ux_database_connect (db_name, db_user, db_passwd, db_err_msg);
+	  return ux_database_connect_internal (db_name, db_user, db_passwd, db_err_msg, false);
 	}
 
       /* the server switches the session to db_user here; if it refuses, reconnect as the
@@ -640,9 +644,13 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
       err_code = db_find_or_create_session (db_user, program_name);
       if (err_code < 0)
 	{
+	  if (!allow_retry)
+	    {
+	      goto connect_error;
+	    }
 	  ux_database_shutdown_for_reconnect ();
 
-	  return ux_database_connect (db_name, db_user, db_passwd, db_err_msg);
+	  return ux_database_connect_internal (db_name, db_user, db_passwd, db_err_msg, false);
 	}
 
       strncpy (database_user, db_user, sizeof (database_user) - 1);
@@ -668,6 +676,12 @@ connect_error:
     }
 
   return ERROR_INFO_SET_WITH_MSG (err_code, DBMS_ERROR_INDICATOR, p);
+}
+
+int
+ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_err_msg)
+{
+  return ux_database_connect_internal (db_name, db_user, db_passwd, db_err_msg, true);
 }
 
 /* a statement that may change the database (not a query) was executed in the current request; see

@@ -3765,7 +3765,17 @@ session_set_conn_entry_data (THREAD_ENTRY * thread_p, SESSION_STATE * session_p)
 SESSION_PARAM *
 session_get_session_parameter (THREAD_ENTRY * thread_p, PARAM_ID id)
 {
+#if defined (SERVER_MODE)
+  /* Read without session_get_session_state(): prm_get_value() falls back to globals when NULL without clearing
+   * ER_SES_SESSION_EXPIRED, so setting an error here floods the error log on sessionless connections. */
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+  SESSION_STATE *session_p = (thread_p != NULL && thread_p->conn_entry != NULL) ? thread_p->conn_entry->session_p : NULL;
+#else
   SESSION_STATE *session_p = session_get_session_state (thread_p);
+#endif
   if (session_p == NULL)
     {
       return NULL;
