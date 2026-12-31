@@ -2837,6 +2837,18 @@ respond:
 
 	packets->clear ();
       }
+    catch (const std::bad_alloc &)
+      {
+	this->eager_abort (ctx);
+	count_out = 0;
+	if (rmutex_held)
+	  {
+	    r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
+	    assert (r == NO_ERROR);
+	  }
+	er_log_conn (__FILE__, __LINE__, "connection::worker->eager_drain: std::bad_alloc, closing connection\n");
+	return result::ClosedConnection;
+      }
     catch (...)
       {
 	this->eager_abort (ctx);

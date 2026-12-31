@@ -50,6 +50,7 @@ namespace cubbase
   {
     m_head = 0;
     m_tail = 0;
+    m_in_use = 0;
     m_free.clear ();
   }
 
@@ -71,6 +72,8 @@ namespace cubbase
     order = m_tail + ((m_size - (m_tail & m_mask) + ((reinterpret_cast<std::uintptr_t> (mem.data ()) -
 		       reinterpret_cast<std::uintptr_t> (m_base)) & m_mask)) & m_mask);
     size = mem.size ();
+    assert (m_in_use > 0);
+    m_in_use--;
 
     if (order != m_tail)
       {
@@ -100,6 +103,8 @@ namespace cubbase
 	  }
 	else
 	  {
+	    /* commit () reserves one slot per packet in use, so restore () never allocates. */
+	    assert (m_free.size () < m_free.capacity ());
 	    m_free.emplace (it, order, size);
 	  }
 	return ;
@@ -146,7 +151,14 @@ namespace cubbase
   {
     assert (m_tail <= m_head);
     assert ((m_head - m_tail) + length <= m_size);
+    /* Reserve room for out-of-order restores here so release_packet () never allocates under cmutex. */
+    if (m_free.capacity () <= m_in_use)
+      {
+	std::size_t next_cap = m_free.capacity () * 2;
+	m_free.reserve (next_cap > m_in_use + 1 ? next_cap : m_in_use + 1);
+      }
     this->m_head += length;
+    m_in_use++;
   }
 
   void DMRBMemoryPool::consume (std::size_t length)

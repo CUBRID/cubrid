@@ -66,6 +66,7 @@
 #include "filesys.hpp"
 #include "filesys_temp.hpp"
 #include "memory_alloc.h"
+#include "scope_exit.hpp"
 #include "memory_segment.h"
 #include "memory_private_allocator.hpp"
 #include "environment_variable.h"
@@ -3445,6 +3446,15 @@ css_request_release_packet (css_conn_entry * conn, void *buffer)
   /* lock to access worker and context */
   r = rmutex_lock (NULL, &conn->cmutex);
   assert (r == NO_ERROR);
+  bool cmutex_unlocked = false;
+  auto cmutex_guard = make_scope_exit ([conn, &cmutex_unlocked] () noexcept
+  {
+    if (!cmutex_unlocked)
+      {
+	int ur = rmutex_unlock (NULL, &conn->cmutex);
+	assert (ur == NO_ERROR);
+      }
+  });
 
   if (conn->worker == nullptr || conn->context == nullptr)
     {
@@ -3453,6 +3463,7 @@ css_request_release_packet (css_conn_entry * conn, void *buffer)
 		     (void *) conn, conn->fd, buffer);
 
       /* unlock */
+      cmutex_unlocked = true;
       r = rmutex_unlock (NULL, &conn->cmutex);
       assert (r == NO_ERROR);
 
@@ -3463,6 +3474,7 @@ css_request_release_packet (css_conn_entry * conn, void *buffer)
   if (ctx->m_recv.m_receiver.try_release (static_cast < std::byte * >(buffer)))
     {
       /* unlock */
+      cmutex_unlocked = true;
       r = rmutex_unlock (NULL, &conn->cmutex);
       assert (r == NO_ERROR);
 
@@ -3475,8 +3487,10 @@ css_request_release_packet (css_conn_entry * conn, void *buffer)
   request.id = ctx->m_id;
   request.packet = static_cast < std::byte * >(buffer);
 
-  auto func =[conn] ()noexcept {
+  auto func = [conn, &cmutex_unlocked] () noexcept
+  {
     /* unlock */
+    cmutex_unlocked = true;
     rmutex_unlock (NULL, &conn->cmutex);
   };
 

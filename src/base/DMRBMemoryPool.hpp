@@ -60,6 +60,7 @@ namespace cubbase
        * list keeps its room between packets. */
       using free_list_type = cubmem::vector<std::pair<std::uint64_t, std::uint64_t>>;
       free_list_type m_free;
+      std::size_t m_in_use = 0;
   };
 }
 
