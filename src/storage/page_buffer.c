@@ -3772,13 +3772,12 @@ retry:
       /* flush in progress: its write must finish before the sector is unreserved. wait for the flusher (the
        * safe_flush variants skip this bcb because the flusher already cleared the dirty flag). a flush waiter does not
        * set waiter_exists; the flag is only for latch waiters (see pgbuf_block_bcb). */
-      if (pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false) != NO_ERROR)
-	{
-	  /* interrupted, or the write we waited for failed (the page is dirty again; it is dropped on the retry). not
-	   * propagated: the destroy cannot be cancelled, so try again. clear the error so that it does not mislead the
-	   * caller. */
-	  er_clear ();
-	}
+      /* the wait fails if interrupted, or if the write we waited for failed (the page is dirty again; it is dropped on
+       * the retry). not propagated: the destroy cannot be cancelled, so try again. the error is set on a level of its
+       * own and dropped, so that it does not mislead the caller and the caller's error is kept. */
+      er_stack_push ();
+      (void) pgbuf_block_bcb (thread_p, bufptr, PGBUF_LATCH_FLUSH, 0, false);
+      er_stack_pop ();
       /* pgbuf_block_bcb () released bufptr->mutex. */
       goto retry;
     }
