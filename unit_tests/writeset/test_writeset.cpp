@@ -718,7 +718,7 @@ TEST_CASE ("a NUMERIC key hashes the number it stands for", "[writeset]")
     pr_clear_value (&key_other);
   }
 
-  SECTION ("the longest text leaves no private memory behind")
+  SECTION ("hashing a number of 252 fraction digits leaves no private memory behind")
   {
     /* "-0." and 252 fraction digits are 255 bytes, which a string packing would compress into private memory. The
      * server asserts on private memory still held at the end of a request (debug build only), as is done here. */
