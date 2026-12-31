@@ -363,6 +363,7 @@ static bool qo_node_matches_at_most_once (QO_ENV * env, QO_NODE * node, BITSET *
 static double qo_node_rows_in_join (QO_ENV * env, QO_NODE * node, BITSET * outer_nodes, double calls);
 static void qo_estimate_ngroups (QO_PLAN *, SORT_TYPE);
 static double qo_get_group_ndv (QO_PLAN *, SORT_TYPE, double);
+static double qo_get_column_list_ndv (QO_PLAN *, PT_NODE *, double);
 static double qo_estimate_ndv (double N, double p, double n);
 
 static QO_PLAN *qo_top_plan_new (QO_PLAN *);
@@ -1663,12 +1664,9 @@ qo_get_group_ndv (QO_PLAN * plan, SORT_TYPE sort_type, double max_ndv)
 {
   PT_NODE *nodes;
   QO_ENV *env = NULL;
-  PARSER_CONTEXT *parser = NULL;
-  NDV_INFO ndv_info;
 
 
   env = (plan->info)->env;
-  parser = QO_ENV_PARSER (env);
 
   if ((QO_ENV_PT_TREE (env))->node_type == PT_SELECT)
     {
@@ -1685,6 +1683,26 @@ qo_get_group_ndv (QO_PLAN * plan, SORT_TYPE sort_type, double max_ndv)
     {
       return -1;
     }
+
+  return qo_get_column_list_ndv (plan, nodes, max_ndv);
+}
+
+/*
+ * qo_get_column_list_ndv () - product of the NDVs of the columns in a list of expressions
+ *   return: the product in whole rows, at most max_ndv; -1 when no column has a known NDV
+ *   plan(in):
+ *   nodes(in): the list
+ *   max_ndv(in): the number of rows; there cannot be more distinct values than this
+ */
+static double
+qo_get_column_list_ndv (QO_PLAN * plan, PT_NODE * nodes, double max_ndv)
+{
+  QO_ENV *env = NULL;
+  PARSER_CONTEXT *parser = NULL;
+  NDV_INFO ndv_info;
+
+  env = (plan->info)->env;
+  parser = QO_ENV_PARSER (env);
 
   ndv_info.env = env;
   ndv_info.total_ndv = 1;
@@ -8324,6 +8342,123 @@ qo_plan_drives_parallel (QO_PLAN * plan)
 
   return (!(qo_plan_select_hint (plan) & PT_HINT_NO_PARALLEL_SCAN)
 	  && qo_plan_list_pages (plan) >= (double) prm_get_integer_value (PRM_ID_PARALLEL_SCAN_PAGE_THRESHOLD));
+}
+
+/*
+ * qo_prefer_subquery_in_parallel_scan () - whether to run the select list subqueries of a derived table with analytic
+ *	functions in its parallel scan, for all its rows, rather than in the outer query, for the rows its filter keeps:
+ *	so unless it is known to keep at most 1 / qo_parallel_cost_divisor () of the rows, as only the workers share
+ *	the subqueries
+ *   return: true if so; false when the scan is not parallel
+ *   plan(in): the plan of the derived table
+ *   outer_query(in): the outer query, whose FROM is the derived table only
+ *
+ * Note: the number of rows is known from a term that compares ROW_NUMBER (), RANK () or DENSE_RANK () with a value:
+ *	 N of the ranks of each partition ('rank < N' and 'rank = N' are taken as 'rank <= N'), where the rows of
+ *	 a sort key share a rank unless it is ROW_NUMBER (). The other terms of the filter only keep fewer rows.
+ */
+bool
+qo_prefer_subquery_in_parallel_scan (QO_PLAN * plan, PT_NODE * outer_query)
+{
+  PARSER_CONTEXT *parser;
+  PT_NODE *tree, *term, *bound, *col, *spec_lists[2], *spec, *expr, *key_list;
+  DB_VALUE *value, number;
+  double expected_nrows, divisor, ndv[2];
+  int list_idx;
+
+  if (plan == NULL || plan->info == NULL)
+    {
+      return false;
+    }
+  parser = QO_ENV_PARSER (plan->info->env);
+  tree = QO_ENV_PT_TREE (plan->info->env);
+  expected_nrows = plan->info->cardinality;
+
+  /* the top-level sort reads the rows after the scan evaluated the select list */
+  while (plan->plan_type == QO_PLANTYPE_SORT && plan->plan_un.sort.sort_type != SORT_TEMP)
+    {
+      plan = plan->plan_un.sort.subplan;
+    }
+  divisor = qo_parallel_cost_divisor (plan);
+  if (divisor <= 1.0 || !qo_plan_drives_parallel (plan))
+    {
+      return false;
+    }
+
+  for (term = outer_query->info.query.q.select.where; term != NULL; term = term->next)
+    {
+      /* a term on a column, 'rank = N' or 'rank <= N', which comes as a RANGE (qo_convert_to_range ()) */
+      if (!PT_IS_EXPR_NODE (term) || term->or_next != NULL || !PT_IS_NAME_NODE (term->info.expr.arg1))
+	{
+	  continue;
+	}
+      bound = term->info.expr.arg2;
+      if (term->info.expr.op == PT_RANGE && bound->or_next == NULL
+	  && (bound->info.expr.op == PT_BETWEEN_INF_LE || bound->info.expr.op == PT_BETWEEN_INF_LT))
+	{
+	  bound = bound->info.expr.arg1;
+	}
+      else if (term->info.expr.op != PT_EQ)
+	{
+	  continue;
+	}
+
+      /* the column reads a ranking function of the derived table */
+      col = pt_get_node_from_list (tree->info.query.q.select.list,
+				   pt_find_attribute (parser, term->info.expr.arg1,
+						      outer_query->info.query.q.select.from->info.spec.as_attr_list));
+      if (!PT_IS_ANALYTIC_NODE (col)
+	  || (col->info.function.function_type != PT_ROW_NUMBER && col->info.function.function_type != PT_RANK
+	      && col->info.function.function_type != PT_DENSE_RANK))
+	{
+	  continue;
+	}
+
+      db_make_null (&number);
+      value = qo_operand_value (parser, bound, NULL, NULL);
+      if (value == NULL || DB_IS_NULL (value)
+	  || tp_value_coerce (value, &number, &tp_Double_domain) != DOMAIN_COMPATIBLE)
+	{
+	  continue;
+	}
+
+      /* the NDV of the PARTITION BY keys, then of those with the ORDER BY keys */
+      spec_lists[0] = col->info.function.analytic.partition_by;
+      spec_lists[1] = col->info.function.analytic.order_by;
+      key_list = NULL;
+      for (list_idx = 0; list_idx < 2; list_idx++)
+	{
+	  for (spec = spec_lists[list_idx]; spec != NULL; spec = spec->next)
+	    {
+	      expr = spec->info.sort_spec.expr;
+	      if (expr != NULL && expr->node_type == PT_VALUE && spec->info.sort_spec.pos_descr.pos_no > 0)
+		{
+		  /* pt_check_analytic_function () replaced the key with the position of the same select list item */
+		  expr = pt_get_node_from_list (tree->info.query.q.select.list,
+						spec->info.sort_spec.pos_descr.pos_no - 1);
+		}
+	      key_list = parser_append_node (parser_copy_tree (parser, expr), key_list);
+	    }
+	  ndv[list_idx] = (key_list != NULL) ? qo_get_column_list_ndv (plan, key_list, expected_nrows) : 1.0;
+	}
+      if (key_list != NULL)
+	{
+	  parser_free_tree (parser, key_list);
+	}
+      if (col->info.function.function_type == PT_ROW_NUMBER)
+	{
+	  /* no rows tie */
+	  ndv[1] = expected_nrows;
+	}
+
+      /* N of the ranks of each partition */
+      if (ndv[0] > 0 && ndv[1] > 0 && db_get_double (&number) * ndv[0] / ndv[1] <= 1.0 / divisor)
+	{
+	  return false;
+	}
+    }
+
+  return true;
 }
 
 /*
