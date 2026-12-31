@@ -303,14 +303,20 @@ namespace
 
   /* NULL, without an error set, when the system has no memory. */
   log_prior_chunk *
-  log_prior_chunk_map (int size_class)
+  log_prior_chunk_map (int size_class, bool bypass_limit = false)
   {
     const size_t size = log_prior_chunk_bytes (size_class);
 #if defined (SERVER_MODE)
-    if (!shmem_try_charge_external (size, true))
+    if (bypass_limit)
+      {
+	shmem_charge_external_no_limit (size);
+      }
+    else if (!shmem_try_charge_external (size, true))
       {
 	return NULL;
       }
+#else
+    (void) bypass_limit;
 #endif
     void *base = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
@@ -557,6 +563,12 @@ namespace
 	else if (chunk == NULL && no_memory == LOG_PRIOR_WAIT_OR_STOP)
 	  {
 	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_STOP, &is_spare, is_critical);
+	    if (chunk == NULL)
+	      {
+		/* Use (2) of shmem_heap_alloc_no_limit (): after draining, bypass shared_memory_limit once so other
+		 * consumers cannot stop the server on a log append. Fail fatally only if the OS refuses mmap. */
+		chunk = log_prior_chunk_map (size_class, true);
+	      }
 	    if (chunk == NULL)
 	      {
 		/* a page has a change without its record, or is about to: nothing of it may reach the disk */
