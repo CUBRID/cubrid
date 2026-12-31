@@ -852,7 +852,7 @@ static bool is_not_vacuumed_and_lost (THREAD_ENTRY * thread_p, MVCC_REC_HEADER *
 static void print_not_vacuumed_to_log (OID * oid, OID * class_oid, MVCC_REC_HEADER * rec_header, int btree_node_type);
 
 static bool vacuum_is_empty (void);
-static void vacuum_convert_thread_to_master (THREAD_ENTRY * thread_p, thread_type & save_type);
+static int vacuum_convert_thread_to_master (THREAD_ENTRY * thread_p, thread_type & save_type);
 static void vacuum_convert_thread_to_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker, thread_type & save_type);
 static void vacuum_restore_thread (THREAD_ENTRY * thread_p, thread_type save_type);
 
@@ -905,11 +905,22 @@ class vacuum_master_entry_manager : public cubthread::daemon_entry_manager
 
       vacuum_init_thread_context (context, TT_VACUUM_MASTER, &vacuum_Master);
       assert (context.get_system_tdes () == NULL);
-      context.claim_system_worker ();
+      if (context.claim_system_worker () != NO_ERROR)
+	{
+	  /* no error can be returned here: the task claims it again before it works */
+	  er_clear ();
+	}
     }
 
     void on_daemon_retire (cubthread::entry &context) final
     {
+      if (context.get_system_tdes () == NULL && context.claim_system_worker () != NO_ERROR
+	  && !vacuum_Block_data_buffer->is_empty ())
+	{
+	  /* the master never worked, and a clean stop would lose the blocks in the buffer; restart recovery finds them */
+	  logpb_fatal_error (&context, true, ARG_FILE_LINE, "vacuum_master_entry_manager::on_daemon_retire");
+	}
+
       vacuum_finalize (&context);    // todo: is this the rightful place?
 
       context.retire_system_worker ();
@@ -1075,7 +1086,8 @@ vacuum_sa_run_job (THREAD_ENTRY * thread_p, const VACUUM_DATA_ENTRY & data_entry
   VACUUM_DATA_ENTRY copy_data_entry = data_entry;
   int error_code = vacuum_process_log_block (thread_p, &copy_data_entry, is_partial);
 
-  vacuum_convert_thread_to_master (thread_p, save_type);
+  /* cannot fail: the thread still has the system worker it claimed as master */
+  (void) vacuum_convert_thread_to_master (thread_p, save_type);
   assert (save_type == thread_type::TT_VACUUM_WORKER);
   vacuum_Worker_entry_manager->retire_worker (*worker_p);
 
@@ -1111,15 +1123,18 @@ xvacuum (THREAD_ENTRY * thread_p)
   bool save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
 
   /* Assign worker and allocate required resources. */
-  vacuum_convert_thread_to_master (thread_p, save_type);
+  int error_code = vacuum_convert_thread_to_master (thread_p, save_type);
+  if (error_code != NO_ERROR)
+    {
+      (void) logtb_set_check_interrupt (thread_p, save_check_interrupt);
+      return error_code;
+    }
 
   /* Process vacuum data and run vacuum. */
   vacuum_job_cursor cursor;
   PERF_UTIME_TRACKER perf_tracker;
 
   bool dummy_continue_check_interrupt;
-
-  int error_code = NO_ERROR;
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_STAND_ALONE_VACUUM_START, 0);
   er_log_debug (ARG_FILE_LINE, "Stand-alone vacuum start.\n");
@@ -3773,6 +3788,12 @@ vacuum_master_task::execute (cubthread::entry &thread_ref)
       return;
     }
 
+  if (thread_ref.get_system_tdes () == NULL && thread_ref.claim_system_worker () != NO_ERROR)
+    {
+      /* out of memory: the next wakeup */
+      return;
+    }
+
   PERF_UTIME_TRACKER_START (&thread_ref, &perf_tracker);
 
   pgbuf_thread_variables_init (&thread_ref);
@@ -4514,20 +4535,11 @@ vacuum_worker_allocate_resources (THREAD_ENTRY * thread_p, VACUUM_WORKER * worke
 
   if (thread_p->get_system_tdes () == NULL)
     {
-      /* *INDENT-OFF* */
-      try
+      int error_code = thread_p->claim_system_worker ();
+      if (error_code != NO_ERROR)
 	{
-	  thread_p->claim_system_worker ();
+	  return error_code;
 	}
-      catch (const std::bad_alloc &)
-	{
-	}
-      if (thread_p->get_system_tdes () == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_TDES));
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-      /* *INDENT-ON* */
     }
 
   if (worker->allocated_resources)
@@ -6739,7 +6751,11 @@ vacuum_add_recovered_dropped_files (THREAD_ENTRY * thread_p)
 	  /* the boot thread runs as the system transaction that cannot start a system operation; borrow a system
 	   * worker transaction like the vacuum threads do */
 	  save_tran_index = thread_p->tran_index;
-	  thread_p->claim_system_worker ();
+	  error_code = thread_p->claim_system_worker ();
+	  if (error_code != NO_ERROR)
+	    {
+	      break;
+	    }
 	  claimed_worker = true;
 	}
 
@@ -6980,7 +6996,12 @@ vacuum_recover_lost_block_data (THREAD_ENTRY * thread_p)
    * long), so consume the buffer into vacuum data whenever it is full. The log header is restored only afterwards:
    * if it held the current block while consuming, a log block change could produce that block ahead of older ones. */
   thread_type tt;
-  vacuum_convert_thread_to_master (thread_p, tt);
+  error_code = vacuum_convert_thread_to_master (thread_p, tt);
+  if (error_code != NO_ERROR)
+    {
+      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_recover_lost_block_data");
+      return error_code;
+    }
   while (!vacuum_block_data_buffer_stack.empty ())
     {
       if (vacuum_Block_data_buffer->produce_to_ring (vacuum_block_data_buffer_stack.top ()))
@@ -9246,7 +9267,16 @@ vacuum_sa_reflect_last_blockid (THREAD_ENTRY * thread_p)
       /* A failed or skipped vacuum may leave full blocks, or a partial block published by later shutdown logging.
        * Persist queued entries before log_final, and never reflect unfinished blocks as already covered. */
       thread_type save_type;
-      vacuum_convert_thread_to_master (thread_p, save_type);
+      if (vacuum_convert_thread_to_master (thread_p, save_type) != NO_ERROR)
+	{
+	  if (!vacuum_Block_data_buffer->is_empty ())
+	    {
+	      /* a clean stop would lose the queued entries; restart recovery finds them in the log */
+	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "vacuum_sa_reflect_last_blockid");
+	    }
+	  vacuum_data_unload_first_and_last_page (thread_p);
+	  return;
+	}
       vacuum_Data.update ();
       vacuum_restore_thread (thread_p, save_type);
 
@@ -9297,23 +9327,29 @@ vacuum_data_empty_update_last_blockid (THREAD_ENTRY * thread_p)
 /*
  * vacuum_convert_thread_to_master () - convert thread to vacuum master
  *
+ * return	   : error code; on an error the thread is not converted
  * thread_p (in)   : thread entry
  * save_type (out) : thread entry old type
  */
-static void
+static int
 vacuum_convert_thread_to_master (THREAD_ENTRY * thread_p, thread_type & save_type)
 {
   if (thread_p == NULL)
     {
       thread_p = thread_get_thread_entry_info ();
     }
+  if (thread_p->get_system_tdes () == NULL)
+    {
+      int error_code = thread_p->claim_system_worker ();
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
   save_type = thread_p->type;
   thread_p->type = TT_VACUUM_MASTER;
   thread_p->vacuum_worker = &vacuum_Master;
-  if (thread_p->get_system_tdes () == NULL)
-    {
-      thread_p->claim_system_worker ();
-    }
+  return NO_ERROR;
 }
 
 /*
@@ -9333,10 +9369,8 @@ vacuum_convert_thread_to_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker
   save_type = thread_p->type;
   thread_p->type = TT_VACUUM_WORKER;
   thread_p->vacuum_worker = worker;
-  if (thread_p->get_system_tdes () == NULL)
-    {
-      thread_p->claim_system_worker ();
-    }
+  /* claimed by vacuum_convert_thread_to_master () */
+  assert (thread_p->get_system_tdes () != NULL);
 }
 
 /*
@@ -9634,7 +9668,12 @@ vacuum_reset_data_after_log_recreate (THREAD_ENTRY * thread_p, const VFID * vacu
   if (thread_p->get_system_tdes () == NULL)
     {
       // freeing pages needs a system operation, which the system transaction itself may not run
-      thread_p->claim_system_worker ();
+      error_code = thread_p->claim_system_worker ();
+      if (error_code != NO_ERROR)
+	{
+	  vacuum_unfix_data_page (thread_p, first_page);
+	  return error_code;
+	}
       is_worker_claimed = true;
     }
   log_sysop_start (thread_p);

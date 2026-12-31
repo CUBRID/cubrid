@@ -117,6 +117,12 @@ typedef enum
   FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD = 500004,	/* hold a rollback of a prepared XA branch before its undo */
   FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID = 500006,	/* (FI_INSERTED only) copylogdb starts every archive with the
 							 * current page id of its background archive file NULL */
+  FI_TEST_LOG_MANAGER_POSTPONE_CACHE_ADD_BAD_ALLOC = 500020,	/* (FI_INSERTED only) no memory to cache a postpone */
+  FI_TEST_LOG_MANAGER_POSTPONE_CACHE_RUN_BAD_ALLOC = 500021,	/* (FI_INSERTED only) no memory to run the cached
+								 * postpones */
+  FI_TEST_LOG_MANAGER_MODIFIED_CLASS_BAD_ALLOC = 500022,	/* (FI_INSERTED only) no memory to add a class to the
+								 * modified classes of the transaction */
+  FI_TEST_LOG_MANAGER_SYSTEM_WORKER_BAD_ALLOC = 500023,	/* (FI_INSERTED only) no memory to claim a system worker */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */

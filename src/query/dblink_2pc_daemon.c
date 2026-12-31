@@ -698,7 +698,11 @@ dblink_2pc_cleanup_daemon_execute (cubthread::entry & thread_ref)
 	{
 	  return;
 	}
-      thread_ref.claim_system_worker ();
+      if (thread_ref.claim_system_worker () != NO_ERROR)
+	{
+	  /* the delivered decisions stay in the list: the next run */
+	  return;
+	}
     }
 
   dblink_2pc_daemon_delete_delivered (&thread_ref);
