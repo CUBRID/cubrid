@@ -997,6 +997,25 @@ net_server_request_needs_admission (int request)
 }
 
 /*
+ * net_server_registers_replicator () - Whether the request registers a log copier or a log applier. The gate lets it
+ *					pass: the limit never refuses them, but it knows them only once they have a
+ *					transaction (css_caller_is_never_refused ()).
+ */
+static bool
+net_server_registers_replicator (int request, const char *buffer, int size)
+{
+  int client_type;
+
+  if (request != NET_SERVER_BO_REGISTER_CLIENT || buffer == NULL || size < OR_INT_SIZE)
+    {
+      return false;
+    }
+  /* the first item of the credential (clientids::pack ()) */
+  client_type = OR_GET_INT (buffer);
+  return BOOT_LOG_REPLICATOR_TYPE (client_type);
+}
+
+/*
  * net_server_request () - The main server request dispatch handler
  *   return: error status
  *   thrd(in): this thread handle
@@ -1175,7 +1194,8 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	  _er_log_debug (ARG_FILE_LINE, "net_server_request(): request %s\n", get_net_request_name (request));
 	}
 
-      if (net_server_request_needs_admission (request) && !shmem_admit_request_limited (0U))
+      if (net_server_request_needs_admission (request) && !net_server_registers_replicator (request, buffer, size)
+	  && !shmem_admit_request_limited (0U))
 	{
 	  return_error_to_client (thread_p, rid);
 	  css_send_abort_to_client (conn, rid);

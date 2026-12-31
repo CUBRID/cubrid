@@ -981,7 +981,8 @@ enum
 {
   SHMEM_LIMIT_UNLIMITED = 0,
   SHMEM_LIMIT_THROWING = 1,
-  SHMEM_LIMIT_LIMITED = 2
+  SHMEM_LIMIT_LIMITED = 2,
+  SHMEM_LIMIT_NEVER_REFUSED = 3
 };
 
 #define SHMEM_LARGE_REFUSE_THRESHOLD ((size_t) (1U * 1024U * 1024U))
@@ -6426,11 +6427,12 @@ static bool shmem_try_charge (size_t bytes);
 static bool shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve);
 static void shmem_uncharge (size_t bytes);
 static MEMSEG_NOINLINE_COLD bool shmem_reclaim_and_charge (size_t bytes);
+static bool shmem_count_if_never_refused (size_t bytes);
 
 static char *
 shmem_arena_map (size_t size, void **raw_base, size_t * raw_size)
 {
-  if (!shmem_try_charge (size) && !shmem_reclaim_and_charge (size))
+  if (!shmem_try_charge (size) && !shmem_count_if_never_refused (size) && !shmem_reclaim_and_charge (size))
     {
       shmem_set_limit_error (ARG_FILE_LINE, size);
       return NULL;
@@ -7831,6 +7833,7 @@ static shmem_evictable_cb_t g_shmem_evictable_cb = NULL;
 static shmem_dba_cb_t g_shmem_dba_cb = NULL;
 static shmem_dba_claim_cb_t g_shmem_dba_claim_cb = NULL;
 static shmem_holds_resource_cb_t g_shmem_holds_resource_cb = NULL;
+static shmem_never_refused_cb_t g_shmem_never_refused_cb = NULL;
 static uint64_t g_shmem_evict_tid = 0ULL;
 
 /* Rank-2 leaf wait primitives for an exhausted RV reserve; never held across reclaim or shard locks. */
@@ -8321,6 +8324,27 @@ shmem_set_holds_resource_cb (shmem_holds_resource_cb_t cb)
   __atomic_store_n (&g_shmem_holds_resource_cb, cb, __ATOMIC_RELEASE);
 }
 
+void
+shmem_set_never_refused_cb (shmem_never_refused_cb_t cb)
+{
+  __atomic_store_n (&g_shmem_never_refused_cb, cb, __ATOMIC_RELEASE);
+}
+
+/* Asked only when the limit is about to refuse. */
+static bool
+shmem_caller_is_never_refused (void)
+{
+  shmem_never_refused_cb_t cb = __atomic_load_n (&g_shmem_never_refused_cb, __ATOMIC_ACQUIRE);
+  return (cb != NULL && cb ());
+}
+
+static inline bool
+shmem_may_refuse (int limit_mode, size_t size)
+{
+  return (limit_mode == SHMEM_LIMIT_LIMITED
+	  || (size >= SHMEM_LARGE_REFUSE_THRESHOLD && limit_mode != SHMEM_LIMIT_NEVER_REFUSED));
+}
+
 static inline bool
 shmem_caller_holds_resource (void)
 {
@@ -8804,6 +8828,11 @@ shmem_admit_request_limited (size_t est_bytes)
     {
       return true;
     }
+  if (shmem_caller_is_never_refused ())
+    {
+      shmem_wake_evict_async (est_bytes);
+      return true;
+    }
   size_t limit = __atomic_load_n (&g_shmem_limit.limit_bytes, __ATOMIC_ACQUIRE);
   size_t want = (est_bytes > 0U) ? est_bytes : MEMSEG_MIN_EXTENT_BYTES;
   shmem_evict_cb_t cb = __atomic_load_n (&g_shmem_evict_cb, __ATOMIC_ACQUIRE);
@@ -8966,10 +8995,23 @@ shmem_rv_wait_and_charge (shmem_heap_t * heap, shmem_shard_t * sh, size_t req_ch
   return ok;
 }
 
+/* There was no room for bytes: counts them over the limit for a caller that it never refuses. */
+static bool
+shmem_count_if_never_refused (size_t bytes)
+{
+  if (!shmem_caller_is_never_refused ())
+    {
+      return false;
+    }
+  shmem_wake_evict_async (bytes);
+  __atomic_fetch_add (&g_shmem_limit.held_bytes, (int64_t) bytes, __ATOMIC_RELEASE);
+  return true;
+}
+
 bool
 shmem_try_charge_external_limited (size_t bytes, bool allow_reclaim)
 {
-  if (shmem_try_charge (bytes))
+  if (shmem_try_charge (bytes) || shmem_count_if_never_refused (bytes))
     {
       return true;
     }
@@ -9245,7 +9287,7 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
   (void) shmem_rv_policy (heap, &allow_rv_reserve, &skip_reclaim);
   bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
   bool from_err_overflow = false;
-  bool may_refuse = (limit_mode == SHMEM_LIMIT_LIMITED) || (size >= SHMEM_LARGE_REFUSE_THRESHOLD);
+  bool may_refuse = shmem_may_refuse (limit_mode, size);
   size_t map_sz = memseg_align_up (size, MEMSEG_GRANULE_SIZE);
   bool preacc = heap->preaccounted;
   if (!preacc)
@@ -9253,6 +9295,7 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
       if (!shmem_try_charge (map_sz))
 	{
 	  bool bypassed = false;
+	  may_refuse = may_refuse && !shmem_caller_is_never_refused ();
 	  if (skip_reclaim)
 	    {
 	      bypassed = !may_refuse || (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
@@ -9299,7 +9342,7 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
 	    }
 	  else if (!may_refuse)
 	    {
-	      /* Admission-only policy: non-refusable allocations below 1 MiB are counted and never refused. */
+	      /* Counted and never refused: below 1 MiB, or for a caller or a block that the limit does not refuse. */
 	      shmem_trim_tier1 ();
 	      if (!shmem_try_charge (map_sz))
 		{
@@ -9452,7 +9495,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
   bool from_rv_reserve = false;
   bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
   bool from_err_overflow = false;
-  bool may_refuse = (limit_mode == SHMEM_LIMIT_LIMITED) || (req_chunk >= SHMEM_LARGE_REFUSE_THRESHOLD);
+  bool may_refuse = shmem_may_refuse (limit_mode, req_chunk);
   size_t min_ext_sz = memseg_extent_bytes_for (req_chunk, MEMSEG_MIN_EXTENT_BYTES);
   if (!preacc)
     {
@@ -9471,6 +9514,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 	      return borrowed;
 	    }
 	  bool bypassed = false;
+	  may_refuse = may_refuse && !shmem_caller_is_never_refused ();
 	  if (skip_reclaim)
 	    {
 	      bypassed = !may_refuse || (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
@@ -9535,7 +9579,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 	    }
 	  else if (!may_refuse)
 	    {
-	      /* Admission-only policy: non-refusable allocations below 1 MiB are counted and never refused. */
+	      /* Counted and never refused: below 1 MiB, or for a caller or a block that the limit does not refuse. */
 	      ext_sz = min_ext_sz;
 	      shmem_trim_tier1 ();
 	      if (!shmem_try_charge (ext_sz))
@@ -9851,6 +9895,13 @@ shmem_heap_alloc_aligned_unlimited (shmem_id_t id, size_t alignment, size_t size
       return shmem_alloc_by_ptr (&g_shared_heaps[id], size);
     }
   return memseg_alloc_aligned (shmem_get_heap_id_unlimited (id), alignment, size);
+}
+
+void *
+shmem_heap_alloc_never_refused (shmem_id_t id, size_t size)
+{
+  assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
+  return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_NEVER_REFUSED);
 }
 
 void *

@@ -291,6 +291,12 @@ extern void *shmem_heap_alloc_aligned_unlimited (shmem_id_t id, size_t alignment
  *   *_limited   : may refuse at the limit; the caller must handle NULL or error.
  *   *_unlimited : counted in held_bytes, wakes eviction, never refused below SHMEM_LARGE_REFUSE_THRESHOLD (1 MiB);
  *                 a single block >= 1 MiB is refused. Run `grep '_unlimited'` to find every open site.
+ * One exception by name: shmem_heap_alloc_never_refused () takes a block of any size. It holds the request of a client
+ * that has a transaction: refused there, the client would lose the connection and the transaction. The request itself is
+ * refused after it, in net_server_request ().
+ * Two callers are never refused, in either family and at any size (css_caller_is_never_refused ()): a thread that
+ * serves no client, as nobody could take the error, and the log copier and the log applier, as a refused row would be
+ * missing on the slave.
  * shmem_heap_alloc*_unlimited_throwing () also skips the >= 1 MiB refusal when the caller holds a page, csect or
  * topop so std::bad_alloc cannot stop the server.
  */
@@ -299,6 +305,7 @@ extern void *shmem_heap_calloc_limited (shmem_id_t id, size_t num, size_t size);
 extern void *shmem_heap_realloc_limited (shmem_id_t id, void *ptr, size_t new_size);
 extern char *shmem_heap_strdup_limited (shmem_id_t id, const char *str);
 extern bool shmem_admit_request_limited (size_t est_bytes);
+extern void *shmem_heap_alloc_never_refused (shmem_id_t id, size_t size);
 extern void *shmem_heap_alloc_unlimited_throwing (shmem_id_t id, size_t size);
 extern void *shmem_heap_alloc_aligned_unlimited_throwing (shmem_id_t id, size_t alignment, size_t size);
 extern void *shmem_heap_calloc_unlimited (shmem_id_t id, size_t num, size_t size);
@@ -343,6 +350,8 @@ extern void shmem_set_dba_emergency_cb (shmem_dba_cb_t cb);
 extern void shmem_set_dba_emergency_claim_cb (shmem_dba_claim_cb_t cb);
 typedef bool (*shmem_holds_resource_cb_t) (void);
 extern void shmem_set_holds_resource_cb (shmem_holds_resource_cb_t cb);
+typedef bool (*shmem_never_refused_cb_t) (void);
+extern void shmem_set_never_refused_cb (shmem_never_refused_cb_t cb);
 extern void shmem_set_dba_reserve_bytes (size_t dba_reserve_bytes);
 extern size_t shmem_get_dba_reserve_bytes (void);
 extern void shmem_set_rv_reserve_bytes (size_t rv_reserve_bytes);

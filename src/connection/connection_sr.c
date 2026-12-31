@@ -271,6 +271,22 @@ css_caller_is_emergency_dba (void)
 	  && __atomic_load_n (&thread_p->conn_entry->is_emergency_dba_slot, __ATOMIC_ACQUIRE));
 }
 
+/* Whether shared_memory_limit never refuses the calling thread (memory_segment.h). */
+static bool
+css_caller_is_never_refused (void)
+{
+  THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
+  LOG_TDES *tdes;
+
+  /* a parallel worker has the connection of its statement */
+  if (thread_p == NULL || thread_p->conn_entry == NULL)
+    {
+      return true;
+    }
+  tdes = LOG_FIND_TDES (thread_p->conn_entry->get_tran_index ());
+  return tdes != NULL && BOOT_LOG_REPLICATOR_TYPE (tdes->client.client_type);
+}
+
 bool
 css_try_claim_emergency_dba_slot (CSS_CONN_ENTRY * conn, int deadline_ms)
 {
@@ -691,6 +707,7 @@ css_init_conn_list (void)
   shmem_set_dba_emergency_cb (css_caller_is_emergency_dba);
   shmem_set_dba_emergency_claim_cb (css_try_claim_emergency_dba_for_caller);
   shmem_set_holds_resource_cb (cubthread::thread_holds_unrecoverable_resource);
+  shmem_set_never_refused_cb (css_caller_is_never_refused);
 
   return NO_ERROR;
 
@@ -720,6 +737,7 @@ css_final_conn_list (void)
   shmem_set_dba_emergency_cb (NULL);
   shmem_set_dba_emergency_claim_cb (NULL);
   shmem_set_holds_resource_cb (NULL);
+  shmem_set_never_refused_cb (NULL);
   if (css_Active_conn_anchor != NULL)
     {
       for (conn = css_Active_conn_anchor; conn != NULL; conn = next)
