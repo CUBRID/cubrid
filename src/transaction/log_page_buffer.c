@@ -60,6 +60,7 @@
 #include "log_impl.h"
 #include "log_lsa.hpp"
 #include "log_manager.h"
+#include "log_recovery.h"
 #include "log_prior_inflight.hpp"
 #include "log_comm.h"
 #include "log_reader.hpp"
@@ -639,6 +640,12 @@ logpb_initialize_pool (THREAD_ENTRY * thread_p)
   logpb_initialize_log_buffer (&log_Pb.header_buffer, log_Pb.header_page);
 
   error_code = logpb_initialize_flush_info ();
+  if (error_code != NO_ERROR)
+    {
+      goto error;
+    }
+
+  error_code = log_prior_pool_initialize ();
   if (error_code != NO_ERROR)
     {
       goto error;
@@ -3084,31 +3091,19 @@ logpb_append_next_record (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * node)
 }
 
 /*
- * logpb_free_prior_node - free a prior node and everything it owns
+ * logpb_free_prior_node - give back a prior node and everything it owns
  *
  * return: nothing
  *
- *   node(in/out): node no reader can reach any more
+ *   node(in/out): node that is not in the prior list
  */
 void
 logpb_free_prior_node (LOG_PRIOR_NODE * node)
 {
-  assert (node->inflight_holder == NULL);
+  log_prior_node_batch batch;
 
-  if (node->data_header != NULL)
-    {
-      free_and_init (node->data_header);
-    }
-  if (node->udata != NULL)
-    {
-      free_and_init (node->udata);
-    }
-  if (node->rdata != NULL)
-    {
-      free_and_init (node->rdata);
-    }
-
-  free_and_init (node);
+  assert (!node->is_inflight);
+  batch.add (node);
 }
 
 /*
@@ -3122,6 +3117,7 @@ static int
 logpb_append_prior_lsa_list (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * list)
 {
   LOG_PRIOR_NODE *node;
+  log_prior_node_batch batch;
 
   assert (LOG_CS_OWN_WRITE_MODE (thread_p));
 
@@ -3141,15 +3137,11 @@ logpb_append_prior_lsa_list (THREAD_ENTRY * thread_p, LOG_PRIOR_NODE * list)
        * window below, so a reader arriving too late for the window still finds the record copied. */
       log_Gl.append.set_copied_lsa (log_Gl.hdr.append_lsa);
 
-      if (log_prior_inflight_is_registered (node))
+      if (node->is_inflight)
 	{
-	  /* a reader may hold this node, so epoch reclamation frees it rather than this loop */
-	  log_prior_inflight_retire (thread_p, node);
+	  log_prior_inflight_unlink (thread_p, node);
 	}
-      else
-	{
-	  logpb_free_prior_node (node);
-	}
+      batch.add (node);
     }
 
   return NO_ERROR;
@@ -6077,7 +6069,8 @@ static void
 logpb_archive_active_log (THREAD_ENTRY * thread_p)
 {
   char arv_name[PATH_MAX] = { '\0' };	/* Archive name */
-  LOG_PAGE *malloc_arv_hdr_pgptr = NULL;	/* Archive header page PTR */
+  char arv_hdr_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  LOG_PAGE *arv_hdr_pgptr;	/* Archive header page PTR */
   LOG_ARV_HEADER *arvhdr;	/* Archive header */
   BACKGROUND_ARCHIVING_INFO *bg_arv_info;
   char log_pgbuf[IO_MAX_PAGE_SIZE * LOGPB_IO_NPAGES + MAX_ALIGNMENT];
@@ -6119,22 +6112,18 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
       logpb_dismount_log_archive (thread_p);
     }
 
-  malloc_arv_hdr_pgptr = (LOG_PAGE *) malloc (LOG_PAGESIZE);
-  if (malloc_arv_hdr_pgptr == NULL)
-    {
-      goto error;
-    }
-  memset (malloc_arv_hdr_pgptr, LOG_PAGE_INIT_VALUE, LOG_PAGESIZE);
+  arv_hdr_pgptr = (LOG_PAGE *) PTR_ALIGN (arv_hdr_pgbuf, MAX_ALIGNMENT);
+  memset (arv_hdr_pgptr, LOG_PAGE_INIT_VALUE, LOG_PAGESIZE);
 
   /* Must force the log here to avoid nasty side effects */
   logpb_flush_all_append_pages (thread_p);
 
-  malloc_arv_hdr_pgptr->hdr.logical_pageid = LOGPB_HEADER_PAGE_ID;
-  malloc_arv_hdr_pgptr->hdr.offset = NULL_OFFSET;
-  malloc_arv_hdr_pgptr->hdr.flags = 0;	/* Now flags in header page has always 0 value */
+  arv_hdr_pgptr->hdr.logical_pageid = LOGPB_HEADER_PAGE_ID;
+  arv_hdr_pgptr->hdr.offset = NULL_OFFSET;
+  arv_hdr_pgptr->hdr.flags = 0;	/* Now flags in header page has always 0 value */
 
   /* Construct the archive log header */
-  arvhdr = (LOG_ARV_HEADER *) malloc_arv_hdr_pgptr->area;
+  arvhdr = (LOG_ARV_HEADER *) arv_hdr_pgptr->area;
   strncpy (arvhdr->magic, CUBRID_MAGIC_LOG_ARCHIVE, CUBRID_MAGIC_MAX_LENGTH);
   arvhdr->db_creation = log_Gl.hdr.db_creation;
   arvhdr->vol_creation = time (NULL);
@@ -6186,14 +6175,14 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
 
   log_archive_er_log ("logpb_archive_active_log, arvhdr->fpageid = %lld\n", (long long int) arvhdr->fpageid);
 
-  error_code = logpb_set_page_checksum (thread_p, malloc_arv_hdr_pgptr);
+  error_code = logpb_set_page_checksum (thread_p, arv_hdr_pgptr);
   if (error_code != NO_ERROR)
     {
       goto error;
     }
 
   write_mode = dwb_is_created () == true ? FILEIO_WRITE_NO_COMPENSATE_WRITE : FILEIO_WRITE_DEFAULT_WRITE;
-  if (fileio_write (thread_p, vdes, malloc_arv_hdr_pgptr, 0, LOG_PAGESIZE, write_mode) == NULL)
+  if (fileio_write (thread_p, vdes, arv_hdr_pgptr, 0, LOG_PAGESIZE, write_mode) == NULL)
     {
       /* Error archiving header page into archive */
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_WRITE, 3, 0LL, 0LL, arv_name);
@@ -6385,17 +6374,10 @@ logpb_archive_active_log (THREAD_ENTRY * thread_p)
   log_archive_er_log ("logpb_archive_active_log end, arvhdr->fpageid = %lld, arvhdr->npages = %d\n",
 		      (long long int) arvhdr->fpageid, arvhdr->npages);
 
-  free_and_init (malloc_arv_hdr_pgptr);
-
   return;
 
   /* ********* */
 error:
-
-  if (malloc_arv_hdr_pgptr != NULL)
-    {
-      free_and_init (malloc_arv_hdr_pgptr);
-    }
 
   if (vdes != NULL_VOLDES)
     {
@@ -7443,7 +7425,7 @@ logpb_checkpoint_trans (LOG_INFO_CHKPT_TRANS * chkpt_entries, log_tdes * tdes, i
       LSA_COPY (&chkpt_entry->savept_lsa, &tdes->savept_lsa);
       LSA_COPY (&chkpt_entry->tail_topresult_lsa, &tdes->tail_topresult_lsa);
       LSA_COPY (&chkpt_entry->start_postpone_lsa, &tdes->rcv.tran_start_postpone_lsa);
-      strncpy (chkpt_entry->user_name, tdes->client.get_db_user (), LOG_USERNAME_MAX);
+      strncpy_bufsize (chkpt_entry->user_name, tdes->client.get_db_user ());
       ntrans++;
       if (tdes->topops.last >= 0 && (tdes->state == TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE))
 	{
@@ -7591,8 +7573,9 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   logpb_flush_pages_direct (thread_p);
 
-  /* MARK THE CHECKPOINT PROCESS */
-  node = prior_lsa_alloc_and_copy_data (thread_p, LOG_START_CHKPT, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
+  /* MARK THE CHECKPOINT PROCESS; without memory the next checkpoint tries again */
+  node =
+    prior_lsa_alloc_and_copy_data (thread_p, LOG_START_CHKPT, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL, LOG_PRIOR_FAIL);
   if (node == NULL)
     {
       goto error_cannot_chkpt;
@@ -7806,7 +7789,7 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   node =
     prior_lsa_alloc_and_copy_data (thread_p, LOG_END_CHKPT, RV_NOT_DEFINED, NULL, length_all_chkpt_trans,
-				   (char *) chkpt_trans, (int) length_all_tops, (char *) chkpt_topops);
+				   (char *) chkpt_trans, (int) length_all_tops, (char *) chkpt_topops, LOG_PRIOR_FAIL);
   if (node == NULL)
     {
       free_and_init (chkpt_trans);
@@ -8746,9 +8729,11 @@ loop:
 
   /*
    * Step 7: write the backup header, then copy the TDE keys file, the volume information file and the permanent
-   * volumes, in this order. Once the loop has copied its first volume (bkup_in_progress; a failed keys file copy also
-   * counts), an error removes the backup volumes this backup has written. A separate keys file is not removed, and an
-   * error after fileio_start_backup () but before bkup_in_progress leaves the first backup volume on disk.
+   * volumes, in this order. The keys file is left out of the backup volumes when it is copied to a separate file
+   * (separate_keys) or when the database has none (keys_vdes, mounted above); a copy that fails, the keys file
+   * included, fails the backup. Once the loop has started copying a volume (bkup_in_progress), an error removes the
+   * backup volumes this backup has written. A separate keys file is not removed, and an error after
+   * fileio_start_backup () but before bkup_in_progress leaves the first backup volume on disk.
    */
   assert (!skip_activelog);
   session.bkup.bkuphdr->skip_activelog = skip_activelog;
@@ -8787,6 +8772,12 @@ loop:
 	  if (separate_keys)
 	    {
 	      /* already backuped up as a separate file */
+	      volid++;
+	      continue;
+	    }
+	  else if (keys_vdes == NULL_VOLDES)
+	    {
+	      /* the database has no keys file: mounting it above failed only because it does not exist */
 	      volid++;
 	      continue;
 	    }
@@ -8836,11 +8827,9 @@ loop:
 	  error_code = fileio_backup_volume (thread_p, &session, from_vlabel, volid, -1, false);
 	  if (error_code != NO_ERROR)
 	    {
-	      /* keys file can be omitted */
-	      if (volid != LOG_DBTDE_KEYS_VOLID)
-		{
-		  goto error;
-		}
+	      /* the copy may have written a part of the volume to the backup, which could not then be restored */
+	      bkup_in_progress = true;
+	      goto error;
 	    }
 	  volid++;
 	}
@@ -9577,6 +9566,12 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
       /* add new bkvinf entry into cache data */
       fileio_add_volume_to_backup_info (session->bkup.vlabel, try_level, session->bkup.bkuphdr->unit_num,
 					FILEIO_SECOND_BACKUP_VOL_INFO);
+
+      if (r_args->newvolpath)
+	{
+	  /* the volumes of the backup go to the directory of db_fullname; so do the volumes the log adds after it */
+	  log_recovery_set_volume_relocation (db_fullname);
+	}
 
       if (first_time)
 	{
@@ -11118,8 +11113,14 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
 	  goto error;
 	}
 
+      /*
+       * Offline volume rename deletes log archives and writes each volume header before its file is renamed; the
+       * volumes are synced at shutdown, matching disk_set_link () with logchange = false. Logging
+       * RVDK_CHANGE_CREATION here would also trip the temporary-LSA logging assert on permanent volumes with
+       * DB_TEMPORARY_DATA_PURPOSE.
+       */
       error_code =
-	disk_set_creation (thread_p, volid, to_volname, &log_Gl.hdr.db_creation, &log_Gl.hdr.chkpt_lsa, true,
+	disk_set_creation (thread_p, volid, to_volname, &log_Gl.hdr.db_creation, &log_Gl.hdr.chkpt_lsa, false,
 			   DISK_DONT_FLUSH);
       if (error_code != NO_ERROR)
 	{
@@ -11172,7 +11173,13 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
 	    }
 	  else
 	    {
-	      (void) fileio_mount (thread_p, log_Db_fullname, from_volname, volid, false, false);
+	      er_stack_push ();
+	      if (fileio_mount (thread_p, log_Db_fullname, from_volname, volid, false, false) != NULL_VOLDES)
+		{
+		  (void) disk_set_creation (thread_p, volid, from_volname, &log_Gl.hdr.db_creation,
+					    &log_Gl.hdr.chkpt_lsa, false, DISK_FLUSH_AND_INVALIDATE);
+		}
+	      er_stack_pop ();
 	      error_code = ER_FAILED;
 	      goto error;
 	    }
@@ -11652,6 +11659,15 @@ logpb_fatal_error_internal (THREAD_ENTRY * thread_p, bool log_exit, bool need_fl
    * committed.
    */
 
+#if defined (SERVER_MODE)
+  if (csect_check_own (thread_p, CSECT_LOG) >= 1)
+    {
+      /* A thread that holds a page can wait for the log: to wait for its page here is to wait for ever. The check is also
+       * true while another thread reads the log. The restart brings the pages back from the log. */
+      need_flush = false;
+    }
+#endif /* SERVER_MODE */
+
   if (log_exit == true && need_flush == true && log_Gl.append.log_pgptr != NULL)
     {
       /* Flush up to the smaller of the previous LSA record or the previous flushed append page. */
@@ -11690,9 +11706,8 @@ logpb_fatal_error_internal (THREAD_ENTRY * thread_p, bool log_exit, bool need_fl
 
 #if defined(CUBRID_DEBUG)
   fprintf (stderr, "\n--->>>\n*** LOG FATAL ERROR *** file %s - line %d\n", file_name, lineno);
-  /* Print out remainder of message */
-  vfprintf (stderr, fmt, ap);
-  fprintf (stderr, "\n");
+  /* vsnprintf () above used up the arguments */
+  fprintf (stderr, "%s\n", msg);
 #else /* CUBRID_DEBUG */
   fprintf (stderr, "\n--->>>\n*** FATAL ERROR *** \n");
 #endif /* CUBRID_DEBUG */
@@ -11731,7 +11746,7 @@ logpb_fatal_error_internal (THREAD_ENTRY * thread_p, bool log_exit, bool need_fl
 #endif /* SERVER_MODE */
 
 #if defined(NDEBUG)
-      exit (EXIT_FAILURE);
+      er_exit_on_fatal_error ();
 #else /* NDEBUG */
       /* debugging purpose */
       abort ();

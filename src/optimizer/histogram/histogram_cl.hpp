@@ -197,13 +197,15 @@ typedef struct bind_watch_state BIND_WATCH_STATE;
  * today can be 200,000 on the next value, and that move must be seen. */
 #define BIND_WATCH_ROW_FLOOR 1000.0
 
-/* target selection for plan variants: two or more specs over real classes anywhere in the
- * statement (subqueries included), and a histogram-priceable host-variable predicate on a
+/* target selection for plan variants: a histogram-priceable host-variable predicate on a
  * column that has most-common values without that predicate pinning its node through a unique
- * key. No condition looks at the values, so every compile of the statement under the same
- * statistics gives the same answer; a compile after the statistics changed may not, and the
- * statement takes the answer of the plan it was prepared to last. Judged even when the
- * session has the feature off: the answer travels with the shared cached plan. */
+ * key. In a statement over one real class (counted over the whole statement, subqueries
+ * included) the predicate must also be able to move the plan: its rows can reach
+ * BIND_WATCH_ROW_FLOOR, and an index gives the planner a choice (CBRD-29324). No condition
+ * looks at the values, so every compile of the statement under the same statistics gives the
+ * same answer; a compile after the statistics changed may not, and the statement takes the
+ * answer of the plan it was prepared to last. Judged even when the session has the feature
+ * off: the answer travels with the shared cached plan. */
 bool histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement);
 
 /* the fingerprint of the statement under the values currently bound in parser.

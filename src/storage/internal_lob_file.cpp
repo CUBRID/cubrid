@@ -64,7 +64,7 @@ internal_lob_set_value_gone (void)
  * internal_lob_physical_bytes () - stored byte count of a value with this logical length.
  *   CLOB: logical length is already a byte count.  BLOB: it is a bit count.
  */
-static int
+int
 internal_lob_physical_bytes (DB_TYPE lob_type, DB_BIGINT logical_length, DB_BIGINT &payload_bytes)
 {
   if (logical_length < 0)
@@ -1508,7 +1508,15 @@ internal_lob_temp_spool::destroy (THREAD_ENTRY *thread_p)
 {
   if (!VFID_ISNULL (&m_vfid))
     {
-      (void) file_temp_retire_preserved (thread_p, &m_vfid);
+      if (m_size < DB_SECTORSIZE)
+	{
+	  (void) file_temp_retire_preserved (thread_p, &m_vfid);
+	}
+      else
+	{
+	  /* not left to the temp file cache, which would keep its sectors reserved (temp_file_max_size_in_pages) */
+	  (void) file_destroy (thread_p, &m_vfid, true);
+	}
       VFID_SET_NULL (&m_vfid);
     }
   m_size = 0;

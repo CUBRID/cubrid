@@ -43,6 +43,10 @@
 #if !defined (SERVER_MODE)
 #include "work_space.h"
 #endif /* !defined (SERVER_MODE) */
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+#include "resource_tracker.hpp"
+#include "thread_manager.hpp"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -311,6 +315,7 @@ area_alloc_block (AREA * area)
       return NULL;
     }
 
+  placement_new (new_block);
   new_block->bitmap.init (LF_BITMAP_LIST_OF_CHUNKS, (int) area->alloc_count, LF_AREA_BITMAP_USAGE_RATIO);
   assert ((int) area->alloc_count == new_block->bitmap.entry_count);
 
@@ -348,6 +353,39 @@ area_alloc_blockset (AREA * area)
 
   return new_blockset;
 }
+
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+/*
+ * area_track - Remember an element until it is freed; one that is not freed by the end of the request is a leak
+ *
+ * Note: Only what is made while the thread works on its own heap: what outlives a request (a plan clone, a cached
+ *       partition or result) is made on heap 0, an arena or a query context. A domain is forgotten when it is cached.
+ */
+static void
+area_track (AREA * area, const void *ptr)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+
+  if (thread_p == NULL || thread_p->private_heap_id == 0 || thread_p->private_heap_id != thread_p->own_heap_id)
+    {
+      return;
+    }
+  /* another thread may have freed an element of this one */
+  thread_p->get_element_tracker ().decrement_if_tracked (ptr);
+  thread_p->get_element_tracker ().increment (cubbase::restrack_caller::get (), area->element_size, area->name, ptr);
+}
+
+void
+area_forget (const void *ptr)
+{
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+
+  if (thread_p != NULL)
+    {
+      thread_p->get_element_tracker ().decrement_if_tracked (ptr);
+    }
+}
+#endif /* SERVER_MODE && !NDEBUG */
 
 /*
  * area_alloc - Allocate a new element from an area
@@ -437,7 +475,9 @@ area_alloc (AREA * area)
 
   if (area_insert_block (area, block) != NO_ERROR)
     {
-      block->bitmap.destroy ();
+      // *INDENT-OFF*
+      block->~area_block ();
+      // *INDENT-ON*
       free_and_init (block);
 
       pthread_mutex_unlock (&area->area_mutex);
@@ -469,6 +509,10 @@ found:
 #endif /* !NDEBUG */
 
   assert (entry_ptr < (block->data + area->block_size));
+
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  area_track (area, entry_ptr);
+#endif /* SERVER_MODE && !NDEBUG */
 
   return ((void *) entry_ptr);
 }
@@ -563,6 +607,9 @@ area_free (AREA * area, void *ptr)
     }
   *prefix = AREA_PREFIX_FREED;
 #endif /* !NDEBUG */
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  area_forget (ptr);
+#endif /* SERVER_MODE && !NDEBUG */
 
   entry_idx = offset / (int) area->element_size;
 
@@ -611,7 +658,9 @@ area_flush (AREA * area)
 	{
 	  block = blockset->items[i];
 
-	  block->bitmap.destroy ();
+	  // *INDENT-OFF*
+	  block->~area_block ();
+	  // *INDENT-ON*
 	  free_and_init (block);
 	  blockset->items[i] = NULL;
 	}

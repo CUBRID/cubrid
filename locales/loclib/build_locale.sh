@@ -37,6 +37,7 @@ exit 1
 fi
 fi
 
+# locale.c must be compiled as C: a C++ compiler does not export its const objects, which CUBRID finds by name
 SYS=`uname -s`
 if [ "x$SYS" = "xAIX" ]; then
 GCC32="gcc -maix32"
@@ -46,14 +47,27 @@ GCC32="gcc -m32"
 GCC64="gcc -m64"
 fi
 
+# compile_locale <compiler command>
+# With LOCALE_USE_INCBIN the assembler reads the numeric arrays from locale_array.bin by .incbin, a GNU assembler
+# directive. Otherwise the compiler reads them as C source from locale_array.c, without the compile time gain of .incbin.
+compile_locale ()
+{
+  if [ "x$SYS" = "xLinux" ]; then
+    INCBIN_MSG=`LC_ALL=C $1 $DBG_PARAM -Wall -fPIC -DLOCALE_USE_INCBIN -c locale.c 2>&1` && return
+    echo "Cannot include the binary arrays, compiling the arrays as C source"
+    echo "$INCBIN_MSG" | grep -i -m 1 "error"
+  fi
+  $1 $DBG_PARAM -Wall -fPIC -c locale.c
+}
+
 if [ "$1" = "64bit" ]
 then
-$GCC64 $DBG_PARAM -Wall -fPIC -c locale.c
+compile_locale "$GCC64"
 $GCC64 -shared -o libcubrid_$3.so locale.o
 else
 if [ "$1" = "32bit" ]
 then
-$GCC32 $DBG_PARAM -Wall -fPIC -c locale.c
+compile_locale "$GCC32"
 $GCC32 -shared -o libcubrid_$3.so locale.o
 else
 show_usage

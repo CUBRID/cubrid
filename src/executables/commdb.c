@@ -450,7 +450,7 @@ process_slave_kill (CSS_CONN_ENTRY * conn, char *slave_name, int minutes, int pi
 
       if (pid > 0)
 	{
-	  master_util_wait_proc_terminate (pid);
+	  master_util_wait_proc_terminate (pid, NULL);
 	}
     }
   if (reply_buffer != NULL)
@@ -1070,11 +1070,44 @@ process_ha_start_util_process (CSS_CONN_ENTRY * conn, char *args)
  *   return: none
  *   server_name(in)  : server name
  *   conn(in)          : connection info
+ *
+ * Note: As the shutdown of a connected server does, it returns after the revived server has ended, so that the
+ *       database can be used or started again at once. The wait has a limit, because the server may be unable to end.
  */
 static void
 process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, char *server_name)
 {
-  send_request_one_arg (conn, SHUTDOWN_REVIVING_SERVER, server_name, (int) strlen (server_name) + 1);
+  /* a cub_master of an older version does not reply */
+  const int reply_timeout_msecs = 5 * 1000;
+  unsigned short rid;
+  int *reply = NULL;
+  int size = 0;
+  int pid = 0;
+
+  rid = send_request_one_arg (conn, SHUTDOWN_REVIVING_SERVER, server_name, (int) strlen (server_name) + 1);
+  if (__gv_cvar.css_receive_data (conn, rid, (char **) &reply, &size, reply_timeout_msecs) == NO_ERRORS
+      && size == sizeof (int))
+    {
+      pid = ntohl (*reply);
+    }
+  if (reply != NULL)
+    {
+      free_and_init (reply);
+    }
+
+#if !defined(WINDOWS)
+  const int wait_interval_msecs = 50;
+  const int max_wait_msecs = 30 * 1000;
+
+  for (int waited = 0; pid > 0 && waited < max_wait_msecs; waited += wait_interval_msecs)
+    {
+      if (kill (pid, 0) != 0 && errno == ESRCH)
+	{
+	  break;
+	}
+      SLEEP_MILISEC (0, wait_interval_msecs);
+    }
+#endif /* !WINDOWS */
 }
 
 /*
