@@ -206,6 +206,8 @@ jsp_find_pkg (const char *unique_name)
  *       A rollback in a transaction without such a change does not count.
  *       The local schema version moves on a class DDL, a GRANT, a REVOKE and a user change.
  *       A CALL compiled before them is compiled again once as well.
+ *       A CALL compiled without the EXECUTE privilege skips the check of its OUT arguments.
+ *       A GRANT moves the local schema version, so the CALL is compiled again and checked.
  *       A stored routine DDL does not move it: the object templates of a running statement
  *       would be refused then, e.g. a REPLACE whose DELETE trigger changes a routine owner.
  */
