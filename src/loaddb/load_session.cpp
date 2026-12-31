@@ -814,7 +814,7 @@ namespace cubload
 	      if (len >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH)
 		{
 		  m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_LEN,
-							   DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH - 1);
+		      DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH - 1);
 		  return;
 		}
 	    }
