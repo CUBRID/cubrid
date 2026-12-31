@@ -321,7 +321,8 @@ session_state_alloc (void)
 {
   SESSION_STATE *state;
 
-  state = (SESSION_STATE *) shmem_alloc_limited (SHMEM_ID_SESSION_TABLE, sizeof (SESSION_STATE));
+  /* Legacy lf_hash only (new_lfhash uses lockfree::freelist); new sessions are refused at the session gate. */
+  state = (SESSION_STATE *) shmem_alloc_unlimited (SHMEM_ID_SESSION_TABLE, sizeof (SESSION_STATE));
   if (state != NULL)
     {
       /* the mutexes, the condition and stream_handles_p live as long as the entry: the lock-free freelist may uninit
