@@ -1013,7 +1013,7 @@ exit:
 	cubpl::session *pl_session = cubpl::get_session ();
 	if (pl_session)
 	  {
-	    pl_session->destroy_all_cursors();
+	    pl_session->destroy_all_cursors (&thread_ref);
 	  }
 	else
 	  {

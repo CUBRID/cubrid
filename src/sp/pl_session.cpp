@@ -112,7 +112,7 @@ namespace cubpl
     er_log_debug (ARG_FILE_LINE, "pl_session (delete): %d\n", m_id);
 
     assert (m_stack_map.empty () && m_stack_idx == -1);
-    destroy_all_cursors ();
+    discard_all_cursors_on_session_end ();
     cubmem::alloc_delete (m_heap_id, m_param_info);
     m_param_info = nullptr;
 
@@ -731,7 +731,7 @@ namespace cubpl
   }
 
   void
-  session::destroy_all_cursors ()
+  session::destroy_all_cursors (cubthread::entry *thread_p)
   {
     std::lock_guard<std::mutex> lock (m_mutex_cursor);
 
@@ -740,6 +740,28 @@ namespace cubpl
 	query_cursor *cursor = it.second;
 	if (cursor)
 	  {
+	    if (thread_p != nullptr)
+	      {
+		cursor->close_on_thread (thread_p);
+	      }
+	    cubmem::alloc_delete (m_heap_id, cursor);
+	  }
+      }
+    m_cursor_map.clear ();
+    m_session_cursors.clear ();
+  }
+
+  void
+  session::discard_all_cursors_on_session_end ()
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_cursor);
+
+    for (auto &it : m_cursor_map)
+      {
+	query_cursor *cursor = it.second;
+	if (cursor)
+	  {
+	    cursor->discard_on_session_end ();
 	    cubmem::alloc_delete (m_heap_id, cursor);
 	  }
       }

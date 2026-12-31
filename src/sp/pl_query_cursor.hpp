@@ -48,6 +48,8 @@ namespace cubpl
 
       int open ();
       void close ();
+      void close_on_thread (cubthread::entry *thread_p);
+      void discard_on_session_end ();
 
       bool is_opened () const;
 

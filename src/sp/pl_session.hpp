@@ -127,7 +127,8 @@ namespace cubpl
       using cursor_iter = pl_umap <QUERY_ID, query_cursor *>::iterator;
 
       /* cursor management */
-      void destroy_all_cursors ();
+      void destroy_all_cursors (cubthread::entry *thread_p = nullptr);
+      void discard_all_cursors_on_session_end ();
       query_cursor *create_cursor (cubthread::entry *thread_p, QUERY_ID query_id, bool oid_included = false);
       query_cursor *get_cursor (cubthread::entry *thread_p, QUERY_ID query_id);
       void destroy_cursor (cubthread::entry *thread_p, QUERY_ID query_id);
