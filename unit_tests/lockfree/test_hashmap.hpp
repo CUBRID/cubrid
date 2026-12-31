@@ -19,8 +19,24 @@
 #ifndef _TEST_HASHMAP_HPP_
 #define _TEST_HASHMAP_HPP_
 
+#include "error_context.hpp"
+
+#include <utility>
+
 namespace test_lockfree
 {
+  // the free list of lf_hash_table saves the error of its thread, as each thread of the server has one
+  template <typename F>
+  auto
+  with_error_context (F f)
+  {
+    return [f] (auto &&... args)
+    {
+      cuberr::context er_context (true);
+      f (std::forward<decltype (args)> (args)...);
+    };
+  }
+
   int test_hashmap_functional (bool short_version);
   int test_hashmap_performance ();
 } // namespace test_lockfree

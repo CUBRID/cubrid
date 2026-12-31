@@ -39,6 +39,7 @@
 
 #include "test_adversarial_performance.hpp"
 
+#include "test_hashmap.hpp"
 #include "test_output.hpp"
 
 #include "lock_free.h"
@@ -784,7 +785,7 @@ namespace test_lockfree
       threads.reserve (sp.m_threads);
       for (size_t i = 0; i < sp.m_threads; i++)
 	{
-	  threads.emplace_back (worker<Hash, Tran>, &sp, &hash, trans[i], &g, i);
+	  threads.emplace_back (with_error_context (worker<Hash, Tran>), &sp, &hash, trans[i], &g, i);
 	}
       while (g.m_arrived.load () < sp.m_threads)
 	{

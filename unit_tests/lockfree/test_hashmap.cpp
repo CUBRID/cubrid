@@ -1033,7 +1033,7 @@ namespace test_lockfree
       {
 	// note: reserve () only sizes the buffer, it does not create the elements. assigning through
 	// all_threads[i] wrote past the end and left join () below walking uninitialized threads.
-	all_threads.emplace_back (f, std::ref (tres), std::ref (hash), std::ref (tran_array[i]), args...);
+	all_threads.emplace_back (with_error_context (f), std::ref (tres), std::ref (hash), std::ref (tran_array[i]), args...);
       }
     for (size_t i = 0; i < count; i++)
       {

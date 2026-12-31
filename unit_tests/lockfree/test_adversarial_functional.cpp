@@ -25,6 +25,7 @@
 #include "test_adversarial_functional.hpp"
 
 #include "test_debug.hpp"
+#include "test_hashmap.hpp"
 #include "test_output.hpp"
 
 #include "lock_free.h"
@@ -1246,11 +1247,11 @@ namespace test_lockfree
       std::vector<std::thread> l_threads;
       for (size_t i = 0; i < CHURN_ITERATORS; i++)
 	{
-	  l_threads.emplace_back (iterate_worker_old, &l_hash, l_trans[i]);
+	  l_threads.emplace_back (with_error_context (iterate_worker_old), &l_hash, l_trans[i]);
 	}
       for (size_t i = 0; i < CHURN_WORKERS; i++)
 	{
-	  l_threads.emplace_back (churn_worker_old, &l_hash, l_trans[CHURN_ITERATORS + i],
+	  l_threads.emplace_back (with_error_context (churn_worker_old), &l_hash, l_trans[CHURN_ITERATORS + i],
 				  0x9e3779b9u * (unsigned int) (i + 1));
 	}
       for (size_t i = CHURN_ITERATORS; i < THREADS; i++)
@@ -1407,7 +1408,7 @@ namespace test_lockfree
     std::vector<std::thread> l_threads;
     for (size_t i = 0; i < TINY_THREADS; i++)
       {
-	l_threads.emplace_back (tiny_worker_old, &l_freelist, &l_transys, (unsigned int) (i + 1));
+	l_threads.emplace_back (with_error_context (tiny_worker_old), &l_freelist, &l_transys, (unsigned int) (i + 1));
       }
     for (auto &it : l_threads)
       {
@@ -1861,7 +1862,7 @@ namespace test_lockfree
 	  std::vector<std::thread> l_threads;
 	  for (size_t i = 0; i < MPI_THREADS; i++)
 	    {
-	      l_threads.emplace_back (mutex_path_worker_old, &l_hash, l_trans[i],
+	      l_threads.emplace_back (with_error_context (mutex_path_worker_old), &l_hash, l_trans[i],
 				      0x9e3779b9u * (unsigned int) (i + 1), i == 0);
 	    }
 	  for (auto &it : l_threads)
@@ -2106,7 +2107,7 @@ namespace test_lockfree
 	  std::vector<std::thread> l_threads;
 	  for (size_t i = 0; i < CAPL_THREADS; i++)
 	    {
-	      l_threads.emplace_back (cap_worker_old, &l_hash, l_trans[i], 0x85ebca6bu * (unsigned int) (i + 1),
+	      l_threads.emplace_back (with_error_context (cap_worker_old), &l_hash, l_trans[i], 0x85ebca6bu * (unsigned int) (i + 1),
 				      i == 0);
 	    }
 	  for (auto &it : l_threads)
@@ -2384,7 +2385,8 @@ namespace test_lockfree
       std::vector<std::thread> l_threads;
       for (size_t i = 0; i < SHT_THREADS; i++)
 	{
-	  l_threads.emplace_back (shared_worker_old, &l_maps, &l_trans[i], 0xc2b2ae35u * (unsigned int) (i + 1));
+	  l_threads.emplace_back (with_error_context (shared_worker_old), &l_maps, &l_trans[i],
+				  0xc2b2ae35u * (unsigned int) (i + 1));
 	}
       for (auto &it : l_threads)
 	{
@@ -2688,12 +2690,14 @@ namespace test_lockfree
     std::vector<std::thread> l_threads;
     for (size_t i = 0; i < resident; i++)
       {
-	l_threads.emplace_back (resident_worker_old, &l_hash, l_trans[i], 0x27d4eb2fu * (unsigned int) (i + 1),
+	l_threads.emplace_back (with_error_context (resident_worker_old), &l_hash, l_trans[i],
+				0x27d4eb2fu * (unsigned int) (i + 1),
 				resident_ops);
       }
     for (size_t i = 0; i < transient; i++)
       {
-	l_threads.emplace_back (transient_worker_old, &l_hash, &l_transys, 0x165667b1u * (unsigned int) (i + 1));
+	l_threads.emplace_back (with_error_context (transient_worker_old), &l_hash, &l_transys,
+				0x165667b1u * (unsigned int) (i + 1));
       }
     for (auto &it : l_threads)
       {
@@ -3056,11 +3060,11 @@ namespace test_lockfree
       std::vector<std::thread> l_threads;
       for (size_t i = 0; i < ITC_ITERATORS; i++)
 	{
-	  l_threads.emplace_back (itc_iterator_old, &l_hash, l_trans[i]);
+	  l_threads.emplace_back (with_error_context (itc_iterator_old), &l_hash, l_trans[i]);
 	}
       for (size_t i = 0; i < ITC_CHURN_WORKERS; i++)
 	{
-	  l_threads.emplace_back (itc_churn_old, &l_hash, l_trans[ITC_ITERATORS + i],
+	  l_threads.emplace_back (with_error_context (itc_churn_old), &l_hash, l_trans[ITC_ITERATORS + i],
 				  0x9e3779b1u * (unsigned int) (i + 1));
 	}
       for (size_t i = ITC_ITERATORS; i < THREADS; i++)
@@ -3304,8 +3308,8 @@ namespace test_lockfree
       adv_lf_hash *l_hash = new adv_lf_hash ();
       test_common::custom_assert (l_hash->init (*l_transys, 1, 2, 8, *l_edesc) == NO_ERROR);
 
-      std::thread t1 (elv_locked_worker_old, l_hash, lf_tran_request_entry (l_transys));
-      std::thread t2 (elv_erase_worker_old, l_hash, lf_tran_request_entry (l_transys));
+      std::thread t1 (with_error_context (elv_locked_worker_old), l_hash, lf_tran_request_entry (l_transys));
+      std::thread t2 (with_error_context (elv_erase_worker_old), l_hash, lf_tran_request_entry (l_transys));
       std::this_thread::sleep_for (std::chrono::milliseconds (ELV_DEADLINE_MSEC));
       g_elv_stop = true;
       const bool done = elv_wait_for (2, ELV_GRACE_MSEC);
@@ -3590,7 +3594,8 @@ namespace test_lockfree
     std::vector<std::thread> l_threads;
     for (size_t i = 0; i < IGP_THREADS; i++)
       {
-	l_threads.emplace_back (igp_worker_old, &l_hash, l_trans[i], 0x7feb352du * (unsigned int) (i + 1), preclaim);
+	l_threads.emplace_back (with_error_context (igp_worker_old), &l_hash, l_trans[i], 0x7feb352du * (unsigned int) (i + 1),
+				preclaim);
       }
     for (auto &it : l_threads)
       {
@@ -3693,7 +3698,7 @@ namespace test_lockfree
 	test_common::custom_assert (e != NULL);
 
 	isd_result res;
-	std::thread t (isd_walker<Hash, Tran>, hash, walker, &res);
+	std::thread t (with_error_context (isd_walker<Hash, Tran>), hash, walker, &res);
 	while (!res.m_started)
 	  {
 	    std::this_thread::yield ();
