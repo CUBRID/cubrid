@@ -4146,6 +4146,44 @@ btree_get_disk_size_of_key (DB_VALUE * key)
 }
 
 /*
+ * btree_get_key_len_to_insert () - the room to reserve for a key in the nodes on its way down
+ *   return: the longer length in page of the key and of the separator that a split makes from it
+ *   btid_int(in):
+ *   key(in):
+ *   has_overflow_key(out): true if either of them is an overflow key
+ *
+ * Note: a separator takes more space than its key in two cases. The non-leaf keys of BIT are VARBIT and have a length in
+ *	 front. A string of 255 bytes or more is compressed, but its prefix is not when that is shorter. A prefix of CHAR (n)
+ *	 is padded to n characters, so it is shorter than 255 bytes only when n is less than 255.
+ */
+static int
+btree_get_key_len_to_insert (BTID_INT * btid_int, DB_VALUE * key, bool * has_overflow_key)
+{
+  int key_len = btree_get_disk_size_of_key (key);
+  int sep_len = key_len;
+
+  if (TP_DOMAIN_TYPE (btid_int->nonleaf_key_type) != TP_DOMAIN_TYPE (btid_int->key_type))
+    {
+      DB_VALUE sep_key;
+
+      btid_int->nonleaf_key_type->type->setval (&sep_key, key, false);
+      sep_len = btree_get_disk_size_of_key (&sep_key);
+    }
+  else if ((TP_DOMAIN_TYPE (btid_int->key_type) == DB_TYPE_VARCHAR
+	    || (TP_DOMAIN_TYPE (btid_int->key_type) == DB_TYPE_CHAR
+		&& btid_int->key_type->precision < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION))
+	   && db_get_string_size (key) >= OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+    {
+      /* the longest prefix that is not compressed */
+      sep_len = MAX (key_len, or_varchar_length (OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION - 1));
+    }
+
+  *has_overflow_key = MAX (key_len, sep_len) >= BTREE_MAX_KEYLEN_INPAGE;
+
+  return MAX (BTREE_GET_KEY_LEN_IN_PAGE (key_len), BTREE_GET_KEY_LEN_IN_PAGE (sep_len));
+}
+
+/*
  * btree_write_record_header () - Write the part of a b+tree record that comes before its key
  *   return: NO_ERROR or error code
  *   buf(out): initialized over rec and left at the position of the key
@@ -17785,20 +17823,33 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
    * will fall apart.  We can only use them when splitting a leaf page. */
   if (node_type == BTREE_LEAF_NODE)
     {
-      if ((btree_get_disk_size_of_key (mid_key) >= BTREE_MAX_KEYLEN_INPAGE)
-	  || (btree_get_disk_size_of_key (next_key) >= BTREE_MAX_KEYLEN_INPAGE))
+      bool use_next_key = (btree_get_disk_size_of_key (mid_key) >= BTREE_MAX_KEYLEN_INPAGE
+			   || btree_get_disk_size_of_key (next_key) >= BTREE_MAX_KEYLEN_INPAGE);
+
+      if (!use_next_key)
 	{
-	  /* if one of key is overflow key prefix key could be longer then max_key_len in page (that means insert could
-	   * be failed) so, in this case use next key itself as prefix key, in the non-leaf key domain (CBRD-27583: a
-	   * BIT index's non-leaf keys are VARBIT, btree_generate_prefix_domain) */
-	  if (btid->nonleaf_key_type->type->setval (prefix_key, next_key, true) != NO_ERROR)
+	  if (btree_get_prefix_separator (mid_key, next_key, prefix_key, btid->key_type) != NO_ERROR)
 	    {
 	      goto error;
 	    }
+	  if (btree_get_disk_size_of_key (prefix_key) > max_key_len
+	      && !(TP_DOMAIN_TYPE (btid->key_type) == DB_TYPE_BIT && VFID_ISNULL (&btid->ovfid)))
+	    {
+	      /* max_key_len does not always count this prefix: a deletion or the insertion of a shorter key can split a
+	       * leaf that CREATE INDEX made, and a prefix that is compressed can still be longer than the key.
+	       * For BIT, the next key is not shorter, and it can be an overflow key. A deletion makes no overflow file, so
+	       * an index without one keeps the prefix. */
+	      pr_clear_value (prefix_key);
+	      use_next_key = true;
+	    }
 	}
-      else
+
+      if (use_next_key)
 	{
-	  if (btree_get_prefix_separator (mid_key, next_key, prefix_key, btid->key_type) != NO_ERROR)
+	  /* The nodes above have room for a key of max_key_len, which a prefix key could exceed (that means insert could
+	   * be failed) so, in this case use next key itself as prefix key, in the non-leaf key domain (CBRD-27583: a
+	   * BIT index's non-leaf keys are VARBIT, btree_generate_prefix_domain) */
+	  if (btid->nonleaf_key_type->type->setval (prefix_key, next_key, true) != NO_ERROR)
 	    {
 	      goto error;
 	    }
@@ -33042,7 +33093,8 @@ btree_fix_root_for_insert (THREAD_ENTRY * thread_p, BTID * btid, BTID_INT * btid
   BTREE_ROOT_HEADER *root_header = NULL;
   OID *notification_class_oid;
   int error_code;
-  int key_len;
+  int key_len_in_page;
+  bool has_overflow_key;
 
   /* Assert expected arguments. */
   assert (insert_helper != NULL);
@@ -33123,8 +33175,7 @@ btree_fix_root_for_insert (THREAD_ENTRY * thread_p, BTID * btid, BTID_INT * btid
 	  /* Top class OID is not packed for recovery. Save it here. */
 	  COPY_OID (BTREE_INSERT_CLASS_OID (insert_helper), &btid_int->topclass_oid);
 	}
-      key_len = btree_get_disk_size_of_key (key);
-      insert_helper->key_len_in_page = BTREE_GET_KEY_LEN_IN_PAGE (key_len);
+      insert_helper->key_len_in_page = btree_get_key_len_to_insert (btid_int, key, &has_overflow_key);
       return NO_ERROR;
     }
 
@@ -33213,8 +33264,8 @@ btree_fix_root_for_insert (THREAD_ENTRY * thread_p, BTID * btid, BTID_INT * btid
   assert (btree_is_insert_object_purpose (insert_helper->purpose));
 
   /* Check if key length is too big and if an overflow key file needs to be created. */
-  key_len = btree_get_disk_size_of_key (key);
-  if (key_len >= BTREE_MAX_KEYLEN_INPAGE && VFID_ISNULL (&btid_int->ovfid))
+  key_len_in_page = btree_get_key_len_to_insert (btid_int, key, &has_overflow_key);
+  if (has_overflow_key && VFID_ISNULL (&btid_int->ovfid))
     {
       /* Promote latch (if required). */
       error_code = pgbuf_promote_read_latch (thread_p, root_page, PGBUF_PROMOTE_SHARED_READER);
@@ -33281,7 +33332,7 @@ btree_fix_root_for_insert (THREAD_ENTRY * thread_p, BTID * btid, BTID_INT * btid
 	}
     }
 
-  insert_helper->key_len_in_page = BTREE_GET_KEY_LEN_IN_PAGE (key_len);
+  insert_helper->key_len_in_page = key_len_in_page;
 
   /* Success. */
   return NO_ERROR;
@@ -41120,7 +41171,7 @@ btree_key_online_index_tran_delete (THREAD_ENTRY * thread_p, BTID_INT * btid_int
   int n_keys = 0;
   int n_oids = 0;
 
-  int key_len;
+  bool has_overflow_key;
 
   bool switched_to_insert_helper = false;
 
@@ -41294,15 +41345,14 @@ btree_key_online_index_tran_delete (THREAD_ENTRY * thread_p, BTID_INT * btid_int
    * We need this information so that we can check whether we have enough space to insert the new object.
    */
 
-  key_len = btree_get_disk_size_of_key (key);
-  helper->insert_helper.key_len_in_page = BTREE_GET_KEY_LEN_IN_PAGE (key_len);
+  helper->insert_helper.key_len_in_page = btree_get_key_len_to_insert (btid_int, key, &has_overflow_key);
 
   if (!btree_key_insert_does_leaf_need_split (thread_p, btid_int, *leaf_page, &helper->insert_helper, search_key))
     {
       /* There is enough space. */
 
       /* We have to check if we have an overflow key and if the btid can handle it. If not, restart the traverse. */
-      if (key_len >= BTREE_MAX_KEYLEN_INPAGE && VFID_ISNULL (&btid_int->ovfid))
+      if (has_overflow_key && VFID_ISNULL (&btid_int->ovfid))
 	{
 	  /* We have to restart to ensure the key is correctly handled. */
 	  search_key->result = BTREE_KEY_NOTFOUND;

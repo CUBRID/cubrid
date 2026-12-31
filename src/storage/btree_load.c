@@ -2321,6 +2321,13 @@ btree_build_nleafs (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args, int n_nulls,
 	  new_max = btree_get_disk_size_of_key (&prefix_key);
 	  new_max = BTREE_GET_KEY_LEN_IN_PAGE (new_max);
 	  max_key_len = MAX (new_max, max_key_len);
+	  if (TP_DOMAIN_TYPE (load_args->btid->key_type) == DB_TYPE_BIT)
+	    {
+	      /* a later split of the leaf can make a separator as long as the whole key, which is VARBIT there */
+	      new_max = or_varbit_length (load_args->btid->key_type->precision);
+	      new_max = BTREE_GET_KEY_LEN_IN_PAGE (new_max);
+	      max_key_len = MAX (new_max, max_key_len);
+	    }
 
 	  assert (node_level == 2);
 	  if (btree_connect_page (thread_p, &prefix_key, max_key_len, &load_args->leaf.vpid, load_args, node_level) ==
