@@ -706,6 +706,13 @@ pt_lambda_check_reduce_eq (PARSER_CONTEXT * parser, PT_NODE * tree_or_name, void
       return tree_or_name;
     }
 
+  /* a location inside a subquery refers to a spec of its own FROM */
+  if (lambda_arg->loc_check && PT_IS_QUERY (tree_or_name))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return tree_or_name;
+    }
+
   switch (tree_or_name->node_type)
     {
     case PT_DOT_:
