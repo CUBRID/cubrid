@@ -13259,7 +13259,10 @@ update_session_state_from_sys_params (THREAD_ENTRY * thread_p, SESSION_PARAM * s
 	{
 	  SESSION_PARAM *ssession_prm = &(session_params[prm_Def_session_idx[PRM_ID_TIMEZONE]]);
 	  assert (ssession_prm->prm_id == PRM_ID_TIMEZONE);
-	  tz_str_to_region (ssession_prm->value.str, strlen (ssession_prm->value.str), session_tz_region);
+	  if (ssession_prm->value.str != NULL)
+	    {
+	      tz_str_to_region (ssession_prm->value.str, strlen (ssession_prm->value.str), session_tz_region);
+	    }
 	}
     }
 }
