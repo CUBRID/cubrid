@@ -1172,10 +1172,9 @@ JSON_PATH::parse (const char *path)
 int
 JSON_PATH::from_json_pointer (const db_json_string &pointer_path)
 {
-  typedef rapidjson::GenericPointer<JSON_VALUE>::Token TOKEN;
+  typedef rapidjson::GenericPointer<JSON_VALUE, JSON_STACK_ALLOCATOR> JSON_POINTER;
+  typedef JSON_POINTER::Token TOKEN;
   static const rapidjson::SizeType kPointerInvalidIndex = rapidjson::kPointerInvalidIndex;
-
-  typedef rapidjson::GenericPointer<JSON_VALUE> JSON_POINTER;
 
   JSON_POINTER jp (pointer_path.c_str ());
   if (!jp.IsValid ())
