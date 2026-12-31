@@ -8405,6 +8405,8 @@ qexec_gby_merge_partition (THREAD_ENTRY * thread_p, QEXEC_GBY_MERGE_JOB * job, Q
 
 #define QEXEC_GBY_PX_MIN_GROUPS (100000)	/* fewer groups: the serial merge is quick enough */
 #define QEXEC_GBY_MERGE_MIN_FOLD_PX (1.5)	/* the fold the parallel merge pays off at */
+#define QEXEC_GBY_PX_MIN_PARTIALS (32768)	/* fewer partial entries, and no row left: their sort is quick enough */
+#define QEXEC_GBY_MERGE_MIN_FOLD_PARTIALS (2.5)	/* the fold the merge of partial entries alone pays off at */
 
 #if defined (SERVER_MODE)
 typedef struct qexec_gby_px_reader QEXEC_GBY_PX_READER;
@@ -9590,7 +9592,7 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
   QEXEC_GBY_MTABLE table;
   QEXEC_GBY_READER reader;
   QEXEC_GBY_MERGE_JOB job;
-  bool order_free, parallel, sort_px;
+  bool order_free, parallel, sort_px, partials_only;
   double groups, row_bytes;
   UINT64 budget, bytes;
   INT64 n_entries, n_rows, row_pages;
@@ -9613,10 +9615,10 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
       assert (spill == NULL);
       return NO_ERROR;
     }
-  if (list_id->tuple_cnt == 0 && spill == NULL)
+  partials_only = (list_id->tuple_cnt == 0 && spill == NULL);
+  if (partials_only && partials->tuple_cnt < QEXEC_GBY_PX_MIN_PARTIALS)
     {
-      /* no row left to sort (no first rows kept, none passed the table): the partial entries are the groups and
-       * nothing is merged */
+      /* no row left to sort (no first rows kept, none passed the table), and few entries */
       if (thread_is_on_trace (thread_p))
 	{
 	  xasl->groupby_stats.groupby_hash_merge_skip = "no leftovers";
@@ -9624,20 +9626,27 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
       return NO_ERROR;
     }
   order_free = !qexec_gby_order_reaches_result (xasl);
-  if (spill != NULL)
+  if (spill != NULL || partials_only)
     {
-      /* the table hashed every row (it stops partitioning when it stops hashing: qexec_hash_gby_abandon ()) */
+      /* the tables hashed every row: a spill ends when the hashing does (qexec_hash_gby_abandon ()), and a row that
+       * passed a table would be in the unsorted list */
       groups = qdata_key_sketch_estimate (ctx->key_sketch);
     }
-  else if (ctx->key_sketch_partial || ctx->state == HS_REJECT_ALL)
+  else if (gbstate->no_first_tuple || ctx->key_sketch_partial || ctx->state == HS_REJECT_ALL)
     {
-      /* a table stopped taking rows (the rows after it go by the table without a call): their keys went by the
+      /* rows went by a table (it stopped taking them, or a row is too big or has a set): their keys went by the
        * sketch, so the unsorted list -- those rows themselves, mostly -- is sampled instead */
       qfile_close_list (thread_p, list_id);
       if (qexec_gby_merge_sample_groups (thread_p, gbstate, list_id, &groups) != NO_ERROR)
 	{
 	  rc = ER_FAILED;
 	  goto end;		/* an error is set there, or end: sets one */
+	}
+      if (gbstate->no_first_tuple)
+	{
+	  /* the keys the tables took have no row in the list.  One on both sides counts twice, which errs to the sort:
+	   * a merge that folds little costs far more than a missed one */
+	  groups += qdata_key_sketch_estimate (ctx->key_sketch);
 	}
     }
   else
@@ -9661,6 +9670,12 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
 	  n_entries += spill->partials[p]->tuple_cnt;
 	}
     }
+  if (partials_only)
+    {
+      /* no row to size a group by: its partial entry instead */
+      row_pages = partials->page_cnt;
+      n_rows = partials->tuple_cnt;
+    }
   row_bytes = (double) row_pages *DB_PAGESIZE / MAX (n_rows, (INT64) 1);
   if (spill != NULL)
     {
@@ -9679,7 +9694,12 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
     ? (int) parallel_query::compute_parallel_degree (parallel_query::parallel_type::SORT,
 						     (UINT64) list_id->page_cnt + partials->page_cnt,
 						     xasl->parallelism) : 1;
-  if (px_degree > 1 && sort_px && !(order_free && groups >= QEXEC_GBY_PX_MIN_GROUPS))
+  if (partials_only && groups * QEXEC_GBY_MERGE_MIN_FOLD_PARTIALS > (double) partials->tuple_cnt)
+    {
+      /* too few entries a group: their sort is quicker */
+      px_degree = 1;
+    }
+  if (px_degree > 1 && (partials_only || (sort_px && !(order_free && groups >= QEXEC_GBY_PX_MIN_GROUPS))))
     {
       /* the merge is had for its workers here: a GROUP BY they cannot read (qexec_gby_px_reader_make ()) leaves the
        * lists to the sort, which takes workers for any */
@@ -9696,7 +9716,7 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
 	    {
 	      /* the workers cannot read these lists, so the sort keeps them and the workers: the reason the case
 	       * below gives when the merge would run on the leader alone */
-	      xasl->groupby_stats.groupby_hash_merge_skip = "the sort takes workers";
+	      xasl->groupby_stats.groupby_hash_merge_skip = partials_only ? "no leftovers" : "the sort takes workers";
 	    }
 	  return NO_ERROR;
 	}
@@ -9707,14 +9727,14 @@ qexec_gby_hash_merge (THREAD_ENTRY * thread_p, GROUPBY_STATE * gbstate, XASL_NOD
   px_degree = 1;
 #endif /* SERVER_MODE */
   parallel = (px_degree > 1);
-  if (!parallel && sort_px)
+  if (!parallel && (sort_px || partials_only))
     {
       /* the merge would run on the leader alone, where the sort of these lists takes workers: the sort keeps them
-       * (a merge that has workers of its own goes on below) */
+       * (a merge that has workers of its own goes on below), and partial entries alone as well */
       if (thread_is_on_trace (thread_p))
 	{
 	  /* the trace says what the estimate decided, not the estimate itself */
-	  xasl->groupby_stats.groupby_hash_merge_skip = "the sort takes workers";
+	  xasl->groupby_stats.groupby_hash_merge_skip = partials_only ? "no leftovers" : "the sort takes workers";
 	}
       return NO_ERROR;
     }
