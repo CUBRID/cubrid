@@ -63,10 +63,6 @@ set(COMPAT_SOURCES
   ${COMPAT_DIR}/dbtype_function.c
   )
 
-set(COMPAT_SOURCES_C
-  ${COMPAT_DIR}/dbtype_function.c
-  )
-
 set (COMPAT_HEADERS
   ${COMPAT_DIR}/dbtype_def.h
   ${COMPAT_DIR}/db_function.hpp
@@ -154,6 +150,7 @@ set(BASE_HEADERS
   ${BASE_DIR}/locale_helper.hpp
   ${BASE_DIR}/lockfree_bitmap.hpp
   ${BASE_DIR}/mem_block.hpp
+  ${BASE_DIR}/alloc_error.hpp
   ${BASE_DIR}/memory_monitor_cl.hpp
   ${BASE_DIR}/memory_monitor_common.hpp
   ${BASE_DIR}/memory_reference_store.hpp
@@ -567,7 +564,6 @@ SET_SOURCE_FILES_PROPERTIES(
 SET_SOURCE_FILES_PROPERTIES(
   ${CSQL_GRAMMAR_OUTPUT}
   ${CSQL_LEXER_OUTPUT}
-  ${COMPAT_SOURCES_C}
   PROPERTIES LANGUAGE C
   )
 
@@ -575,7 +571,6 @@ set(CUBRIDCS_SOURCES
   ${EXECUTABLE_SOURCES}
   ${EXECUTABLE_HEADERS}
   ${COMPAT_SOURCES}
-  ${COMPAT_SOURCES_C}
   ${BASE_HEADERS}
   ${BASE_SOURCES}
   ${DEBUGGING_HEADERS}

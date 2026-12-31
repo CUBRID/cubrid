@@ -100,6 +100,14 @@ typedef struct
   UINTPTR spec_id;
 } PT_CHAIN_INFO;
 
+/* what pt_find_number_and_column () finds in a condition */
+typedef struct
+{
+  bool is_orderby_for;		/* look for ORDERBY_NUM (), not for ROWNUM and INST_NUM () */
+  bool has_number;
+  bool has_column;
+} PT_NUMBER_TERM_INFO;
+
 static PT_NODE *pt_derive_attribute (PARSER_CONTEXT * parser, PT_NODE * c);
 static PT_NODE *pt_get_attributes (PARSER_CONTEXT * parser, const DB_OBJECT * c);
 static PT_MISC_TYPE pt_get_class_type (PARSER_CONTEXT * parser, const DB_OBJECT * cls);
@@ -314,6 +322,9 @@ static PT_NODE *pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * nod
 
 static void pt_check_vacuum (PARSER_CONTEXT * parser, PT_NODE * node);
 
+static PT_NODE *pt_find_number_and_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static void pt_check_number_terms (PARSER_CONTEXT * parser, PT_NODE * cond, bool is_orderby_for);
+static PT_NODE *pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_check_where (PARSER_CONTEXT * parser, PT_NODE * node);
 
 static int pt_check_range_partition_strict_increasing (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE * part,
@@ -4867,6 +4878,45 @@ pt_evaluate_default_once (PARSER_CONTEXT * parser, PT_NODE * data_default)
 }
 
 /*
+ * pt_bind_default_row_count () - parser_walk_tree post function: replace ROW_COUNT () in a DEFAULT written without
+ *	parentheses with its current value
+ *   return: the value node, or node itself if it is not ROW_COUNT () or on error
+ *   parser(in): parser context
+ *   node(in): a node of the DEFAULT expression
+ *   arg(in): unused
+ *   continue_walk(in/out): PT_STOP_WALK on error
+ *
+ * Constant folding leaves ROW_COUNT (), as each execution of a statement reads its own.  Such a DEFAULT stands for its
+ * value when the DDL runs.
+ */
+static PT_NODE *
+pt_bind_default_row_count (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE *value_node;
+
+  if (node == NULL || !PT_IS_EXPR_NODE_WITH_OPERATOR (node, PT_ROW_COUNT))
+    {
+      return node;
+    }
+
+  value_node = pt_make_integer_value (parser, pt_get_row_count ());
+  if (value_node == NULL)
+    {
+      PT_ERRORm (parser, node, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+
+  value_node->line_number = node->line_number;
+  value_node->column_number = node->column_number;
+  value_node->next = node->next;
+  node->next = NULL;
+  parser_free_tree (parser, node);
+
+  return value_node;
+}
+
+/*
  * pt_bind_default_session_variable () - parser_walk_tree post function: replace a session variable read in a
  *	DEFAULT with its current value
  *   return: the value node, or node itself if it is not a session variable read or on error
@@ -5042,6 +5092,13 @@ pt_check_data_default (PARSER_CONTEXT * parser, PT_NODE * data_default_list, PT_
 	    {
 	      PT_ERRORmf (parser, node_ptr, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_DEFAULT_REQUIRES_PARENS,
 			  pt_default_expr_unclassified_name (parser, node_ptr));
+	      goto end;
+	    }
+
+	  default_value = parser_walk_tree (parser, default_value, NULL, NULL, pt_bind_default_row_count, NULL);
+	  data_default->info.data_default.default_value = default_value;
+	  if (pt_has_error (parser))
+	    {
 	      goto end;
 	    }
 	  column_rules = false;
@@ -13228,6 +13285,29 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	    }
 	}
 
+      /* check for session variable assignments: a loose index scan would skip rows that assign. pt_check_order_by () can move
+       * the clauses into a derived table, which takes the flag set here */
+      {
+	PT_NODE *const clauses[] = {
+	  node->info.query.q.select.list, node->info.query.q.select.where, node->info.query.q.select.group_by,
+	  node->info.query.q.select.having, node->info.query.order_by
+	};
+	int arg[2];
+
+	arg[0] = PT_DEFINE_VARIABLE;	/* type */
+	arg[1] = 0;		/* found */
+
+	for (size_t i = 0; i < DIM (clauses); i++)
+	  {
+	    (void) parser_walk_tree (parser, clauses[i], pt_find_op_type_pre, arg, NULL, NULL);
+	  }
+
+	if (arg[1])		/* an assignment was found */
+	  {
+	    PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_DISABLE_LOOSE_SCAN);
+	  }
+      }
+
       /* check the order by */
       if (pt_check_order_by (parser, node) != NO_ERROR)
 	{
@@ -13248,21 +13328,6 @@ pt_semantic_check_local (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int
 	      node = (*check_func) (parser, node);
 	    }
 	}
-
-      /* check for session variable assignments */
-      {
-	int arg[2];
-
-	arg[0] = PT_DEFINE_VARIABLE;	/* type */
-	arg[1] = 0;		/* found */
-
-	(void) parser_walk_tree (parser, node->info.query.q.select.list, pt_find_op_type_pre, arg, NULL, NULL);
-
-	if (arg[1])		/* an assignment was found */
-	  {
-	    PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_DISABLE_LOOSE_SCAN);
-	  }
-      }
 
       node = pt_semantic_type (parser, node, info);
       break;
@@ -14170,8 +14235,8 @@ pt_dblink_dml_translate_subq (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE *
  * Note: A value bound from the source row has no place in the row unless the source SELECT selects it. Each
  *   such value is copied to the end of the select list as a hidden column, after name resolution and the
  *   semantic check, so no position, DISTINCT or single value check sees it. A local INSERT ... ON DUPLICATE KEY
- *   UPDATE adds the columns its values refer to after these checks too, at XASL generation
- *   (pt_append_assignment_references). The copies are hidden here because num_vals is counted from the visible
+ *   UPDATE adds the columns its values refer to after these checks too, before view translation
+ *   (mq_carry_odku_source_refs). The copies are hidden here because num_vals is counted from the visible
  *   columns. The copy and the value in the clause are
  *   marked (is_dblink_odku_value): XASL generation binds the value in the clause and finds the copies in the
  *   row by the mark.
@@ -17636,7 +17701,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	  query->info.query.limit = NULL;
 
 	  /* rewrite as derived table */
-	  query = mq_rewrite_aggregate_as_derived (parser, query);
+	  query = mq_rewrite_aggregate_as_derived (parser, query, true);
 	  if (query == NULL || pt_has_error (parser))
 	    {
 	      return ER_FAILED;
@@ -21166,6 +21231,139 @@ pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
 }
 
 /*
+ * pt_find_number_and_column () - find a number function and a value of the row it numbers in a condition
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in/out): PT_NUMBER_TERM_INFO
+ *   continue_walk(out):
+ *
+ * Note: a column of an outer query and a subquery that reads only outer queries are constant while the block runs, so
+ *	 they are no value of the row.
+ */
+static PT_NODE *
+pt_find_number_and_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NUMBER_TERM_INFO *info = (PT_NUMBER_TERM_INFO *) arg;
+
+  if (PT_IS_QUERY (node))
+    {
+      info->has_column |= (node->info.query.correlation_level == 1);
+      /* a number function in the subquery numbers the rows of the subquery */
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if (node->node_type == PT_NAME || node->node_type == PT_DOT_)
+    {
+      PT_NODE *name = pt_get_end_path_node (node);
+
+      info->has_column |= (pt_is_attr (name) && name->info.name.spec_id != 0 && name->info.name.correlation_level == 0);
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if (info->is_orderby_for ? PT_IS_ORDERBYNUM (node) : PT_IS_INSTNUM (node))
+    {
+      info->has_number = true;
+    }
+
+  if (info->has_number && info->has_column)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_check_number_terms () - refuse each term of a condition that holds a number function and a value of the row
+ *   return: void
+ *   parser(in):
+ *   cond(in): search condition of a block, or its ORDER BY ... FOR condition
+ *   is_orderby_for(in): true for ORDER BY ... FOR
+ *
+ * Note: a term with a column is evaluated in the scan, where ROWNUM is still the number of the rows before this one. A
+ *	 FOR term is evaluated after the sort, where a column is the one of the last row scanned. The grammar refuses
+ *	 only the mixes it sees in the operands of an expression (pt_instnum_compatibility ()), not one in the
+ *	 arguments of a function, in the condition of CASE, DECODE and IF, or with a correlated subquery.
+ */
+static void
+pt_check_number_terms (PARSER_CONTEXT * parser, PT_NODE * cond, bool is_orderby_for)
+{
+  PT_NUMBER_TERM_INFO info;
+  PT_NODE *term, *next;
+  const char *func_name = is_orderby_for ? "ORDERBY_NUM()" : "INST_NUM() or ROWNUM";
+
+  for (term = cond; term != NULL; term = next)
+    {
+      next = term->next;
+
+      if (PT_IS_EXPR_NODE_WITH_OPERATOR (term, PT_AND))
+	{
+	  pt_check_number_terms (parser, term->info.expr.arg1, is_orderby_for);
+	  pt_check_number_terms (parser, term->info.expr.arg2, is_orderby_for);
+	  continue;
+	}
+
+      info.is_orderby_for = is_orderby_for;
+      info.has_number = false;
+      info.has_column = false;
+
+      term->next = NULL;
+      (void) parser_walk_tree (parser, term, pt_find_number_and_column, &info, NULL, NULL);
+      term->next = next;
+
+      if (info.has_number && info.has_column)
+	{
+	  PT_ERRORmf2 (parser, term, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_INSTNUM_COMPATIBILITY_ERR,
+		       func_name, func_name);
+	}
+    }
+}
+
+/*
+ * pt_check_number_with_column () - check the number functions in the conditions of each block of a statement
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in):
+ *
+ * Note: GROUPBY_NUM () is not checked, HAVING evaluates it with the columns of its group. Neither is the WHERE of a
+ *	 hierarchical query, it is evaluated after the rows are numbered.
+ */
+static PT_NODE *
+pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  switch (node->node_type)
+    {
+    case PT_SELECT:
+      if (node->info.query.q.select.connect_by == NULL)
+	{
+	  pt_check_number_terms (parser, node->info.query.q.select.where, false);
+	}
+      pt_check_number_terms (parser, node->info.query.orderby_for, true);
+      break;
+
+    case PT_DELETE:
+      pt_check_number_terms (parser, node->info.delete_.search_cond, false);
+      break;
+
+    case PT_UPDATE:
+      pt_check_number_terms (parser, node->info.update.search_cond, false);
+      pt_check_number_terms (parser, node->info.update.orderby_for, true);
+      break;
+
+    case PT_MERGE:
+      pt_check_number_terms (parser, node->info.merge.update.search_cond, false);
+      pt_check_number_terms (parser, node->info.merge.insert.search_cond, false);
+      break;
+
+    default:
+      break;
+    }
+
+  return node;
+}
+
+/*
  * pt_check_where () -  do semantic checks on a node's where clause
  *   return:
  *   parser(in): the parser context
@@ -21189,6 +21387,8 @@ pt_check_where (PARSER_CONTEXT * parser, PT_NODE * node)
 	  PT_ERRORm (parser, function, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NESTED_ANALYTIC_FUNCTIONS);
 	}
     }
+
+  (void) parser_walk_tree (parser, node, pt_check_number_with_column, NULL, NULL, NULL);
 
   return node;
 }

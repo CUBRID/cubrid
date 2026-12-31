@@ -63,9 +63,6 @@ set(COMPAT_SOURCES
   ${COMPAT_DIR}/db_virt.c
   ${COMPAT_DIR}/dbtype_function.c
   )
-set(COMPAT_SOURCES_C
-  ${COMPAT_DIR}/dbtype_function.c
-  )
 
 set(BASE_SOURCES
   ${BASE_DIR}/bit.c
@@ -157,6 +154,7 @@ set(BASE_HEADERS
   ${BASE_DIR}/lockfree_transaction_table.hpp
   ${BASE_DIR}/lockfree_transaction_system.hpp
   ${BASE_DIR}/mem_block.hpp
+  ${BASE_DIR}/alloc_error.hpp
   ${BASE_DIR}/memory_private_allocator.cpp
   ${BASE_DIR}/msgcat_set_log.hpp
   ${BASE_DIR}/packable_object.hpp
@@ -502,7 +500,6 @@ set(TRANSACTION_SOURCES
   ${TRANSACTION_DIR}/transaction_sr.c
   ${TRANSACTION_DIR}/transaction_exec_token.cpp
   ${TRANSACTION_DIR}/transaction_transient.cpp
-  ${TRANSACTION_DIR}/wait_for_graph.c
   )
 set(TRANSACTION_HEADERS
   ${TRANSACTION_DIR}/client_credentials.hpp
@@ -745,7 +742,6 @@ SET_SOURCE_FILES_PROPERTIES(
 SET_SOURCE_FILES_PROPERTIES(
   ${CSQL_GRAMMAR_OUTPUT}
   ${CSQL_LEXER_OUTPUT}
-  ${COMPAT_SOURCES_C}
   PROPERTIES LANGUAGE C
   )
 
@@ -757,7 +753,6 @@ add_library(cubridsa SHARED
   ${BASE_HEADERS}
   ${COMMUNICATION_SOURCES}
   ${COMPAT_SOURCES}
-  ${COMPAT_SOURCES_C}
   ${CONNECTION_SOURCES}
   ${CONNECTION_HEADERS}
   ${CONNECTION_TCP_SOURCE}
