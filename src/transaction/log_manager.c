@@ -6050,12 +6050,15 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 TRAN_STATE
 log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
 {
+#if !defined (NDEBUG)
   const bool was_prepared = LOG_ISTRAN_2PC_PREPARE (tdes);
+#endif /* !NDEBUG */
 
   qmgr_clear_trans_wakeup (thread_p, tdes->tran_index, false, true);
 
   tdes->state = TRAN_UNACTIVE_ABORTED;
 
+#if !defined (NDEBUG)
   if (was_prepared)
     {
       /* lets a test run a checkpoint while a prepared branch is aborted but has not undone anything yet. the test
@@ -6063,6 +6066,7 @@ log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
       int hold_seconds = 30;
       (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD, &hold_seconds, FI_INIT_STATE);
     }
+#endif /* !NDEBUG */
 
   /* destroy transaction's temporary files */
   file_tempcache_drop_tran_temp_files (thread_p);

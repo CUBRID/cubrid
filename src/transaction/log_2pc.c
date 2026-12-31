@@ -2005,11 +2005,13 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   tdes->prepare_restored = false;
   start_lsa = prior_lsa_next_record (thread_p, node, tdes);
 
+#if !defined (NDEBUG)
   {
     /* lets a test run a checkpoint between the append of the prepare record and its flush */
     int hold_seconds = 30;
     (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_2PC_PREPARE_HOLD, &hold_seconds, FI_INIT_STATE);
   }
+#endif /* !NDEBUG */
 
   if (acq_locks.locks != NULL)
     {

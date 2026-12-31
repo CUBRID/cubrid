@@ -12368,7 +12368,6 @@ int
   (heap_attrinfo_start) (THREAD_ENTRY * thread_p, const OID * class_oid, int requested_num_attrs,
 			 const ATTR_ID * attrids, HEAP_CACHE_ATTRINFO * attr_info)
 {
-  HEAP_ATTRVALUE *value;	/* Disk value Attr info for a particular attr */
   bool getall;			/* Want all attribute values */
   int i = 0;
   int ret = NO_ERROR;
@@ -19137,7 +19136,6 @@ heap_attrinfo_start_with_index (THREAD_ENTRY * thread_p, OID * class_oid, RECDES
   int classrepr_cacheindex = -1;
   OR_ATTRIBUTE *search_attrepr;
   int i, j;
-  HEAP_ATTRVALUE *value;	/* Disk value Attr info for a particular attr */
   int *num_btids;
   OR_INDEX *indexp;
 

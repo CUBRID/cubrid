@@ -541,8 +541,10 @@ vacuum_block_data_buffer *vacuum_Block_data_buffer = NULL;
  * That boot needs the TDE key. Without it the function does not read the log, and the refused blocks are lost. */
 static std::atomic<VACUUM_LOG_BLOCKID> vacuum_Handoff_stopped_blockid { VACUUM_NULL_LOG_BLOCKID };
 
+#if defined (SERVER_MODE) || defined (CUBRID_UNIT_TEST_ENABLED)
 /* How often the vacuum master repeats that the handoff is stopped. */
 static int vacuum_Handoff_stopped_alert_interval_msec = 10 * 60 * 1000;
+#endif /* SERVER_MODE || CUBRID_UNIT_TEST_ENABLED */
 /* *INDENT-ON* */
 
 /* A lock free queue of vacuum jobs. Master will add jobs based on vacuum data
