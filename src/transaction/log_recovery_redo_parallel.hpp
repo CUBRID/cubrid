@@ -319,6 +319,7 @@ namespace cublog
       reusable_jobs_stack &operator = (reusable_jobs_stack &&) = delete;
 
       void initialize (std::size_t a_push_task_count);
+      void reset ();
 
       redo_job_impl *blocking_pop (perf_stats &a_rcv_redo_perf_stat);
       void push (std::size_t a_task_idx, redo_job_impl *a_job);

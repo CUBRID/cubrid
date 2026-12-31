@@ -4023,6 +4023,7 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
   }
   if (parallel_recovery_redo == nullptr)
     {
+      reusable_jobs.reset ();
       _er_log_debug (ARG_FILE_LINE, "parallel recovery redo fell back to serial redo due to shared_memory_limit\n");
       er_clear ();
     }

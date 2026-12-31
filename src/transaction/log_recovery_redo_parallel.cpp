@@ -19,6 +19,7 @@
 #include "log_recovery_redo_parallel.hpp"
 
 #include "log_manager.h"
+#include "scope_exit.hpp"
 #include "vpid.hpp"
 
 #include <cstdio>
@@ -124,6 +125,9 @@ namespace cublog
 
       bool is_idle () const;
 
+      inline void mark_active ();
+      inline void cancel_unstarted ();
+
       inline void push_job (redo_parallel::redo_job_base *a_job);
       inline void notify_adding_finished ();
 
@@ -150,10 +154,12 @@ namespace cublog
       log_rv_redo_context m_redo_context;
 
       redo_job_vector_t m_produce_vec;
+      redo_job_vector_t m_consume_vec;
       mutable std::mutex m_produce_vec_mtx;
       std::condition_variable m_produce_vec_cv;
 
       bool m_adding_finished;
+      bool m_started;
 
       /* minimum still-to-be-applied (not-applied) log_lsa for a single log applying task
        * scenarios:
@@ -203,47 +209,65 @@ namespace cublog
     , m_perf_stats { perf_stats_is_active_for_async (), m_perf_stats_definition }
     , m_redo_context { copy_context }
     , m_produce_vec (shmem_heap_id (SHMEM_ID_LOG_RECOVERY))
+    , m_consume_vec (shmem_heap_id (SHMEM_ID_LOG_RECOVERY))
     , m_adding_finished { false }
+    , m_started { false }
     , m_unapplied_log_lsa { MAX_LSA }
   {
-    // important to set this at this moment and not when execution begins
-    // to circumvent race conditions where all tasks haven't yet started work
-    // while already bookkeeping is being checked
-    m_task_state_bookkeeping.set_active (m_task_idx);
-
     m_produce_vec.reserve (PARALLEL_REDO_JOB_VECTOR_RESERVE_SIZE);
+    m_consume_vec.reserve (PARALLEL_REDO_JOB_VECTOR_RESERVE_SIZE);
   }
 
   redo_parallel::redo_task::~redo_task ()
   {
-    assert (m_adding_finished); // unguarded read
-    assert (is_idle ());
+    if (m_started)
+      {
+	assert (m_adding_finished); // unguarded read
+	assert (is_idle ());
+      }
+  }
+
+  inline void
+  redo_parallel::redo_task::mark_active ()
+  {
+    m_task_state_bookkeeping.set_active (m_task_idx);
+    m_started = true;
+  }
+
+  inline void
+  redo_parallel::redo_task::cancel_unstarted ()
+  {
+    if (m_started)
+      {
+	m_task_state_bookkeeping.set_inactive (m_task_idx);
+	m_started = false;
+      }
   }
 
   void
   redo_parallel::redo_task::execute (context_type &context)
   {
-    redo_job_vector_t jobs_vec (shmem_heap_id (SHMEM_ID_LOG_RECOVERY));
-    // according to spec, reserved size survives clearing of the vector
-    // which should help to only allocate/reserve once
-    jobs_vec.reserve (PARALLEL_REDO_JOB_VECTOR_RESERVE_SIZE);
+    auto inactive_guard = make_scope_exit ([this] ()
+    {
+      m_task_state_bookkeeping.set_inactive (m_task_idx);
+    });
 
     for ( ; ; )
       {
 	bool adding_finished { false };
-	pop_jobs (jobs_vec, adding_finished);
+	pop_jobs (m_consume_vec, adding_finished);
 	m_perf_stats.time_and_increment (cublog::PERF_STAT_ID_PARALLEL_POP);
-	if (jobs_vec.empty () && adding_finished)
+	if (m_consume_vec.empty () && adding_finished)
 	  {
 	    // do not finish before executing all jobs
 	    break;
 	  }
 	else
 	  {
-	    assert (!jobs_vec.empty ());
+	    assert (!m_consume_vec.empty ());
 
 	    THREAD_ENTRY *const thread_entry = &context;
-	    for (auto &job : jobs_vec)
+	    for (auto &job : m_consume_vec)
 	      {
 		if (m_do_monitor_unapplied_log_lsa)
 		  {
@@ -258,13 +282,11 @@ namespace cublog
 	    // pointers still present in the vector are either:
 	    //  - already passed on to the reusable job container
 	    //  - dangling, as they have deleted themselves
-	    jobs_vec.clear ();
+	    m_consume_vec.clear ();
 	  }
       }
 
-    assert (jobs_vec.empty ());
-
-    m_task_state_bookkeeping.set_inactive (m_task_idx);
+    assert (m_consume_vec.empty ());
   }
 
   void
@@ -609,10 +631,24 @@ namespace cublog
   {
     assert (a_task_count > 0);
 
+    /* Allocate all task buffers before creating or starting any worker thread so a limit refusal falls back
+     * to serial redo without freeing live tasks. */
+    m_redo_tasks.reserve (a_task_count);
+    for (unsigned task_idx = 0; task_idx < a_task_count; ++task_idx)
+      {
+	auto task = std::make_unique<redo_parallel::redo_task> (task_idx, a_do_monitor_min_unapplied_log_lsa,
+		    m_task_state_bookkeeping, copy_context);
+	m_redo_tasks.push_back (std::move (task));
+      }
+
     const thread_type tt = TT_RECOVERY;
     m_pool_entry_manager = std::make_unique<cubthread::system_worker_entry_manager> (tt);
 
     do_init_worker_pool (a_task_count);
+    if (m_worker_pool == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
     do_init_tasks (a_task_count, a_do_monitor_min_unapplied_log_lsa, copy_context);
   }
 
@@ -668,21 +704,45 @@ namespace cublog
   }
 
   void
-  redo_parallel::do_init_tasks (std::size_t a_task_count, bool a_do_monitor_unapplied_log_lsa,
-				const log_rv_redo_context &copy_context)
+  redo_parallel::do_init_tasks (std::size_t a_task_count, bool, const log_rv_redo_context &)
   {
     assert (a_task_count > 0);
     assert (m_worker_pool != nullptr);
+    assert (m_redo_tasks.size () == a_task_count);
 
-    for (unsigned task_idx = 0; task_idx < a_task_count; ++task_idx)
+    unsigned started_count = 0;
+    try
       {
-	auto task = std::make_unique<redo_parallel::redo_task> (task_idx, a_do_monitor_unapplied_log_lsa,
-		    m_task_state_bookkeeping, copy_context);
-	m_worker_pool->execute (task.get (), {});
-	m_redo_tasks.push_back (std::move (task));
-      }
+	for (unsigned task_idx = 0; task_idx < a_task_count; ++task_idx)
+	  {
+	    redo_task *task = m_redo_tasks[task_idx].get ();
+	    task->mark_active ();
+	    try
+	      {
+		m_worker_pool->execute (task, {});
+	      }
+	    catch (...)
+	      {
+		task->cancel_unstarted ();
+		throw;
+	      }
+	    ++started_count;
+	  }
 
-    m_min_unapplied_log_lsa_calculation.start ();
+	m_min_unapplied_log_lsa_calculation.start ();
+      }
+    catch (...)
+      {
+	for (unsigned j = 0; j < started_count; ++j)
+	  {
+	    m_redo_tasks[j]->notify_adding_finished ();
+	  }
+	m_task_state_bookkeeping.wait_for_termination ();
+	m_worker_pool->stop_execution ();
+	cubthread::manager *thread_manager = cubthread::get_manager ();
+	thread_manager->destroy_worker_pool (m_worker_pool);
+	throw;
+      }
   }
 
   void
@@ -858,12 +918,21 @@ namespace cublog
       }
     catch (...)
       {
-	m_per_task_push_jobs_vec.clear ();
-	m_push_jobs.clear ();
-	m_pop_jobs.clear ();
-	m_job_pool.clear ();
+	reset ();
 	throw;
       }
+  }
+
+  void reusable_jobs_stack::reset ()
+  {
+    m_per_task_push_jobs_vec.clear ();
+    m_per_task_push_jobs_vec.shrink_to_fit ();
+    m_push_jobs.clear ();
+    m_push_jobs.shrink_to_fit ();
+    m_pop_jobs.clear ();
+    m_pop_jobs.shrink_to_fit ();
+    m_job_pool.clear ();
+    m_job_pool.shrink_to_fit ();
   }
 
   reusable_jobs_stack::~reusable_jobs_stack ()
