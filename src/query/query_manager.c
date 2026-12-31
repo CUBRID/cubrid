@@ -163,7 +163,9 @@ QMGR_QUERY_TABLE qmgr_Query_table = { NULL, 0, NULL,
 };
 
 /* the last number given to a query (QMGR_QUERY_ENTRY::alloc_no) */
+// *INDENT-OFF*
 static std::atomic<UINT64> qmgr_Last_alloc_no { 0 };
+// *INDENT-ON*
 
 #if !defined(SERVER_MODE)
 static struct drand48_data qmgr_rand_buf;
