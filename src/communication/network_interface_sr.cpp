@@ -10013,7 +10013,10 @@ sprm_server_get_force_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char
   ptr = or_pack_int (reply, area_size);
   ptr = or_pack_int (ptr, er_errid ());
 
-  (void) sysprm_pack_assign_values (area, change_values);
+  if (area != NULL)
+    {
+      (void) sysprm_pack_assign_values (area, change_values);
+    }
 
   auto deleter = [buffer = area]() noexcept
   {

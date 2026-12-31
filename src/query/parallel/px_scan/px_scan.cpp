@@ -40,6 +40,7 @@
 #include "file_manager.h"			/* file_get_num_user_pages */
 #include "system_parameter.h"			/* prm_get_integer_value */
 #include "memory_segment.h"
+#include "alloc_error.hpp"
 #include "thread_manager.hpp"			/* cubthread::system_core_count */
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -500,22 +501,37 @@ extern "C"
 	    break;
 	  }
 
-	scan_id->s.phsid.manager = placement_new ((manager_type *) scan_id->s.phsid.manager, thread_p, query_id, scan_id, xasl,
-				   num_parallel_threads, *class_hfid, *class_oid, vd, (bool) fixed_scan, (bool) grouped_scan, cached_scan,
-				   worker_manager_p);
-	assert (scan_id->s.phsid.manager != nullptr);
-
-	((manager_type *) scan_id->s.phsid.manager)->set_page_list (page_list);
-	error = ((manager_type *) scan_id->s.phsid.manager)->open ();
-	if (error != NO_ERROR)
+	bool constructed = false;
+	try
 	  {
-	    /* cleanup */
-	    ((manager_type *) scan_id->s.phsid.manager)->~manager (); /* will release worker_manager_p */
-	    db_private_free_and_init (thread_p, scan_id->s.phsid.manager);
-	    worker_manager_p = nullptr;
+	    scan_id->s.phsid.manager = placement_new ((manager_type *) scan_id->s.phsid.manager, thread_p, query_id,
+				       scan_id, xasl, num_parallel_threads, *class_hfid, *class_oid, vd,
+				       (bool) fixed_scan, (bool) grouped_scan, cached_scan, worker_manager_p);
+	    constructed = true;
+	    assert (scan_id->s.phsid.manager != nullptr);
 
-	    assert_release_error (er_errid () != NO_ERROR);
-	    error = er_errid ();
+	    ((manager_type *) scan_id->s.phsid.manager)->set_page_list (page_list);
+	    error = ((manager_type *) scan_id->s.phsid.manager)->open ();
+	    if (error != NO_ERROR)
+	      {
+		/* cleanup */
+		((manager_type *) scan_id->s.phsid.manager)->~manager (); /* will release worker_manager_p */
+		db_private_free_and_init (thread_p, scan_id->s.phsid.manager);
+		worker_manager_p = nullptr;
+
+		assert_release_error (er_errid () != NO_ERROR);
+		error = er_errid ();
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    if (constructed)
+	      {
+		((manager_type *) scan_id->s.phsid.manager)->~manager (); /* will release worker_manager_p */
+		worker_manager_p = nullptr;
+	      }
+	    db_private_free_and_init (thread_p, scan_id->s.phsid.manager);
+	    error = cubmem::ensure_out_of_memory_error ();
 	  }
 
 	break;
@@ -534,22 +550,37 @@ extern "C"
 	    break;
 	  }
 
-	scan_id->s.phsid.manager = placement_new ((manager_type *) scan_id->s.phsid.manager, thread_p, query_id, scan_id, xasl,
-				   num_parallel_threads, *class_hfid, *class_oid, vd, (bool) fixed_scan, (bool) grouped_scan, cached_scan,
-				   worker_manager_p);
-	assert (scan_id->s.phsid.manager != nullptr);
-
-	((manager_type *) scan_id->s.phsid.manager)->set_page_list (page_list);
-	error = ((manager_type *) scan_id->s.phsid.manager)->open ();
-	if (error != NO_ERROR)
+	bool constructed = false;
+	try
 	  {
-	    /* cleanup */
-	    ((manager_type *) scan_id->s.phsid.manager)->~manager (); /* will release worker_manager_p */
-	    db_private_free_and_init (thread_p, scan_id->s.phsid.manager);
-	    worker_manager_p = nullptr;
+	    scan_id->s.phsid.manager = placement_new ((manager_type *) scan_id->s.phsid.manager, thread_p, query_id,
+				       scan_id, xasl, num_parallel_threads, *class_hfid, *class_oid, vd,
+				       (bool) fixed_scan, (bool) grouped_scan, cached_scan, worker_manager_p);
+	    constructed = true;
+	    assert (scan_id->s.phsid.manager != nullptr);
 
-	    assert_release_error (er_errid () != NO_ERROR);
-	    error = er_errid ();
+	    ((manager_type *) scan_id->s.phsid.manager)->set_page_list (page_list);
+	    error = ((manager_type *) scan_id->s.phsid.manager)->open ();
+	    if (error != NO_ERROR)
+	      {
+		/* cleanup */
+		((manager_type *) scan_id->s.phsid.manager)->~manager (); /* will release worker_manager_p */
+		db_private_free_and_init (thread_p, scan_id->s.phsid.manager);
+		worker_manager_p = nullptr;
+
+		assert_release_error (er_errid () != NO_ERROR);
+		error = er_errid ();
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    if (constructed)
+	      {
+		((manager_type *) scan_id->s.phsid.manager)->~manager (); /* will release worker_manager_p */
+		worker_manager_p = nullptr;
+	      }
+	    db_private_free_and_init (thread_p, scan_id->s.phsid.manager);
+	    error = cubmem::ensure_out_of_memory_error ();
 	  }
 
 	break;
@@ -568,22 +599,37 @@ extern "C"
 	    break;
 	  }
 
-	scan_id->s.phsid.manager = placement_new ((manager_type *) scan_id->s.phsid.manager, thread_p, query_id, scan_id, xasl,
-				   num_parallel_threads, *class_hfid, *class_oid, vd, (bool) fixed_scan, (bool) grouped_scan, cached_scan,
-				   worker_manager_p);
-	assert (scan_id->s.phsid.manager != nullptr);
-
-	((manager_type *) scan_id->s.phsid.manager)->set_page_list (page_list);
-	error = ((manager_type *) scan_id->s.phsid.manager)->open ();
-	if (error != NO_ERROR)
+	bool constructed = false;
+	try
 	  {
-	    /* cleanup */
-	    ((manager_type *) scan_id->s.phsid.manager)->~manager (); /* will release worker_manager_p */
-	    db_private_free_and_init (thread_p, scan_id->s.phsid.manager);
-	    worker_manager_p = nullptr;
+	    scan_id->s.phsid.manager = placement_new ((manager_type *) scan_id->s.phsid.manager, thread_p, query_id,
+				       scan_id, xasl, num_parallel_threads, *class_hfid, *class_oid, vd,
+				       (bool) fixed_scan, (bool) grouped_scan, cached_scan, worker_manager_p);
+	    constructed = true;
+	    assert (scan_id->s.phsid.manager != nullptr);
 
-	    assert_release_error (er_errid () != NO_ERROR);
-	    error = er_errid ();
+	    ((manager_type *) scan_id->s.phsid.manager)->set_page_list (page_list);
+	    error = ((manager_type *) scan_id->s.phsid.manager)->open ();
+	    if (error != NO_ERROR)
+	      {
+		/* cleanup */
+		((manager_type *) scan_id->s.phsid.manager)->~manager (); /* will release worker_manager_p */
+		db_private_free_and_init (thread_p, scan_id->s.phsid.manager);
+		worker_manager_p = nullptr;
+
+		assert_release_error (er_errid () != NO_ERROR);
+		error = er_errid ();
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    if (constructed)
+	      {
+		((manager_type *) scan_id->s.phsid.manager)->~manager (); /* will release worker_manager_p */
+		worker_manager_p = nullptr;
+	      }
+	    db_private_free_and_init (thread_p, scan_id->s.phsid.manager);
+	    error = cubmem::ensure_out_of_memory_error ();
 	  }
 
 	break;
@@ -978,21 +1024,36 @@ extern "C"
 	    break;
 	  }
 
-	local_manager = placement_new ((manager_type *) local_manager,
-				       thread_p, query_id, scan_id, xasl,
-				       num_parallel_threads, null_hfid, null_oid, vd,
-				       false, false, false, worker_manager_p, list_id);
-	assert (local_manager != nullptr);
-
-	error = ((manager_type *) local_manager)->open ();
-	if (error != NO_ERROR)
+	bool constructed = false;
+	try
 	  {
-	    ((manager_type *) local_manager)->~manager ();
-	    db_private_free_and_init (thread_p, local_manager);
-	    worker_manager_p = nullptr;
+	    local_manager = placement_new ((manager_type *) local_manager,
+					   thread_p, query_id, scan_id, xasl,
+					   num_parallel_threads, null_hfid, null_oid, vd,
+					   false, false, false, worker_manager_p, list_id);
+	    constructed = true;
+	    assert (local_manager != nullptr);
 
-	    assert_release_error (er_errid () != NO_ERROR);
-	    error = er_errid ();
+	    error = ((manager_type *) local_manager)->open ();
+	    if (error != NO_ERROR)
+	      {
+		((manager_type *) local_manager)->~manager ();
+		db_private_free_and_init (thread_p, local_manager);
+		worker_manager_p = nullptr;
+
+		assert_release_error (er_errid () != NO_ERROR);
+		error = er_errid ();
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    if (constructed)
+	      {
+		((manager_type *) local_manager)->~manager ();
+		worker_manager_p = nullptr;
+	      }
+	    db_private_free_and_init (thread_p, local_manager);
+	    error = cubmem::ensure_out_of_memory_error ();
 	  }
 
 	break;
@@ -1011,21 +1072,36 @@ extern "C"
 	    break;
 	  }
 
-	local_manager = placement_new ((manager_type *) local_manager,
-				       thread_p, query_id, scan_id, xasl,
-				       num_parallel_threads, null_hfid, null_oid, vd,
-				       false, false, false, worker_manager_p, list_id);
-	assert (local_manager != nullptr);
-
-	error = ((manager_type *) local_manager)->open ();
-	if (error != NO_ERROR)
+	bool constructed = false;
+	try
 	  {
-	    ((manager_type *) local_manager)->~manager ();
-	    db_private_free_and_init (thread_p, local_manager);
-	    worker_manager_p = nullptr;
+	    local_manager = placement_new ((manager_type *) local_manager,
+					   thread_p, query_id, scan_id, xasl,
+					   num_parallel_threads, null_hfid, null_oid, vd,
+					   false, false, false, worker_manager_p, list_id);
+	    constructed = true;
+	    assert (local_manager != nullptr);
 
-	    assert_release_error (er_errid () != NO_ERROR);
-	    error = er_errid ();
+	    error = ((manager_type *) local_manager)->open ();
+	    if (error != NO_ERROR)
+	      {
+		((manager_type *) local_manager)->~manager ();
+		db_private_free_and_init (thread_p, local_manager);
+		worker_manager_p = nullptr;
+
+		assert_release_error (er_errid () != NO_ERROR);
+		error = er_errid ();
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    if (constructed)
+	      {
+		((manager_type *) local_manager)->~manager ();
+		worker_manager_p = nullptr;
+	      }
+	    db_private_free_and_init (thread_p, local_manager);
+	    error = cubmem::ensure_out_of_memory_error ();
 	  }
 
 	break;
@@ -1535,20 +1611,35 @@ extern "C"
 	    break;
 	  }
 
-	local_manager = placement_new ((manager_type *) local_manager,
-				       thread_p, query_id, scan_id, xasl,
-				       num_parallel_threads, class_hfid, class_oid, vd,
-				       false, false, false, worker_manager_p, nullptr, saved_indx_info);
-	assert (local_manager != nullptr);
-
-	error = ((manager_type *) local_manager)->open ();
-	if (error != NO_ERROR)
+	bool constructed = false;
+	try
 	  {
-	    ((manager_type *) local_manager)->~manager ();
-	    db_private_free_and_init (thread_p, local_manager);
-	    worker_manager_p = nullptr;
+	    local_manager = placement_new ((manager_type *) local_manager,
+					   thread_p, query_id, scan_id, xasl,
+					   num_parallel_threads, class_hfid, class_oid, vd,
+					   false, false, false, worker_manager_p, nullptr, saved_indx_info);
+	    constructed = true;
+	    assert (local_manager != nullptr);
 
-	    error = er_errid ();
+	    error = ((manager_type *) local_manager)->open ();
+	    if (error != NO_ERROR)
+	      {
+		((manager_type *) local_manager)->~manager ();
+		db_private_free_and_init (thread_p, local_manager);
+		worker_manager_p = nullptr;
+
+		error = er_errid ();
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    if (constructed)
+	      {
+		((manager_type *) local_manager)->~manager ();
+		worker_manager_p = nullptr;
+	      }
+	    db_private_free_and_init (thread_p, local_manager);
+	    error = cubmem::ensure_out_of_memory_error ();
 	  }
 
 	break;

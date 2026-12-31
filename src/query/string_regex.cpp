@@ -371,51 +371,75 @@ namespace cubregex
     if (cr)
       {
 	shmem_delete (SHMEM_ID_XCACHE_META, cr);
+	cr = NULL;
       }
 
+    compiled_regex *new_cr = NULL;
 #if defined (SERVER_MODE)
-    cr = cubmem::alloc_new<compiled_regex> (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
-    if (cr == NULL)
+    new_cr = cubmem::alloc_new<compiled_regex> (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
+    if (new_cr == NULL)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (compiled_regex));
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
-    cr->type = type;
-    cr->compiled = cubmem::alloc_new<compiled_regex_object> (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
-    if (cr->compiled != NULL)
+    new_cr->type = type;
+    new_cr->compiled = cubmem::alloc_new<compiled_regex_object> (shmem_get_heap_id (SHMEM_ID_XCACHE_META));
+    if (new_cr->compiled != NULL)
       {
-	*cr->compiled = compiled_regex_object { nullptr };
+	*new_cr->compiled = compiled_regex_object { nullptr };
       }
-    if (cr->compiled == NULL)
+    if (new_cr->compiled == NULL)
       {
-	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_XCACHE_META), cr);
-	cr = NULL;
+	cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_XCACHE_META), new_cr);
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (compiled_regex_object));
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
 #else
-    cr = new compiled_regex ();
-    cr->type = type;
-    cr->compiled = new compiled_regex_object { nullptr };
+    new_cr = new compiled_regex ();
+    new_cr->type = type;
+    new_cr->compiled = new compiled_regex_object { nullptr };
 #endif
-    cr->pattern.assign (pattern_string.data (), pattern_string.size ());
-    cr->flags = opt_flag;
-    cr->codeset = collation->codeset;
-
-    switch (cr->type)
+    try
       {
-      case engine_type::LIB_CPPSTD:
-	error = std_compile (cr, collation);
-	break;
-      case engine_type::LIB_RE2:
-	error = re2_compile (cr);
-	break;
-      default:
-	assert (false);
-	error = ER_FAILED;
-	break;
+	new_cr->pattern.assign (pattern_string.data (), pattern_string.size ());
+	new_cr->flags = opt_flag;
+	new_cr->codeset = collation->codeset;
+
+	switch (new_cr->type)
+	  {
+	  case engine_type::LIB_CPPSTD:
+	    error = std_compile (new_cr, collation);
+	    break;
+	  case engine_type::LIB_RE2:
+	    error = re2_compile (new_cr);
+	    break;
+	  default:
+	    assert (false);
+	    error = ER_FAILED;
+	    break;
+	  }
+      }
+    catch (const std::bad_alloc &)
+      {
+#if defined (SERVER_MODE)
+	shmem_delete (SHMEM_ID_XCACHE_META, new_cr);
+#else
+	delete new_cr;
+#endif
+	throw;
       }
 
+    if (error != NO_ERROR)
+      {
+#if defined (SERVER_MODE)
+	shmem_delete (SHMEM_ID_XCACHE_META, new_cr);
+#else
+	delete new_cr;
+#endif
+	return error;
+      }
+
+    cr = new_cr;
     return error;
   }
 
