@@ -301,6 +301,10 @@ extern void *shmem_heap_alloc_aligned_unlimited (shmem_id_t id, size_t alignment
  * topop so std::bad_alloc cannot stop the server.
  */
 extern void *shmem_heap_alloc_limited (shmem_id_t id, size_t size);
+/* For memory that its owner keeps until the server ends, such as the entries of the row locks. It is refused earlier than
+ * the others: half of what the limit has above the startup minimum, 16 MiB at most, stays free. Without it the server
+ * would refuse all new work for good, although no transaction is left. */
+extern void *shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size);
 extern void *shmem_heap_calloc_limited (shmem_id_t id, size_t num, size_t size);
 extern void *shmem_heap_realloc_limited (shmem_id_t id, void *ptr, size_t new_size);
 extern char *shmem_heap_strdup_limited (shmem_id_t id, const char *str);

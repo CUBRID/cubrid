@@ -986,6 +986,7 @@ enum
 };
 
 #define SHMEM_LARGE_REFUSE_THRESHOLD ((size_t) (1U * 1024U * 1024U))
+#define SHMEM_NEW_WORK_ROOM_MAX_BYTES ((size_t) (16U * 1024U * 1024U))
 
 #if !defined (CS_MODE)
 /* ==========================================================================
@@ -6424,9 +6425,9 @@ shmem_pool_set_mask (shmem_pool_t * pool, uint32_t slot, uint64_t mask)
 }
 
 static bool shmem_try_charge (size_t bytes);
-static bool shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve);
+static bool shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve, size_t room);
 static void shmem_uncharge (size_t bytes);
-static MEMSEG_NOINLINE_COLD bool shmem_reclaim_and_charge (size_t bytes);
+static MEMSEG_NOINLINE_COLD bool shmem_reclaim_and_charge (size_t bytes, size_t room);
 static bool shmem_count_if_never_refused (size_t bytes);
 
 /* Of the last shared allocation of this thread that needed new memory. */
@@ -6436,7 +6437,7 @@ static char *
 shmem_arena_map (size_t size, void **raw_base, size_t * raw_size)
 {
   tl_Shmem_refused = false;
-  if (!shmem_try_charge (size) && !shmem_count_if_never_refused (size) && !shmem_reclaim_and_charge (size))
+  if (!shmem_try_charge (size) && !shmem_count_if_never_refused (size) && !shmem_reclaim_and_charge (size, 0U))
     {
       shmem_set_limit_error (ARG_FILE_LINE, size);
       return NULL;
@@ -8484,7 +8485,7 @@ shmem_maybe_wake_proactive (int64_t next, size_t limit)
 }
 
 static bool
-shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve)
+shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve, size_t room)
 {
   if (bytes == 0U)
     {
@@ -8521,7 +8522,7 @@ shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve)
     }
   size_t dba_res = __atomic_load_n (&g_shmem_limit.dba_reserve_bytes, __ATOMIC_ACQUIRE);
   size_t rv_res = __atomic_load_n (&g_shmem_limit.rv_reserve_bytes, __ATOMIC_ACQUIRE);
-  size_t withhold = 0U;
+  size_t withhold = room;
   if (dba_res > 0U && !shmem_caller_is_dba_emergency ())
     {
       withhold += dba_res;
@@ -8562,7 +8563,7 @@ shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve)
 static bool
 shmem_try_charge (size_t bytes)
 {
-  return shmem_try_charge_ex (bytes, false);
+  return shmem_try_charge_ex (bytes, false, 0U);
 }
 
 static inline bool
@@ -8886,8 +8887,19 @@ shmem_admit_request_limited (size_t est_bytes)
   return false;
 }
 
+/* What shmem_heap_alloc_limited_keep_room () leaves below the mark at which the gate refuses new work. */
+static size_t
+shmem_get_new_work_room (void)
+{
+  size_t limit = __atomic_load_n (&g_shmem_limit.limit_bytes, __ATOMIC_ACQUIRE);
+  size_t min_req = __atomic_load_n (&g_shmem_limit.min_required_bytes, __ATOMIC_ACQUIRE);
+
+  return (limit > min_req) ? MIN (SHMEM_NEW_WORK_ROOM_MAX_BYTES, (limit - min_req) / 2U) : 0U;
+}
+
+/* room(in): what must still be free after the charge */
 static MEMSEG_NOINLINE_COLD bool
-shmem_reclaim_and_charge (size_t bytes)
+shmem_reclaim_and_charge (size_t bytes, size_t room)
 {
   if (__atomic_load_n (&g_shmem_evict_tid, __ATOMIC_RELAXED) == memseg_self_tid ())
     {
@@ -8899,12 +8911,12 @@ shmem_reclaim_and_charge (size_t bytes)
     {
       return false;
     }
-  if (limit > 0U && !shmem_request_can_fit (bytes, limit))
+  if (limit > 0U && !shmem_request_can_fit (bytes + room, limit))
     {
       return false;
     }
   shmem_trim_tier1 ();
-  if (shmem_try_charge (bytes))
+  if (shmem_try_charge_ex (bytes, false, room))
     {
       return true;
     }
@@ -8915,23 +8927,24 @@ shmem_reclaim_and_charge (size_t bytes)
     }
   for (int round = 0; round < SHMEM_EVICT_ROUNDS; round++)
     {
-      if (limit > 0U && !shmem_request_can_fit (bytes, limit))
+      if (limit > 0U && !shmem_request_can_fit (bytes + room, limit))
 	{
 	  break;
 	}
       uint64_t seen_gen = shmem_get_evict_gen_a ();
-      if (!cb (true, seen_gen, bytes))
+      if (!cb (true, seen_gen, bytes + room))
 	{
 	  break;
 	}
       shmem_trim_tier1 ();
-      if (shmem_try_charge (bytes))
+      if (shmem_try_charge_ex (bytes, false, room))
 	{
 	  return true;
 	}
     }
   shmem_dba_claim_cb_t claim_cb = __atomic_load_n (&g_shmem_dba_claim_cb, __ATOMIC_ACQUIRE);
-  if (claim_cb != NULL && claim_cb (bytes))
+  /* the slot of the DBA does not help a caller that must leave more than it */
+  if (room == 0U && claim_cb != NULL && claim_cb (bytes))
     {
       if (shmem_try_charge (bytes))
 	{
@@ -8988,14 +9001,14 @@ shmem_rv_wait_and_charge (shmem_heap_t * heap, shmem_shard_t * sh, size_t req_ch
 	      break;
 	    }
 	}
-      if (shmem_try_charge (min_ext_sz) || shmem_try_charge_ex (min_ext_sz, true))
+      if (shmem_try_charge (min_ext_sz) || shmem_try_charge_ex (min_ext_sz, true, 0U))
 	{
 	  ok = true;
 	  break;
 	}
       shmem_wake_evict_async (min_ext_sz);
       pthread_mutex_lock (&g_shmem_rv_wait_mutex);
-      if (shmem_try_charge_ex (min_ext_sz, true))
+      if (shmem_try_charge_ex (min_ext_sz, true, 0U))
 	{
 	  pthread_mutex_unlock (&g_shmem_rv_wait_mutex);
 	  ok = true;
@@ -9036,7 +9049,7 @@ shmem_try_charge_external_limited (size_t bytes, bool allow_reclaim)
     {
       return true;
     }
-  if (allow_reclaim && shmem_reclaim_and_charge (bytes))
+  if (allow_reclaim && shmem_reclaim_and_charge (bytes, 0U))
     {
       return true;
     }
@@ -9337,7 +9350,7 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
 	      if (!shmem_try_charge (map_sz))
 		{
 		  shmem_wake_evict_async (map_sz);
-		  if (shmem_try_charge_ex (map_sz, true))
+		  if (shmem_try_charge_ex (map_sz, true, 0U))
 		    {
 		      __atomic_fetch_add (&g_shmem_limit.reclaim_epoch, 1ULL, __ATOMIC_ACQ_REL);
 		    }
@@ -9372,7 +9385,7 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
 		  bypassed = true;
 		}
 	    }
-	  else if (!shmem_reclaim_and_charge (map_sz))
+	  else if (!shmem_reclaim_and_charge (map_sz, 0U))
 	    {
 	      shmem_set_limit_error (ARG_FILE_LINE, map_sz);
 	      return NULL;
@@ -9560,7 +9573,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 	      if (!shmem_try_charge (ext_sz))
 		{
 		  shmem_wake_evict_async (ext_sz);
-		  if (shmem_try_charge_ex (ext_sz, true))
+		  if (shmem_try_charge_ex (ext_sz, true, 0U))
 		    {
 		      __atomic_fetch_add (&g_shmem_limit.reclaim_epoch, 1ULL, __ATOMIC_ACQ_REL);
 		      from_rv_reserve = true;
@@ -9611,7 +9624,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 		  bypassed = true;
 		}
 	    }
-	  else if (!shmem_reclaim_and_charge (ext_sz))
+	  else if (!shmem_reclaim_and_charge (ext_sz, 0U))
 	    {
 	      shmem_set_limit_error (ARG_FILE_LINE, ext_sz);
 	      return NULL;
@@ -9644,7 +9657,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 	  bool retry_charged = preacc || shmem_try_charge (min_ext_sz);
 	  if (!retry_charged && allow_rv_reserve)
 	    {
-	      retry_charged = shmem_try_charge_ex (min_ext_sz, true);
+	      retry_charged = shmem_try_charge_ex (min_ext_sz, true, 0U);
 	      if (retry_charged)
 		{
 		  __atomic_fetch_add (&g_shmem_limit.reclaim_epoch, 1ULL, __ATOMIC_ACQ_REL);
@@ -10120,6 +10133,25 @@ shmem_heap_alloc_limited (shmem_id_t id, size_t size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_LIMITED);
+}
+
+void *
+shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size)
+{
+  size_t room = shmem_get_new_work_room ();
+
+  /* Asked for each block, not for each extent: other blocks of the heap, which are not refused, bring extents too. */
+  if (room > 0U && !shmem_has_room_for (size + room) && !shmem_caller_is_never_refused ()
+      && !memseg_in_rv_critical_path ())
+    {
+      if (!shmem_reclaim_and_charge (size, room))
+	{
+	  shmem_set_limit_error (ARG_FILE_LINE, size);
+	  return NULL;
+	}
+      shmem_uncharge (size);
+    }
+  return shmem_heap_alloc_limited (id, size);
 }
 
 void *

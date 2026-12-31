@@ -1008,7 +1008,7 @@ lock_set_no_entry_error (void)
 static void *
 lock_alloc_entry (void)
 {
-  return shmem_alloc_limited (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY));
+  return shmem_heap_alloc_limited_keep_room (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY));
 }
 
 static int
