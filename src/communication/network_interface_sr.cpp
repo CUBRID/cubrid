@@ -6386,6 +6386,9 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       thread_p->release_packet (buffer);
       if (stream.buffer == NULL)
 	{
+	  /* without the error the client takes the abort for a dead server and gives up its connection */
+	  (void) cubmem::ensure_out_of_memory_error ();
+	  (void) return_error_to_client (thread_p, rid);
 	  css_send_abort_to_client (thread_p->conn_entry, rid);
 	  return;
 	}
