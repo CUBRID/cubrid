@@ -615,7 +615,6 @@ struct cte_proc_node
 #define XASL_G_ORDER_FREE_ORDERBY   0x2	/* the ORDER BY has every GROUP BY key: it orders the groups whole */
 #define XASL_G_ORDER_KEPT           0x4	/* an output expression reads the groups in their order (a serial, a
 					 * stored routine, ...): the order reaches the result anyway */
-#define XASL_G_ORDER_ASKED          0x8	/* the query asked the groups in key order by an ORDER BY the GROUP BY covers */
 
 #define XASL_G_GRBYNUM_FLAG_SCAN_CONTINUE   0x01
 #define XASL_G_GRBYNUM_FLAG_SCAN_CHECK      0x02
@@ -1052,7 +1051,8 @@ typedef enum
   ACCESS_SPEC_FLAG_BITMAP_HEAP_SCAN = 0x1 << 8,	/* an index scan reads its heap rows in file order, through a bitmap
 						 * of the rows the index found (CBRD-28032) */
   ACCESS_SPEC_FLAG_SHARED_VIEW_READER = 0x1 << 9,	/* reads the result of its share group's producer (CBRD-27351) */
-  ACCESS_SPEC_FLAG_ONE_KEY = 0x1 << 10	/* looks up one key of a unique index: a row at most, whatever the values */
+  ACCESS_SPEC_FLAG_ONE_KEY = 0x1 << 10,	/* looks up one key of a unique index: a row at most, whatever the values */
+  ACCESS_SPEC_FLAG_HIDDEN_SORT_KEY = 0x1 << 11	/* PT_SPEC_FLAG_HIDDEN_SORT_KEY: the block only drops the sort column */
 } ACCESS_SPEC_FLAG;
 
 #define ACCESS_SPEC_IS_FLAGED(spec, f)		((ACCESS_SPEC_FLAGS(spec) & (int) (f)) != 0)

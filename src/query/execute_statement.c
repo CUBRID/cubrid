@@ -102,6 +102,7 @@
 #include "sp_context_rules.hpp"
 #include "network.h"
 #include "histogram_cl.hpp"
+#include "px_scan_checker.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
@@ -17308,6 +17309,11 @@ do_select_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool for_ins_u
 
   if (xasl && !pt_has_error (parser))
     {
+      if (to_client)
+	{
+	  scan_keep_list_order_for_client (xasl);
+	}
+
       if (write_spec != NULL)
 	{
 	  for (PT_NODE * name = write_spec->info.spec.flat_entity_list; name != NULL; name = name->next)
@@ -17845,6 +17851,9 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
 
       if (contextp->xasl && (err == NO_ERROR) && !pt_has_error (parser))
 	{
+	  /* also for a subquery with QUERY_CACHE: a top-level query of the same text shares its plan and result */
+	  scan_keep_list_order_for_client (contextp->xasl);
+
 	  /* convert the created XASL tree to the byte stream for transmission to the server */
 	  err = xts_map_xasl_to_stream (contextp->xasl, &stream);
 	  if (err != NO_ERROR)

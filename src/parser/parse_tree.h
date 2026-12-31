@@ -1784,8 +1784,10 @@ typedef enum
   PT_SPEC_FLAG_NOT_SYNONYM = 0x200000,	/* the dblink rewrite found the name the statement gave the spec not to be a
 					 * synonym, and the class prefetches of the compilation do not ask again;
 					 * unset: not checked, or a synonym */
-  PT_SPEC_FLAG_CLICK_COUNTER_TARGET = 0x400000	/* a click counter changes the spec's rows, and the user needs UPDATE on
+  PT_SPEC_FLAG_CLICK_COUNTER_TARGET = 0x400000,	/* a click counter changes the spec's rows, and the user needs UPDATE on
 						 * it */
+  PT_SPEC_FLAG_HIDDEN_SORT_KEY = 0x800000	/* the derived table made of a query sorted by a column its select list
+						 * does not show (qo_rewrite_query_without_hidden_col ()) */
 } PT_SPEC_FLAG;
 
 typedef enum
@@ -3251,8 +3253,6 @@ struct pt_select_info
 #define PT_SELECT_INFO_GBY_ORDER_FREE     0x100000	/* the order of the GROUP BY's groups cannot reach the
 							 * result: the query of a set predicate (IN, EXISTS, ...)
 							 * (CBRD-28181) */
-#define PT_SELECT_INFO_ORDERBY_BY_GROUPBY 0x200000	/* the ORDER BY the GROUP BY covers was dropped: the order of
-							 * the groups is the order it asked */
 
 #define PT_SELECT_INFO_IS_FLAGED(s, f)  \
           ((s)->info.query.q.select.flag & (f))

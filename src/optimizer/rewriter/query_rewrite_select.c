@@ -1940,7 +1940,6 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 	      /* clear unnecessary node info */
 	      parser_free_tree (parser, node->info.query.order_by);
 	      node->info.query.order_by = NULL;
-	      PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY);
 	    }
 
 	  need_merge_check = false;	/* clear */
@@ -2100,7 +2099,6 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
 		  /* clear unnecessary node info */
 		  parser_free_tree (parser, node->info.query.order_by);
 		  node->info.query.order_by = NULL;
-		  PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_ORDERBY_BY_GROUPBY);
 		}
 
 	      need_merge_check = false;	/* clear */

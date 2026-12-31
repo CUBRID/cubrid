@@ -36549,6 +36549,7 @@ qexec_execute_analytic (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
   int ls_flag = 0;
   int estimated_pages;
   bool finalized = false;
+  bool keep_input_order;
   int i = 0;
   ANALYTIC_TYPE *func_p = NULL;
   UINT64 old_sort_pages = 0, old_sort_ioreads = 0;
@@ -36739,11 +36740,15 @@ qexec_execute_analytic (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * 
   anl_px.stats = new_stat;	/* may be NULL when not tracing */
   anl_px.parallelism = xasl->parallelism;
 
-  /* with no key the merge of the workers' runs does not keep the input order that over () numbers by */
+  /* with no key the merge of the workers' runs loses the input order; ROWNUM numbers the rows after this sort, and a
+   * hierarchical query returns them in the order it leaves */
+  keep_input_order = (analytic_state.key_info.nkeys == 0
+		      && (xasl->instnum_val != NULL || xasl->instnum_pred != NULL || xasl->connect_by_ptr != NULL));
+
   if (sort_listfile (thread_p, NULL_VOLID, estimated_pages, &qexec_analytic_get_next, &analytic_state,
 		     &qexec_analytic_put_next, &analytic_state, analytic_state.cmp_fn, &analytic_state.key_info,
 		     SORT_DUP, NO_SORT_LIMIT, analytic_state.output_file->tfile_vfid->tde_encrypted,
-		     SORT_ANALYTIC, analytic_state.key_info.nkeys > 0 ? &anl_px : NULL) != NO_ERROR)
+		     SORT_ANALYTIC, keep_input_order ? NULL : &anl_px) != NO_ERROR)
     {
       GOTO_EXIT_ON_ERROR;
     }
