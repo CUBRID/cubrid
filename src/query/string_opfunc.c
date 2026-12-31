@@ -412,7 +412,7 @@ static int get_number_token (const INTL_LANG lang, char *fsp, int *length, char 
 			     INTL_CODESET codeset);
 static inline bool is_format_token (const char *format, const char *token);
 static inline void put_2_digits (char *buf, int n);
-static inline bool is_over_string_max_size (int size);
+static inline bool is_over_string_max_size (INT64 size);
 static TIMESTAMP_FORMAT get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type,
 					 int *format_length, const char **next_pos);
 static int get_cur_year (void);
@@ -4705,21 +4705,6 @@ db_string_pad (const MISC_OPERAND pad_operand, const DB_VALUE * src_string, cons
       return NO_ERROR;
     }
 
-  // check length/size
-  if (result_length > QSTR_MAX_PRECISION (DB_VALUE_DOMAIN_TYPE (src_string)))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRECISION_OVERFLOW, 2, result_length,
-	      QSTR_MAX_PRECISION (DB_VALUE_DOMAIN_TYPE (src_string)));
-      db_private_free_and_init (NULL, result);
-      return ER_PRECISION_OVERFLOW;
-    }
-  if ((UINT64) result_size > prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2, (size_t) result_size,
-	      (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES));
-      db_private_free_and_init (NULL, result);
-      return ER_QPROC_STRING_SIZE_TOO_BIG;
-    }
   qstr_make_typed_string (DB_TYPE_VARCHAR, padded_string, result_length, (char *) result, result_size,
 			  db_get_string_codeset (src_string), db_get_string_collation (src_string));
   result[result_size] = 0;
@@ -4728,7 +4713,12 @@ db_string_pad (const MISC_OPERAND pad_operand, const DB_VALUE * src_string, cons
 }
 
 /*
- * qstr_pad () -
+ * qstr_pad () - pad or cut a string to pad_length characters
+ *   return: NO_ERROR, or the error of a result longer than the largest precision or larger than string_max_size_bytes
+ *
+ * Note: The size of the result is computed in 64 bits and checked before the buffer is allocated. A pad string of
+ *	 multibyte characters takes pad_length to a size past the int range, and a buffer of the wrapped size is too
+ *	 small for what is copied into it.
  */
 static int
 qstr_pad (MISC_OPERAND pad_operand, int pad_length, const unsigned char *pad_charset_ptr, int pad_charset_length,
@@ -4738,12 +4728,14 @@ qstr_pad (MISC_OPERAND pad_operand, int pad_length, const unsigned char *pad_cha
   unsigned char def_pad_char[2];
   unsigned char *cur_pad_char_ptr;
   int def_pad_char_size = 0;	/* default padding char */
-  int truncate_size, pad_size, alloc_size, cnt;
+  int truncate_size = 0, pad_size, cnt;
+  INT64 alloc_size;
   int length_to_be_padded;	/* length that will be really padded */
   int remain_length_to_be_padded;	/* remained length that will be padded */
-  int pad_full_size = 0;
   int pad_reminder_size = 0;
   int error_status = NO_ERROR;
+
+  *result = NULL;
 
   if (codeset == INTL_CODESET_KSC5601_EUC)
     {
@@ -4766,14 +4758,30 @@ qstr_pad (MISC_OPERAND pad_operand, int pad_length, const unsigned char *pad_cha
 
   if (src_length >= pad_length)
     {
-      alloc_size = src_size;
+      /* the source is cut to pad_length characters */
+      intl_char_size ((unsigned char *) src_ptr, pad_length, codeset, &truncate_size);
+      alloc_size = truncate_size;
     }
   else
     {
-      pad_full_size = ((pad_length - src_length) / pad_charset_length) * pad_charset_size;
+      if (pad_length > QSTR_MAX_PRECISION (src_type))
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRECISION_OVERFLOW, 2, (size_t) pad_length,
+		  QSTR_MAX_PRECISION (src_type));
+	  return ER_PRECISION_OVERFLOW;
+	}
+
       intl_char_size ((unsigned char *) pad_charset_ptr, (pad_length - src_length) % pad_charset_length, codeset,
 		      &pad_reminder_size);
-      alloc_size = src_size + pad_full_size + pad_reminder_size;
+      alloc_size = (INT64) ((pad_length - src_length) / pad_charset_length) * pad_charset_size;
+      alloc_size += src_size + pad_reminder_size;
+    }
+
+  if (is_over_string_max_size (alloc_size))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2, (size_t) alloc_size,
+	      (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES));
+      return ER_QPROC_STRING_SIZE_TOO_BIG;
     }
 
   *result = (unsigned char *) db_private_alloc (NULL, (size_t) alloc_size + 1);
@@ -4791,8 +4799,6 @@ qstr_pad (MISC_OPERAND pad_operand, int pad_length, const unsigned char *pad_cha
   /* if source length is greater than pad_length */
   if (src_length >= pad_length)
     {
-      truncate_size = 0;	/* SIZE to be cut */
-      intl_char_size ((unsigned char *) src_ptr, pad_length, codeset, &truncate_size);
       memcpy ((char *) (*result), (char *) src_ptr, truncate_size);
 
       *result_length = pad_length;
@@ -20227,9 +20233,9 @@ put_2_digits (char *buf, int n)
  *	 its lower limit, so a size up to that needs no look at it.
  */
 static inline bool
-is_over_string_max_size (int size)
+is_over_string_max_size (INT64 size)
 {
-  return size > PRM_STRING_MAX_SIZE_BYTES_LOWER && size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES);
+  return size > PRM_STRING_MAX_SIZE_BYTES_LOWER && size > (INT64) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES);
 }
 
 /*
