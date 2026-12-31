@@ -1214,7 +1214,8 @@ JSON_PATH::from_json_pointer (const db_json_string &pointer_path)
 	      return error_code;
 	    }
 
-	  push_object_key (db_json_string (db_json_container_heap_id (), escaped, escaped_size));
+	  push_object_key (db_json_string (db_json_container_heap_id (), escaped,
+					   (escaped_size > 0) ? (escaped_size - 1) : 0));
 	  db_private_free (NULL, escaped);
 	}
     }
