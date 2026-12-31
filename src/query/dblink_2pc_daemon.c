@@ -633,8 +633,19 @@ dblink_2pc_daemon_deliver_one (int lane)
     }
 
   /* Send decision to this single participant */
-  ret = dblink_2pc_send_decision_one_participant (e.gtrid, &e.participant, (send_state == DBLINK_2PC_STATE_COMMIT),
-						  e.last_error_msg, (int) sizeof (e.last_error_msg));
+  /* *INDENT-OFF* */
+  try
+    {
+      ret = dblink_2pc_send_decision_one_participant (e.gtrid, &e.participant, (send_state == DBLINK_2PC_STATE_COMMIT),
+						      e.last_error_msg, (int) sizeof (e.last_error_msg));
+    }
+  catch (const std::bad_alloc &)
+    {
+      /* a failed delivery: the retry daemon takes the entry again */
+      cubthread::on_bad_alloc_in_worker (thread_get_thread_entry_info (), "dblink 2PC delivery");
+      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-ON* */
 
   if (ret != NO_ERROR)
     {

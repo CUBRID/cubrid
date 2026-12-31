@@ -1066,7 +1066,21 @@ class vacuum_worker_task : public cubthread::entry_task
     {
       // safe-guard - check interrupt is always false
       assert (!thread_ref.check_interrupt);
-      vacuum_process_log_block (&thread_ref, &m_data, false);
+      try
+	{
+	  vacuum_process_log_block (&thread_ref, &m_data, false);
+	}
+      catch (const std::bad_alloc &)
+	{
+#if defined (SERVER_MODE)
+	  cubthread::on_bad_alloc_in_worker (&thread_ref, "vacuum worker");
+#endif /* SERVER_MODE */
+	  thread_ref.vacuum_worker->state = VACUUM_WORKER_STATE::VACUUM_WORKER_STATE_INACTIVE;
+	  // the master waits for the end of this job, and has the block done again
+	  vacuum_finished_block_vacuum (&thread_ref, &m_data, false);
+	  // a deferred OOS chain may have pushed an error
+	  er_stack_clearall ();
+	}
     }
 
   private:

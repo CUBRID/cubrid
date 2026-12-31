@@ -672,7 +672,9 @@ namespace cubthread
 
 #if defined (SERVER_MODE)
   extern bool thread_holds_unrecoverable_resource (void) noexcept;
-  extern void on_bad_alloc_in_worker (entry *thread_p, const char *where, bool is_daemon) noexcept;
+  // for a request or a task that caught std::bad_alloc and goes on: sets the error, and ends the server when the thread
+  // still holds a page, a critical section or a system operation
+  extern void on_bad_alloc_in_worker (entry *thread_p, const char *where) noexcept;
 #endif
 
 } // namespace cubthread

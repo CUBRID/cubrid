@@ -366,7 +366,15 @@ namespace cubpl
   void
   server_monitor_task::execute (context_type &thread_ref)
   {
-    do_monitor ();
+    try
+      {
+	do_monitor ();
+      }
+    catch (const std::bad_alloc &)
+      {
+	// the next round looks at the PL server again
+	cubthread::on_bad_alloc_in_worker (&thread_ref, "PL server monitor");
+      }
   }
 
   void

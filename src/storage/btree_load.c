@@ -8360,27 +8360,38 @@ index_builder_loader_task::execute (cubthread::entry &thread_ref)
 
   PERF_UTIME_TRACKER_TIME (&thread_ref, &time_prepare_task, PSTAT_BT_ONLINE_PREPARE_TASK);
 
-  while (m_insert_list.m_curr_pos < (int) m_insert_list.m_sorted_keys_oids.size ())
+  try
     {
-      ret = FI_TEST (&thread_ref, FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL, 0);
-      if (ret == NO_ERROR)
+      while (m_insert_list.m_curr_pos < (int) m_insert_list.m_sorted_keys_oids.size ())
 	{
-	  ret = btree_online_index_list_dispatcher (&thread_ref, &m_btid, &m_class_oid, &m_insert_list,
-						    m_unique_pk, BTREE_OP_ONLINE_INDEX_IB_INSERT, NULL);
-	}
-
-      if (ret != NO_ERROR)
-	{
-	  // TODO: We need a mechanism to also copy the error code and message!!
-	  if (ret == ER_OUT_OF_VIRTUAL_MEMORY || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	  ret = FI_TEST (&thread_ref, FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL, 0);
+	  if (ret == NO_ERROR)
 	    {
-	      m_load_context.record_error (ER_OUT_OF_VIRTUAL_MEMORY, 0);
+	      ret = btree_online_index_list_dispatcher (&thread_ref, &m_btid, &m_class_oid, &m_insert_list,
+							m_unique_pk, BTREE_OP_ONLINE_INDEX_IB_INSERT, NULL);
 	    }
-	  m_load_context.m_has_error = true;
-	  break;
-	}
 
-      key_count++;
+	  if (ret != NO_ERROR)
+	    {
+	      // TODO: We need a mechanism to also copy the error code and message!!
+	      if (ret == ER_OUT_OF_VIRTUAL_MEMORY || er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		{
+		  m_load_context.record_error (ER_OUT_OF_VIRTUAL_MEMORY, 0);
+		}
+	      m_load_context.m_has_error = true;
+	      break;
+	    }
+
+	  key_count++;
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+#if defined (SERVER_MODE)
+      cubthread::on_bad_alloc_in_worker (&thread_ref, "online index loader");
+#endif /* SERVER_MODE */
+      m_load_context.record_error (ER_OUT_OF_VIRTUAL_MEMORY, 0);
+      m_load_context.m_has_error = true;
     }
 
   p_unique_stats = logtb_tran_find_btid_stats (&thread_ref, &m_btid, false);

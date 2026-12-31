@@ -24,10 +24,7 @@
 #include "thread_daemon.hpp"
 
 // module headers
-#include "thread_entry.hpp"
 #include "thread_task.hpp"
-
-#include <new>
 
 // cubrid headers
 #include "perf.hpp"
@@ -231,15 +228,8 @@ namespace cubthread
 
     while (!daemon_arg->m_looper.is_stopped ())
       {
-	// execute task
-	try
-	  {
-	    exec_arg->execute (context);
-	  }
-	catch (const std::bad_alloc &)
-	  {
-	    on_bad_alloc_in_worker (&context, name, true);
-	  }
+	// execute task. as in the worker pool, a std::bad_alloc that leaves it ends the server.
+	exec_arg->execute (context);
 	daemon_arg->register_stat_execute ();
 
 	// take a break
@@ -276,14 +266,7 @@ namespace cubthread
     while (!daemon_arg->m_looper.is_stopped ())
       {
 	// execute task
-	try
-	  {
-	    exec_arg->execute ();
-	  }
-	catch (const std::bad_alloc &)
-	  {
-	    on_bad_alloc_in_worker (nullptr, name, true);
-	  }
+	exec_arg->execute ();
 	daemon_arg->register_stat_execute ();
 
 	// take a break

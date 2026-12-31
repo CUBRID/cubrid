@@ -492,7 +492,11 @@ namespace cubthread
       }
     pg_holds = (thread_p->m_holder_anchor != nullptr) ? pgbuf_get_hold_count (thread_p) : 0;
     cs_holds = thread_p->get_csect_hold_count ();
-    if (thread_p->tran_index >= 0 && thread_p->tran_index < log_Gl.trantable.num_total_indices)
+    if (thread_p->get_system_tdes () != nullptr)
+      {
+	topop_last = thread_p->get_system_tdes ()->get_tdes ()->topops.last;
+      }
+    else if (thread_p->tran_index >= 0 && thread_p->tran_index < log_Gl.trantable.num_total_indices)
       {
 	LOG_TDES *tdes = log_Gl.trantable.all_tdes[thread_p->tran_index];
 	if (tdes != NULL)
@@ -513,9 +517,8 @@ namespace cubthread
   }
 
   void
-  on_bad_alloc_in_worker (entry *thread_p, const char *where, bool is_daemon) noexcept
+  on_bad_alloc_in_worker (entry *thread_p, const char *where) noexcept
   {
-    const char *loc = (where != nullptr && where[0] != '\0') ? where : (is_daemon ? "daemon" : "worker");
     er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
     int pg_holds = 0;
     int cs_holds = 0;
@@ -524,7 +527,7 @@ namespace cubthread
       {
 	logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
 	    "std::bad_alloc in %s while holding resources (pgbuf=%d, csect=%d, topop=%d)",
-	    loc, pg_holds, cs_holds, topop_last);
+	    where, pg_holds, cs_holds, topop_last);
       }
   }
 #endif // SERVER_MODE

@@ -1918,15 +1918,9 @@ namespace cubthread
 
     publish_running_context ();
 
-    // execute task
-    try
-      {
-	m_wrapped_task->execute (*m_context_p);
-      }
-    catch (const std::bad_alloc &)
-      {
-	on_bad_alloc_in_worker (m_context_p, "worker_pool", false);
-      }
+    // execute task. a std::bad_alloc that leaves it ends the server here, before the stack unwinds: nobody else knows
+    // what the task left undone. a task that can report it or do its work later catches it itself.
+    m_wrapped_task->execute (*m_context_p);
 
     // first, since the slot daemon reads the slot of a published context, which the next call takes away
     unpublish_running_context ();

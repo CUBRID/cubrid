@@ -913,7 +913,8 @@ namespace cublog
 					 job_container_t (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY)));
 	for (job_container_t &jobs: m_per_task_push_jobs_vec)
 	  {
-	    jobs.reserve (m_flush_push_at_count);
+	    // push () adds the job before it compares the size
+	    jobs.reserve (m_flush_push_at_count + 1);
 	  }
       }
     catch (...)

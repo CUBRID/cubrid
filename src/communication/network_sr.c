@@ -1198,7 +1198,7 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
       }
       catch (const std::bad_alloc &)
       {
-	cubthread::on_bad_alloc_in_worker (thread_p, get_net_request_name (request), false);
+	cubthread::on_bad_alloc_in_worker (thread_p, get_net_request_name (request));
 	if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
