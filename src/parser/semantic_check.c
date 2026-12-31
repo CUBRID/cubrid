@@ -17658,7 +17658,9 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	    }
 	}
 
-      if (query->info.query.order_by != NULL)
+      /* a view definition that still has FOR ORDERBY_NUM () keeps its ORDER BY: the clause cannot be parsed without it */
+      if (query->info.query.order_by != NULL
+	  && !(query->flag.do_not_replace_orderby && query->info.query.orderby_for != NULL))
 	{
 	  PT_NODE head;
 	  PT_NODE *last = &head;
