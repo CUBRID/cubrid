@@ -108,7 +108,6 @@ static int cgw_set_bindparam (SQLHDBC hdbc, T_SRV_HANDLE * srv_handle, int bind_
 static char cgw_odbc_type_to_cci_u_type (SQLLEN odbc_type, SQLLEN is_unsigned_type);
 static char cgw_odbc_type_to_charset (SQLLEN odbc_type, SQLLEN is_unsigned_type);
 static void cgw_cleanup_handle (T_CGW_HANDLE * handle);
-static void cgw_set_charset (char charset);
 static char cgw_get_charset (void);
 static void cgw_link_server_info (SQLHDBC hdbc);
 static bool cgw_is_support_datatype (SQLSMALLINT data_type, SQLLEN type_size);
@@ -901,13 +900,6 @@ cgw_odbc_type_to_charset (SQLLEN odbc_type, SQLLEN is_unsigned_type)
 
   return code_set;
 }
-
-static void
-cgw_set_charset (char charset)
-{
-  client_charset = (INTL_CODESET) charset;
-}
-
 
 static char
 cgw_get_charset (void)

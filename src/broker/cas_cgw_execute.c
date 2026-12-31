@@ -63,7 +63,6 @@ static int cgw_prepare_column_list_info_set (SQLHSTMT hstmt, char prepare_flag, 
 					     T_BROKER_VERSION client_version, T_NET_BUF * net_buf);
 static char ux_cgw_get_stmt_type (char *stmt);
 static int fetch_not_supported (T_SRV_HANDLE *, int, int, char, int, T_NET_BUF *, T_REQ_INFO *);
-static int fetch_call (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 static bool do_commit_after_execute (const t_srv_handle & server_handle);
 static void cgw_cleanup_col_bindings (T_SRV_HANDLE * srv_handle);
 
@@ -935,7 +934,6 @@ ux_cgw_get_stmt_type (char *stmt)
 {
   char stmt_type = CUBRID_STMT_NONE;
   const char *comment_start = strstr (stmt, "/*");
-  const char *comment_end = NULL;
 
   while (comment_start)
     {

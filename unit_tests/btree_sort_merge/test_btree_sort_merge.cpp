@@ -329,7 +329,7 @@ TEST_CASE ("merge sorter: keys rising page by page, falling inside a page", "[bt
   /* as a heap loaded in key order is read, a few records of a key in OID order */
   const size_t page = 100;
 
-  check_sort_in_each_buffer (make_records (FIXED_KEY_COUNT, [page] (size_t i)
+  check_sort_in_each_buffer (make_records (FIXED_KEY_COUNT, [] (size_t i)
   {
     return key_of_number ((i / page) * page + (page - 1 - i % page) / 4);
   }));
@@ -362,7 +362,7 @@ TEST_CASE ("merge sorter: long groups of a key, the keys falling", "[btree_sort_
   /* the ids of a group rise as the keys fall from group to group, each group longer than a bucket */
   const size_t groups = 40;
 
-  check_sort_in_each_buffer (make_records (FIXED_KEY_COUNT, [groups] (size_t i)
+  check_sort_in_each_buffer (make_records (FIXED_KEY_COUNT, [] (size_t i)
   {
     return key_of_number (groups - i * groups / FIXED_KEY_COUNT);
   }));

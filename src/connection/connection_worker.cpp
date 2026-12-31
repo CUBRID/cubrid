@@ -222,6 +222,7 @@ namespace cubconn::connection
 
 	r = rmutex_unlock (NULL, &conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	{
 	  std::unique_lock<std::mutex> lock (waiter->m);
@@ -230,6 +231,7 @@ namespace cubconn::connection
 
 	r = rmutex_lock (NULL, &conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
       }
   }
 
@@ -288,6 +290,7 @@ namespace cubconn::connection
 
     r = rmutex_lock (NULL, &conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     owner = conn->worker;
     ctx = reinterpret_cast<context *> (conn->context);
@@ -295,6 +298,7 @@ namespace cubconn::connection
       {
 	r = rmutex_unlock (NULL, &conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 	if (deleter)
 	  {
 	    deleter ();
@@ -332,6 +336,7 @@ namespace cubconn::connection
       {
 	r = rmutex_unlock (NULL, &conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 	if (deleter)
 	  {
 	    deleter ();
@@ -349,6 +354,7 @@ namespace cubconn::connection
       {
 	r = rmutex_unlock (NULL, &conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 	if (deleter)
 	  {
 	    deleter ();
@@ -389,6 +395,7 @@ namespace cubconn::connection
 	      release_allocated ();
 	      r = rmutex_unlock (NULL, &conn->cmutex);
 	      assert (r == NO_ERROR);
+	      (void) r;
 	      if (deleter)
 		{
 		  deleter ();
@@ -420,6 +427,7 @@ namespace cubconn::connection
 		release_allocated ();
 		r = rmutex_unlock (NULL, &conn->cmutex);
 		assert (r == NO_ERROR);
+		(void) r;
 		if (deleter)
 		  {
 		    deleter ();
@@ -450,6 +458,7 @@ namespace cubconn::connection
 	  {
 	    r = rmutex_unlock (NULL, &conn->cmutex);
 	    assert (r == NO_ERROR);
+	    (void) r;
 	    if (deleter)
 	      {
 		deleter ();
@@ -510,6 +519,7 @@ namespace cubconn::connection
 	failed_room = std::move (ctx->m_send.m_room);
 	r = rmutex_unlock (NULL, &conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 	if (!retain_deleter && deleter)
 	  {
 	    deleter ();
@@ -533,6 +543,7 @@ namespace cubconn::connection
 
     r = rmutex_unlock (NULL, &conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     if (!retain_deleter && deleter)
       {
@@ -985,9 +996,11 @@ namespace cubconn::connection
      * m_recv_busy is not read: a close from handle_reception () would wait on this worker's own claim. */
     r = rmutex_lock (m_entry, &ctx->m_conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
     busy = ctx->m_recv.m_eager_running.load (std::memory_order_acquire) > 0;
     r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     return busy;
   }
@@ -1002,9 +1015,11 @@ namespace cubconn::connection
 
     r = rmutex_lock (m_entry, &ctx->m_conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
     has_pending_transmission = (ctx->m_ignore < ignore_level::IGNORE_ALL && !ctx->m_send.m_transmitter.empty ());
     r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     if (has_pending_transmission)
       {
@@ -1079,7 +1094,6 @@ namespace cubconn::connection
     std::shared_ptr<message_blocker> transmission_blocker;
     std::shared_ptr<message_blocker> room;
     int tran_index, client_id;
-    int status;
 
     if (ctx->m_removed)
       {
@@ -1119,7 +1133,6 @@ namespace cubconn::connection
       {
 	ctx->m_conn->status = CONN_CLOSING;
       }
-    status = ctx->m_conn->status;
     rmutex_unlock (m_entry, &ctx->m_conn->rmutex);
 
     /* get tran index and client id */
@@ -1291,6 +1304,7 @@ retry:
 
 	r = rmutex_lock (m_entry, &ctx->m_conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	bytes_out_total = ctx->m_guarded_stats.bytes_out_total;
 	ctx->m_guarded_stats.bytes_out_total = 0;
@@ -1301,6 +1315,7 @@ retry:
 
 	r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	/* integrate the stats of direct send and eager receive to owned stats */
 	ctx->m_stats.add (statistics::context::BYTES_OUT_TOTAL, bytes_out_total);
@@ -1635,12 +1650,14 @@ retry:
 
     r = rmutex_lock (m_entry, &item.conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     ctx = reinterpret_cast<context *> (item.conn->context);
     if (ctx == nullptr)
       {
 	r = rmutex_unlock (m_entry, &item.conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	er_log_conn (__FILE__, __LINE__,
 		     "connection::worker->handle_message_queue_release_packet: context is already cleared for conn = %p\n",
@@ -1653,6 +1670,7 @@ retry:
       {
 	r = rmutex_unlock (m_entry, &conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	return;
       }
@@ -1660,6 +1678,7 @@ retry:
       {
 	r = rmutex_unlock (m_entry, &conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	return;
       }
@@ -1670,6 +1689,7 @@ retry:
 
     r = rmutex_unlock (m_entry, &item.conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
   }
 
   /* adds the connection of a NEW_CLIENT or TAKEOVER_CLIENT message to this worker's epoll set */
@@ -1903,12 +1923,14 @@ respond:
 
     r = rmutex_lock (m_entry, &item.conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     ctx = reinterpret_cast<context *> (item.conn->context);
     if (ctx == nullptr)
       {
 	r = rmutex_unlock (m_entry, &item.conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	er_log_conn (__FILE__, __LINE__,
 		     "connection::worker->handle_message_queue_shutdown_client: context is already cleared for conn = %p\n",
@@ -1923,6 +1945,7 @@ respond:
       {
 	r = rmutex_unlock (m_entry, &conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	this->wakeup_blocked_worker (item.waiter_handle);
 
@@ -1932,6 +1955,7 @@ respond:
       {
 	r = rmutex_unlock (m_entry, &conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	return;
       }
@@ -1940,6 +1964,7 @@ respond:
 
     r = rmutex_unlock (m_entry, &item.conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     this->handle_connection_close (ctx, item.retry, item.waiter_handle);
   }
@@ -2456,6 +2481,7 @@ respond:
     /* STEP 2. Under cmutex, set m_recv_busy when the socket is free. */
     r = rmutex_lock (m_entry, &ctx->m_conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
     claimed = !ctx->m_recv.m_recv_busy.load (std::memory_order_acquire);
     if (claimed)
       {
@@ -2463,6 +2489,7 @@ respond:
       }
     r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     return claimed;
   }
@@ -2519,6 +2546,7 @@ respond:
       }
     r = rmutex_unlock (entry, &conn.cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     return ctx;
   }
@@ -2570,6 +2598,7 @@ respond:
       {
 	r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 	return result::Error;
       }
 
@@ -2592,6 +2621,7 @@ respond:
 	    this->eager_abort (ctx);
 	    r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
 	    assert (r == NO_ERROR);
+	    (void) r;
 	    return result::ClosedConnection;
 	  }
       }
@@ -2607,6 +2637,7 @@ respond:
 
     r = rmutex_unlock (entry, &ctx->m_conn->rmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     packets->clear ();
 
@@ -2660,6 +2691,7 @@ respond:
 	       || conn.worker->m_events.modify_descriptor (conn.fd, eager_epoll_flags (ctx, true), ctx));
     r = rmutex_unlock (entry, &conn.cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     if (!rearmed)
       {
@@ -2693,11 +2725,13 @@ respond:
 
     r = rmutex_lock (m_entry, &ctx->m_conn->cmutex);
     assert (r == NO_ERROR);
+    (void) r;
 
     if (ctx->m_conn->worker != this || ctx->m_conn->context != ctx)
       {
 	r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 	return result::Pending;
       }
 
@@ -2713,6 +2747,7 @@ respond:
 
 	r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	this->wakeup_blocked_worker (blocker);
 	this->wakeup_blocked_worker (room);
@@ -2741,6 +2776,7 @@ respond:
 	    ctx->m_ignore = ignore_level::IGNORE_ALL;
 	    r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
 	    assert (r == NO_ERROR);
+	    (void) r;
 
 	    this->wakeup_blocked_worker (blocker);
 	    this->wakeup_blocked_worker (room);
@@ -2750,6 +2786,7 @@ respond:
 
 	r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 
 	this->wakeup_blocked_worker (blocker);
 	this->wakeup_blocked_worker (std::move (room));
@@ -2772,6 +2809,7 @@ respond:
       {
 	r = rmutex_unlock (m_entry, &ctx->m_conn->cmutex);
 	assert (r == NO_ERROR);
+	(void) r;
 	if (!in_exhausted && status == result::BudgetExhausted)
 	  {
 	    handle_exhausted_add_context (ctx, EPOLLOUT);

@@ -991,7 +991,9 @@ db_private_free_release (THREAD_ENTRY * thrd, void *ptr, bool rc_track)
 	  thrd->get_alloc_tracker ().decrement (ptr);
 	}
     }
-#endif /* !NDEBUG */
+#else /* NDEBUG */
+  (void) freed_thread_local;
+#endif /* NDEBUG */
 
 #else /* SA_MODE */
 

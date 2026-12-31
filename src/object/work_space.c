@@ -203,11 +203,13 @@ static void ws_clear_internal (bool clear_vmop_keys);
 static bool ws_defer_free (MOBJ obj, SM_CLASS * class_, unsigned int request_no);
 static void ws_free_instance_memory (MOP mop);
 static void ws_free_class_memory (MOP mop);
-static void ws_print_oid (OID * oid);
 #if defined (CUBRID_DEBUG)
+static void ws_print_oid (OID * oid);
 static int ws_describe_mop (MOP mop, void *args);
 #endif
+#if !defined (NDEBUG)
 static int ws_check_hash_link (int slot);
+#endif /* !NDEBUG */
 static void ws_insert_mop_on_hash_link (MOP mop, int slot);
 static void ws_insert_mop_on_hash_link_with_position (MOP mop, int slot, MOP prev);
 
@@ -394,6 +396,7 @@ ws_free_temp_mop (MOP op)
     }
 }
 
+#if !defined (NDEBUG)
 static int
 ws_check_hash_link (int slot)
 {
@@ -428,6 +431,7 @@ ws_check_hash_link (int slot)
 
   return NO_ERROR;
 }
+#endif /* !NDEBUG */
 
 /*
  * ws_insert_mop_on_hash_link () - Insert a new mop in hash table at the given
@@ -3885,6 +3889,7 @@ ws_free_string (const char *str)
  * DEBUG FUNCTIONS
  */
 
+#if defined (CUBRID_DEBUG)
 /*
  * ws_print_oid - print oid to standard out
  *    return: void
@@ -3896,7 +3901,6 @@ ws_print_oid (OID * oid)
   fprintf (stdout, "%d/%d/%d", (int) oid->volid, (int) oid->pageid, (int) oid->slotid);
 }
 
-#if defined (CUBRID_DEBUG)
 /*
  * ws_describe_mop - print MOP information
  *    return: void

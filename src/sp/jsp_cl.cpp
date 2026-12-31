@@ -131,8 +131,6 @@
 
 #define MAX_ARG_COUNT 64
 
-static int server_port = -1;
-static int call_cnt = 0;
 static bool is_prepare_call[MAX_CALL_COUNT] = { false, };
 
 /* Counts the stored routine DDL of this client, committed or not.
@@ -1336,7 +1334,6 @@ jsp_call_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
 {
   int error = NO_ERROR;
   PT_NODE *method;
-  const char *method_name;
   if (!statement || ! (method = statement->info.method_call.method_name) || method->node_type != PT_NAME)
     {
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
@@ -1454,7 +1451,6 @@ jsp_drop_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
   const char *name;
   PT_MISC_TYPE type;
   PT_NODE *name_list, *p;
-  int i;
   int err = NO_ERROR;
 
   CHECK_MODIFICATION_ERROR ();
@@ -1475,7 +1471,7 @@ jsp_drop_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
       return err;
     }
 
-  for (p = name_list, i = 0; p != NULL; p = p->next)
+  for (p = name_list; p != NULL; p = p->next)
     {
       name = (char *) p->info.name.original;
       if (name == NULL || name[0] == '\0')
@@ -1630,7 +1626,6 @@ jsp_get_pkg_scode (const char *unique_name, DB_VALUE *value, bool for_body)
 {
   int err;
   MOP mop;
-  const char *ret;
   int save;
 
   err = NO_ERROR;
@@ -2161,7 +2156,7 @@ jsp_drop_pkg_member_sp (MOP pkg_mop)
   int err, args_cnt, proc_cnt;
   DB_VALUE args_cnt_val, proc_cnt_val, args_seq_val, procs_val, sp_elem, arg_elem;
   DB_SET *procs, *args_seq;
-  MOP sp_mop, sp_code_mop, sp_arg_mop;
+  MOP sp_mop, sp_arg_mop;
 
   err = db_get (pkg_mop, PKG_ATTR_PROCEDURE_COUNT, &proc_cnt_val);
   if (err != NO_ERROR)
@@ -3117,7 +3112,7 @@ sp_add_pkg_and_related (const char *unique_name, const char *owner_name, MOP own
   DB_OBJECT *classobj, *object;
   DB_OTMPL *obt;
   DB_VALUE value, current_datetime, v;
-  int save, err, size, i;
+  int save, err, i;
   const char *pkg_name, *class_name, *compile_id;
   DB_SET *seq;
   MOP mop, code_mop;
@@ -4617,13 +4612,11 @@ jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_nam
 static int
 jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement, bool is_system_generated)
 {
-  const char *decl = NULL, *comment = NULL;
+  const char *decl = NULL;
   char owner_name[DB_MAX_USER_LENGTH];
   owner_name[0] = '\0';
 
   PT_NODE *param_list, *p;
-  PT_TYPE_ENUM ret_type = PT_TYPE_NONE;
-  int lang;
   int err = NO_ERROR;
   bool has_savepoint = false;
 

@@ -713,7 +713,6 @@ namespace test_lockfree
     size_t found_inserts = 0;
     size_t erased = 0;
     size_t erase_not_found = 0;
-    size_t iter_incr = 0;
     size_t find_found = 0;
     size_t find_not_found = 0;
     xorshift_rng rd;
@@ -1433,7 +1432,6 @@ namespace test_lockfree
   static unsigned int
   hash_my_key (void *key, int hash_size)
   {
-    unsigned int size = (unsigned int) hash_size;
     return ((my_key *) key)->m_1 % hash_size;
   }
 

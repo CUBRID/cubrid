@@ -77,7 +77,6 @@ namespace cubschema
     SM_CLASS *class_ = NULL;
     SM_CLASS_CONSTRAINT *pk_constraint = NULL;
     SM_FOREIGN_KEY_INFO *fk_ref;
-    OID *fk_cls_oid;
 
     error = au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_ALTER);
     if (error != NO_ERROR || class_ == NULL)

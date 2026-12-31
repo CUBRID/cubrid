@@ -73,6 +73,7 @@
 
 #define LOGWR_COPY_LOG_BUFFER_NPAGES      LOGPB_BUFFER_NPAGES_LOWER
 
+#if defined(CS_MODE)
 static int prev_ha_server_state = HA_SERVER_STATE_NA;
 /* true once the header page of the active log (lgat) has been synchronized to disk by this process or was read from
  * an existing active log. Until then every header flush is synchronized: a restart treats an active log whose header
@@ -90,6 +91,7 @@ static bool logwr_active_hdr_sync_pending = false;
 /* The background archive file (lgar_t) catches up with the active log when this many completed pages are behind. */
 #define LOGWR_BGARV_CATCH_UP_NPAGES 64
 static bool logwr_need_shutdown = false;
+#endif /* CS_MODE */
 
 typedef struct log_bgarv_header LOG_BGARV_HEADER;
 struct log_bgarv_header
@@ -112,7 +114,9 @@ enum HEADER_FETCH_MODE
 
 #define logwr_er_log(...) if (prm_get_bool_value (PRM_ID_DEBUG_LOGWR)) _er_log_debug (ARG_FILE_LINE, __VA_ARGS__)
 
+#if defined (CS_MODE) || defined (SERVER_MODE)
 static int logwr_check_page_checksum (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr);
+#endif
 
 #if defined(CS_MODE)
 static log_header
@@ -920,17 +924,17 @@ logwr_copy_necessary_log (LOG_PAGEID to_pageid)
 static LOG_PAGE **
 logwr_writev_append_pages (LOG_PAGE ** to_flush, DKNPAGES npages)
 {
-  char log_pgbuf[IO_MAX_PAGE_SIZE * LOGPB_IO_NPAGES + MAX_ALIGNMENT];
   LOG_PAGEID fpageid;
   LOG_PHY_PAGEID phy_pageid;
   LOG_PAGE *log_pgptr = NULL;
 #ifdef UNSTABLE_TDE_FOR_REPLICATION_LOG
+  char log_pgbuf[IO_MAX_PAGE_SIZE * LOGPB_IO_NPAGES + MAX_ALIGNMENT];
   LOG_PAGE *buf_pgptr = NULL;
-  int error = NO_ERROR;
+  const TDE_ALGORITHM tde_algo = (TDE_ALGORITHM) prm_get_integer_value (PRM_ID_TDE_DEFAULT_ALGORITHM);
   int tde_load_retries = 3;
+  int error = NO_ERROR;
 #endif /* UNSTABLE_TDE_FOR_REPLICATION_LOG */
   FILEIO_WRITE_MODE write_mode = FILEIO_WRITE_DEFAULT_WRITE;
-  const TDE_ALGORITHM tde_algo = (TDE_ALGORITHM) prm_get_integer_value (PRM_ID_TDE_DEFAULT_ALGORITHM);
   int i;
 
 #if !defined (CS_MODE)
@@ -2121,8 +2125,9 @@ logwr_copy_log_file (const char *db_name, const char *log_path, int mode, INT64 
 
 
 
+#if defined (CS_MODE) || defined (SERVER_MODE)
 /*
- * logwr_compute_page_checksum - Computes log page checksum.
+ * logwr_check_page_checksum - compute checksum of a log page and check
  * return: error code
  * thread_p (in) : thread entry
  * log_pgptr (in) : log page pointer
@@ -2185,6 +2190,7 @@ logwr_check_page_checksum (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr)
 
   return error_code;
 }
+#endif /* CS_MODE || SERVER_MODE */
 
 /*
  * logwr_log_ha_filestat_to_string() - return the string alias of enum value
@@ -2286,7 +2292,6 @@ logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p,
 			     bool * missed_flush_busy)
 {
   LOGWR_ENTRY *entry;
-  int rv;
   bool continue_checking = true;
   LOG_LSA eof_lsa;
   LOGWR_INFO *writer_info = log_Gl.writer_info;
@@ -2294,7 +2299,7 @@ logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p,
   *wr_entry_p = NULL;
   *log_cs_owned = false;
   *missed_flush_busy = false;
-  rv = pthread_mutex_lock (&writer_info->wr_list_mutex);
+  pthread_mutex_lock (&writer_info->wr_list_mutex);
 
   entry = writer_info->writer_list;
   while (entry)
@@ -2390,10 +2395,9 @@ logwr_unregister_writer_entry (LOGWR_ENTRY * wr_entry, int status)
 {
   LOGWR_ENTRY *entry;
   bool is_all_done;
-  int rv;
   LOGWR_INFO *writer_info = log_Gl.writer_info;
 
-  rv = pthread_mutex_lock (&writer_info->wr_list_mutex);
+  pthread_mutex_lock (&writer_info->wr_list_mutex);
 
   wr_entry->status = (LOGWR_STATUS) status;
 
@@ -2693,12 +2697,11 @@ logwr_cs_exit (THREAD_ENTRY * thread_p, bool * check_cs_own)
 static void
 logwr_write_end (THREAD_ENTRY * thread_p, LOGWR_INFO * writer_info, LOGWR_ENTRY * entry, int status)
 {
-  int rv;
   int tran_index;
   int prev_status;
   INT64 saved_start_time;
 
-  rv = pthread_mutex_lock (&writer_info->flush_end_mutex);
+  pthread_mutex_lock (&writer_info->flush_end_mutex);
 
   prev_status = entry->status;
   saved_start_time = entry->start_copy_time;
@@ -3056,11 +3059,9 @@ logwr_get_min_copied_fpageid (void)
 {
   LOGWR_INFO *writer_info = log_Gl.writer_info;
   LOGWR_ENTRY *entry;
-  int num_entries = 0;
   LOG_PAGEID min_fpageid = LOGPAGEID_MAX;
-  int rv;
 
-  rv = pthread_mutex_lock (&writer_info->wr_list_mutex);
+  pthread_mutex_lock (&writer_info->wr_list_mutex);
 
   entry = writer_info->writer_list;
   while (entry)
@@ -3070,7 +3071,6 @@ logwr_get_min_copied_fpageid (void)
 	  min_fpageid = entry->fpageid;
 	}
       entry = entry->next;
-      num_entries++;
     }
 
   pthread_mutex_unlock (&writer_info->wr_list_mutex);

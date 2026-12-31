@@ -2288,17 +2288,13 @@ db_make_blob (DB_VALUE * value, const int max_bit_length, DB_CONST_C_BIT bit_str
 int
 db_get_compressed_size (DB_VALUE * value)
 {
-  DB_TYPE type;
-
   if (value == NULL || DB_IS_NULL (value))
     {
       return 0;
     }
 
-  type = DB_VALUE_DOMAIN_TYPE (value);
-
   /* Preliminary check */
-  assert (TP_IS_CHAR_TYPE (type) || type == DB_TYPE_CLOB);
+  assert (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (value)) || DB_VALUE_DOMAIN_TYPE (value) == DB_TYPE_CLOB);
   return value->data.ch.medium.compressed_size;
 }
 
@@ -2313,16 +2309,13 @@ db_get_compressed_size (DB_VALUE * value)
 void
 db_set_compressed_string (DB_VALUE * value, char *compressed_string, int compressed_size, bool compressed_need_clear)
 {
-  DB_TYPE type;
-
   if (value == NULL || DB_IS_NULL (value))
     {
       return;
     }
-  type = DB_VALUE_DOMAIN_TYPE (value);
 
   /* Preliminary check */
-  assert (TP_IS_CHAR_TYPE (type) || type == DB_TYPE_CLOB);
+  assert (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (value)) || DB_VALUE_DOMAIN_TYPE (value) == DB_TYPE_CLOB);
 
   value->data.ch.medium.compressed_buf = compressed_string;
   value->data.ch.medium.compressed_size = compressed_size;

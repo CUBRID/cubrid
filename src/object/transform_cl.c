@@ -3147,7 +3147,6 @@ static void
 disk_to_attribute (OR_BUF * buf, SM_ATTRIBUTE * att)
 {
   OR_VARINFO *vars;
-  int fileid;
   DB_OBJLIST *triggers;
   DB_VALUE value;
   int rc = NO_ERROR, value_rc, original_rc;
@@ -3194,7 +3193,7 @@ disk_to_attribute (OR_BUF * buf, SM_ATTRIBUTE * att)
 
       att->flags = or_get_int (buf, &rc);
 
-      fileid = or_get_int (buf, &rc);
+      (void) or_get_int (buf, &rc);
 
       /* index BTID */
       /*
@@ -4701,8 +4700,8 @@ tf_class_to_disk (MOBJ classobj, RECDES * record)
   int expected_size;
   SM_CLASS_HEADER *header;
   int chn;
-  TF_STATUS status;
   int rc = 0;
+  TF_STATUS status;
   int prop_free = 0;
   int repid;
 

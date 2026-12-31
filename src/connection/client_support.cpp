@@ -52,18 +52,6 @@
 
 CUB_THREAD_LOCAL class client_support __gv_client_support;
 
-/*
- * css_internal_server_shutdown() -
- *   return:
- */
-static void
-css_internal_server_shutdown (void)
-{
-#if !defined(WINDOWS)
-  syslog (LOG_ALERT, "Lost connection to server\n");
-#endif /* not WINDOWS */
-}
-
 client_support::client_support ()
 {
   m_css_errno = 0;

@@ -68,6 +68,7 @@ typedef enum
   CHECK_NET_PROTOCOL_COMPATIBILITY
 } COMPATIBILITY_CHECK_MODE;
 
+#if defined (ENABLE_UNUSED_FUNCTION)
 /*
  * Copyright Information
  */
@@ -78,6 +79,7 @@ Copyright (C) 2008 Search Solution Corporation.\nCopyright (C) 2016 CUBRID Corpo
 static const char *copyright_body = "\
 Copyright Information\n\
 ";
+#endif /* ENABLE_UNUSED_FUNCTION */
 
 /*
  * CURRENT VERSIONS

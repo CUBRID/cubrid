@@ -52,7 +52,7 @@ namespace
     void operator() () noexcept {}
   };
 
-  auto plain_lambda = [] () {};
+  [[maybe_unused]] auto plain_lambda = [] () {};	// only its type is used
   using lambda_t = decltype (plain_lambda);
 }
 

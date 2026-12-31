@@ -59,9 +59,6 @@
 #include "porting.h"
 #endif
 
-#define MIGRATION_CHUNK 4096
-static char migration_buffer[MIGRATION_CHUNK];
-
 static int desc_value_disk_size (DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value);
 static void desc_value_write (OR_BUF * buf, DESC_OBJ * obj, SM_ATTRIBUTE * att, DB_VALUE * value);
 static int object_disk_size (DESC_OBJ * obj, int *offset_size_ptr);
@@ -687,7 +684,6 @@ int
 desc_obj_to_disk (DESC_OBJ * obj, RECDES * record, bool * index_flag)
 {
   OR_BUF orep, *buf;
-  int error, status;
   bool has_index = false;
   unsigned int repid_bits;
   int expected_disk_size;

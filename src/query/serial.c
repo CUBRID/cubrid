@@ -58,9 +58,15 @@
 
 #if !defined (SERVER_MODE)
 /* the hash map locks entries in SERVER_MODE only, so the mutex calls here must not run either */
+static inline int
+serial_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)   0
+#define pthread_mutex_lock(a)   serial_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
 #endif /* !SERVER_MODE */
@@ -1830,7 +1836,6 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID s
   LOG_DATA_ADDR addr (NULL, pgptr, slotid);
   int ret;
   int sp_success;
-  int tran_index;
   LOCK lock_mode = NULL_LOCK;
   bool own_sysop;
   bool flush_mark;
@@ -1840,7 +1845,6 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID s
 
   assert_release (serial_class_oidp != NULL && !OID_ISNULL (serial_class_oidp));
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   lock_mode = lock_get_object_lock (serial_oidp, serial_class_oidp);
 
   /* A replicated write is its own flush-marked sysop, so it outlives a rollback and replicates at once. Under this
@@ -1938,7 +1942,7 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID s
 	   * Failing here would not undo the change: the heap update above is redo-only, so aborting this system
 	   * operation would keep it on the master while dropping its replication record. */
 	  {
-	    LOG_TDES *serial_tdes = LOG_FIND_TDES (tran_index);
+	    LOG_TDES *serial_tdes = LOG_FIND_CURRENT_TDES (thread_p);
 
 	    if (serial_tdes != NULL && !serial_tdes->wset_fallback)
 	      {

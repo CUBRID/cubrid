@@ -1006,6 +1006,7 @@ xcache_copy_key (void *src, void *dest)
   xcache_log ("dummy copy key call: \n"
 	      XCACHE_LOG_XASL_ID_TEXT ("key") XCACHE_LOG_TRAN_TEXT,
 	      XCACHE_LOG_XASL_ID_ARGS (xid), XCACHE_LOG_TRAN_ARGS (thread_p));
+  (void) thread_p;
 
   return NO_ERROR;
 }
@@ -1024,6 +1025,7 @@ xcache_compare_key (void *key1, void *key2)
   XASL_ID *entry_key = XCACHE_PTR_TO_KEY (key2);
   INT32 cache_flag;
   THREAD_ENTRY *thread_p = NULL;
+  (void) thread_p;
 
   /* Compare key algorithm depends on sha1 and cache flags.
    * SHA-1 is generated hash based on query hash text.
@@ -1231,7 +1233,6 @@ xcache_find_sha1 (THREAD_ENTRY * thread_p, const SHA1Hash * sha1, const XASL_CAC
 		  XASL_CACHE_ENTRY ** xcache_entry, xasl_cache_rt_check_result * rt_check)
 {
   XASL_ID lookup_key;
-  int error_code = NO_ERROR;
 
   assert (xcache_entry != NULL && *xcache_entry == NULL);
 
@@ -1284,8 +1285,7 @@ xcache_find_sha1 (THREAD_ENTRY * thread_p, const SHA1Hash * sha1, const XASL_CAC
       else
 	{
 	  bool recompile_needed;
-
-	  error_code = xcache_check_recompilation_threshold (thread_p, *xcache_entry, &recompile_needed);
+	  int error_code = xcache_check_recompilation_threshold (thread_p, *xcache_entry, &recompile_needed);
 	  if (error_code != NO_ERROR)
 	    {
 	      xcache_unfix (thread_p, *xcache_entry);
@@ -1735,7 +1735,6 @@ xcache_unfix (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
 {
   INT32 cache_flag = 0;
   INT32 new_cache_flag = 0;
-  int error_code = NO_ERROR;
   struct timeval time_last_used;
 
   assert (xcache_entry != NULL);
@@ -2431,8 +2430,6 @@ xcache_invalidate_qcaches (THREAD_ENTRY * thread_p, const OID * oid)
        */
       while (true)
 	{
-	  int num_entries;
-
 	  xcache_entry = iter.iterate ();
 	  if (xcache_entry == NULL)
 	    {
@@ -3219,7 +3216,6 @@ xcache_cleanup (THREAD_ENTRY * thread_p)
   int need_cleanup;
   int candidate_index;
   int count;
-  int cleanup_count;
   int cleanup_memory;
   BINARY_HEAP *bh = NULL;
   int save_max_capacity = 0;

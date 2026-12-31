@@ -124,7 +124,7 @@ namespace cubregex
 	}
     };
 
-    bool is_matched = re2_on_match (GET_RE2_OBJ (reg), target_piece, occurrence, lambda);
+    (void) re2_on_match (GET_RE2_OBJ (reg), target_piece, occurrence, lambda);
     if (match_idx != -1)
       {
 	result = position + match_idx + 1;
@@ -176,7 +176,7 @@ namespace cubregex
     };
 
     re2::StringPiece target_piece (target);
-    bool is_matched = re2_on_match (GET_RE2_OBJ (reg), target_piece, occurrence, lambda);
+    (void) re2_on_match (GET_RE2_OBJ (reg), target_piece, occurrence, lambda);
     if (last_matched_ptr == NULL)
       {
 	result.append (src);

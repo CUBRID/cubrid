@@ -382,8 +382,6 @@ AU_CLASS_CACHE *
 authenticate_cache::make_class_cache (int depth)
 {
   AU_CLASS_CACHE *new_class_cache = NULL;
-  int i;
-  size_t size;
 
   if (depth <= 0)
     {
@@ -781,7 +779,6 @@ void
 authenticate_cache::reset_cache_for_user_and_proc_or_pkg (MOP obj)
 {
   AU_USER_CACHE *u;
-  AU_CLASS_CACHE *c;
 
   for (auto &it : proc_or_pkg_cache)
     {

@@ -345,7 +345,6 @@ int
 db_is_updatable_object (DB_OBJECT * obj)
 {
   int retval;
-  int error = NO_ERROR;
   SM_CLASS *class_;
 
   CHECK_CONNECT_ZERO ();
@@ -368,7 +367,7 @@ db_is_updatable_object (DB_OBJECT * obj)
 	}
       else
 	{
-	  ERROR_SET (error, ER_WS_NO_CLASS_FOR_INSTANCE);
+	  er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_WS_NO_CLASS_FOR_INSTANCE, 0);
 	  return 0;
 	}
     }
@@ -398,7 +397,6 @@ int
 db_is_updatable_attribute (DB_OBJECT * obj, const char *attr_name)
 {
   int retval;
-  int error = NO_ERROR;
   SM_CLASS *class_;
   DB_OBJECT *class_obj = NULL;
   DB_OBJECT *real_obj = NULL;
@@ -409,7 +407,7 @@ db_is_updatable_attribute (DB_OBJECT * obj, const char *attr_name)
 
   if (locator_is_class (obj, DB_FETCH_WRITE) > 0)
     {
-      ERROR_SET (error, ER_OBJ_INVALID_ARGUMENTS);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OBJ_INVALID_ARGUMENTS, 0);
       return 0;
     }
   if (db_get_attribute_type (obj, attr_name) == DB_TYPE_NULL)
@@ -445,7 +443,7 @@ db_is_updatable_attribute (DB_OBJECT * obj, const char *attr_name)
     }
   else
     {
-      ERROR_SET (error, ER_WS_NO_CLASS_FOR_INSTANCE);
+      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_WS_NO_CLASS_FOR_INSTANCE, 0);
       return 0;
     }
   return 0;

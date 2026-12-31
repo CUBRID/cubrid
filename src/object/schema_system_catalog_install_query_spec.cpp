@@ -42,6 +42,7 @@ sm_define_view_class_spec (void)
 			"CASE WHEN ([c].[flags] & %d) <> 0 THEN 'NO' ELSE 'YES' END AS [is_replication_class], ",
 			SM_CLASSFLAG_DATA_REPLICATION_OFF);
       assert (n > 0 && n < (int) sizeof (replication_column_spec));
+      (void) n;
     }
 
   // *INDENT-OFF*
@@ -83,6 +84,7 @@ sm_define_view_class_spec (void)
 	CT_COLLATION_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -107,6 +109,7 @@ sm_define_view_direct_super_class_spec (void)
 	CT_CLASS_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -139,6 +142,7 @@ sm_define_view_vclass_spec (void)
 	CT_CLASS_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -212,6 +216,7 @@ sm_define_view_attribute_spec (void)
 	CT_DATATYPE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -254,6 +259,7 @@ sm_define_view_attr_setdomain_elm_spec (void)
 	CT_DATATYPE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -286,6 +292,7 @@ sm_define_view_method_spec (void)
 	CT_METHSIG_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -329,6 +336,7 @@ sm_define_view_method_arg_spec (void)
 	CT_DATATYPE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -372,6 +380,7 @@ sm_define_view_meth_arg_setdomain_elm_spec (void)
 	CT_DATATYPE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -397,6 +406,7 @@ sm_define_view_meth_file_spec (void)
 	CT_METHFILE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -471,6 +481,7 @@ sm_define_view_index_spec (void)
 	CT_INDEX_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -499,6 +510,7 @@ sm_define_view_index_key_spec (void)
 	CT_INDEXKEY_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -511,6 +523,7 @@ sm_define_view_auth_spec (void)
 
   int n = au_make_system_object_when_clauses (system_object_when_clauses, sizeof (system_object_when_clauses));
   assert (n > 0);
+  (void) n;
 
   // *INDENT-OFF*
   n = snprintf (stmt, sizeof(stmt),
@@ -600,6 +613,7 @@ sm_define_view_auth_spec (void)
         );
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -634,6 +648,7 @@ sm_define_view_trigger_spec (void)
 	CT_CLASS_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -673,6 +688,7 @@ sm_define_view_partition_spec (void)
 	CT_CLASS_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -730,6 +746,7 @@ sm_define_view_stored_procedure_spec (void)
 	CT_STORED_PROC_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -769,6 +786,7 @@ sm_define_view_stored_procedure_args_spec (void)
 	CT_STORED_PROC_ARGS_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -805,6 +823,7 @@ sm_define_view_serial_spec (void)
         CT_SERIAL_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -849,6 +868,7 @@ sm_define_view_ha_apply_info_spec (void)
         CT_HA_APPLY_INFO_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -887,6 +907,7 @@ sm_define_view_collation_spec (void)
 	CT_CHARSET_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -920,6 +941,7 @@ sm_define_view_user_spec (void)
 	CT_USER_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -942,6 +964,7 @@ sm_define_view_authorization_spec (void)
 	CT_AUTHORIZATION_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -971,6 +994,7 @@ sm_define_view_charset_spec (void)
 	CT_COLLATION_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1000,6 +1024,7 @@ sm_define_view_synonym_spec (void)
 	CT_SYNONYM_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1032,6 +1057,7 @@ sm_define_view_server_spec (void)
 	CT_SERVER_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1068,6 +1094,7 @@ sm_define_view_histogram_spec (void)
 	CT_CLASS_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1101,6 +1128,7 @@ sm_define_view_sensitivity_label_spec (void)
 	DB_OBJECT_SENSITIVITY_LABEL);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1124,6 +1152,7 @@ sm_define_view_sensitivity_label_grade_spec (void)
 	CT_SENSITIVITY_LABEL_GRADE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1146,6 +1175,7 @@ sm_define_view_sensitivity_label_info_type_spec (void)
 	CT_SENSITIVITY_LABEL_INFO_TYPE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1168,6 +1198,7 @@ sm_define_view_sensitivity_label_source_spec (void)
 	CT_SENSITIVITY_LABEL_SOURCE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1201,6 +1232,7 @@ sm_define_view_package_spec (void)
 	PKG_FLAGS_SYSTEM_GENERATED);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }
@@ -1230,6 +1262,7 @@ sm_define_view_package_code_spec (void)
 	CT_PACKAGE_CODE_NAME);
   // *INDENT-ON*
   assert (n > 0 && n < (int) sizeof (stmt));
+  (void) n;
 
   return stmt;
 }

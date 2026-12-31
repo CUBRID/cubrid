@@ -583,7 +583,6 @@ namespace cubmethod
     int error = NO_ERROR;
 
     std::string result_default_value_string;
-    char *default_value_string = NULL;
 
     /* Get default value string */
     DB_VALUE *def = db_attribute_default (attr);
@@ -617,7 +616,6 @@ namespace cubmethod
       case DB_TYPE_CHAR:
       case DB_TYPE_VARCHAR:
       {
-	int def_size = db_get_string_size (def);
 	const char *def_str_p = db_get_string (def);
 	if (def_str_p)
 	  {
@@ -635,7 +633,6 @@ namespace cubmethod
 	error = db_value_coerce (def, &tmp_val, db_type_to_db_domain (DB_TYPE_VARCHAR));
 	if (error == NO_ERROR)
 	  {
-	    int def_size = db_get_string_size (&tmp_val);
 	    const char *def_str_p = db_get_string (&tmp_val);
 	    result_default_value_string.assign (def_str_p);
 	  }
@@ -661,7 +658,6 @@ namespace cubmethod
     int size = db_set_size (db_set);
 
     /* first compute the size of the result */
-    const char *single_value = NULL;
     DB_VALUE value, value_string;
 
     out.push_back ('{');

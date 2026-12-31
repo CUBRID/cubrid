@@ -200,6 +200,7 @@ static const char SECTION_NAME[] = "gateway";
 static const char SECTION_NAME[] = "broker";
 #endif
 
+#if !defined (_UC_ADMIN_SO_)
 static const char *tbl_conf_err_msg[] = {
   "",
   "Cannot find any section in conf file.",
@@ -209,6 +210,7 @@ static const char *tbl_conf_err_msg[] = {
   "Temporary runtime error.",
   "Value is out of range (MAX_NUM_APPL_SERVER must be greater than MIN_NUM_APPL_SERVER)."
 };
+#endif
 
 static bool is_first_br_conf_read = true;
 static char default_conf_file_path[BROKER_PATH_MAX];
@@ -1423,6 +1425,8 @@ broker_config_read_internal (const char *conf_file, T_BROKER_INFO * br_info, int
 conf_error:
 #if !defined (_UC_ADMIN_SO_)
   PRINTERROR ("Line %d in config file %s : %s\n", lineno, conf_file, tbl_conf_err_msg[errcode]);
+#else
+  (void) errcode;
 #endif
   if (ini)
     {
@@ -1546,7 +1550,6 @@ broker_config_read (const char *conf_file, T_BROKER_INFO * br_info, int *num_bro
   int err = 0;
   char file_name[BROKER_PATH_MAX], file_being_dealt_with[BROKER_PATH_MAX];
   struct stat stat_buf;
-  int rc = 0;
 
 #if !defined (_UC_ADMIN_SO_)
   admin_flag = 1;

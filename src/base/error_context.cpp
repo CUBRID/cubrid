@@ -226,7 +226,9 @@ namespace cuberr
     , m_stack ()
     , m_spare_level (m_logging)
     , m_spare_depth (0)
+#if !defined (NDEBUG)
     , m_automatic_registration (automatic_registration)
+#endif
     , m_logging (LOG_ME && logging)
     , m_destroyed (false)
   {

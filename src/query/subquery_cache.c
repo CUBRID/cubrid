@@ -166,6 +166,7 @@ sq_cmp_func (const void *key1, const void *key2)
   sz1 = k1->n_elements;
   sz2 = k2->n_elements;
   assert (sz1 == sz2);
+  (void) sz2;
 
   /* CBRD-28060: values a comparison finds equal can give different results ('A' and 'a', 1.0 and 1.00), so a cached
    * result serves only identical values (domain_key_values_identical ()) */

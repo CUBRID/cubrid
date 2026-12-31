@@ -126,7 +126,9 @@ static void log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES *
 static int log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EXECUTE execute_2pc_type,
 				       bool * decision, TRAN_STATE * state);
 static TRAN_STATE log_2pc_commit_second_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool * decision);
+#if !defined (CCI_XA)
 static void log_2pc_append_start (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+#endif
 static void log_2pc_append_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE decsion);
 static int log_2pc_log_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static LOG_TDES *log_2pc_find_tran_descriptor (int gtrid);
@@ -141,9 +143,11 @@ static void log_2pc_recovery_recv_ack (THREAD_ENTRY * thread_p, LOG_LSA * log_ls
 static int log_2pc_recovery_analysis_record (THREAD_ENTRY * thread_p, LOG_RECTYPE record_type, LOG_TDES * tdes,
 					     LOG_LSA * log_lsa, LOG_PAGE * log_page_p, int **ack_list, int *ack_count,
 					     int *size_ack_list, bool * search_2pc_prepare, bool * search_2pc_start);
+#if !defined (CCI_XA)
 static void log_2pc_recovery_collecting_participant_votes (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_2pc_recovery_abort_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_2pc_recovery_commit_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
+#endif
 static void log_2pc_recovery_committed_informing_participants (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 static void log_2pc_recovery_aborted_informing_participants (THREAD_ENTRY * thread_p, LOG_TDES * tdes);
 
@@ -483,8 +487,8 @@ log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int g
 				 int num_particps, DBLINK_CONN_INFO * participants)
 {
   int i;
-  char new_state = decision ? DBLINK_2PC_STATE_COMMIT : DBLINK_2PC_STATE_ABORT;
 #ifdef SERVER_MODE
+  char new_state = decision ? DBLINK_2PC_STATE_COMMIT : DBLINK_2PC_STATE_ABORT;
   DBLINK_2PC_COMPLETION *completion = NULL;
   int wait_msec;
 #else
@@ -1498,7 +1502,9 @@ log_2pc_attach_global_tran (THREAD_ENTRY * thread_p, int gtrid)
     }
 #endif
 
+#if !defined (CCI_XA)
 error:
+#endif
 
   TR_TABLE_CS_EXIT (thread_p);
 
@@ -1999,11 +2005,13 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   tdes->prepare_restored = false;
   start_lsa = prior_lsa_next_record (thread_p, node, tdes);
 
+#if !defined (NDEBUG)
   {
     /* lets a test run a checkpoint between the append of the prepare record and its flush */
     int hold_seconds = 30;
     (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_2PC_PREPARE_HOLD, &hold_seconds, FI_INIT_STATE);
   }
+#endif /* !NDEBUG */
 
   if (acq_locks.locks != NULL)
     {
@@ -2292,6 +2300,7 @@ log_2pc_dump_acq_locks (FILE * fp, int length, void *data)
   lock_dump_acquired (fp, &acq_locks);
 }
 
+#if !defined (CCI_XA)
 /*
  * log_2pc_append_start - APPEND A VOTING LOG RECORD FOR THE 2PC PROTOCOL
  *
@@ -2340,6 +2349,7 @@ log_2pc_append_start (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->state = TRAN_UNACTIVE_2PC_COLLECTING_PARTICIPANT_VOTES;
   logpb_flush_pages (thread_p, &start_lsa);
 }
+#endif /* !CCI_XA */
 
 /*
  * log_2pc_append_decision - THE DECISION FOR THE DISTRIBUTED TRANSACTION HAS
@@ -2561,7 +2571,9 @@ log_2pc_recovery_start (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * log_
   void *block_particps_ids;	/* A block of participant identifiers */
   int num_particps;
   int particp_id_length;
+#ifdef LOG_2PC_ACK_RECV_REQUIRED
   int i;
+#endif /* LOG_2PC_ACK_RECV_REQUIRED */
 
   /* Obtain the coordinator information */
   LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_RECORD_HEADER), log_lsa, log_page_p);
@@ -2974,6 +2986,7 @@ log_2pc_recovery_analysis_info (THREAD_ENTRY * thread_p, log_tdes * tdes, LOG_LS
     }
 }
 
+#if !defined (CCI_XA)
 /*
  * log_2pc_recovery_collecting_participant_votes -
  *
@@ -3081,6 +3094,7 @@ log_2pc_recovery_commit_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   /* Check if all the acknowledgments have been received */
   (void) log_complete_for_2pc (thread_p, tdes, LOG_COMMIT, LOG_DONT_NEED_NEWTRID);
 }
+#endif /* !CCI_XA */
 
 /*
  * log_2pc_recovery_committed_informing_participants -

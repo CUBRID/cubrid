@@ -98,7 +98,6 @@ TEST (OosTest, OosCreateAndDestroy)
   ASSERT_NE (volid, NULL_VOLID);
 
   err = oos_remove_file (thread_p, oos_vfid);
-  auto [fileid_after_destroy, volid_after_destroy] = oos_vfid;
 
   ASSERT_EQ (err, NO_ERROR);
   // ASSERT_EQ (fileid_after_destroy, NULL_FILEID);
@@ -403,8 +402,6 @@ TEST (OosTest, ShouldInsertIntoSamePage)
 
   err = oos_create_file (thread_p, oos_vfid);
   ASSERT_EQ (err, NO_ERROR);
-
-  const int large_size = DB_PAGESIZE + 5;
 
   RECDES rec_in1{};
   RECDES rec_in2{};

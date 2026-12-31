@@ -1225,12 +1225,7 @@ end_timestamptzFormatCUBRID (void *data, const char *el_name)
 static int
 start_calendar_name_context (void *data, const char **attr)
 {
-  XML_PARSER_DATA *pd = (XML_PARSER_DATA *) data;
-  LOCALE_DATA *ld = NULL;
-
   assert (data != NULL);
-
-  ld = (LOCALE_DATA *) XML_USER_DATA (pd);
 
   if (xml_check_att_value (attr, "type", "format") == 0)
     {
@@ -1648,12 +1643,7 @@ end_dayPeriod (void *data, const char *el_name)
 static int
 start_numbers_symbols (void *data, const char **attr)
 {
-  XML_PARSER_DATA *pd = (XML_PARSER_DATA *) data;
-  LOCALE_DATA *ld = NULL;
-
   assert (data != NULL);
-
-  ld = (LOCALE_DATA *) XML_USER_DATA (pd);
 
   if (xml_check_att_value (attr, "numberSystem", "latn") != 0)
     {
@@ -1779,7 +1769,6 @@ start_collations (void *data, const char **attr)
   int check_loc_len;
   char *t_start;
   char *t_end;
-  char *att_val_end;
   bool locale_found = false;
   bool search_end = false;
 
@@ -1796,7 +1785,6 @@ start_collations (void *data, const char **attr)
   assert (ld->locale_name != NULL);
 
   check_loc_len = strlen (ld->locale_name);
-  att_val_end = valid_locales + strlen (valid_locales);
 
   /* separate the locales_name into tokens */
   t_start = t_end = valid_locales;
@@ -2959,12 +2947,7 @@ end_collation_x_context (void *data, const char *el_name)
 static int
 start_collation_logical_pos (void *data, const char **attr)
 {
-  XML_PARSER_DATA *pd = (XML_PARSER_DATA *) data;
-  LOCALE_DATA *ld = NULL;
-
   assert (data != NULL);
-
-  ld = (LOCALE_DATA *) XML_USER_DATA (pd);
 
   PRINT_DEBUG_START (data, attr, "", 0);
   return 0;
@@ -7163,6 +7146,7 @@ dump_console_conversion (TEXT_CONVERSION * tc)
 	    {
 	      err = intl_text_single_byte_to_utf8_ext (tc, dbcs_seq, dbcs_size, &cnv_utf8, &utf8_size);
 	      assert (err == NO_ERROR);
+	      (void) err;
 	    }
 	  else
 	    {
@@ -7175,6 +7159,7 @@ dump_console_conversion (TEXT_CONVERSION * tc)
 		{
 		  err = intl_text_dbcs_to_utf8_ext (tc, dbcs_seq, dbcs_size, &cnv_utf8, &utf8_size);
 		  assert (err == NO_ERROR);
+		  (void) err;
 		}
 	    }
 

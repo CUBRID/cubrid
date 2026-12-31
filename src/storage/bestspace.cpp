@@ -1036,6 +1036,7 @@ namespace cubstorage
 	  }
       }
     assert (page_watcher.initial_rank == initial_rank);
+    (void) initial_rank;
 
     if (!heap_page_belongs_to_class (thread_p, page_watcher.pgptr, class_oid))
       {

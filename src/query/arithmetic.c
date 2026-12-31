@@ -85,7 +85,6 @@ static DB_BIGINT truncate_bigint (DB_BIGINT num, DB_BIGINT integer);
 static bool round_bigint (DB_BIGINT num, DB_BIGINT place, DB_BIGINT * result);
 static int truncate_date (DB_DATE * date, const DB_VALUE * format_str);
 static int get_number_dbval_as_double (double *d, const DB_VALUE * value);
-static int get_number_dbval_as_long_double (long double *ld, const DB_VALUE * value);
 static int db_width_bucket_calculate_numeric (double *result, const DB_VALUE * value1, const DB_VALUE * value2,
 					      const DB_VALUE * value3, const DB_VALUE * value4);
 static int is_str_find_all (DB_VALUE * val, bool & find_all);
@@ -4609,72 +4608,6 @@ db_typeof_dbval (DB_VALUE * result, DB_VALUE * value)
       db_make_string (result, type_name);
     }
 
-  return NO_ERROR;
-}
-
-/*
- * get_number_dbval_as_long_double () -
- *   return:
- *   long double(out):
- *   value(in) :
- */
-static int
-get_number_dbval_as_long_double (long double *ld, const DB_VALUE * value)
-{
-  short s;
-  int i;
-  float f;
-  long double dtmp;
-  DB_BIGINT bi;
-  char num_string[2 * DB_MAX_NUMERIC_PRECISION + 2];
-  char *tail_ptr = NULL;
-
-  switch (DB_VALUE_DOMAIN_TYPE (value))
-    {
-    case DB_TYPE_SHORT:
-      s = db_get_short (value);
-      dtmp = (long double) s;
-      break;
-
-    case DB_TYPE_INTEGER:
-      i = db_get_int (value);
-      dtmp = (long double) i;
-      break;
-
-    case DB_TYPE_BIGINT:
-      bi = db_get_bigint (value);
-      dtmp = (long double) bi;
-      break;
-
-    case DB_TYPE_FLOAT:
-      f = db_get_float (value);
-      dtmp = (long double) f;
-      break;
-
-    case DB_TYPE_DOUBLE:
-      dtmp = (long double) db_get_double (value);
-      break;
-
-    case DB_TYPE_NUMERIC:
-      numeric_coerce_num_to_dec_str (value, num_string);
-#ifdef _ISOC99_SOURCE
-      dtmp = strtold (num_string, &tail_ptr) / powl (10.0, DB_VALUE_SCALE (value));
-#else
-      dtmp = atof (num_string) / pow (10.0, DB_VALUE_SCALE (value));
-#endif
-      break;
-
-    case DB_TYPE_MONETARY:
-      dtmp = (long double) (db_get_monetary (value))->amount;
-      break;
-
-    default:
-      assert (false);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_DATATYPE, 0);
-      return ER_QPROC_INVALID_DATATYPE;
-    }
-
-  *ld = dtmp;
   return NO_ERROR;
 }
 

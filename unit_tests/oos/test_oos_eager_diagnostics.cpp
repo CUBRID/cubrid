@@ -515,13 +515,11 @@ class OosEagerDiagnostics : public ::testing::Test
 namespace
 {
   int g_fail_stops = 0;
-  int g_fail_stop_error = NO_ERROR;
 
   void
-  record_fail_stop (int error)
+  record_fail_stop (int)
   {
     g_fail_stops++;
-    g_fail_stop_error = error;
   }
 }
 
@@ -971,7 +969,6 @@ TEST_F (OosEagerDiagnostics, MatchingNonHeadReferenceIsLeftAndReportedByTheCommi
   const long log_offset = error_log_size ();
   heap_oos_test_reset_skipped_cleanup_diagnostics ();
   g_fail_stops = 0;
-  g_fail_stop_error = NO_ERROR;
   oos_test_set_reclaim_fail_stop_hook (record_fail_stop);
   er_clear ();
   /* The DML only records the intent; the reclaim runs when the transaction commits (ADR-0008). A malformed
@@ -1046,7 +1043,6 @@ TEST_F (OosEagerDiagnostics, IntentNamingAHeapWithoutAnOosFileIsReportedAndLeft)
 
   const long log_offset = error_log_size ();
   g_fail_stops = 0;
-  g_fail_stop_error = NO_ERROR;
   oos_test_set_reclaim_fail_stop_hook (record_fail_stop);
   er_clear ();
   /* A rerun finds the same heap header, so stopping the server would stop restart recovery too: the committed

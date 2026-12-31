@@ -187,6 +187,8 @@ catcls_add_collations (DB_OBJECT *class_mop)
     }
 
   assert (found_coll == count_collations);
+  (void) count_collations;
+  (void) found_coll;
 
   return NO_ERROR;
 }

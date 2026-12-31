@@ -379,7 +379,7 @@ namespace cubload
       }
 
     size += serializator.get_packed_bigint_size (size);
-    for (const int i : m_ignored_errors)
+    for (size_t idx = 0; idx < m_ignored_errors.size (); ++idx)
       {
 	size += serializator.get_packed_int_size (size);
       }

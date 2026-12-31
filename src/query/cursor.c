@@ -67,7 +67,6 @@ static int cursor_get_first_tuple_value (char *tuple, QFILE_TUPLE_VALUE_TYPE_LIS
 static char *cursor_peek_tuple (CURSOR_ID * cursor_id);
 static int cursor_get_list_file_page (CURSOR_ID * cursor_id, VPID * vpid);
 static OID *cursor_get_oid_from_vobj (OID * current_oid_p, int length);
-static OID *cursor_get_oid_from_tuple (char *tuple_p, DB_TYPE type);
 static int cursor_allocate_tuple_area (CURSOR_ID * cursor_id_p, int tuple_length);
 static int cursor_construct_tuple_from_overflow_pages (CURSOR_ID * cursor_id_p, VPID * vpid_p);
 static bool cursor_has_first_hidden_oid (CURSOR_ID * cursor_id_p);

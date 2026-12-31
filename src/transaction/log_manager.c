@@ -124,11 +124,16 @@
 
 #if !defined(SERVER_MODE)
 
+static inline int
+log_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	log_noop_pthread_mutex_lock ()
 #define pthread_mutex_unlock(a)
-static int rv;
 #endif /* !SERVER_MODE */
 
 /*
@@ -226,9 +231,11 @@ struct archive_log_header_scan_context
 CDC_GLOBAL cdc_Gl;
 LOG_EXTRACT_OWNER cdc_Session_owner = LOG_EXTRACT_OWNER_INITIALIZER;
 
+#if defined (SERVER_MODE)
 /* Lets one request at a time change what a cdc session works on: its owner, the queue, and the consumer and producer
  * positions. The request of a client that went away may still run when the next client takes the session over. */
 static pthread_mutex_t cdc_Session_state_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif /* SERVER_MODE */
 bool cdc_Logging = false;
 /* CDC end */
 
@@ -276,8 +283,6 @@ static bool log_can_skip_undo_logging (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcv
 				       LOG_DATA_ADDR * addr);
 static bool log_can_skip_redo_logging (LOG_RCVINDEX rcvindex, const LOG_TDES * ignore_tdes, LOG_DATA_ADDR * addr);
 static void log_append_commit_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postpone_lsa);
-static void log_append_commit_postpone_obsolete (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
-						 LOG_LSA * start_postpone_lsa);
 static void log_append_sysop_start_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes,
 					     LOG_REC_SYSOP_START_POSTPONE * sysop_start_postpone, int data_size,
 					     const char *data);
@@ -403,22 +408,29 @@ static void log_sysop_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG
 static int logtb_tran_update_stats_online_index_rb (THREAD_ENTRY * thread_p, void *data, void *args);
 static void log_build_full_path (const char *input_path, char *full_path);
 /*for CDC */
+#if defined (SERVER_MODE)
 static int cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENTRY * log_info_entry);
 static int cdc_rebuild_pending_dml_logs (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa, const LOG_LSA * to_lsa);
+static int cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry);
+static int cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry);
+static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY * timer_entry);
+static int cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA lsa, int trid, char **user);
+static bool cdc_is_lob_file (THREAD_ENTRY * thread_p, const VFID * vfid);
+static void cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user);
+static void cdc_lob_out_set_dml_logs_from (const LOG_LSA * record_lsa, const LOG_LSA * lsa);
+static void cdc_lob_out_arm (const LOG_LSA * next_lsa, LOG_LSA * keep_lsa);
+static void cdc_lob_out_drop_unarmed (void);
+static bool cdc_lob_out_is_armed (void);
+static int cdc_lob_out_make_piece (THREAD_ENTRY * thread_p, CDC_LOGINFO_ENTRY * entry);
+#endif /* SERVER_MODE */
 static int cdc_get_overflow_recdes (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, RECDES * recdes,
 				    LOG_LSA lsa, LOG_RCVINDEX rcvindex, bool is_redo);
 static int cdc_get_ovfdata_from_log (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * process_lsa, int *length,
 				     char **data, LOG_RCVINDEX rcvindex, bool is_redo);
 static int cdc_find_primary_key (THREAD_ENTRY * thread_p, OID classoid, int repr_id, int *num_attr, int **pk_attr_id);
-static int cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry);
-static int cdc_make_dcl_loginfo (time_t at_time, int trid, char *user, int log_type, CDC_LOGINFO_ENTRY * dcl_entry);
-static int cdc_make_timer_loginfo (time_t at_time, int trid, char *user, CDC_LOGINFO_ENTRY * timer_entry);
-static int cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA lsa, int trid, char **user);
 static int cdc_compare_undoredo_dbvalue (const db_value * new_value, const db_value * old_value);
 static int cdc_put_value_to_loginfo (db_value * new_value, char **ptr);
 static int cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr);
-static bool cdc_is_lob_file (THREAD_ENTRY * thread_p, const VFID * vfid);
-static void cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user);
 static void cdc_undo_tran_changes (const LOG_LSA * from_lsa);
 static void cdc_forget_tran_changes (const LOG_LSA * before_lsa);
 static const LOG_LSA cdc_Null_lsa = LSA_INITIALIZER;
@@ -427,19 +439,16 @@ static const LOG_LSA cdc_Null_lsa = LSA_INITIALIZER;
 /* *INDENT-OFF* */
 static std::unordered_map<INT64, bool> cdc_Lob_file_kinds;
 /* *INDENT-ON* */
-static void cdc_lob_out_set_dml_logs_from (const LOG_LSA * record_lsa, const LOG_LSA * lsa);
 static void cdc_lob_out_clear (void);
-static void cdc_lob_out_arm (const LOG_LSA * next_lsa, LOG_LSA * keep_lsa);
-static void cdc_lob_out_drop_unarmed (void);
-static bool cdc_lob_out_is_armed (void);
-static int cdc_lob_out_make_piece (THREAD_ENTRY * thread_p, CDC_LOGINFO_ENTRY * entry);
 
 static int cdc_get_start_point_from_file (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * ret_lsa, time_t * time,
 					  bool * is_found);
 static int cdc_get_lsa_with_start_point (THREAD_ENTRY * thread_p, time_t * time, LOG_LSA * start_lsa);
 
+#if defined (SERVER_MODE)
 static bool cdc_is_filtered_class (OID classoid);
 static bool cdc_is_filtered_user (char *user);
+#endif /* SERVER_MODE */
 
 static void cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p);
 
@@ -810,12 +819,8 @@ log_verify_dbcreation (THREAD_ENTRY * thread_p, VOLID volid, const INT64 * log_d
 int
 log_get_db_start_parameters (INT64 * db_creation, LOG_LSA * chkpt_lsa)
 {
-#if defined(SERVER_MODE)
-  int rv;
-#endif /* SERVER_MODE */
-
   memcpy (db_creation, &log_Gl.hdr.db_creation, sizeof (*db_creation));
-  rv = pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
+  pthread_mutex_lock (&log_Gl.chkpt_lsa_lock);
   memcpy (chkpt_lsa, &log_Gl.hdr.chkpt_lsa, sizeof (*chkpt_lsa));
   pthread_mutex_unlock (&log_Gl.chkpt_lsa_lock);
 
@@ -2415,7 +2420,6 @@ log_append_undoredo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_
 {
   LOG_TDES *tdes;		/* Transaction descriptor */
   int tran_index;
-  int error_code = NO_ERROR;
   LOG_PRIOR_NODE *node;
   LOG_LSA start_lsa;
   LOG_RECTYPE rectype = LOG_IS_MVCC_OPERATION (rcvindex) ? LOG_MVCC_UNDOREDO_DATA : LOG_UNDOREDO_DATA;
@@ -2428,7 +2432,6 @@ log_append_undoredo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_
        * pointer must have been given as part of the address
        */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_REDO_INTERFACE, 0);
-      error_code = ER_LOG_REDO_INTERFACE;
       return;
     }
   if (RV_fun[rcvindex].undofun == NULL || RV_fun[rcvindex].redofun == NULL)
@@ -2456,7 +2459,6 @@ log_append_undoredo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_
   if (tdes == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
-      error_code = ER_LOG_UNKNOWN_TRANINDEX;
       return;
     }
 
@@ -2758,7 +2760,6 @@ log_append_redo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
 {
   LOG_TDES *tdes;		/* Transaction descriptor */
   int tran_index;
-  int error_code = NO_ERROR;
   LOG_PRIOR_NODE *node;
   LOG_LSA start_lsa;
   LOG_RECTYPE rectype = LOG_IS_MVCC_OPERATION (rcvindex) ? LOG_MVCC_REDO_DATA : LOG_REDO_DATA;
@@ -2771,7 +2772,6 @@ log_append_redo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
        * pointer must have been given as part of the address
        */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_REDO_INTERFACE, 0);
-      error_code = ER_LOG_REDO_INTERFACE;
       return;
     }
   if (RV_fun[rcvindex].redofun == NULL)
@@ -2795,7 +2795,6 @@ log_append_redo_crumbs (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA
   if (tdes == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
-      error_code = ER_LOG_UNKNOWN_TRANINDEX;
       return;
     }
 
@@ -3047,7 +3046,6 @@ log_append_dboutside_redo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int l
 {
   LOG_TDES *tdes;		/* Transaction descriptor */
   int tran_index;
-  int error_code = NO_ERROR;
   LOG_PRIOR_NODE *node;
 
 #if defined(CUBRID_DEBUG)
@@ -3071,7 +3069,6 @@ log_append_dboutside_redo (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, int l
   if (tdes == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
-      error_code = ER_LOG_UNKNOWN_TRANINDEX;
       return;
     }
 
@@ -3286,7 +3283,6 @@ log_append_run_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DAT
   LOG_REC_RUN_POSTPONE *run_posp;	/* A run postpone record */
   LOG_TDES *tdes;		/* Transaction descriptor */
   int tran_index;
-  int error_code = NO_ERROR;
   LOG_PRIOR_NODE *node;
   LOG_LSA start_lsa;
 
@@ -3296,7 +3292,6 @@ log_append_run_postpone (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DAT
   if (tdes == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
-      error_code = ER_LOG_UNKNOWN_TRANINDEX;
       return;
     }
 
@@ -3776,7 +3771,6 @@ log_append_savepoint (THREAD_ENTRY * thread_p, const char *savept_name)
   LOG_TDES *tdes;		/* Transaction descriptor */
   int length;			/* Length of the name of the save point */
   int tran_index;
-  int error_code;
   LOG_PRIOR_NODE *node;
 
   /* Find transaction descriptor for current logging transaction */
@@ -3786,7 +3780,6 @@ log_append_savepoint (THREAD_ENTRY * thread_p, const char *savept_name)
   if (tdes == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
-      error_code = ER_LOG_UNKNOWN_TRANINDEX;
       return NULL;
     }
   assert (tdes->is_active_worker_transaction ());
@@ -3798,14 +3791,12 @@ log_append_savepoint (THREAD_ENTRY * thread_p, const char *savept_name)
        * active
        */
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_CANNOT_ADD_SAVEPOINT, 0);
-      error_code = ER_LOG_CANNOT_ADD_SAVEPOINT;
       return NULL;
     }
 
   if (savept_name == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_NONAME_SAVEPOINT, 0);
-      error_code = ER_LOG_NONAME_SAVEPOINT;
       return NULL;
     }
 
@@ -4120,9 +4111,11 @@ log_sysop_start_atomic (THREAD_ENTRY * thread_p)
 STATIC_INLINE void
 log_sysop_end_random_exit (THREAD_ENTRY * thread_p)
 {
+#if !defined(NDEBUG)
   int mod_factor = 5000;	/* 0.02% */
 
   FI_TEST_ARG (thread_p, FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_END_SYSTEMOP, &mod_factor, 0);
+#endif
 }
 
 /*
@@ -4180,8 +4173,6 @@ log_sysop_end_unstack (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 STATIC_INLINE void
 log_sysop_end_final (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 {
-  int r = NO_ERROR;
-
   log_sysop_end_unstack (thread_p, tdes);
 
   tdes->unlock_topop ();
@@ -4725,14 +4716,12 @@ log_get_parent_lsa_system_op (THREAD_ENTRY * thread_p, LOG_LSA * parent_lsa)
 {
   LOG_TDES *tdes;		/* Transaction descriptor */
   int tran_index;
-  int error_code = NO_ERROR;
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
   if (tdes == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
-      error_code = ER_LOG_UNKNOWN_TRANINDEX;
       return NULL;
     }
 
@@ -4761,14 +4750,12 @@ log_is_tran_in_system_op (THREAD_ENTRY * thread_p)
 {
   LOG_TDES *tdes;		/* Transaction descriptor */
   int tran_index;
-  int error_code = NO_ERROR;
 
   tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
   tdes = LOG_FIND_TDES (tran_index);
   if (tdes == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
-      error_code = ER_LOG_UNKNOWN_TRANINDEX;
       return false;
     }
 
@@ -4904,43 +4891,6 @@ log_append_commit_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * 
   (void) prior_lsa_next_record (thread_p, node, tdes);
 
   tdes->state = TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE;
-}
-
-/*
- * log_append_commit_postpone_obsolete - APPEND COMMIT WITH POSTPONE
- *
- * return: nothing
- *
- *   tdes(in/out): State structure of transaction being committed
- *   start_posplsa(in): Address where the first postpone log record start
- *
- * NOTE: The transaction is declared as committed with postpone actions.
- *       The transaction is not fully committed until all postpone actions are executed.
- *
- *       The postpone operations are not invoked by this function.
- */
-static void
-log_append_commit_postpone_obsolete (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postpone_lsa)
-{
-  LOG_REC_START_POSTPONE_OBSOLETE *start_posp;	/* Start postpone actions */
-  LOG_PRIOR_NODE *node;
-  LOG_LSA start_lsa;
-
-  node =
-    prior_lsa_alloc_and_copy_data (thread_p, LOG_COMMIT_WITH_POSTPONE_OBSOLETE, RV_NOT_DEFINED, NULL, 0, NULL, 0, NULL);
-  if (node == NULL)
-    {
-      return;
-    }
-
-  start_posp = (LOG_REC_START_POSTPONE_OBSOLETE *) node->data_header;
-  LSA_COPY (&start_posp->posp_lsa, start_postpone_lsa);
-
-  start_lsa = prior_lsa_next_record (thread_p, node, tdes);
-
-  tdes->state = TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE;
-
-  logpb_flush_pages (thread_p, &start_lsa);
 }
 
 /*
@@ -5750,7 +5700,6 @@ log_append_supplemental_serial (THREAD_ENTRY * thread_p, const char *serial_name
 
   char *ptr, *start_ptr;
 
-  LOG_TDES *tdes;
   if (cached_num == 0)
     {
       cached_num = 1;
@@ -6101,12 +6050,15 @@ log_commit_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool retain_lock, bo
 TRAN_STATE
 log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
 {
+#if !defined (NDEBUG)
   const bool was_prepared = LOG_ISTRAN_2PC_PREPARE (tdes);
+#endif /* !NDEBUG */
 
   qmgr_clear_trans_wakeup (thread_p, tdes->tran_index, false, true);
 
   tdes->state = TRAN_UNACTIVE_ABORTED;
 
+#if !defined (NDEBUG)
   if (was_prepared)
     {
       /* lets a test run a checkpoint while a prepared branch is aborted but has not undone anything yet. the test
@@ -6114,6 +6066,7 @@ log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
       int hold_seconds = 30;
       (void) FI_TEST_ARG (thread_p, FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD, &hold_seconds, FI_INIT_STATE);
     }
+#endif /* !NDEBUG */
 
   /* destroy transaction's temporary files */
   file_tempcache_drop_tran_temp_files (thread_p);
@@ -6191,7 +6144,6 @@ log_commit (THREAD_ENTRY * thread_p, int tran_index, bool retain_lock)
   LOG_TDES *tdes;		/* Transaction descriptor */
   bool decision;
   LOG_2PC_EXECUTE execute_2pc_type;
-  int error_code = NO_ERROR;
 
   if (tran_index == NULL_TRAN_INDEX)
     {
@@ -6202,7 +6154,6 @@ log_commit (THREAD_ENTRY * thread_p, int tran_index, bool retain_lock)
   if (tdes == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
-      error_code = ER_LOG_UNKNOWN_TRANINDEX;
       return TRAN_UNACTIVE_UNKNOWN;
     }
   assert (!tdes->is_system_worker_transaction ());
@@ -6316,7 +6267,6 @@ log_abort (THREAD_ENTRY * thread_p, int tran_index)
   TRAN_STATE state;		/* State of aborted transaction */
   LOG_TDES *tdes;		/* Transaction descriptor */
   bool decision;
-  int error_code = NO_ERROR;
 
   if (tran_index == NULL_TRAN_INDEX)
     {
@@ -6327,7 +6277,6 @@ log_abort (THREAD_ENTRY * thread_p, int tran_index)
   if (tdes == NULL)
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1, tran_index);
-      error_code = ER_LOG_UNKNOWN_TRANINDEX;
       return TRAN_UNACTIVE_UNKNOWN;
     }
   assert (!tdes->is_system_worker_transaction ());
@@ -6335,7 +6284,6 @@ log_abort (THREAD_ENTRY * thread_p, int tran_index)
   if (LOG_HAS_LOGGING_BEEN_IGNORED ())
     {
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_CORRUPTED_DB_DUE_NOLOGGING, 0);
-      error_code = ER_LOG_CORRUPTED_DB_DUE_NOLOGGING;
       return tdes->state;
     }
 
@@ -6639,15 +6587,17 @@ TRAN_STATE
 log_complete_for_2pc (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_RECTYPE iscommitted, LOG_GETNEWTRID get_newtrid)
 {
   TRAN_STATE state;		/* State of transaction */
+  int return_2pc_loose_tranindex;	/* Whether or not to return the current index */
+  bool all_acks = true;
+#ifdef LOG_2PC_ACK_RECV_REQUIRED
   int new_tran_index;
   LOG_TDES *new_tdes;		/* New transaction descriptor when the transaction is transfered since the 2PC cannot
 				 * be fully completed at this moment */
-  int return_2pc_loose_tranindex;	/* Whether or not to return the current index */
-  bool all_acks = true;
   int i;
   LOG_PRIOR_NODE *node;
   LOG_LSA start_lsa;
   int wait_msecs;
+#endif
 
   assert (iscommitted == LOG_COMMIT || iscommitted == LOG_ABORT);
   assert (!tdes->is_system_worker_transaction ());
@@ -7434,7 +7384,6 @@ static LOG_PAGE *
 log_dump_record_commit_postpone (THREAD_ENTRY * thread_p, FILE * out_fp, LOG_LSA * log_lsa, LOG_PAGE * log_page_p)
 {
   LOG_REC_START_POSTPONE *start_posp;
-  LOG_REC_DONETIME *donetime;
   time_t tmp_time;
   char time_val[CTIME_MAX];
 
@@ -9451,11 +9400,13 @@ log_do_postpone (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_LSA * start_postp
 		      break;
 
 		    case LOG_POSTPONE:
+#if !defined(NDEBUG)
 		      {
 			int mod_factor = 5000;	/* 0.02% */
 
 			FI_TEST_ARG (thread_p, FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE, &mod_factor, 0);
 		      }
+#endif
 
 		      if (log_run_postpone_op (thread_p, &log_lsa, log_pgptr) != NO_ERROR)
 			{
@@ -9842,7 +9793,6 @@ log_is_active_log_sane (THREAD_ENTRY * thread_p, const char *db_fullname, const 
 			const char *prefix_logname)
 {
   LOG_HEADER hdr;
-  REL_COMPATIBILITY compat;
   bool is_corrupted = false;
   char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT], *aligned_log_pgbuf;
   LOG_PAGE *log_pgptr = NULL;
@@ -12076,6 +12026,7 @@ enum
   CDC_TRAN_IGNORE_REMOVED
 };
 
+#if defined (SERVER_MODE)
 /*
  * cdc_note_tran_change - Record a change to tran_user or tran_ignore that the log at lsa made
  *
@@ -12099,6 +12050,7 @@ cdc_note_tran_change (const LOG_LSA * lsa, TRANID trid, int kind, char *user)
     }
   /* *INDENT-ON* */
 }
+#endif /* SERVER_MODE */
 
 /*
  * cdc_undo_tran_changes - Take back the changes the logs from from_lsa on made to tran_user and tran_ignore, newest
@@ -12169,6 +12121,7 @@ cdc_forget_tran_changes (const LOG_LSA * before_lsa)
   /* *INDENT-ON* */
 }
 
+#if defined (SERVER_MODE)
 /*
  * cdc_ends_pending_logs - Whether a supplemental record closes a DML or DDL. Everything cdc reads for a DML - its heap
  *                         record, the OOS values it logged and the supplemental records of their values - lies after
@@ -12227,7 +12180,6 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
   char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
 
   LOG_RECORD_HEADER *log_rec_header = NULL;
-  LOG_RECORD_HEADER *nx_rec_header = NULL;
 
   char *tran_user = NULL;
   int trid;
@@ -12236,7 +12188,6 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
   int error = NO_ERROR;
 
   LOG_RECTYPE log_type;
-  LOG_ZIP *supp_zip = NULL;
 
   char *supplement_data = NULL;
 
@@ -12410,9 +12361,6 @@ cdc_log_extract (THREAD_ENTRY * thread_p, LOG_LSA * process_lsa, CDC_LOGINFO_ENT
 	LOG_REC_SUPPLEMENT *supplement;
 	int supplement_length;
 	SUPPLEMENT_REC_TYPE rec_type = LOG_SUPPLEMENT_LARGER_REC_TYPE;
-
-	bool is_zip_supplement = false;
-	bool is_unzip_supplement = false;
 
 	OID classoid;
 
@@ -12982,17 +12930,11 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 
   cdc_Gl.producer.state = CDC_PRODUCER_STATE_DEAD;
 
-end:
-
   thread_p->is_cdc_daemon = false;
 
-  return;
-
-error:
-
-  thread_p->is_cdc_daemon = false;
   return;
 }
+#endif /* SERVER_MODE */
 
 static int
 cdc_check_log_page (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA * lsa)
@@ -13406,7 +13348,6 @@ cdc_get_recdes (THREAD_ENTRY * thread_p, LOG_LSA * undo_lsa, RECDES * undo_recde
 
 	    if (rcvindex == RVHF_MVCC_INSERT)
 	      {
-		MVCC_REC_HEADER mvcc_rec_header;	/* To clear mvcc rec header for MVCC INSERT , because RECDES in log record for RVHF_MVCC_INSERT does not contain */
 		char *tmp_ptr;
 
 		if (ZIP_CHECK (redo_length))
@@ -14776,6 +14717,7 @@ class cdc_log_cursor
     LOG_PAGE *m_page;
 };
 
+#if defined (SERVER_MODE)
 /*
  * cdc_is_lob_file - Whether vfid is an Internal LOB file. A file that was dropped since, or cannot be looked up, is
  *                   taken for one: its logs are kept, until its transaction ends, rather than lost.
@@ -14929,6 +14871,7 @@ cdc_rebuild_pending_dml_logs (THREAD_ENTRY * thread_p, const LOG_LSA * from_lsa,
 
   return NO_ERROR;
 }
+#endif /* SERVER_MODE */
 
 /* how many bytes of an Internal LOB value one CDC_LOB_PIECE item carries, about: a piece of a chain the DML inserted
  * ends with a whole unit */
@@ -15824,6 +15767,7 @@ struct cdc_lob_out
 static cdc_lob_out cdc_Lob_out;
 /* *INDENT-ON* */
 
+#if defined (SERVER_MODE)
 /*
  * cdc_lob_out_set_dml_logs_from - Remember where the logs of the DML whose supplemental record cdc_log_extract is
  *                                 reading begin: its LOB copies lie after it
@@ -15844,6 +15788,7 @@ cdc_lob_out_set_dml_logs_from (const LOG_LSA * record_lsa, const LOG_LSA * lsa)
   LSA_COPY (&cdc_Lob_out.dml_record_lsa, record_lsa);
   LSA_COPY (&cdc_Lob_out.dml_logs_from, lsa);
 }
+#endif /* SERVER_MODE */
 
 /*
  * cdc_lob_out_clear - Forget the LOB values still to send, when the producer restarts elsewhere
@@ -15854,6 +15799,7 @@ cdc_lob_out_clear (void)
   cdc_Lob_out.clear ();
 }
 
+#if defined (SERVER_MODE)
 /*
  * cdc_lob_out_arm - Let the pieces of the values cdc_make_dml_loginfo () named follow the DML item about to be queued
  *
@@ -16162,6 +16108,7 @@ cdc_lob_out_make_piece (THREAD_ENTRY * thread_p, CDC_LOGINFO_ENTRY * entry)
 
   return NO_ERROR;
 }
+#endif /* SERVER_MODE */
 
 /*
  * cdc_put_lob_to_loginfo - Name an Internal LOB value in a CDC DML item (CDC_PACK_LOB); its bytes follow the item in
@@ -16291,18 +16238,13 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
   int repid;
 
   int num_change_col = 0;
-  char **changed_col_data = NULL;
-  int *changed_col_data_len = NULL;
   int *changed_col_idx = NULL;
 
   int num_cond_col = 0;
   int *cond_col_idx = NULL;
-  char **cond_col_data = NULL;
-  int *cond_col_data_len = NULL;
 
   int error_code = NO_ERROR;
 
-  OR_CLASSREP *rep = NULL;
   HEAP_CACHE_ATTRINFO attr_info;
   bool attrinfo_inited = false;
 
@@ -16310,7 +16252,6 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
 
   int i = 0;
   int cnt = 0;
-  int length = 0;
 
   INT64 record_length = 0;
   int metadata_length = 0;
@@ -16780,6 +16721,7 @@ exit:
   return error_code;
 }
 
+#if defined (SERVER_MODE)
 static int
 cdc_make_ddl_loginfo (char *supplement_data, int trid, const char *user, CDC_LOGINFO_ENTRY * ddl_entry)
 {
@@ -17110,6 +17052,7 @@ cdc_find_user (THREAD_ENTRY * thread_p, LOG_LSA process_lsa, int trid, char **us
      trid);
   return ER_FAILED;
 }
+#endif /* SERVER_MODE */
 
 static int
 cdc_compare_undoredo_dbvalue (const db_value * new_value, const db_value * old_value)
@@ -17244,8 +17187,6 @@ cdc_put_blob_to_loginfo (db_value * new_value, char **data_ptr)
 static int
 cdc_put_value_to_loginfo (db_value * new_value, char **data_ptr)
 {
-  const char *src, *end;
-  double d;
   char line[1025] = "\0";
   int line_length = 0;
   int func_type = 0;
@@ -18555,11 +18496,13 @@ log_extract_owner_is_alive (const LOG_EXTRACT_OWNER * owner)
 
   r = rmutex_lock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   alive = (conn->status == CONN_OPEN && conn->fd == owner->fd && conn->client_id == owner->client_id);
 
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
+  (void) r;
 
   return alive;
 }
@@ -18794,8 +18737,6 @@ cdc_find_lsa (THREAD_ENTRY * thread_p, time_t * extraction_time, LOG_LSA * start
 
   int begin;
   int end;
-  char arv_name[PATH_MAX];
-  LOG_ARV_HEADER *arv_hdr = NULL;
   int num_arvs;
 
   time_t active_start_time = 0;
@@ -19007,10 +18948,7 @@ static int
 cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
 {
   LOG_PAGE *hdr_pgptr = NULL;
-  LOG_PAGE *log_pgptr = NULL;
-  LOG_PHY_PAGEID phy_pageid = NULL_PAGEID;
   char hdr_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT], *aligned_hdr_pgbuf;
-  char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT], *aligned_log_pgbuf;
   int vdes = NULL_VOLDES;
 
   int begin = 0;
@@ -19019,15 +18957,11 @@ cdc_check_lsa_range (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool * at_end)
   LOG_ARV_HEADER *arv_hdr = NULL;
   int num_arvs = 0;
 
-  int error_code = NO_ERROR;
-
   LOG_LSA first_lsa = LSA_INITIALIZER;
   LOG_LSA nxio_lsa = LSA_INITIALIZER;
 
   *at_end = false;
 
-  aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
-  log_pgptr = (LOG_PAGE *) aligned_log_pgbuf;
   LOG_CS_ENTER_READ_MODE (thread_p);
 
   /* Read the log state under LOG_CS so that it matches the log checked below; the archive numbers change only under
@@ -19139,7 +19073,6 @@ cdc_validate_lsa (THREAD_ENTRY * thread_p, LOG_LSA * lsa)
   log_page_p->hdr.logical_pageid = NULL_PAGEID;
   log_page_p->hdr.offset = NULL_OFFSET;
 
-  int error = NO_ERROR;
   bool at_end = false;
 
   if (LSA_ISNULL (lsa))
@@ -19476,7 +19409,6 @@ cdc_get_start_point_from_file (THREAD_ENTRY * thread_p, int arv_num, LOG_LSA * r
 
   LOG_PAGE *hdr_pgptr;
   LOG_PAGE *log_pgptr;
-  LOG_PHY_PAGEID phy_pageid = NULL_PAGEID;
   int vdes;
 
   char ctime_buf[CTIME_MAX];
@@ -19704,7 +19636,6 @@ cdc_get_lsa_with_start_point (THREAD_ENTRY * thread_p, time_t * time, LOG_LSA * 
   LOG_RECTYPE log_type;
   LOG_REC_DONETIME *donetime;
   LOG_REC_HA_SERVER_STATE *dummy;
-  time_t at_time;
 
   LOG_LSA forw_lsa;
 
@@ -19713,7 +19644,6 @@ cdc_get_lsa_with_start_point (THREAD_ENTRY * thread_p, time_t * time, LOG_LSA * 
   log_page_p->hdr.offset = NULL_OFFSET;
 
   char ctime_buf[CTIME_MAX];
-  int error = NO_ERROR;
 
   assert (!LSA_ISNULL (start_lsa));
   cdc_log ("%s : start point LSA = %3lld|%3d", __func__, LSA_AS_ARGS (start_lsa));
@@ -19836,8 +19766,6 @@ cdc_session_lock_as_owner (THREAD_ENTRY * thread_p)
 int
 cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 {
-  int rv;
-
   int begin = 0;
   int end = 0;
 
@@ -19848,8 +19776,6 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   int num_log_info = 0;
   int total_length = 0;
-
-  char ctime_buf[CTIME_MAX];
 
   begin = (int) time (NULL);
 
@@ -20186,8 +20112,6 @@ cdc_cleanup_consumer ()
 int
 cdc_finalize ()
 {
-  int i = 0;
-
   cdc_log ("cdc_finalize () : finalize start");
 
   cdc_free_extraction_filter ();
@@ -20265,6 +20189,7 @@ cdc_set_configuration (int max_log_item, int timeout, int all_in_cond, char **us
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
 static bool
 cdc_is_filtered_class (OID classoid)
 {
@@ -20308,6 +20233,7 @@ cdc_is_filtered_user (char *user)
 
   return false;
 }
+#endif /* SERVER_MODE */
 
 //
 // log critical section

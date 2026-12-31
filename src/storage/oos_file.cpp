@@ -592,6 +592,7 @@ oos_stats_put_second_best (OOS_HDR_STATS *oos_hdr, VPID *vpid)
     }
 }
 
+#if defined(CUBRID_UNIT_TEST_ENABLED)
 static bool
 oos_stats_get_second_best (OOS_HDR_STATS *oos_hdr, VPID *vpid)
 {
@@ -608,6 +609,7 @@ oos_stats_get_second_best (OOS_HDR_STATS *oos_hdr, VPID *vpid)
 
   return true;
 }
+#endif /* CUBRID_UNIT_TEST_ENABLED */
 
 // ****************************************************************************
 // OOS Bestspace — find page in bestspace (hash + best[])
@@ -2256,8 +2258,9 @@ oos_reclaim_lap_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &
     }
 
   int n_checked = 0;
-  int n_busy = 0;
-  int n_harvested = 0;
+  /* only the trace messages of debug builds read them */
+  [[maybe_unused]] int n_busy = 0;
+  [[maybe_unused]] int n_harvested = 0;
   int sector_index = 0;
   while (page_out == NULL)
     {
@@ -2680,7 +2683,9 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
       };
 
       std::size_t pos = 0;
+#if defined(CUBRID_UNIT_TEST_ENABLED)
       std::size_t publication_count = 0;
+#endif
       while (pos < requests.size ())
 	{
 	  int err;
@@ -2711,7 +2716,9 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
 		    }
 		  oos_publish_oos_oid (thread_p, oid, identity_stamp, log_lsa);
 		  pos++;
+#if defined(CUBRID_UNIT_TEST_ENABLED)
 		  publication_count++;
+#endif
 		}
 	    }
 	  else
@@ -2735,7 +2742,9 @@ oos_insert_many (THREAD_ENTRY *thread_p, const VFID &oos_vfid, cubbase::span<oos
 	      if (err == NO_ERROR)
 		{
 		  pos = batch_end;
+#if defined(CUBRID_UNIT_TEST_ENABLED)
 		  publication_count += batch_size;
+#endif
 		}
 	    }
 
@@ -2873,6 +2882,7 @@ oos_insert_across_pages (THREAD_ENTRY *thread_p, const VFID &oos_vfid, oos_buffe
       log_lsa_out = chunk_log_lsa;
     }
   assert (total_inserted_length == total_data_length);
+  (void) total_inserted_length;
 
   if (track_repl)
     {
@@ -6024,7 +6034,7 @@ oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *notify_data, in
 	  found = heap_oos_find_both_vfids_nowait (thread_p, &header.heap_hfid, &header.oos_vfid, &lob_vfid);
 	  if (!found)
 	    {
-	      VPID header_vpid = { header.heap_hfid.hpgid, header.heap_hfid.vfid.volid };
+	      [[maybe_unused]] VPID header_vpid = { header.heap_hfid.hpgid, header.heap_hfid.vfid.volid };
 	      (void) FI_TEST_ARG (thread_p, FI_TEST_VACUUM_OOS_HEADER_WAIT_TIMEOUT, &header_vpid, 0);
 	    }
 	}

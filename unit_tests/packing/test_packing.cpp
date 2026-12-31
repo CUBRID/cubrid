@@ -264,7 +264,6 @@ namespace test_packing
   {
     int res = 0;
     int i;
-    size_t obj_size = 0;
 
     init_common_cubrid_modules ();
 
@@ -285,14 +284,6 @@ namespace test_packing
 
     cubpacking::packer packer_instance { buf1.get_buffer (), buf1.get_buffer_size () };
     cubpacking::unpacker unpacker_instance { buf2.get_buffer (), buf2.get_buffer_size () };
-
-    obj_size = 0;
-    for (i = 0; i < TEST_OBJ_CNT; i++)
-      {
-	obj_size += test_objects[i].get_packed_size (packer_instance);
-      }
-
-    //assert (obj_size < buf1.get_buffer_size ());
 
     for (i = 0; i < TEST_OBJ_CNT; i++)
       {

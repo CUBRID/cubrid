@@ -111,7 +111,9 @@ namespace cuberr
       std::stack<er_message> m_stack;
       er_message m_spare_level;                     // the levels that find no memory: the error may be that there is none
       std::size_t m_spare_depth;                    // how many levels are in m_spare_level
+#if !defined (NDEBUG)
       bool m_automatic_registration;
+#endif
       bool m_logging;                               // activate logging
       bool m_destroyed;                             // set to true on destruction
   };

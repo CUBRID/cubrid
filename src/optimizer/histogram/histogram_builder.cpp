@@ -190,6 +190,7 @@ namespace hist
       }
 
     assert (buffer_ptr == end_buffer);
+    (void) end_buffer;
 
     /* ---- build string blob: MCV strings first, then bucket strings (offset order) ---- */
     if (cur_str_off_ > 0)
@@ -249,6 +250,7 @@ namespace hist
 	  }
 
 	assert (cur_str_blob_ptr == str_blob_ptr_end);
+	(void) str_blob_ptr_end;
 	/* take the realloc result in a temp: on failure db_private_realloc leaves the original
 	 * buffer valid, so overwriting `buffer` with NULL would leak it. */
 	char *new_buffer = static_cast<char *> (db_private_realloc (thread_p, buffer, fixed_size + cur_str_off_));

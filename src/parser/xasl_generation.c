@@ -829,7 +829,7 @@ pt_make_connect_by_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, XASL_NO
   PT_NODE *pred_with_HQ = NULL, *pred_without_HQ = NULL;
   QPROC_DB_VALUE_LIST dblist1, dblist2;
   CONNECTBY_PROC_NODE *connect_by;
-  int level, flag;
+  int level;
   REGU_VARIABLE_LIST regu_attributes_build, regu_attributes_probe;
   PRED_EXPR *where_without_HQ = NULL;
 
@@ -2114,7 +2114,6 @@ pt_to_pred_expr_local_with_arg (PARSER_CONTEXT * parser, PT_NODE * node, int *ar
 		  }
 		else if (prm_get_bool_value (PRM_ID_REQUIRE_LIKE_ESCAPE_CHARACTER))
 		  {
-		    PT_NODE *arg1 = node->info.expr.arg1;
 		    PT_NODE *node = pt_make_string_value (parser, "\\");
 
 		    assert (!prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES));
@@ -3713,13 +3712,6 @@ pt_split_hash_attrs (PARSER_CONTEXT * parser, TABLE_INFO * table_info, PT_NODE *
     }
 
   return NO_ERROR;
-
-exit_on_error:
-
-  parser_free_tree (parser, *probe_attrs);
-  parser_free_tree (parser, *build_attrs);
-
-  return ER_FAILED;
 }
 
 /*
@@ -3891,14 +3883,6 @@ pt_split_hash_attrs_for_HQ (PARSER_CONTEXT * parser, PT_NODE * pred, PT_NODE ** 
     }
 
   return NO_ERROR;
-
-exit_on_error:
-
-  parser_free_tree (parser, *probe_attrs);
-  parser_free_tree (parser, *build_attrs);
-  parser_free_tree (parser, *pred_without_HQ);
-
-  return ER_FAILED;
 }
 
 /*
@@ -6913,7 +6897,7 @@ pt_to_pred_terms (PARSER_CONTEXT * parser, PT_NODE * terms, UINTPTR id, PRED_EXP
 static int
 regu_make_constant_vid (DB_VALUE * val, DB_VALUE ** dbvalptr)
 {
-  DB_OBJECT *vmop, *cls, *proxy, *real_instance;
+  DB_OBJECT *vmop, *cls;
   DB_VALUE *keys = NULL, *virt_val, *proxy_val;
   OID virt_oid, proxy_oid;
   DB_IDENTIFIER *dbid;
@@ -6947,7 +6931,6 @@ regu_make_constant_vid (DB_VALUE * val, DB_VALUE ** dbvalptr)
   if (!is_vclass)
     {
       OID_SET_NULL (&virt_oid);
-      real_instance = vmop;
       OID_SET_NULL (&proxy_oid);
       *keys = *val;
     }
@@ -6961,18 +6944,9 @@ regu_make_constant_vid (DB_VALUE * val, DB_VALUE ** dbvalptr)
 	}
 
       virt_oid = *dbid;
-      real_instance = db_real_instance (vmop);
-      if (!real_instance)
-	{
-	  OID_SET_NULL (&proxy_oid);
-	  vid_get_keys (vmop, keys);
-	}
-      else
-	{
-	  proxy = db_get_class (real_instance);
-	  OID_SET_NULL (&proxy_oid);
-	  vid_get_keys (vmop, keys);
-	}
+      (void) db_real_instance (vmop);
+      OID_SET_NULL (&proxy_oid);
+      vid_get_keys (vmop, keys);
     }
 
   db_make_oid (virt_val, &virt_oid);
@@ -9818,7 +9792,6 @@ pt_stored_procedure_to_regu (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   int error = NO_ERROR;
   REGU_VARIABLE *regu = NULL;
-  REGU_VARIABLE_LIST args;
   SP_TYPE *sp = NULL;
 
   regu_alloc (regu);
@@ -14874,13 +14847,6 @@ pt_attribute_to_regu (PARSER_CONTEXT * parser, PT_NODE * attr)
 
   if (regu == NULL && !pt_has_error (parser))
     {
-      const char *p = "unknown";
-
-      if (attr)
-	{
-	  p = attr->info.name.original;
-	}
-
       PT_INTERNAL_ERROR (parser, "generate attr");
     }
 
@@ -15663,7 +15629,7 @@ static int
 pt_to_rangelist_key (PARSER_CONTEXT * parser, PT_NODE ** term_exprs, int nterms, bool multi_col, KEY_INFO * key_infop,
 		     int rangelist_idx, int *multi_col_pos)
 {
-  PT_NODE *lhs, *rhs, *llim, *ulim, *elem, *tmp, *elem2;
+  PT_NODE *lhs, *rhs, *llim, *ulim, *elem, *tmp;
   PT_NODE **midxkey_list1 = NULL, **midxkey_list2 = NULL;
   PT_OP_TYPE op_type;
   REGU_VARIABLE **regu_var_list1, **regu_var_list2, *regu_var;
@@ -20932,7 +20898,6 @@ pt_gen_simple_plan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * pl
   PT_NODE *from, *where;
   PT_NODE *access_part, *if_part, *instnum_part;
   XASL_NODE *lastxasl;
-  int flag;
 
   assert (parser != NULL);
 
@@ -21030,7 +20995,6 @@ pt_gen_simple_merge_plan (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLA
   PT_NODE *table1, *table2;
   PT_NODE *where;
   PT_NODE *if_part, *instnum_part;
-  int flag;
 
   assert (parser != NULL);
 
@@ -21861,7 +21825,6 @@ pt_initialize_analytic_info (PARSER_CONTEXT * parser, ANALYTIC_INFO * analytic_i
 			     PT_NODE * select_list_ex, BUILDLIST_PROC_NODE * buildlist)
 {
   PT_NODE *node;
-  int idx;
   QPROC_DB_VALUE_LIST vallist_p;
 
   assert (analytic_info != NULL);
@@ -21872,8 +21835,8 @@ pt_initialize_analytic_info (PARSER_CONTEXT * parser, ANALYTIC_INFO * analytic_i
   analytic_info->select_list = select_list_ex;
   analytic_info->val_list = buildlist->a_val_list;
 
-  for (node = select_list_ex, vallist_p = buildlist->a_val_list->valp, idx = 0; node;
-       node = node->next, vallist_p = vallist_p->next, idx++)
+  for (node = select_list_ex, vallist_p = buildlist->a_val_list->valp; node;
+       node = node->next, vallist_p = vallist_p->next)
     {
       assert (vallist_p != NULL);
 
@@ -27597,8 +27560,6 @@ pt_to_insert_xasl (PARSER_CONTEXT * parser, PT_NODE * statement)
       return pt_to_xasl_for_dblink (parser, statement->info.insert.spec);
     }
 
-  char *name = (char *) statement->info.insert.spec->info.spec.entity_name->info.name.original;
-
   has_uniques = statement->info.insert.has_uniques;
   non_null_attrs = statement->info.insert.non_null_attrs;
 
@@ -28051,7 +28012,7 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
   PT_NODE *source_refs = NULL, *ref = NULL;
   VAL_LIST *source_vals = NULL;
   PT_NODE *assignments = NULL;
-  PT_NODE *prev = NULL, *node = NULL, *next = NULL;
+  PT_NODE *node = NULL, *next = NULL;
   PT_NODE *spec = NULL;
   PT_ASSIGNMENTS_HELPER assignments_helper;
   DB_OBJECT *cls_obj = NULL;
@@ -28209,7 +28170,6 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
 	      goto exit_on_error;
 	    }
 
-	  prev = NULL;
 	  for (node = insert->info.insert.odku_non_null_attrs; node != NULL; node = next)
 	    {
 	      /* Check to see if this is a NON NULL attr */
@@ -28217,7 +28177,6 @@ pt_to_odku_info (PARSER_CONTEXT * parser, PT_NODE * insert, XASL_NODE * xasl)
 
 	      if (!pt_name_equal (parser, node, assignments_helper.lhs))
 		{
-		  prev = node;
 		  continue;
 		}
 	      /* Found attribute in non null list. */
@@ -33611,9 +33570,7 @@ pt_agg_orderby_to_sort_list (PARSER_CONTEXT * parser, PT_NODE * order_list, PT_N
   SORT_LIST *lastsort = NULL;
   PT_NODE *node = NULL;
   PT_NODE *arg = NULL;
-  int i, k;
-
-  i = 0;			/* SORT_LIST pos_no start from 0 */
+  int k;
 
   for (node = order_list; node != NULL; node = node->next)
     {

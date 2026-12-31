@@ -344,10 +344,12 @@ static DOUBLE_WRITE_BUFFER dwb_Global;
 
 /* DWB wait queue functions */
 STATIC_INLINE void dwb_init_wait_queue (DWB_WAIT_QUEUE *wait_queue) __attribute__ ((ALWAYS_INLINE));
+#if defined (SERVER_MODE)
 STATIC_INLINE DWB_WAIT_QUEUE_ENTRY *dwb_make_wait_queue_entry (DWB_WAIT_QUEUE *wait_queue,
     void *data) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE DWB_WAIT_QUEUE_ENTRY *dwb_block_add_wait_queue_entry (DWB_WAIT_QUEUE *wait_queue,
     void *data) __attribute__ ((ALWAYS_INLINE));
+#endif /* SERVER_MODE */
 STATIC_INLINE DWB_WAIT_QUEUE_ENTRY *dwb_block_disconnect_wait_queue_entry (DWB_WAIT_QUEUE *
     wait_queue, void *data)
 __attribute__ ((ALWAYS_INLINE));
@@ -368,12 +370,13 @@ STATIC_INLINE bool dwb_load_block_count (unsigned int *p_num_blocks) __attribute
 STATIC_INLINE int dwb_wait_for_block_completion (THREAD_ENTRY *thread_p, unsigned int block_no)
 __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int dwb_signal_waiting_thread (void *data) __attribute__ ((ALWAYS_INLINE));
+#if defined (SERVER_MODE)
 STATIC_INLINE int dwb_set_status_resumed (void *data) __attribute__ ((ALWAYS_INLINE));
+#endif /* SERVER_MODE */
 STATIC_INLINE void dwb_signal_block_completion (THREAD_ENTRY *thread_p, DWB_BLOCK *dwb_block)
 __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int dwb_block_create_ordered_slots (DWB_BLOCK *block, DWB_SLOT **p_dwb_ordered_slots,
     unsigned int *p_ordered_slots_length) __attribute__ ((ALWAYS_INLINE));
-static int dwb_compare_vol_fd (const void *v1, const void *v2);
 STATIC_INLINE FLUSH_VOLUME_INFO *dwb_add_volume_to_block_flush_area (THREAD_ENTRY *thread_p, DWB_BLOCK *block,
     int vol_fd, bool ensure_metadata) __attribute__ ((ALWAYS_INLINE));
 STATIC_INLINE int dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_slots,
@@ -432,6 +435,7 @@ static cubthread::daemon *dwb_file_sync_helper_daemon = NULL;
 #endif
 
 static bool dwb_is_flush_block_daemon_available (void);
+#if defined (SERVER_MODE)
 static bool dwb_is_file_sync_helper_daemon_available (void);
 
 static bool dwb_flush_block_daemon_is_running (void);
@@ -439,6 +443,7 @@ static bool dwb_file_sync_helper_daemon_is_running (void);
 
 static int dwb_file_sync_helper (THREAD_ENTRY *thread_p);
 static int dwb_flush_next_block (THREAD_ENTRY *thread_p);
+#endif /* SERVER_MODE */
 
 #if !defined (NDEBUG)
 static int dwb_debug_check_dwb (THREAD_ENTRY *thread_p, DWB_SLOT *p_dwb_ordered_slots, unsigned int num_pages);
@@ -487,6 +492,7 @@ dwb_init_wait_queue (DWB_WAIT_QUEUE *wait_queue)
   wait_queue->free_count = 0;
 }
 
+#if defined (SERVER_MODE)
 /*
  * dwb_make_wait_queue_entry () - Make wait queue entry.
  *
@@ -557,6 +563,7 @@ dwb_block_add_wait_queue_entry (DWB_WAIT_QUEUE *wait_queue, void *data)
 
   return wait_queue_entry;
 }
+#endif /* SERVER_MODE */
 
 /*
  * dwb_block_disconnect_wait_queue_entry () - Disconnect entry from wait queue.
@@ -1420,7 +1427,6 @@ dwb_slots_hash_key (void *key, int hash_table_size)
 STATIC_INLINE int
 dwb_slots_hash_insert (THREAD_ENTRY *thread_p, VPID *vpid, DWB_SLOT *slot, bool *inserted)
 {
-  int error_code = NO_ERROR;
   DWB_SLOTS_HASH_ENTRY *slots_hash_entry = NULL;
 
   assert (vpid != NULL && slot != NULL && inserted != NULL);
@@ -1551,6 +1557,7 @@ dwb_destroy_internal (THREAD_ENTRY *thread_p, UINT64 *current_position_with_flag
   *current_position_with_flags = new_position_with_flags;
 }
 
+#if defined (SERVER_MODE)
 /*
  * dwb_set_status_resumed () - Set status resumed.
  *
@@ -1560,7 +1567,6 @@ dwb_destroy_internal (THREAD_ENTRY *thread_p, UINT64 *current_position_with_flag
 STATIC_INLINE int
 dwb_set_status_resumed (void *data)
 {
-#if defined (SERVER_MODE)
   DWB_WAIT_QUEUE_ENTRY *queue_entry = (DWB_WAIT_QUEUE_ENTRY *) data;
   THREAD_ENTRY *woken_thread_p;
 
@@ -1576,10 +1582,8 @@ dwb_set_status_resumed (void *data)
     }
 
   return NO_ERROR;
-#else /* !SERVER_MODE */
-  return NO_ERROR;
-#endif /* !SERVER_MODE */
 }
+#endif /* SERVER_MODE */
 
 /*
  * dwb_wait_for_block_completion () - Wait for DWB block to complete.
@@ -1968,24 +1972,6 @@ dwb_slots_hash_delete (THREAD_ENTRY *thread_p, DWB_SLOT *slot)
 }
 
 /*
- * dwb_compare_vol_fd () - Compare two volume file descriptors.
- *
- * return    : v1 - v2.
- * v1(in)    : Pointer to volume1.
- * v2(in)    : Pointer to volume2.
- */
-static int
-dwb_compare_vol_fd (const void *v1, const void *v2)
-{
-  int *vol_fd1 = (int *) v1;
-  int *vol_fd2 = (int *) v2;
-
-  assert (vol_fd1 != NULL && vol_fd2 != NULL);
-
-  return ((*vol_fd1) - (*vol_fd2));
-}
-
-/*
  * dwb_add_volume_to_block_flush_area () - Add a volume to block flush area.
  *
  * return   :
@@ -2052,9 +2038,12 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
   int last_written_vol_fd, vol_fd;
   VPID *vpid;
   int error_code = NO_ERROR;
-  int count_writes = 0, num_pages_to_sync;
+  int count_writes = 0;
   FLUSH_VOLUME_INFO *current_flush_volume_info = NULL;
+#if defined (SERVER_MODE)
+  int num_pages_to_sync;
   bool can_flush_volume = false;
+#endif
   bool ensure_metadata;
 
   assert (block != NULL && p_dwb_ordered_slots != NULL);
@@ -2068,7 +2057,9 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
   assert (block->count_wb_pages < ordered_slots_length);
   assert (block->count_flush_volumes_info == 0);
 
+#if defined (SERVER_MODE)
   num_pages_to_sync = prm_get_integer_value (PRM_ID_PB_SYNC_ON_NFLUSH);
+#endif
 
   last_written_volid = NULL_VOLID;
   last_written_vol_fd = NULL_VOLDES;
@@ -2091,7 +2082,9 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
 	    {
 	      assert_release (current_flush_volume_info->vdes == last_written_vol_fd);
 	      current_flush_volume_info->all_pages_written = true;
+#if defined (SERVER_MODE)
 	      can_flush_volume = true;
+#endif
 
 	      current_flush_volume_info = NULL;	/* reset */
 	    }
@@ -2239,13 +2232,15 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
   PERF_UTIME_TRACKER time_track;
   int num_pages;
   unsigned int current_block_to_flush, next_block_to_flush;
-  int max_pages_to_sync;
 #if defined (SERVER_MODE)
+  int max_pages_to_sync;
   bool flush = false;
   PERF_UTIME_TRACKER time_track_file_sync_helper;
-#endif
 #if !defined (NDEBUG)
   DWB_BLOCK *saved_file_sync_helper_block = NULL;
+#endif
+#endif
+#if !defined (NDEBUG)
   LOG_LSA nxio_lsa;
 #endif
 
@@ -2305,7 +2300,7 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
 
   PERF_UTIME_TRACKER_TIME (thread_p, &time_track, PSTAT_DWB_FLUSH_BLOCK_SORT_TIME_COUNTERS);
 
-#if !defined (NDEBUG)
+#if defined (SERVER_MODE) && !defined (NDEBUG)
   saved_file_sync_helper_block = (DWB_BLOCK *) dwb_Global.file_sync_helper_block;
 #endif
 
@@ -2410,7 +2405,9 @@ dwb_flush_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, bool file_sync_helper
       goto end;
     }
 
+#if defined (SERVER_MODE)
   max_pages_to_sync = prm_get_integer_value (PRM_ID_PB_SYNC_ON_NFLUSH) / 2;
+#endif
 
   /* Now, flush only the volumes having pages in current block. */
   for (i = 0; i < block->count_flush_volumes_info; i++)
@@ -3750,6 +3747,7 @@ dwb_get_volume_name (void)
     }
 }
 
+#if defined (SERVER_MODE)
 /*
  * dwb_flush_next_block(): Flush next block.
  *
@@ -3804,6 +3802,7 @@ start:
 
   return NO_ERROR;
 }
+#endif /* SERVER_MODE */
 
 /*
  * dwb_flush_force () - Force flushing the current content of DWB.
@@ -4135,6 +4134,7 @@ end:
   return NO_ERROR;
 }
 
+#if defined (SERVER_MODE)
 /*
  * dwb_file_sync_helper () - Helps file sync.
  *
@@ -4342,6 +4342,7 @@ dwb_file_sync_helper (THREAD_ENTRY *thread_p)
 
   return NO_ERROR;
 }
+#endif /* SERVER_MODE */
 
 /*
  * dwb_read_page () - Reads page from DWB.
@@ -4356,7 +4357,6 @@ int
 dwb_read_page (THREAD_ENTRY *thread_p, const VPID *vpid, void *io_page, bool *success)
 {
   DWB_SLOTS_HASH_ENTRY *slots_hash_entry = NULL;
-  int error_code = NO_ERROR;
 
   assert (vpid != NULL && io_page != NULL && success != NULL);
 
@@ -4514,6 +4514,7 @@ dwb_is_flush_block_daemon_available (void)
 #endif
 }
 
+#if defined (SERVER_MODE)
 /*
  * dwb_is_file_sync_helper_daemon_available () - Check if file sync helper daemon is available
  * return: true if file sync helper daemon is available, false otherwise
@@ -4521,11 +4522,7 @@ dwb_is_flush_block_daemon_available (void)
 static bool
 dwb_is_file_sync_helper_daemon_available (void)
 {
-#if defined (SERVER_MODE)
   return prm_get_bool_value (PRM_ID_ENABLE_DWB_FLUSH_THREAD) == true && dwb_file_sync_helper_daemon != NULL;
-#else
-  return false;
-#endif
 }
 
 /*
@@ -4536,12 +4533,8 @@ dwb_is_file_sync_helper_daemon_available (void)
 static bool
 dwb_flush_block_daemon_is_running (void)
 {
-#if defined (SERVER_MODE)
   return (prm_get_bool_value (PRM_ID_ENABLE_DWB_FLUSH_THREAD) == true && (dwb_flush_block_daemon != NULL)
 	  && (dwb_flush_block_daemon->is_running ()));
-#else
-  return false;
-#endif /* SERVER_MODE */
 }
 
 /*
@@ -4552,10 +4545,7 @@ dwb_flush_block_daemon_is_running (void)
 static bool
 dwb_file_sync_helper_daemon_is_running (void)
 {
-#if defined (SERVER_MODE)
   return (prm_get_bool_value (PRM_ID_ENABLE_DWB_FLUSH_THREAD) == true && (dwb_file_sync_helper_daemon != NULL)
 	  && (dwb_file_sync_helper_daemon->is_running ()));
-#else
-  return false;
-#endif /* SERVER_MODE */
 }
+#endif /* SERVER_MODE */

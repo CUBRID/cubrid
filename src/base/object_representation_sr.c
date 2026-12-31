@@ -1182,7 +1182,7 @@ or_get_unique_hierarchy (THREAD_ENTRY * thread_p, RECDES * record, int attrid, B
 {
   int n_attributes, n_fixed, n_variable, i;
   int id, found, max_classes;
-  char *attr_name, *start, *ptr, *attset, *diskatt = NULL;
+  char *start, *ptr, *attset, *diskatt = NULL;
   OID source_class;
 
   *num_classes = 0;
@@ -1234,8 +1234,6 @@ or_get_unique_hierarchy (THREAD_ENTRY * thread_p, RECDES * record, int attrid, B
     {
       goto error;
     }
-
-  attr_name = (diskatt + OR_VAR_TABLE_ELEMENT_OFFSET (diskatt, ORC_ATT_NAME_INDEX));
 
   if (!found || (OR_VAR_TABLE_ELEMENT_LENGTH (diskatt, ORC_ATT_NAME_INDEX) == 0)
       || (or_get_hierarchy_helper (thread_p, &source_class, &source_class, btid, class_oids, hfids, num_classes,
@@ -2472,7 +2470,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
   OR_ATTRIBUTE *att;
   OID oid;
   char *start, *ptr, *attset, *diskatt, *original_val_ptr, *dptr, *properties_val_ptr, *current_val_ptr;
-  int i, start_offset, offset, original_val_len, n_fixed, n_variable, properties_val_len, current_val_len;
+  int i, offset, original_val_len, n_fixed, n_variable, properties_val_len, current_val_len;
   int n_shared_attrs, n_class_attrs;
   OR_BUF buf;
   DB_VALUE properties_val, def_expr;
@@ -2551,7 +2549,7 @@ or_get_current_representation (RECDES * record, int do_indexes)
   attset = start + OR_VAR_OFFSET (start, ORC_ATTRIBUTES_INDEX);
 
   /* calculate the offset to the first fixed width attribute in instances of this class. */
-  start_offset = offset = 0;
+  offset = 0;
 
   for (i = 0, att = rep->attributes; i < rep->n_attributes; i++, att++)
     {

@@ -281,7 +281,6 @@ cubrid_log_make_new_tracelog ()
   time_t er_time;
   struct tm er_tm;
   struct tm *er_tm_p = &er_tm;
-  struct timeval tv;
 
   int len = 0;
 
@@ -673,7 +672,6 @@ cubrid_log_connect_server_internal (char *host, int port, char *dbname)
 
   int reason;
 
-  CSS_QUEUE_ENTRY *queue_entry;
   int err_code;
 
 #if defined (WINDOWS)
@@ -800,7 +798,6 @@ cubrid_log_send_configurations (void)
   char *recv_data = NULL;
   int recv_data_size;
 
-  CSS_QUEUE_ENTRY *queue_entry;
   int err_code;
 
   request_size = OR_INT_SIZE * 5;
@@ -1451,7 +1448,6 @@ cubrid_log_find_start_lsa (time_t * timestamp, LOG_LSA * lsa)
   char *recv_data = NULL;
   int recv_data_size;
 
-  CSS_QUEUE_ENTRY *queue_entry;
   int err_code;
 
   if (g_trace_log_level == 1)
@@ -1614,7 +1610,6 @@ cubrid_log_extract_internal (LOG_LSA * next_lsa, int *num_infos, int *total_leng
   char *recv_data = NULL;
   int recv_data_size;
 
-  CSS_QUEUE_ENTRY *queue_entry;
   int err_code;
   int rc = NO_ERROR;
 
@@ -2734,8 +2729,6 @@ cubrid_log_error:
 static int
 cubrid_log_clear_data_item (DATA_ITEM_TYPE data_item_type, CUBRID_DATA_ITEM * data_item)
 {
-  int err_code;
-
   if (g_trace_log_level == 1)
     {
       CUBRID_LOG_WRITE_TRACELOG ("[INPUT] data item type (%s)\n", data_item_type_to_string (data_item_type));
@@ -2839,7 +2832,6 @@ cubrid_log_disconnect_server (void)
   char *recv_data = NULL;
   int recv_data_size;
 
-  CSS_QUEUE_ENTRY *queue_entry;
   int err_code;
 
   if (__gv_cvar.css_send_request_with_data_buffer_with_padding
