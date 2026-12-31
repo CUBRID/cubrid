@@ -653,6 +653,15 @@ namespace cubload
 	m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
 	return;
       }
+    struct attrinfo_guard
+    {
+      cubthread::entry &t;
+      heap_cache_attrinfo &a;
+      ~attrinfo_guard ()
+      {
+	heap_attrinfo_end (&t, &a);
+      }
+    } attr_guard { thread_ref, attrinfo };
 
     // Load workers borrow the session transaction's locks. For a partitioned class, acquire BU locks on its
     // partitions here, after the BU lock on the class itself (locate_class), since finish_line () routes its rows to
@@ -677,18 +686,24 @@ namespace cubload
 	heap_clear_partition_info (&thread_ref, parts, count);
 	if (error_code != NO_ERROR)
 	  {
-	    heap_attrinfo_end (&thread_ref, &attrinfo);
 	    m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
 	    return;
 	  }
       }
 
     heap_scancache_quick_start_root_hfid (&thread_ref, &scancache);
+    struct scancache_guard
+    {
+      cubthread::entry &t;
+      heap_scancache &s;
+      ~scancache_guard ()
+      {
+	heap_scancache_end (&t, &s);
+      }
+    } scan_guard { thread_ref, scancache };
     SCAN_CODE scan_code = heap_get_class_record (&thread_ref, &class_oid, &recdes, &scancache, PEEK);
     if (scan_code != S_SUCCESS)
       {
-	heap_scancache_end (&thread_ref, &scancache);
-	heap_attrinfo_end (&thread_ref, &attrinfo);
 	m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
 	return;
       }
@@ -714,6 +729,22 @@ namespace cubload
     // collect class attribute names
     load_map<load_str, or_attribute *> attr_map (load_heap_id ());
     load_vec<const attribute *> attributes (load_heap_id ());
+    struct attributes_guard
+    {
+      cubmem::heap_id hid;
+      load_vec<const attribute *> &attrs;
+      bool owned = true;
+      ~attributes_guard ()
+      {
+	if (owned)
+	  {
+	    for (const attribute *a : attrs)
+	      {
+		load_delete (hid, const_cast<attribute *> (a));
+	      }
+	  }
+      }
+    } attrs_guard { sess_hid, attributes };
     attributes.reserve ((std::size_t) n_attributes);
 
     for (std::size_t attr_index = 0; attr_index < (std::size_t) n_attributes; ++attr_index)
@@ -727,11 +758,22 @@ namespace cubload
 	error_code = or_get_attrname (&recdes, attr_repr->id, &attr_name, &free_attr_name);
 	if (error_code != NO_ERROR)
 	  {
-	    heap_scancache_end (&thread_ref, &scancache);
-	    heap_attrinfo_end (&thread_ref, &attrinfo);
 	    m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
 	    return;
 	  }
+	struct attr_name_guard
+	{
+	  cubthread::entry &t;
+	  char *&p;
+	  int free_flag;
+	  ~attr_name_guard ()
+	  {
+	    if (p != NULL && free_flag == 1)
+	      {
+		db_private_free_and_init (&t, p);
+	      }
+	  }
+	} name_guard { thread_ref, attr_name, free_attr_name };
 
 	load_str attr_name_ (sess_hid, attr_name);
 	if (cmd_spec == NULL)
@@ -750,12 +792,6 @@ namespace cubload
 	  {
 	    attr_map.insert (std::make_pair (attr_name_, attr_repr));
 	  }
-
-	// free attr_name if it was allocated
-	if (attr_name != NULL && free_attr_name == 1)
-	  {
-	    db_private_free_and_init (&thread_ref, attr_name);
-	  }
       }
 
     // register attributes in specific order required by attr_list
@@ -771,8 +807,6 @@ namespace cubload
 	if (found == attr_map.end ())
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_ATTRIBUTE_NOT_FOUND, 1, attr_name_.c_str ());
-	    heap_scancache_end (&thread_ref, &scancache);
-	    heap_attrinfo_end (&thread_ref, &attrinfo);
 	    m_error_handler.on_failure ();
 	    return;
 	  }
@@ -799,8 +833,6 @@ namespace cubload
 
 	    snprintf (class_attr, DB_MAX_IDENTIFIER_LENGTH * 2, "%s.%s", class_name, attr.first.c_str ());
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_ATTRIBUTE_CANT_BE_NULL, 1, class_attr);
-	    heap_scancache_end (&thread_ref, &scancache);
-	    heap_attrinfo_end (&thread_ref, &attrinfo);
 	    m_error_handler.on_failure ();
 	    return;
 	  }
@@ -813,23 +845,26 @@ namespace cubload
     // With --repartitioning the rows may be loaded into another class than the one of the name. Register the name of
     // that class: the client checks the authorization on it, and the messages name it.
     char *located_class_name = NULL;
+    struct shmem_str_guard
+    {
+      char *&p;
+      ~shmem_str_guard ()
+      {
+	if (p != NULL)
+	  {
+	    shmem_free_and_init (p);
+	  }
+      }
+    } located_name_guard { located_class_name };
     if (m_session.get_args ().repartitioning
 	&& heap_get_class_name (&thread_ref, &class_oid, &located_class_name) != NO_ERROR)
       {
-	heap_scancache_end (&thread_ref, &scancache);
-	heap_attrinfo_end (&thread_ref, &attrinfo);
 	m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
 	return;
       }
     m_session.get_class_registry ().register_class (located_class_name != NULL ? located_class_name :
 	lower_case_class_name, m_clsid, class_oid, attributes, first_partition_oid);
-    if (located_class_name != NULL)
-      {
-	shmem_free_and_init (located_class_name);
-      }
-
-    heap_scancache_end (&thread_ref, &scancache);
-    heap_attrinfo_end (&thread_ref, &attrinfo);
+    attrs_guard.owned = false;
   }
 
   void

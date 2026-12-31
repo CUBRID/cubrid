@@ -115,15 +115,16 @@ namespace cubload
   {
     std::lock_guard<std::mutex> lock (g_wp_mutex);
 
-    if (g_active_sessions.empty ())
+    bool created_pool = g_active_sessions.empty ();
+    try
       {
-	assert (g_worker_pool == NULL);
-	assert (g_wp_entry_manager == NULL);
-
-	unsigned int pool_size = prm_get_integer_value (PRM_ID_LOADDB_WORKER_COUNT);
-
-	try
+	if (created_pool)
 	  {
+	    assert (g_worker_pool == NULL);
+	    assert (g_wp_entry_manager == NULL);
+
+	    unsigned int pool_size = prm_get_integer_value (PRM_ID_LOADDB_WORKER_COUNT);
+
 	    g_wp_entry_manager = shmem_new (SHMEM_ID_LOADDB, worker_entry_manager, pool_size);
 	    if (g_wp_entry_manager == NULL)
 	      {
@@ -143,7 +144,17 @@ namespace cubload
 		throw std::bad_alloc ();
 	      }
 	  }
-	catch (...)
+	else
+	  {
+	    assert (g_worker_pool != NULL);
+	    assert (g_wp_entry_manager != NULL);
+	  }
+
+	g_active_sessions.insert (&load_session);
+      }
+    catch (...)
+      {
+	if (created_pool)
 	  {
 	    if (g_worker_pool != NULL)
 	      {
@@ -154,16 +165,9 @@ namespace cubload
 	    g_wp_task_capper = NULL;
 	    shmem_delete (SHMEM_ID_LOADDB, g_wp_entry_manager);
 	    g_wp_entry_manager = NULL;
-	    throw;
 	  }
+	throw;
       }
-    else
-      {
-	assert (g_worker_pool != NULL);
-	assert (g_wp_entry_manager != NULL);
-      }
-
-    g_active_sessions.insert (&load_session);
   }
 
   void

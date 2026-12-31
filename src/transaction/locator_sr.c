@@ -85,6 +85,7 @@
 #include "es_posix.h"
 #include <optional>
 
+#include "alloc_error.hpp"
 #include "memory_segment.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -19485,37 +19486,130 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
     {
       pgbuf_ordered_unfix_and_init (thread_p, scan_cache->page_watcher.pgptr, &scan_cache->page_watcher);
     }
-  /* OOS lookup fixes the heap header; finish it before latching a bulk data page. */
-  for (auto &row : recdes)
-    {
-      RECDES pending = row.get_recdes ();
-      error_code = heap_oos_finalize_record (thread_p, class_oid, &pending, &row);
-      if (error_code != NO_ERROR)
-        {
-          return error_code;
-        }
-      row.record ().set_type (pending.type);
-    }
-  /* The OOS values of every row are logged before the first row's heap record and its supplemental record, so the
-   * supplemental log of a row must not point cdc back at them (LOG_SUPPLEMENT_OOS_REF): it copies them instead. */
-  for (cubthread::entry::oos_published_ref &published : thread_p->oos_oids)
-    {
-      LSA_SET_NULL (&published.log_lsa);
-    }
 
-  // Take into account the unfill factor of the heap file.
-  heap_max_page_size = heap_nonheader_page_capacity () * (1.0f - prm_get_float_value (PRM_ID_HF_UNFILL_FACTOR));
-
-  for (size_t i = 0; i < recdes.size (); i++)
+  PGBUF_WATCHER home_hint_p;
+  PGBUF_INIT_WATCHER (&home_hint_p, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  try
     {
-      local_record = recdes[i].get_recdes ();
-      // Loop until we insert all records.
+      /* OOS lookup fixes the heap header; finish it before latching a bulk data page. */
+      for (auto &row : recdes)
+	{
+	  RECDES pending = row.get_recdes ();
+	  error_code = heap_oos_finalize_record (thread_p, class_oid, &pending, &row);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  row.record ().set_type (pending.type);
+	}
+      /* The OOS values of every row are logged before the first row's heap record and its supplemental record, so the
+       * supplemental log of a row must not point cdc back at them (LOG_SUPPLEMENT_OOS_REF): it copies them instead. */
+      for (cubthread::entry::oos_published_ref &published : thread_p->oos_oids)
+	{
+	  LSA_SET_NULL (&published.log_lsa);
+	}
 
-      if (heap_is_big_length (local_record.length))
+      // Take into account the unfill factor of the heap file.
+      heap_max_page_size = heap_nonheader_page_capacity () * (1.0f - prm_get_float_value (PRM_ID_HF_UNFILL_FACTOR));
+
+      for (size_t i = 0; i < recdes.size (); i++)
+	{
+	  local_record = recdes[i].get_recdes ();
+	  // Loop until we insert all records.
+
+	  if (heap_is_big_length (local_record.length))
+	    {
+	      scan_cache->cache_last_fix_page = false;
+	      // We insert other records normally.
+	      error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &local_record, has_index,
+						 op_type, scan_cache, force_count, pruning_type, pcontext, func_preds,
+						 force_in_place, NULL, force_flags);
+	      if (error_code != NO_ERROR)
+		{
+		  ASSERT_ERROR ();
+		  return error_code;
+		}
+	    }
+	  else
+	    {
+	      // get records until we fit the size of a page.
+	      if ((DB_ALIGN (local_record.length, HEAP_MAX_ALIGN) + record_overhead + accumulated_records_size)
+		  >= heap_max_page_size)
+		{
+		  VPID new_page_vpid;
+
+		  VPID_SET_NULL (&new_page_vpid);
+		  scan_cache->cache_last_fix_page = true;
+
+		  // First alloc a new empty heap page.
+		  error_code = heap_alloc_new_page (thread_p, hfid, *class_oid, &home_hint_p, &new_page_vpid);
+		  if (error_code != NO_ERROR)
+		    {
+		      ASSERT_ERROR ();
+		      return error_code;
+		    }
+
+		  for (size_t j = 0; j < recdes_array.size (); j++)
+		    {
+		      error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &recdes_array[j],
+							 has_index, op_type, scan_cache, force_count, pruning_type,
+							 pcontext, func_preds, force_in_place, &home_hint_p,
+							 force_flags | (use_page_logging ? LC_FORCE_FLAG_BULK_LOGGING
+									: LC_FORCE_FLAG_NONE));
+		      if (error_code != NO_ERROR)
+			{
+			  ASSERT_ERROR ();
+
+			  if (home_hint_p.pgptr)
+			    {
+			      pgbuf_ordered_unfix_and_init (thread_p, home_hint_p.pgptr, &home_hint_p);
+			    }
+
+			  if (scan_cache->page_watcher.pgptr)
+			    {
+			      pgbuf_ordered_unfix_and_init (thread_p, scan_cache->page_watcher.pgptr,
+							    &scan_cache->page_watcher);
+			    }
+
+			  assert (!pgbuf_is_page_fixed_by_thread (thread_p, &new_page_vpid));
+
+			  return error_code;
+			}
+
+		      pgbuf_replace_watcher (thread_p, &scan_cache->page_watcher, &home_hint_p);
+		    }
+
+		  if (use_page_logging)
+		    {
+		      // Now log the whole page. The rows themselves were not logged.
+		      pgbuf_log_redo_new_page (thread_p, home_hint_p.pgptr, DB_PAGESIZE, PAGE_HEAP);
+		    }
+
+		  // Unfix the page before heap_pages_array.push_back () can throw std::bad_alloc.
+		  pgbuf_ordered_unfix_and_init (thread_p, home_hint_p.pgptr, &home_hint_p);
+		  assert (!pgbuf_is_page_fixed_by_thread (thread_p, &new_page_vpid));
+
+		  // Add the new VPID to the VPID array.
+		  assert (!VPID_ISNULL (&new_page_vpid));
+		  heap_pages_array.push_back (new_page_vpid);
+
+		  // Clear the recdes array.
+		  recdes_array.clear ();
+		  accumulated_records_size = 0;
+		}
+
+	      // Add this record to the recdes array and increase the accumulated size.
+	      recdes_array.push_back (local_record);
+	      accumulated_records_size += DB_ALIGN (local_record.length, HEAP_MAX_ALIGN);
+	      accumulated_records_size += record_overhead;	// Add the slot overhead for the record.
+	    }
+	}
+
+      // We must check if we have records which did not fill an entire page.
+      for (size_t i = 0; i < recdes_array.size (); i++)
 	{
 	  scan_cache->cache_last_fix_page = false;
-	  // We insert other records normally.
-	  error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &local_record, has_index,
+	  error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &recdes_array[i], has_index,
 					     op_type, scan_cache, force_count, pruning_type, pcontext, func_preds,
 					     force_in_place, NULL, force_flags);
 	  if (error_code != NO_ERROR)
@@ -19524,99 +19618,22 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
 	      return error_code;
 	    }
 	}
-      else
-	{
-	  // get records until we fit the size of a page.
-	  if ((DB_ALIGN (local_record.length, HEAP_MAX_ALIGN) + record_overhead + accumulated_records_size)
-	      >= heap_max_page_size)
-	    {
-	      VPID new_page_vpid;
-	      PGBUF_WATCHER home_hint_p;
 
-	      VPID_SET_NULL (&new_page_vpid);
-	      scan_cache->cache_last_fix_page = true;
-
-	      // First alloc a new empty heap page.
-	      error_code = heap_alloc_new_page (thread_p, hfid, *class_oid, &home_hint_p, &new_page_vpid);
-	      if (error_code != NO_ERROR)
-		{
-		  ASSERT_ERROR ();
-		  return error_code;
-		}
-
-	      for (size_t j = 0; j < recdes_array.size (); j++)
-		{
-		  error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &recdes_array[j], has_index,
-						     op_type, scan_cache, force_count, pruning_type, pcontext,
-						     func_preds, force_in_place, &home_hint_p,
-						     force_flags | (use_page_logging ? LC_FORCE_FLAG_BULK_LOGGING
-								    : LC_FORCE_FLAG_NONE));
-		  if (error_code != NO_ERROR)
-		    {
-		      ASSERT_ERROR ();
-
-		      if (home_hint_p.pgptr)
-			{
-			  pgbuf_ordered_unfix_and_init (thread_p, home_hint_p.pgptr, &home_hint_p);
-			}
-
-		      if (scan_cache->page_watcher.pgptr)
-			{
-			  pgbuf_ordered_unfix_and_init (thread_p, scan_cache->page_watcher.pgptr,
-							&scan_cache->page_watcher);
-			}
-
-		      assert (!pgbuf_is_page_fixed_by_thread (thread_p, &new_page_vpid));
-
-		      return error_code;
-		    }
-
-		  pgbuf_replace_watcher (thread_p, &scan_cache->page_watcher, &home_hint_p);
-		}
-
-	      if (use_page_logging)
-		{
-		  // Now log the whole page. The rows themselves were not logged.
-		  pgbuf_log_redo_new_page (thread_p, home_hint_p.pgptr, DB_PAGESIZE, PAGE_HEAP);
-		}
-
-	      // Add the new VPID to the VPID array.
-	      assert (!VPID_ISNULL (&new_page_vpid));
-	      heap_pages_array.push_back (new_page_vpid);
-
-	      // Clear the recdes array.
-	      recdes_array.clear ();
-	      accumulated_records_size = 0;
-
-	      // Unfix the page.
-	      pgbuf_ordered_unfix_and_init (thread_p, home_hint_p.pgptr, &home_hint_p);
-
-	      assert (!pgbuf_is_page_fixed_by_thread (thread_p, &new_page_vpid));
-	    }
-
-	  // Add this record to the recdes array and increase the accumulated size.
-	  recdes_array.push_back (local_record);
-	  accumulated_records_size += DB_ALIGN (local_record.length, HEAP_MAX_ALIGN);
-	  accumulated_records_size += record_overhead;	// Add the slot overhead for the record.
-	}
+      // Log the postpone operation
+      heap_log_postpone_heap_append_pages (thread_p, hfid, class_oid, heap_pages_array);
     }
-
-  // We must check if we have records which did not fill an entire page.
-  for (size_t i = 0; i < recdes_array.size (); i++)
+  catch (const std::bad_alloc &)
     {
-      scan_cache->cache_last_fix_page = false;
-      error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &recdes_array[i], has_index, op_type,
-					 scan_cache, force_count, pruning_type, pcontext, func_preds, force_in_place,
-					 NULL, force_flags);
-      if (error_code != NO_ERROR)
+      if (home_hint_p.pgptr != NULL)
 	{
-	  ASSERT_ERROR ();
-	  return error_code;
+	  pgbuf_ordered_unfix_and_init (thread_p, home_hint_p.pgptr, &home_hint_p);
 	}
+      if (scan_cache->page_watcher.pgptr != NULL)
+	{
+	  pgbuf_ordered_unfix_and_init (thread_p, scan_cache->page_watcher.pgptr, &scan_cache->page_watcher);
+	}
+      return cubmem::ensure_out_of_memory_error ();
     }
-
-  // Log the postpone operation
-  heap_log_postpone_heap_append_pages (thread_p, hfid, class_oid, heap_pages_array);
 
   return error_code;
 }

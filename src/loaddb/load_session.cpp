@@ -104,7 +104,7 @@ namespace cubload
       }
     catch (...)
       {
-	driver->set_heap_id (cubmem::heap_id (0));
+	driver->clear ();
 	throw;
       }
   }
@@ -781,45 +781,64 @@ namespace cubload
       }
     worker_manager_register_session (*this);
 
-    if (!m_args.table_name.empty ())
+    try
       {
-	// just set class id to 1 since only one table can be specified as command line argument
-	cubthread::entry &thread_ref = cubthread::get_entry ();
+	if (!m_args.table_name.empty ())
+	  {
+	    // just set class id to 1 since only one table can be specified as command line argument
+	    cubthread::entry &thread_ref = cubthread::get_entry ();
 
-	{
-	  const char *dot = NULL;
-	  const char *class_name = NULL;
-	  int len = 0;
-
-	  class_name = m_args.table_name.c_str ();
-
-	  dot = strchr (class_name, '.');
-	  if (dot)
 	    {
-	      /* user specified name */
+	      const char *dot = NULL;
+	      const char *class_name = NULL;
+	      int len = 0;
 
-	      /* user name of user specified name */
-	      len = STATIC_CAST (int, dot - class_name);
-	      if (len >= DB_MAX_USER_LENGTH)
+	      class_name = m_args.table_name.c_str ();
+
+	      dot = strchr (class_name, '.');
+	      if (dot)
 		{
-		  m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_USER_LEN, DB_MAX_USER_LENGTH - 1);
+		  /* user specified name */
+
+		  /* user name of user specified name */
+		  len = STATIC_CAST (int, dot - class_name);
+		  if (len >= DB_MAX_USER_LENGTH)
+		    {
+		      m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_USER_LEN, DB_MAX_USER_LENGTH - 1);
+		      return;
+		    }
+		}
+
+	      /* class name, without the user name: it is stored in lower case, which can be longer than the name as typed */
+	      len = intl_identifier_lower_string_size (dot != NULL ? dot + 1 : class_name);
+	      if (len >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH)
+		{
+		  m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_LEN,
+							   DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH - 1);
 		  return;
 		}
 	    }
 
-	  /* class name, without the user name: it is stored in lower case, which can be longer than the name as typed */
-	  len = intl_identifier_lower_string_size (dot != NULL ? dot + 1 : class_name);
-	  if (len >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH)
+	    struct driver_bind_guard
 	    {
-	      m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_LEN, DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH - 1);
-	      return;
-	    }
-	}
-
-	thread_ref.m_loaddb_driver = m_driver;
-	m_driver->get_class_installer ().set_class_id (FIRST_CLASS_ID);
-	m_driver->get_class_installer ().install_class (m_args.table_name.c_str ());
-	thread_ref.m_loaddb_driver = NULL;
+	      cubthread::entry &t;
+	      driver *prev;
+	      ~driver_bind_guard ()
+	      {
+		t.m_loaddb_driver = prev;
+	      }
+	    } bind_guard { thread_ref, thread_ref.m_loaddb_driver };
+	    thread_ref.m_loaddb_driver = m_driver;
+	    m_driver->get_class_installer ().set_class_id (FIRST_CLASS_ID);
+	    m_driver->get_class_installer ().install_class (m_args.table_name.c_str ());
+	  }
+      }
+    catch (...)
+      {
+	worker_manager_unregister_session (*this);
+	load_delete (m_heap_id, m_driver);
+	m_driver = NULL;
+	throw;
       }
   }
 
@@ -1385,6 +1404,15 @@ namespace cubload
   int
   session::install_class (cubthread::entry &thread_ref, const batch &batch, bool &is_ignored, load_str &cls_name)
   {
+    struct driver_bind_guard
+    {
+      cubthread::entry &t;
+      driver *prev;
+      ~driver_bind_guard ()
+      {
+	t.m_loaddb_driver = prev;
+      }
+    } bind_guard { thread_ref, thread_ref.m_loaddb_driver };
     thread_ref.m_loaddb_driver = m_driver;
 
     int error_code = NO_ERROR;
@@ -1402,8 +1430,6 @@ namespace cubload
 
     if (is_ignored)
       {
-	thread_ref.m_loaddb_driver = NULL;
-
 	return NO_ERROR;
       }
 
@@ -1417,8 +1443,6 @@ namespace cubload
 	    error_code = ER_FAILED;
 	  }
       }
-
-    thread_ref.m_loaddb_driver = NULL;
 
     return error_code;
   }
@@ -1563,7 +1587,15 @@ namespace cubload
   void
   session::collect_stats ()
   {
-    m_collected_stats.emplace_back (m_stats);
+    try
+      {
+	m_collected_stats.emplace_back (m_stats);
+      }
+    catch (const std::bad_alloc &)
+      {
+	cubmem::ensure_out_of_memory_error ();
+	fail (true);
+      }
 
     // since client periodically fetches the stats, clear error_message in order not to send twice same message
     // However, for syntax checking we do not clear the messages since we throw the errors at the end
