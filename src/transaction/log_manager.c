@@ -12878,7 +12878,8 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	    }
 	  else
 	    {
-	      CDC_LOGINFO_ENTRY *piece = (CDC_LOGINFO_ENTRY *) shmem_alloc (SHMEM_ID_CDC, sizeof (CDC_LOGINFO_ENTRY));
+	      CDC_LOGINFO_ENTRY *piece =
+		(CDC_LOGINFO_ENTRY *) shmem_alloc_refusable (SHMEM_ID_CDC, sizeof (CDC_LOGINFO_ENTRY));
 	      if (piece == NULL || cdc_lob_out_make_piece (thread_p, piece) != NO_ERROR)
 		{
 		  /* short of memory: the piece is made later, from where it stopped */
@@ -13023,7 +13024,8 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
       /* when refined log info is queued, update cdc_Gl */
       if (error == ER_CDC_LOGINFO_ENTRY_GENERATED)
 	{
-	  CDC_LOGINFO_ENTRY *tmp = (CDC_LOGINFO_ENTRY *) shmem_alloc (SHMEM_ID_CDC, sizeof (CDC_LOGINFO_ENTRY));
+	  CDC_LOGINFO_ENTRY *tmp =
+	    (CDC_LOGINFO_ENTRY *) shmem_alloc_refusable (SHMEM_ID_CDC, sizeof (CDC_LOGINFO_ENTRY));
 	  if (tmp == NULL)
 	    {
 	      cdc_log
@@ -20075,7 +20077,8 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	  if ((int) (total_length + consume->length + MAX_ALIGNMENT) > cdc_Gl.consumer.log_info_size)
 	    {
 	      temp_log_infos =
-		(char *) shmem_realloc (SHMEM_ID_CDC, log_infos, total_length + consume->length + MAX_ALIGNMENT);
+		(char *) shmem_realloc_refusable (SHMEM_ID_CDC, log_infos,
+						  total_length + consume->length + MAX_ALIGNMENT);
 	      if (temp_log_infos == NULL)
 		{
 		  goto end;

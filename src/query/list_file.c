@@ -1307,7 +1307,7 @@ qfile_open_list (THREAD_ENTRY * thread_p, QFILE_TUPLE_VALUE_TYPE_LIST * type_lis
     }
   else
     {
-      list_id_p = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
+      list_id_p = (QFILE_LIST_ID *) shmem_alloc_refusable (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
     }
 
   if (list_id_p == NULL)
@@ -7661,8 +7661,8 @@ qfile_allocate_list_cache_entry (int req_size)
     {
       /* malloc from the heap if required memory size is bigger than reserved, or the pool is exhausted */
       pent =
-	(QFILE_POOLED_LIST_CACHE_ENTRY *) shmem_alloc (SHMEM_ID_LIST_CACHE,
-						       req_size + ADDITION_FOR_POOLED_LIST_CACHE_ENTRY);
+	(QFILE_POOLED_LIST_CACHE_ENTRY *) shmem_alloc_refusable (SHMEM_ID_LIST_CACHE,
+								 req_size + ADDITION_FOR_POOLED_LIST_CACHE_ENTRY);
       if (pent != NULL)
 	{
 	  /* mark as to be freed rather than returning back to the pool */
@@ -8261,7 +8261,7 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
   if (holders != NULL)
     {
       /* allocated before the critical section; without it the use could not be ended, so it is a miss */
-      holder = (QFILE_LIST_CACHE_HOLDER *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_CACHE_HOLDER));
+      holder = (QFILE_LIST_CACHE_HOLDER *) shmem_alloc_refusable (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_CACHE_HOLDER));
       if (holder == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_CACHE_HOLDER));

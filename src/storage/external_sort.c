@@ -9627,7 +9627,7 @@ sort_run_add_new (FILE_CONTENTS * file_contents, int num_pages)
     {
       new_total_elements = ((int) (((float) file_contents->num_slots * SORT_EXPAND_DYN_ARRAY_RATIO) + 0.5));
       /* from malloc: a parallel worker adds the runs and the leader frees the array */
-      new_num_pages = (int *) shmem_alloc (SHMEM_ID_FILE_MGR, new_total_elements * sizeof (int));
+      new_num_pages = (int *) shmem_alloc_refusable (SHMEM_ID_FILE_MGR, new_total_elements * sizeof (int));
       if (new_num_pages == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_total_elements * sizeof (int));

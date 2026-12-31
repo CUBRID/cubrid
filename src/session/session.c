@@ -321,7 +321,7 @@ session_state_alloc (void)
 {
   SESSION_STATE *state;
 
-  state = (SESSION_STATE *) shmem_alloc (SHMEM_ID_SESSION_TABLE, sizeof (SESSION_STATE));
+  state = (SESSION_STATE *) shmem_alloc_refusable (SHMEM_ID_SESSION_TABLE, sizeof (SESSION_STATE));
   if (state != NULL)
     {
       /* the mutexes, the condition and stream_handles_p live as long as the entry: the lock-free freelist may uninit

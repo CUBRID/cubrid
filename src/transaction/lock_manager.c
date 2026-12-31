@@ -997,7 +997,7 @@ lock_create_mvccid_search_key (MVCCID mvccid)
 static void *
 lock_alloc_entry (void)
 {
-  return shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY));
+  return shmem_alloc_refusable (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY));
 }
 
 static int
@@ -1056,7 +1056,7 @@ lk_res::~lk_res ()
 static void *
 lock_alloc_resource (void)
 {
-  LK_RES *res_ptr = (LK_RES *) shmem_alloc (SHMEM_ID_LOCK_TABLE, sizeof (LK_RES));
+  LK_RES *res_ptr = (LK_RES *) shmem_alloc_refusable (SHMEM_ID_LOCK_TABLE, sizeof (LK_RES));
   if (res_ptr != NULL)
     {
       placement_new (res_ptr);
@@ -12006,7 +12006,8 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
 	}
 
       /* allocate momory space for saving exclusive lock information */
-      acqlocks->locks = (LK_ACQ_LOCK *) shmem_alloc (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks);
+      acqlocks->locks =
+	(LK_ACQ_LOCK *) shmem_alloc_refusable (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks);
       if (acqlocks->locks == NULL)
 	{
 	  size_t req_bytes = SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks;

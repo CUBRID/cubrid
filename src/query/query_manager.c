@@ -339,7 +339,7 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
 	}
       else
 	{
-	  query_p = (QMGR_QUERY_ENTRY *) shmem_alloc (SHMEM_ID_QUERY_MGR, sizeof (QMGR_QUERY_ENTRY));
+	  query_p = (QMGR_QUERY_ENTRY *) shmem_alloc_refusable (SHMEM_ID_QUERY_MGR, sizeof (QMGR_QUERY_ENTRY));
 	  if (query_p == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QMGR_QUERY_ENTRY));
