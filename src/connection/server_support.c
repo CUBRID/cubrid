@@ -650,8 +650,29 @@ css_start_shutdown_server ()
 REGISTER_WORKERPOOL (transaction, CSS_MAX_CLIENT_COUNT);
 // *INDENT-ON*
 
-int
-css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_id)
+static void
+css_set_init_memory_error (const char *file, int line, size_t fallback_bytes, bool generic_fallback)
+{
+  if (shmem_is_hard_limit () && shmem_get_limit_bytes () > 0U)
+    {
+      size_t min_req = shmem_get_min_required_bytes ();
+      size_t reserve = shmem_get_reserve_bytes ();
+      size_t fixed = (min_req > reserve) ? (min_req - reserve) : 0U;
+      er_set (ER_ERROR_SEVERITY, file, line, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
+	      shmem_get_limit_bytes (), min_req, fixed, reserve);
+    }
+  else if (generic_fallback)
+    {
+      er_set (ER_FATAL_ERROR_SEVERITY, file, line, ER_GENERIC_ERROR, 0);
+    }
+  else
+    {
+      er_set (ER_FATAL_ERROR_SEVERITY, file, line, ER_OUT_OF_VIRTUAL_MEMORY, 1, fallback_bytes);
+    }
+}
+
+static int
+css_init_internal (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_id)
 {
   cubconn::master::connector connector;
   cubconn::connection::pool connections;
@@ -671,18 +692,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
     }
   catch (const std::bad_alloc &)
     {
-      if (shmem_is_hard_limit () && shmem_get_limit_bytes () > 0U)
-	{
-	  size_t min_req = shmem_get_min_required_bytes ();
-	  size_t reserve = shmem_get_reserve_bytes ();
-	  size_t fixed = (min_req > reserve) ? (min_req - reserve) : 0U;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
-		  shmem_get_limit_bytes (), min_req, fixed, reserve);
-	}
-      else
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) name_length);
-	}
+      css_set_init_memory_error (ARG_FILE_LINE, (size_t) name_length, false);
       return ER_FAILED;
     }
 
@@ -723,18 +733,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
 
   if (css_Server_request_worker_pool == NULL)
     {
-      if (shmem_is_hard_limit () && shmem_get_limit_bytes () > 0U)
-	{
-	  size_t min_req = shmem_get_min_required_bytes ();
-	  size_t reserve = shmem_get_reserve_bytes ();
-	  size_t fixed = (min_req > reserve) ? (min_req - reserve) : 0U;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
-		  shmem_get_limit_bytes (), min_req, fixed, reserve);
-	}
-      else
-	{
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	}
+      css_set_init_memory_error (ARG_FILE_LINE, 0U, true);
       status = ER_FAILED;
       goto shutdown;
     }
@@ -752,18 +751,7 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
   if (!pool_ok)
     {
       _er_log_debug (ARG_FILE_LINE, "connection::pool failed to prepare DMRB for connection contexts.\n");
-      if (shmem_is_hard_limit () && shmem_get_limit_bytes () > 0U)
-	{
-	  size_t min_req = shmem_get_min_required_bytes ();
-	  size_t reserve = shmem_get_reserve_bytes ();
-	  size_t fixed = (min_req > reserve) ? (min_req - reserve) : 0U;
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
-		  shmem_get_limit_bytes (), min_req, fixed, reserve);
-	}
-      else
-	{
-	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 32 * 1024);
-	}
+      css_set_init_memory_error (ARG_FILE_LINE, 32 * 1024, false);
       status = ER_FAILED;
       goto shutdown;
     }
@@ -852,6 +840,20 @@ shutdown:
     }
 
   return status;
+}
+
+int
+css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_id)
+{
+  try
+    {
+      return css_init_internal (thread_p, server_name, name_length, port_id);
+    }
+  catch (const std::bad_alloc &)
+    {
+      css_set_init_memory_error (ARG_FILE_LINE, 0U, false);
+      return ER_FAILED;
+    }
 }
 
 /*

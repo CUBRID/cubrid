@@ -1342,6 +1342,7 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
   XASL_NODE *xasl_p;
   XASL_UNPACK_INFO *xasl_buf_info;
   QFILE_LIST_ID *list_id;
+  QFILE_LIST_ID *prealloc_clone;
 
   assert (query_p != NULL);
   assert (tran_entry_p != NULL);
@@ -1349,6 +1350,7 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
   xasl_p = NULL;
   xasl_buf_info = NULL;
   list_id = NULL;
+  prealloc_clone = NULL;
 
   if (xasl_tree != NULL)
     {
@@ -1400,7 +1402,7 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
     }
 
   /* Reserve the cloned QFILE_LIST_ID before execution so DML cannot commit work and then fail allocating it. */
-  QFILE_LIST_ID *prealloc_clone = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, DB_SIZEOF (QFILE_LIST_ID));
+  prealloc_clone = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, DB_SIZEOF (QFILE_LIST_ID));
   if (prealloc_clone == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) DB_SIZEOF (QFILE_LIST_ID));

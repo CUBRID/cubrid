@@ -12182,7 +12182,6 @@ static int
 qexec_merge_listfiles (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
   QFILE_LIST_ID *list_id = NULL;
-  QFILE_LIST_ID *prealloc_list_id = NULL;
   ACCESS_SPEC_TYPE *outer_spec = NULL;	/* left */
   ACCESS_SPEC_TYPE *inner_spec = NULL;	/* right */
   QFILE_LIST_MERGE_INFO *merge_infop = &(xasl->proc.mergelist.ls_merge);
@@ -43050,7 +43049,6 @@ qexec_topn_tuples_to_list_id (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_ST
 			      QFILE_LIST_ID * merged_results)
 {
   QFILE_LIST_ID *list_id = NULL;
-  QFILE_LIST_ID *prealloc_list_id = NULL;
   QFILE_TUPLE_DESCRIPTOR *tpl_descr = NULL;
   TOPN_TUPLES *topn = NULL;
   BINARY_HEAP *heap = NULL;
@@ -44332,8 +44330,7 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
   int host_var_count = xasl->sub_host_var_count;
   int *host_var_index = xasl->sub_host_var_index;
 
-  QFILE_LIST_ID *list_id = NULL;
-  QFILE_LIST_ID *prealloc_list_id = NULL;	/* list-id of cached result */
+  QFILE_LIST_ID *list_id = NULL;	/* list-id of cached result */
   DB_VALUE *dbval_p = NULL;	/* db values' pointer for searching cached query */
   XASL_CACHE_ENTRY *ent = NULL;	/* xasl for cached query */
   QFILE_LIST_CACHE_ENTRY *list_cache_entry_p;
