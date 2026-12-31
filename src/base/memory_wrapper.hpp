@@ -68,8 +68,8 @@ namespace cubmem
 
 void *operator new (size_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use cubmem::alloc_new<T> (heap_id, ...), shmem_new_unlimited (OWNER, T, ...), or cubmem::vector/string with heap_id. */
 void *operator new[] (size_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use cubmem::alloc_new_array<T> (heap_id, n), shmem_new_array_unlimited (OWNER, T, n), or cubmem::vector with heap_id. */
-void *operator new (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use memseg_alloc_aligned or shmem_heap_alloc_aligned_unlimited. */
-void *operator new[] (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use memseg_alloc_aligned or shmem_heap_alloc_aligned_unlimited. */
+void *operator new (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use memseg_alloc_aligned or shmem_heap_alloc_aligned_unlimited (or _limited). */
+void *operator new[] (size_t, std::align_val_t, cubmem::forbidden_plain_new_t, const char *, int) = delete; /* Use memseg_alloc_aligned or shmem_heap_alloc_aligned_unlimited (or _limited). */
 /* *INDENT-ON* */
 
 #undef malloc

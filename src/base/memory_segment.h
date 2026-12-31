@@ -287,11 +287,12 @@ shmem_get_heap_id_inline_unlimited (shmem_id_t id)
 extern void *shmem_heap_alloc_unlimited (shmem_id_t id, size_t size);
 extern void *shmem_heap_alloc_aligned_unlimited (shmem_id_t id, size_t alignment, size_t size);
 /*
- * Under a positive shared_memory_limit, only these paths may refuse:
- * (a) work-starting admission gates (shmem_admit_request ()),
- * (b) unbounded consumers marked with shmem_heap_*_refusable () (plus cache arenas and log_prior_pool growth), and
- * (c) a single allocation >= SHMEM_LARGE_REFUSE_THRESHOLD (1 MiB), except when the caller holds a page, csect or topop.
- * Every other allocation is counted in held_bytes, wakes eviction, and is never refused; *_no_limit () also skips (c).
+ * Under a positive shared_memory_limit, shared-heap allocation APIs split into two families:
+ *   *_limited   : may refuse at the limit; the caller must handle NULL or error.
+ *   *_unlimited : counted in held_bytes, wakes eviction, never refused below SHMEM_LARGE_REFUSE_THRESHOLD (1 MiB);
+ *                 a single block >= 1 MiB is refused. Run `grep '_unlimited'` to find every open site.
+ * shmem_heap_alloc*_unlimited_throwing () also skips the >= 1 MiB refusal when the caller holds a page, csect or
+ * topop so std::bad_alloc cannot stop the server.
  */
 extern void *shmem_heap_alloc_limited (shmem_id_t id, size_t size);
 extern void *shmem_heap_calloc_limited (shmem_id_t id, size_t num, size_t size);
@@ -322,7 +323,7 @@ extern size_t shmem_get_evictable_upper_bytes (void);
 extern void shmem_set_evict_tid (uint64_t tid);
 extern uint64_t shmem_self_tid (void);
 extern bool shmem_try_charge_external (size_t bytes, bool allow_reclaim);
-/* Counts external bytes in held_bytes without refusing (used after drain-wait on paths that cannot fail safely). */
+/* Counts external bytes in held_bytes without refusing (log_prior_inflight after drain-wait where failure is fatal). */
 extern void shmem_charge_external_unlimited (size_t bytes);
 extern void shmem_uncharge_external (size_t bytes);
 extern int64_t shmem_get_held_bytes (void);

@@ -183,9 +183,9 @@ extern HL_HEAPID private_heap_id;
 
 /* Server code must not bypass the allocator guard via os_malloc/os_calloc/os_realloc/os_free. */
 /* *INDENT-OFF* */
-void *cub_server_os_malloc_forbidden (size_t) = delete; /* Use db_private_alloc, workmem_qctx_alloc, workmem_session_alloc, shmem_alloc_unlimited, or cub_sys_malloc with a reason. */
-void *cub_server_os_calloc_forbidden (size_t, size_t) = delete; /* Use db_private_alloc + memset, shmem_calloc_unlimited, or cub_sys_calloc with a reason. */
-void *cub_server_os_realloc_forbidden (void *, size_t) = delete; /* Use db_private_realloc, memseg_realloc, shmem_realloc_unlimited, or cub_sys_realloc with a reason. */
+void *cub_server_os_malloc_forbidden (size_t) = delete; /* Use db_private_alloc, workmem_qctx_alloc, workmem_session_alloc, shmem_alloc_limited, shmem_alloc_unlimited, or cub_sys_malloc with a reason. */
+void *cub_server_os_calloc_forbidden (size_t, size_t) = delete; /* Use db_private_alloc + memset, shmem_calloc_limited, shmem_calloc_unlimited, or cub_sys_calloc with a reason. */
+void *cub_server_os_realloc_forbidden (void *, size_t) = delete; /* Use db_private_realloc, memseg_realloc, shmem_realloc_limited, shmem_realloc_unlimited, or cub_sys_realloc with a reason. */
 void cub_server_os_free_forbidden (void *) = delete; /* Use db_private_free, memseg_free, shmem_free, or cub_sys_free with a reason. */
 /* *INDENT-ON* */
 #define os_malloc(size) cub_server_os_malloc_forbidden (size)
