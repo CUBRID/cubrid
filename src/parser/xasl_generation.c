@@ -27144,6 +27144,10 @@ pt_to_update_xasl_remote_subquery (PARSER_CONTEXT * parser, PT_NODE * statement)
 		  return NULL;
 		}
 	    }
+	  /* A bind can leave the type or collation of the subquery node undecided. The list column has
+	   * them decided. Take the domain from there, as pt_make_regu_subquery () does. */
+	  set_aptr->single_tuple->valp->dom =
+	    pt_reader_domain (set_aptr->single_tuple->valp->dom, domain_list_column_of (set_aptr, 0));
 
 	  if (!pt_remote_dml_set_cached_subq (set_aptr, ea.rhs))
 	    {
