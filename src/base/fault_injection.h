@@ -95,6 +95,7 @@ typedef enum
 								 * its log flushed */
   FI_TEST_FILE_MANAGER_TRACKER_ITEM_BAD_ALLOC = 200005,	/* throw std::bad_alloc where a file tracker walk adds an
 							 * item to its sets, the tracker pages latched */
+  FI_TEST_FILE_MANAGER_OWNER_CLASS_READ_FAIL = 200006,	/* make cleanfiledb fail to read the class record of a file */
 
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
