@@ -665,7 +665,26 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
     {
       return ER_FAILED;
     }
-  name.assign (server_name, name_length);
+  try
+    {
+      name.assign (server_name, name_length);
+    }
+  catch (const std::bad_alloc &)
+    {
+      if (shmem_is_hard_limit () && shmem_get_limit_bytes () > 0U)
+	{
+	  size_t min_req = shmem_get_min_required_bytes ();
+	  size_t reserve = shmem_get_reserve_bytes ();
+	  size_t fixed = (min_req > reserve) ? (min_req - reserve) : 0U;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
+		  shmem_get_limit_bytes (), min_req, fixed, reserve);
+	}
+      else
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) name_length);
+	}
+      return ER_FAILED;
+    }
 
   max_request_concurrency = prm_get_integer_value (PRM_ID_MAX_REQUEST_CONCURRENCY);
   max_request_worker = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
@@ -704,16 +723,47 @@ css_init (THREAD_ENTRY * thread_p, char *server_name, int name_length, int port_
 
   if (css_Server_request_worker_pool == NULL)
     {
-      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+      if (shmem_is_hard_limit () && shmem_get_limit_bytes () > 0U)
+	{
+	  size_t min_req = shmem_get_min_required_bytes ();
+	  size_t reserve = shmem_get_reserve_bytes ();
+	  size_t fixed = (min_req > reserve) ? (min_req - reserve) : 0U;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
+		  shmem_get_limit_bytes (), min_req, fixed, reserve);
+	}
+      else
+	{
+	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+	}
       status = ER_FAILED;
       goto shutdown;
     }
 
   /* initialize epoll worker pool */
-  if (!connections.initialize (max_connections, max_connection_workers))
+  bool pool_ok = false;
+  try
+    {
+      pool_ok = connections.initialize (max_connections, max_connection_workers);
+    }
+  catch (const std::bad_alloc &)
+    {
+      pool_ok = false;
+    }
+  if (!pool_ok)
     {
       _er_log_debug (ARG_FILE_LINE, "connection::pool failed to prepare DMRB for connection contexts.\n");
-      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 32 * 1024);
+      if (shmem_is_hard_limit () && shmem_get_limit_bytes () > 0U)
+	{
+	  size_t min_req = shmem_get_min_required_bytes ();
+	  size_t reserve = shmem_get_reserve_bytes ();
+	  size_t fixed = (min_req > reserve) ? (min_req - reserve) : 0U;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_LIMIT_TOO_SMALL, 4,
+		  shmem_get_limit_bytes (), min_req, fixed, reserve);
+	}
+      else
+	{
+	  er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 32 * 1024);
+	}
       status = ER_FAILED;
       goto shutdown;
     }

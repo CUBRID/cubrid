@@ -69,14 +69,27 @@ namespace cubconn::connection
 
     this->lock_resource ();
 
-    if (!this->initialize_freelist (max_connections))
+    try
       {
+	if (!this->initialize_freelist (max_connections))
+	  {
+	    this->finalize_freelist ();
+	    this->release_resource ();
+
+	    return false;
+	  }
+	this->initialize_coordinator (max_connection_workers);
+	this->initialize_workers (max_connection_workers);
+      }
+    catch (const std::bad_alloc &)
+      {
+	m_workers.clear ();
+	m_coordinator.reset ();
+	this->finalize_freelist ();
 	this->release_resource ();
 
 	return false;
       }
-    this->initialize_coordinator (max_connection_workers);
-    this->initialize_workers (max_connection_workers);
 
     this->release_resource ();
 
@@ -256,11 +269,13 @@ namespace cubconn::connection
 	node = cubmem::alloc_new<freelist> (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), 32 * 1024);
 	if (node == nullptr)
 	  {
+	    this->finalize_freelist ();
 	    return false;
 	  }
 	if (!node->prepare ())
 	  {
 	    cubmem::alloc_delete (shmem_get_heap_id (SHMEM_ID_CONN_TABLE), node);
+	    this->finalize_freelist ();
 
 	    return false;
 	  }

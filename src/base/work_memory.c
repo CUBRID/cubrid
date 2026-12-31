@@ -47,6 +47,7 @@
 #include <errno.h>
 #include <time.h>
 #include "connection_defs.h"
+#include "connection_sr.h"
 #include "critical_section_tracker.hpp"
 #include "filter_pred_cache.h"
 #include "list_file.h"
@@ -157,6 +158,23 @@ workmem_detect_non_buffer_ram (uint64_t * total_out)
   return (eff_bytes > buf_bytes) ? (eff_bytes - buf_bytes) : 0ULL;
 }
 
+#if defined (SERVER_MODE)
+/* Estimate shared memory allocated after shmem_initialize() by css_init() and shmem_evict_start(). */
+static size_t
+workmem_estimate_post_boot_shared_bytes (void)
+{
+  size_t max_conns = css_get_max_connections ();
+  size_t freelist_nodes = (size_t) ((double) max_conns * 1.1) + 1U;
+  size_t conn_bytes = freelist_nodes * 4096U;
+  int conn_workers = prm_get_integer_value (PRM_ID_CSS_MAX_CONNECTION_WORKER);
+  int req_workers = prm_get_integer_value (PRM_ID_MAX_REQUEST_WORKER);
+  size_t conn_worker_bytes = (size_t) MAX (conn_workers, 1) * (256U * 1024U);
+  size_t req_pool_bytes = (size_t) MAX (req_workers, 1) * (16U * 1024U);
+  size_t base_margin = 2U * 1024U * 1024U;
+  return conn_bytes + conn_worker_bytes + req_pool_bytes + base_margin;
+}
+#endif
+
 static size_t
 workmem_measure_boot_shared_bytes (void)
 {
@@ -172,6 +190,7 @@ workmem_measure_boot_shared_bytes (void)
   total += (int64_t) log_prior_pool_get_bytes (log_prior_free) + (int64_t) log_prior_free;
 #endif
 #if defined (SERVER_MODE)
+  total += (int64_t) workmem_estimate_post_boot_shared_bytes ();
   total += (int64_t) SHMEM_DBA_RESERVE_BYTES;
   total += (int64_t) SHMEM_RV_RESERVE_BYTES;
 #endif
