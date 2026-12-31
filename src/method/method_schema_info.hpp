@@ -113,7 +113,6 @@ namespace cubmethod
       DB_CONSTRAINT *m_constraint; // sch_constraint
       DB_OBJLIST *m_all_trigger; // sch_trigger
       std::vector<priv_table> m_priv_tbl; // sch_class_priv, sch_attr_priv
-      fk_info_result *m_fk_res; // sch_import_keys , sch_exported_keys_or_cross_reference
   };
 }
 

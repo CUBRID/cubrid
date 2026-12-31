@@ -61,13 +61,13 @@ namespace cubmethod
 #define B_TRUE	1
 #define B_FALSE 0
 
-  int
+  static int
   is_korean (unsigned char ch)
   {
     return (ch >= 0xb0 && ch <= 0xc8) || (ch >= 0xa1 && ch <= 0xfe);
   }
 
-  int
+  static int
   str_eval_like (const unsigned char *tar, const unsigned char *expr, unsigned char escape)
   {
     const int IN_CHECK = 0;

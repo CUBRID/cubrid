@@ -571,7 +571,6 @@ namespace memoize
     , m_key_cnt (key_cnt)
     , m_value_cnt (value_cnt)
     , m_match_only (match_only)
-    , m_thread_p (thread_p)
     , m_val_list (val_list)
     , m_key_sz (0)
     , m_value_sz (0)
@@ -667,7 +666,7 @@ namespace memoize
       }
 
     HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), m_heap_id);
-    scope_exit restore_heap_id ([heap_id, this]()
+    scope_exit restore_heap_id ([heap_id]()
     {
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
     });
@@ -776,7 +775,7 @@ namespace memoize
   result_code storage::put()
   {
     HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), m_heap_id);
-    scope_exit restore_heap_id ([heap_id, this]()
+    scope_exit restore_heap_id ([heap_id]()
     {
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
     });
@@ -808,7 +807,7 @@ namespace memoize
   result_code storage::put_nullptr()
   {
     HL_HEAPID heap_id = db_change_private_heap (thread_get_thread_entry_info(), m_heap_id);
-    scope_exit restore_heap_id ([heap_id, this]()
+    scope_exit restore_heap_id ([heap_id]()
     {
       db_change_private_heap (thread_get_thread_entry_info(), heap_id);
     });

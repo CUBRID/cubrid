@@ -374,7 +374,7 @@ func_all_signatures sig_of_regexp_substr =
   {PT_TYPE_VARCHAR, {PT_GENERIC_TYPE_STRING, PT_GENERIC_TYPE_STRING, PT_TYPE_INTEGER, PT_TYPE_INTEGER, PT_GENERIC_TYPE_CHAR}, {}},
 };
 
-func_all_signatures *
+static func_all_signatures *
 get_signatures (FUNC_CODE ft)
 {
   switch (ft)

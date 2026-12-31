@@ -49,9 +49,15 @@
 #include "memory_wrapper.hpp"
 
 #if !defined(SERVER_MODE)
+static inline int
+catalog_noop_pthread_mutex_lock (void)
+{
+  return 0;
+}
+
 #define pthread_mutex_init(a, b)
 #define pthread_mutex_destroy(a)
-#define pthread_mutex_lock(a)	0
+#define pthread_mutex_lock(a)	catalog_noop_pthread_mutex_lock ()
 #define pthread_mutex_trylock(a)   0
 #define pthread_mutex_unlock(a)
 static int rv;
@@ -272,7 +278,6 @@ struct catalog_repr_item
   { { NULL_PAGEID, NULL_VOLID }, NULL_REPRID, NULL_SLOTID }
 
 CTID catalog_Id;		/* global catalog identifier */
-static PGLENGTH catalog_Max_record_size;	/* Maximum Record Size */
 
 /*
  * Note: Catalog memory hash table operations are NOT done in CRITICAL
@@ -319,8 +324,6 @@ static void catalog_update_max_space (VPID * page_id, PGLENGTH space);
 static int catalog_initialize_new_page (THREAD_ENTRY * thread_p, PAGE_PTR page, void *args);
 static PAGE_PTR catalog_get_new_page (THREAD_ENTRY * thread_p, VPID * page_id, bool is_overflow_page);
 static PAGE_PTR catalog_find_optimal_page (THREAD_ENTRY * thread_p, int size, VPID * page_id);
-static int catalog_get_key_list (THREAD_ENTRY * thread_p, void *key, void *val, void *args);
-static void catalog_free_key_list (CATALOG_CLASS_ID_LIST * clsid_list);
 static int catalog_put_record_into_page (THREAD_ENTRY * thread_p, CATALOG_RECORD * ct_recordp, int next,
 					 PGSLOTID * remembered_slotid);
 static int catalog_store_disk_representation (THREAD_ENTRY * thread_p, DISK_REPR * disk_reprp,
@@ -366,7 +369,6 @@ static int catalog_put_representation_item (THREAD_ENTRY * thread_p, OID * class
 static int catalog_get_representation_item (THREAD_ENTRY * thread_p, OID * class_id, CATALOG_REPR_ITEM * repr_item);
 static int catalog_drop_representation_item (THREAD_ENTRY * thread_p, OID * class_id, CATALOG_REPR_ITEM * repr_item);
 static int catalog_drop (THREAD_ENTRY * thread_p, OID * class_id, REPR_ID repr_id);
-static int catalog_drop_all (THREAD_ENTRY * thread_p, OID * class_id);
 static int catalog_drop_all_representation_and_class (THREAD_ENTRY * thread_p, OID * class_id);
 #if defined (ENABLE_UNUSED_FUNCTION)
 static int catalog_fixup_missing_disk_representation (THREAD_ENTRY * thread_p, OID * class_oid, REPR_ID reprid);
@@ -926,61 +928,6 @@ catalog_free_class_info (CLS_INFO * class_info_p)
     {
       db_private_free_and_init (NULL, class_info_p);
     }
-}
-
-/*
- * catalog_get_key_list () -
- *   return: NO_ERROR or error code
- *   key(in):
- *   val(in):
- *   args(in):
- */
-static int
-catalog_get_key_list (THREAD_ENTRY * thread_p, void *key, void *ignore_value, void *args)
-{
-  CATALOG_CLASS_ID_LIST *class_id_p, **p;
-
-  p = (CATALOG_CLASS_ID_LIST **) args;
-
-  class_id_p = (CATALOG_CLASS_ID_LIST *) db_private_alloc (thread_p, sizeof (CATALOG_CLASS_ID_LIST));
-
-  if (class_id_p == NULL)
-    {
-      return ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-
-  class_id_p->class_id.volid = ((OID *) key)->volid;
-  class_id_p->class_id.pageid = ((OID *) key)->pageid;
-  class_id_p->class_id.slotid = ((OID *) key)->slotid;
-  class_id_p->next = *p;
-
-  *p = class_id_p;
-
-  return NO_ERROR;
-}
-
-/*
- * catalog_free_key_list () -
- *   return:
- *   clsid_list(in):
- */
-static void
-catalog_free_key_list (CATALOG_CLASS_ID_LIST * class_id_list)
-{
-  CATALOG_CLASS_ID_LIST *p, *next;
-
-  if (class_id_list == NULL)
-    {
-      return;
-    }
-
-  for (p = class_id_list; p; p = next)
-    {
-      next = p->next;
-      db_private_free_and_init (NULL, p);
-    }
-
-  class_id_list = NULL;
 }
 
 /*
@@ -2626,9 +2573,6 @@ catalog_initialize (CTID * catalog_id_p)
       return error_code;
     }
 
-  catalog_Max_record_size =
-    spage_max_record_size () - CATALOG_PAGE_HEADER_SIZE - CATALOG_MAX_SLOT_ID_SIZE - CATALOG_MAX_SLOT_ID_SIZE;
-
   if (catalog_is_header_initialized == false)
     {
       catalog_initialize_max_space (&catalog_Max_space);
@@ -3374,74 +3318,6 @@ catalog_drop (THREAD_ENTRY * thread_p, OID * class_id_p, REPR_ID repr_id)
 
   catalog_end_access_with_dir_oid (thread_p, &catalog_access_info, NO_ERROR);
 
-  return NO_ERROR;
-}
-
-/*
- * catalog_drop_all () - Drop all representations for the class from the catalog
- *   return: int
- *   class_id(in): Class identifier
- *
- * Note: All the disk representations of the given class identifier are
- * dropped from the catalog.
- */
-static int
-catalog_drop_all (THREAD_ENTRY * thread_p, OID * class_id_p)
-{
-  PAGE_PTR page_p;
-  RECDES record;
-  int i, repr_count;
-  OID rep_dir;
-  char *repr_p;
-  REPR_ID repr_id;
-  int error;
-
-  OID_SET_NULL (&rep_dir);	/* init */
-
-  if (OID_ISTEMP (class_id_p))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CT_INVALID_CLASSID, 3, class_id_p->volid, class_id_p->pageid,
-	      class_id_p->slotid);
-      return ER_CT_INVALID_CLASSID;
-    }
-
-  if (recdes_allocate_data_area (&record, DB_PAGESIZE) != NO_ERROR)
-    {
-      assert (er_errid () != NO_ERROR);
-      return er_errid ();
-    }
-
-  page_p = catalog_get_representation_record_after_search (thread_p, class_id_p, &record, PGBUF_LATCH_READ, COPY,
-							   &rep_dir, &repr_count, true /* lookup_hash */ );
-  if (page_p == NULL)
-    {
-      recdes_free_data_area (&record);
-
-      assert (er_errid () != NO_ERROR);
-      return er_errid ();
-    }
-
-  repr_p = record.data;
-  pgbuf_unfix_and_init (thread_p, page_p);
-
-  /* drop each representation one by one */
-  for (i = 0; i < repr_count; i++, repr_p += CATALOG_REPR_ITEM_SIZE)
-    {
-      repr_id = CATALOG_GET_REPR_ITEM_REPRID (repr_p);
-      if (repr_id == NULL_REPRID)
-	{
-	  continue;
-	}
-
-      error = catalog_drop (thread_p, class_id_p, repr_id);
-      if (error < 0)
-	{
-	  recdes_free_data_area (&record);
-	  return error;
-	}
-    }
-
-  recdes_free_data_area (&record);
   return NO_ERROR;
 }
 

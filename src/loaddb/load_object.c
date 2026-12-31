@@ -80,11 +80,6 @@ static void desc_read_var_table (OR_BUF * buf, int count, int offset_size, int *
 static int desc_keep_oos_stub (OR_BUF * buf, DESC_OBJ * obj, int value_index);
 static bool desc_obj_has_oos_stub (const DESC_OBJ * obj);
 
-#if (MAJOR_VERSION >= 11) || (MAJOR_VERSION == 10 && MINOR_VERSION >= 1)
-extern int data_readval_string (OR_BUF * buf, DB_VALUE * value, TP_DOMAIN * domain, int size, bool copy, char *copy_buf,
-				int copy_buf_len, DB_TYPE type);
-#endif
-
 static int
 desc_get_var_table_raw_offset (char *var_table, int index, int offset_size)
 {

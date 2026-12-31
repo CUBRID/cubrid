@@ -46,7 +46,7 @@ int log_Zip_min_size_to_compress = 255;
  * loaded when a record starts and stored back when the record ends. */
 static LOG_LSA log_Prior_lsa;
 
-size_t
+static size_t
 LOG_PRIOR_LSA_LAST_APPEND_OFFSET ()
 {
   return LOGAREA_SIZE;

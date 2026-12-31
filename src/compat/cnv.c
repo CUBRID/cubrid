@@ -34,6 +34,7 @@
 #include <stdarg.h>
 #include <wchar.h>
 
+#include "cnv.h"
 #include "porting.h"
 #include "dbtype.h"
 

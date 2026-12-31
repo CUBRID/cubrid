@@ -189,7 +189,7 @@ cubrid_log_extraction_reply_wait_msec (void)
   return (g_extraction_timeout > 1 ? g_extraction_timeout : 1) * 1000 + CUBRID_LOG_EXTRACTION_REPLY_MARGIN_MSEC;
 }
 
-const char *
+static const char *
 data_item_type_to_string (int data_item_type)
 {
   switch (data_item_type)

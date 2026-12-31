@@ -267,7 +267,7 @@ TEST_CASE ("a feedback that races with the release of the page never loses space
   REQUIRE_FALSE (map.is_inline ());
 
   // Catch2 assertions are not thread-safe: while the feeder runs, the test thread only counts
-  std::thread feeder ([&map, &go, &done, &fed_back, page, total] ()
+  std::thread feeder ([&map, &go, &done, &fed_back, page] ()
   {
     for (int i = 0; i < total; i++)
       {
@@ -330,7 +330,7 @@ TEST_CASE ("a feedback that races with a claim is kept when the page is released
   REQUIRE_FALSE (map.is_inline ());
 
   // Catch2 assertions are not thread-safe: the test thread checks after the joins
-  std::thread claimer ([&map, &go, &claim_done, &handed_out, page, rounds] ()
+  std::thread claimer ([&map, &go, &claim_done, &handed_out, page] ()
   {
     for (int i = 0; i < rounds; i++)
       {
@@ -348,7 +348,7 @@ TEST_CASE ("a feedback that races with a claim is kept when the page is released
 	claim_done.store (i);
       }
   });
-  std::thread feeder ([&map, &go, &feed_done, page, rounds, fed_back] ()
+  std::thread feeder ([&map, &go, &feed_done, page] ()
   {
     for (int i = 0; i < rounds; i++)
       {

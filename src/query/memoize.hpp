@@ -258,7 +258,6 @@ namespace memoize
        * means "no match". The storage does not know the join type; the executor interprets the two. */
       const bool m_match_only;
       row m_matched;
-      THREAD_ENTRY *m_thread_p;
       VAL_LIST *m_val_list;
 
       size_t m_key_sz;

@@ -147,7 +147,9 @@ bool tz_Compare_timestamptz_tz_id = false;
 static int tz_load_library (const char *lib_file, void **handle);
 static int tz_load_data_from_lib (TZ_DATA * tzd, void *lib_handle);
 static bool tz_get_leapsec_support (void);
+#if !defined (CS_MODE)
 static const TZ_REGION *tz_get_invalid_tz_region (void);
+#endif /* !CS_MODE */
 static DB_DATE tz_get_current_date (void);
 static int tz_zone_info_to_str (const TZ_DECODE_INFO * tz_info, char *tz_str, const int tz_str_size);
 static void tz_encode_tz_id (const TZ_DECODE_INFO * tz_info, TZ_ID * tz_id);
@@ -863,6 +865,7 @@ tz_get_utc_tz_region (void)
   return &utc_region;
 }
 
+#if !defined (CS_MODE)
 /*
  * tz_get_invalid_tz_region() - returns the generic invalid timezone region
  *
@@ -874,6 +877,7 @@ tz_get_invalid_tz_region (void)
 
   return &invalid_region;
 }
+#endif /* !CS_MODE */
 
 /*
  * tz_get_current_date() -

@@ -322,6 +322,7 @@ rtmem_sys_qctx_remove_ptr (void *ptr)
   return NULL;
 }
 
+#if !defined (CS_MODE)
 static bool
 rtmem_sys_qctx_contains_ptr (const void *ptr)
 {
@@ -338,6 +339,7 @@ rtmem_sys_qctx_contains_ptr (const void *ptr)
   pthread_mutex_unlock (&g_sys_qctx_lock);
   return false;
 }
+#endif /* !CS_MODE */
 #endif /* !NDEBUG */
 
 struct alignas (64) rtmem_query_ctx
@@ -449,7 +451,10 @@ static thread_local uint64_t tls_rtmem_tid = 0;
  * Small Inline Helpers
  * ========================================================================== */
 
-static inline uint64_t
+/* used by the server and by debug code */
+/* *INDENT-OFF* */
+[[maybe_unused]] static inline uint64_t
+/* *INDENT-ON* */
 rtmem_self_tid (void)
 {
   uint64_t tid = tls_rtmem_tid;
@@ -462,6 +467,7 @@ rtmem_self_tid (void)
   return tid;
 }
 
+#if !defined (CS_MODE)
 /*
  * rtmem_tid_from_heap () - the number that names this thread as the owner of shards
  *   heap(in): rtmem_current_thread_heap (), NULL while private_heap_id names no thread heap
@@ -488,6 +494,7 @@ rtmem_tid_from_heap (const rtmem_heap_t * heap)
   return 1ULL;
 #endif
 }
+#endif /* !CS_MODE */
 
 /*
  * rtmem_heap_is_long_lived () - whether the heap is one that no end of a request clears (rtmem_heap_create_long_lived ())
@@ -2218,6 +2225,7 @@ rtmem_is_near_limit (size_t more_bytes)
   return MAX (u, 0) + MAX (t, 0) + MAX (f, 0) + (int64_t) more_bytes > RTMEM_GIVE_BACK_FROM (limit);
 }
 
+#if defined (SERVER_MODE)
 /*
  * rtmem_is_growing_too_fast () - whether a watched statement grew by more than its share of the room below the limit since the
  *				  last scan, and all of them together by more than the room
@@ -2253,6 +2261,7 @@ rtmem_is_growing_too_fast (const rtmem_query_account_t * acc)
     }
   return grown > room;
 }
+#endif /* SERVER_MODE */
 
 /*
  * rtmem_note_growth () - write down how long the thread has to sleep for grown_bytes of new memory near the limit
@@ -2811,11 +2820,13 @@ rtmem_chunk_fnode (rtmem_chunk_hdr_t * hdr)
   return (rtmem_free_node_t *) (hdr + 1);
 }
 
+#if !defined (CS_MODE)
 static inline rtmem_remote_node_t *
 rtmem_chunk_rnode (rtmem_chunk_hdr_t * hdr)
 {
   return (rtmem_remote_node_t *) (hdr + 1);
 }
+#endif /* !CS_MODE */
 
 static inline void
 rtmem_fl_init (rtmem_freelist_t * fl)

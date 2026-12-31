@@ -37,7 +37,7 @@ typedef const char *(*CSQL_GET_MESSAGE) (int message_index);
 typedef int (*CSQL) (const char *argv0, CSQL_ARGUMENT * csql_arg);
 
 static void utility_csql_usage (void);
-static void utility_csql_print (void);
+static void utility_csql_print (int message_num, ...);
 
 /*
  * utility_csql_usage() - display csql usage

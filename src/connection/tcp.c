@@ -102,7 +102,9 @@ static const int css_Maximum_server_count = 1000;
 
 static void css_sockopt (SOCKET sd);
 static int css_sockaddr (const char *host, int port, struct sockaddr *saddr, socklen_t * slen);
+#if defined (ENABLE_UNUSED_FUNCTION)
 static int css_fd_error (SOCKET fd);
+#endif
 
 /*
  * Put the canonical name of the current host in name out variable.
@@ -1388,6 +1390,7 @@ css_server_accept (SOCKET sockfd)
   return INVALID_SOCKET;
 }
 
+#if defined (ENABLE_UNUSED_FUNCTION)
 /*
  * css_fd_error() -
  *   return:
@@ -1416,7 +1419,6 @@ again_:
   return count;
 }
 
-#if defined (ENABLE_UNUSED_FUNCTION)
 /*
  * css_fd_down() -
  *   return:
@@ -1456,6 +1458,7 @@ css_get_max_socket_fds (void)
 /*
  * in_cksum - Checksum routine for Internet Protocol family headers
  */
+#if defined (ENABLE_UNUSED_FUNCTION)
 static int
 in_cksum (u_short * addr, int len)
 {
@@ -1488,6 +1491,7 @@ in_cksum (u_short * addr, int len)
   answer = ~sum;		/* truncate to 16 bits */
   return (answer);
 }
+#endif
 
 #if defined(ENABLE_UNUSED_FUNCTION)
 /*

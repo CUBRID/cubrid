@@ -59,6 +59,7 @@
 #include "databases_file.h"
 #include "language_support.h"
 #include "message_catalog.h"
+#include "network_interface_sr.h"
 #include "perf_monitor.h"
 #include "porting_inline.hpp"
 #include "set_object.h"
@@ -223,8 +224,6 @@ static INTL_CODESET boot_get_db_charset_from_header (THREAD_ENTRY * thread_p, co
 STATIC_INLINE int boot_db_parm_update_heap (THREAD_ENTRY * thread_p) __attribute__ ((ALWAYS_INLINE));
 
 static int boot_after_copydb (THREAD_ENTRY * thread_p);
-
-static int boot_generate_tde_keys (THREAD_ENTRY * thread_p);
 
 /*
  * bo_server) -set server's status, UP or DOWN

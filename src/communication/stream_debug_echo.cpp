@@ -51,10 +51,12 @@
 
 namespace
 {
+#if !defined (CS_MODE)
   const int ECHO_VERSION = 1;
   const int ECHO_UPLOAD_CONFIG_SIZE = 4 + 8 + 4;
   const int ECHO_DOWNLOAD_CONFIG_SIZE = 4 + 8 + 4;
   const int ECHO_DELAY_MAX_MS = 10000;
+#endif /* !CS_MODE */
 
   std::int64_t
   echo_get_be (const char *p, int size)

@@ -117,11 +117,6 @@ static int f_load_Time_data_page_fix_acquire_time (void);
 static int f_load_Num_mvcc_snapshot_ext (void);
 static int f_load_Time_obj_lock_acquire_time (void);
 static int f_load_Num_dwb_flushed_block_volumes (void);
-static int f_load_Time_get_snapshot_acquire_time (void);
-static int f_load_Count_get_snapshot_retry (void);
-static int f_load_Time_tran_complete_time (void);
-static int f_load_Time_get_oldest_mvcc_acquire_time (void);
-static int f_load_Count_get_oldest_mvcc_retry (void);
 static int f_load_thread_stats (void);
 static int f_load_thread_daemon_stats (void);
 
@@ -157,7 +152,6 @@ static void perfmon_stat_dump_in_file_unfix_page_array_stat (FILE *, const UINT6
 static void perfmon_stat_dump_in_file_page_lock_time_array_stat (FILE *, const UINT64 * stats_ptr);
 static void perfmon_stat_dump_in_file_page_hold_time_array_stat (FILE *, const UINT64 * stats_ptr);
 static void perfmon_stat_dump_in_file_page_fix_time_array_stat (FILE *, const UINT64 * stats_ptr);
-static void perfmon_stat_dump_in_file_snapshot_array_stat (FILE *, const UINT64 * stats_ptr);
 static void perfmon_stat_dump_in_file_thread_stats (FILE * stream, const UINT64 * stats_ptr);
 static void perfmon_stat_dump_in_file_thread_daemon_stats (FILE * stream, const UINT64 * stats_ptr);
 
@@ -171,7 +165,6 @@ static void perfmon_stat_dump_in_buffer_page_hold_time_array_stat (const UINT64 
 								   int *remaining_size);
 static void perfmon_stat_dump_in_buffer_page_fix_time_array_stat (const UINT64 * stats_ptr, char **s,
 								  int *remaining_size);
-static void perfmon_stat_dump_in_buffer_snapshot_array_stat (const UINT64 * stats_ptr, char **s, int *remaining_size);
 static void perfmon_stat_dump_in_buffer_thread_stats (const UINT64 * stats_ptr, char **s, int *remaining_size);
 static void perfmon_stat_dump_in_buffer_thread_daemon_stats (const UINT64 * stats_ptr, char **s, int *remaining_size);
 
@@ -658,8 +651,10 @@ PSTAT_METADATA pstat_Metadata[] = {
 
 };
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 STATIC_INLINE void perfmon_add_stat_at_offset (THREAD_ENTRY * thread_p, PERF_STAT_ID psid, const int offset,
 					       UINT64 amount) __attribute__ ((ALWAYS_INLINE));
+#endif
 
 static void perfmon_server_calc_stats (UINT64 * stats, bool need_pgbuf_stat);
 
@@ -677,7 +672,9 @@ STATIC_INLINE const char *perfmon_stat_snapshot_record_type (const int rec_type)
 STATIC_INLINE const char *perfmon_stat_lock_mode_name (const int lock_mode) __attribute__ ((ALWAYS_INLINE));
 static const char *perfmon_stat_thread_stat_name (size_t index);
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 STATIC_INLINE void perfmon_get_peek_stats (UINT64 * stats) __attribute__ ((ALWAYS_INLINE));
+#endif
 
 #if defined(CS_MODE) || defined(SA_MODE)
 static CUB_THREAD_LOCAL bool perfmon_Iscollecting_stats = false;
@@ -3046,48 +3043,6 @@ perfmon_stat_dump_in_file_obj_lock_array_stat (FILE * stream, const UINT64 * sta
 }
 
 /*
- * perfmon_stat_dump_in_buffer_obj_lock_array_stat () -
- *
- * stats_ptr(in): start of array values
- * s(in/out): output string (NULL if not used)
- * remaining_size(in/out): remaining size in string s (NULL if not used)
- *
- */
-static void
-perfmon_stat_dump_in_buffer_flushed_block_volumes_array_stat (const UINT64 * stats_ptr, char **s, int *remaining_size)
-{
-  unsigned int flushed_block_volumes;
-  UINT64 counter = 0;
-  int ret;
-  char buffer[15];
-
-  assert (remaining_size != NULL);
-  assert (s != NULL);
-
-  if (*s != NULL)
-    {
-      for (flushed_block_volumes = (unsigned int) 0;
-	   flushed_block_volumes < (unsigned int) PERF_DWB_FLUSHED_BLOCK_VOLUMES_CNT; flushed_block_volumes++)
-	{
-	  counter = stats_ptr[flushed_block_volumes];
-	  if (counter == 0)
-	    {
-	      continue;
-	    }
-
-	  sprintf (buffer, "%d Volumes", flushed_block_volumes);
-	  ret = snprintf (*s, *remaining_size, "%-15s = %16llu\n", buffer, (long long unsigned int) counter);
-	  *remaining_size -= ret;
-	  *s += ret;
-	  if (*remaining_size <= 0)
-	    {
-	      return;
-	    }
-	}
-    }
-}
-
-/*
  * perfmon_stat_dump_in_file_flushed_block_volumes_array_stat () -
  *
  * stream(in): output file
@@ -3114,79 +3069,6 @@ perfmon_stat_dump_in_file_flushed_block_volumes_array_stat (FILE * stream, const
 
       sprintf (buffer, "%d Volumes", flushed_block_volumes);
       fprintf (stream, "%-15s = %16llu\n", buffer, (long long unsigned int) counter);
-    }
-}
-
-/*
- * perfmon_stat_dump_in_buffer_snapshot_array_stat () -
- *
- * stats_ptr(in): start of array values
- * s(in/out): output string (NULL if not used)
- * remaining_size(in/out): remaining size in string s (NULL if not used)
- *
- */
-static void
-perfmon_stat_dump_in_buffer_snapshot_array_stat (const UINT64 * stats_ptr, char **s, int *remaining_size)
-{
-  int module;
-  int offset;
-  UINT64 counter = 0;
-  int ret;
-
-  assert (remaining_size != NULL);
-  assert (s != NULL);
-  if (*s != NULL)
-    {
-      for (module = PERF_MODULE_SYSTEM; module < PERF_MODULE_CNT; module++)
-	{
-	  offset = module;
-
-	  assert (offset < PERF_MODULE_CNT);
-	  counter = stats_ptr[offset];
-	  if (counter == 0)
-	    {
-	      continue;
-	    }
-
-	  ret = snprintf (*s, *remaining_size, "%-6s = %16llu\n", perfmon_stat_module_name (module),
-			  (long long unsigned int) counter);
-	  *remaining_size -= ret;
-	  *s += ret;
-	  if (*remaining_size <= 0)
-	    {
-	      return;
-	    }
-	}
-    }
-}
-
-/*
- * perfmon_stat_dump_in_file_snapshot_array_stat () -
- *
- * stream(in): output file
- * stats_ptr(in): start of array values
- *
- */
-static void
-perfmon_stat_dump_in_file_snapshot_array_stat (FILE * stream, const UINT64 * stats_ptr)
-{
-  int module;
-  int offset;
-  UINT64 counter = 0;
-
-  assert (stream != NULL);
-  for (module = PERF_MODULE_SYSTEM; module < PERF_MODULE_CNT; module++)
-    {
-      offset = module;
-
-      assert (offset < PERF_MODULE_CNT);
-      counter = stats_ptr[offset];
-      if (counter == 0)
-	{
-	  continue;
-	}
-
-      fprintf (stream, "%-6s = %16llu\n", perfmon_stat_module_name (module), (long long unsigned int) counter);
     }
 }
 
@@ -3738,6 +3620,7 @@ perfmon_add_values_to_local (THREAD_ENTRY * thread_p, const UINT64 * values)
 
 #endif /* SERVER_MODE || SA_MODE */
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * perfmon_add_stat_at_offset () - Accumulate amount to statistic.
  *
@@ -3756,6 +3639,7 @@ perfmon_add_stat_at_offset (THREAD_ENTRY * thread_p, PERF_STAT_ID psid, const in
   /* Update statistics. */
   perfmon_add_at_offset (thread_p, pstat_Metadata[psid].start_offset + offset, amount);
 }
+#endif
 
 /*
  * f_load_Num_data_page_fix_ext () - Get the number of values for Num_data_page_fix_ext statistic
@@ -3855,57 +3739,6 @@ static int
 f_load_Num_dwb_flushed_block_volumes (void)
 {
   return PERF_DWB_FLUSHED_BLOCK_VOLUMES_CNT;
-}
-
-/*
- * f_load_Time_get_snapshot_acquire_time () - Get the number of values for Time_get_snapshot_acquire_time statistic
- *
- */
-static int
-f_load_Time_get_snapshot_acquire_time (void)
-{
-  return PERF_MODULE_CNT;
-}
-
-/*
- * f_load_Count_get_snapshot_retry () - Get the number of values for Count_get_snapshot_retry statistic
- *
- */
-static int
-f_load_Count_get_snapshot_retry (void)
-{
-  return PERF_MODULE_CNT;
-}
-
-/*
- * f_load_Time_tran_complete_time () - Get the number of values for Time_tran_complete_time statistic
- *
- */
-static int
-f_load_Time_tran_complete_time (void)
-{
-  return PERF_MODULE_CNT;
-}
-
-/*
- * f_load_Time_get_oldest_mvcc_acquire_time () - Get the number of values for Time_get_oldest_mvcc_acquire_time
- *						 statistic
- *
- */
-static int
-f_load_Time_get_oldest_mvcc_acquire_time (void)
-{
-  return PERF_MODULE_CNT;
-}
-
-/*
- * f_load_Count_get_oldest_mvcc_retry () - Get the number of values for Count_get_oldest_mvcc_retry statistic
- *
- */
-static int
-f_load_Count_get_oldest_mvcc_retry (void)
-{
-  return PERF_MODULE_CNT;
 }
 
 /*
@@ -4310,6 +4143,7 @@ perfmon_unpack_stats (char *buf, UINT64 * stats)
   return (ptr);
 }
 
+#if defined (SERVER_MODE) || defined (SA_MODE)
 /*
  * perfmon_get_peek_stats - Copy into the statistics array the values of the peek statistics
  *
@@ -4321,10 +4155,8 @@ STATIC_INLINE void
 perfmon_get_peek_stats (UINT64 * stats)
 {
   /* fixme(rem) - will be fixed in stattool patch */
-#if defined (SERVER_MODE) || defined (SA_MODE)
   stats[pstat_Metadata[PSTAT_PC_NUM_CACHE_ENTRIES].start_offset] = xcache_get_entry_count ();
   stats[pstat_Metadata[PSTAT_QM_NUM_HOLDABLE_CURSORS].start_offset] = session_get_number_of_holdable_cursors ();
-#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 #if defined (SERVER_MODE)
   css_get_thread_runtime_stats (&(stats[pstat_Metadata[PSTAT_REQUEST_CONCURRENCY_TOTAL].start_offset]),
 				&(stats[pstat_Metadata[PSTAT_REQUEST_CONCURRENCY_TARGET].start_offset]),
@@ -4334,6 +4166,7 @@ perfmon_get_peek_stats (UINT64 * stats)
 				&(stats[pstat_Metadata[PSTAT_REQUEST_WORKER_BUSY].start_offset]));
 #endif /* SERVER_MODE */
 }
+#endif /* defined (SERVER_MODE) || defined (SA_MODE) */
 
 /*
  * perfmon_print_timer_to_file - Print in a file the statistic values for a timer type statistic

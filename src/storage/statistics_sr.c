@@ -39,6 +39,7 @@
 #include "object_representation.h"
 #include "thread_entry.hpp"
 #include "system_parameter.h"
+#include "xserver_interface.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 

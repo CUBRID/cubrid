@@ -814,7 +814,7 @@ or_class_tde_algorithm (RECDES * record, TDE_ALGORITHM * tde_algo)
   *(int *) tde_algo = OR_GET_INT (ptr + ORC_CLASS_TDE_ALGORITHM);
 }
 
-void
+static void
 or_class_flags (RECDES * record, int *flags)
 {
   char *ptr;

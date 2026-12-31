@@ -458,7 +458,7 @@ help_free_class_names (char **names)
  *   qualifier(in):
  */
 
-void
+static void
 help_fprint_class_names (FILE * fp, const char *qualifier)
 {
   char **names;

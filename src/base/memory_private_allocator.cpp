@@ -44,7 +44,7 @@ namespace cubmem
 
   static void private_block_deallocate (block &b);
 
-  void
+  static void
   private_block_allocate (block &b, size_t size)
   {
     no_refusal scope (2 * size);
@@ -79,7 +79,7 @@ namespace cubmem
       }
   }
 
-  void
+  static void
   private_block_deallocate (block &b)
   {
     if (b.ptr != NULL)

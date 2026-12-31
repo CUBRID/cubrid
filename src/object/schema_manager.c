@@ -4381,7 +4381,7 @@ sm_may_have_new_index (const CLASS_STATS * stats)
  *       Only an index that the processing made gets statistics here: without them the optimizer takes it for an index
  *       of 1 page, however big it is.
  */
-int
+static int
 sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
 {
   int error = NO_ERROR, is_class = 0;
