@@ -711,7 +711,13 @@ client_support::css_receive_data_from_server_with_timeout (unsigned int eid, cha
 
   rid = CSS_RID_FROM_EID (eid);
   m_css_errno = css_receive_data (entry->conn, rid, buffer, size, timeout);
-  if (m_css_errno == NO_ERRORS || m_css_errno == SERVER_ABORTED)
+  if (m_css_errno == SERVER_ABORTED)
+    {
+      /* Clear any stale client error so an ABORT_TYPE without an error packet cannot impersonate -3 or a prior error. */
+      er_clear ();
+      css_test_for_server_errors (entry, eid);
+    }
+  else if (m_css_errno == NO_ERRORS)
     {
       css_test_for_server_errors (entry, eid);
     }
