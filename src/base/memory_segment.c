@@ -977,6 +977,13 @@ memseg_side_table_set_range (void *base, size_t size, memseg_extent_meta_t * met
   return true;
 }
 
+enum
+{
+  SHMEM_LIMIT_NORMAL = 0,
+  SHMEM_LIMIT_NO_LIMIT = 1,
+  SHMEM_LIMIT_THROWING = 2
+};
+
 #if !defined (CS_MODE)
 /* ==========================================================================
  * Global State of the Limit and the Accounts
@@ -9151,13 +9158,6 @@ shmem_rv_policy (const shmem_heap_t * heap, bool * allow_rv_reserve_out, bool * 
   *skip_reclaim_out = skip_reclaim;
   return allow_rv_reserve;
 }
-
-enum
-{
-  SHMEM_LIMIT_NORMAL = 0,
-  SHMEM_LIMIT_NO_LIMIT = 1,
-  SHMEM_LIMIT_THROWING = 2
-};
 
 static void *
 shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, int limit_mode)

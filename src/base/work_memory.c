@@ -47,7 +47,7 @@
 #include <errno.h>
 #include <time.h>
 #include "connection_defs.h"
-#include "connection_sr.h"
+#include "server_support.h"
 #include "critical_section_tracker.hpp"
 #include "filter_pred_cache.h"
 #include "list_file.h"
