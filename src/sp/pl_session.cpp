@@ -122,8 +122,15 @@ namespace cubpl
       {
 	/* The PL server keeps the context of the session until SP_CODE_DESTROY, also when a failed call closed the
 	 * connection: send_buffer () connects again. */
-	cubmethod::header header (m_id, SP_CODE_DESTROY);
-	m_session_connections.front ()->send_buffer_args (header);
+	try
+	  {
+	    cubmethod::header header (m_id, SP_CODE_DESTROY);
+	    m_session_connections.front ()->send_buffer_args (header);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    /* Do not terminate from ~session () when packing SP_CODE_DESTROY fails under OOM. */
+	  }
       }
     m_session_connections.clear ();
   }
@@ -148,11 +155,12 @@ namespace cubpl
 	return create_px_stack (thread_p);
       }
 
-    std::lock_guard<std::mutex> lock (m_mutex_stack);
+    std::unique_lock<std::mutex> lock (m_mutex_stack);
 
     if (m_stack_idx >= METHOD_MAX_RECURSION_DEPTH)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_TOO_MANY_NESTED_CALL, 0);
+	lock.unlock ();
 	set_interrupt (ER_SP_TOO_MANY_NESTED_CALL);
 	return nullptr;
       }
@@ -174,6 +182,7 @@ namespace cubpl
     execution_stack *stack = cubmem::alloc_new<execution_stack> (m_heap_id, thread_p, this);
     if (stack == nullptr)
       {
+	lock.unlock ();
 	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
 	return nullptr;
       }
@@ -199,6 +208,7 @@ namespace cubpl
 	m_stack_map.erase (stack_id);
 	cubmem::alloc_delete (m_heap_id, stack);
 	cubmem::ensure_out_of_memory_error (sizeof (execution_stack));
+	lock.unlock ();
 	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
 	return nullptr;
       }
@@ -218,7 +228,7 @@ namespace cubpl
      * only registers in m_stack_map, which is what the three pieces of bookkeeping that must see
      * it read - is_thread_involved() (rmutex owner lookup), is_sp_running() and
      * wait_until_pl_session_done() (session teardown must not run out from under a worker). */
-    std::lock_guard<std::mutex> lock (m_mutex_stack);
+    std::unique_lock<std::mutex> lock (m_mutex_stack);
 
     if (tl_px_stack_depth >= METHOD_MAX_RECURSION_DEPTH)
       {
@@ -249,6 +259,7 @@ namespace cubpl
     execution_stack *stack = cubmem::alloc_new<execution_stack> (m_heap_id, thread_p, this);
     if (stack == nullptr)
       {
+	lock.unlock ();
 	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
 	return nullptr;
       }
@@ -261,6 +272,7 @@ namespace cubpl
       {
 	cubmem::alloc_delete (m_heap_id, stack);
 	cubmem::ensure_out_of_memory_error (sizeof (execution_stack));
+	lock.unlock ();
 	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
 	return nullptr;
       }
@@ -434,14 +446,21 @@ namespace cubpl
 	cubmethod::header header (m_id, SP_CODE_DESTROY);
 	m_last_conn_epoch = CONN_EPOCH_NONE;
 
-	connection_view cv = claim_connection ();
-	if (cv)
+	try
 	  {
-	    if (cv->is_valid ())
+	    connection_view cv = claim_connection ();
+	    if (cv)
 	      {
-		cv->send_buffer_args (header);
+		if (cv->is_valid ())
+		  {
+		    cv->send_buffer_args (header);
+		  }
+		release_connection (cv);
 	      }
-	    release_connection (cv);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    /* Best-effort remote context destroy; do not rethrow from an OOM error path. */
 	  }
       }
   }
