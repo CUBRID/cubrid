@@ -255,6 +255,18 @@ XCACHE xcache_Global;
 
 #define TIME_DIFF_SEC(t1, t2) (t1.tv_sec - t2.tv_sec)
 
+/* entries that xcache_evict_no_list_trylock () removed for memory */
+static INT64 xcache_Evicted_count = 0;
+
+static INT64
+xcache_monotonic_msec (void)
+{
+  struct timespec ts;
+
+  (void) clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (INT64) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 /* xcache_Entry_descriptor - used for latch-free hash table.
  * we have to declare member functions before instantiating xcache_Entry_descriptor.
  */
@@ -1505,6 +1517,11 @@ xcache_find_xasl_id_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xid, X
       goto error;
     }
 
+  /* read first: every execution of the plan comes here */
+  if (__atomic_load_n (&(*xcache_entry)->prepared_msec, __ATOMIC_RELAXED) != 0)
+    {
+      __atomic_store_n (&(*xcache_entry)->prepared_msec, 0, __ATOMIC_RELAXED);
+    }
   return NO_ERROR;
 
 error:
@@ -2228,6 +2245,7 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
       (*xcache_entry)->stream = *stream;
       (*xcache_entry)->time_last_rt_check = (INT64) time_stored.tv_sec;
       (*xcache_entry)->time_last_used = time_stored;
+      (*xcache_entry)->prepared_msec = 0;
       (*xcache_entry)->list_ht_no = -1;
       /* a replacement takes the plan variants of the entry it replaces once it is in (below) */
       (*xcache_entry)->bind_dir_pending = (to_be_recompiled != NULL);
@@ -3071,6 +3089,22 @@ xcache_evict_clones_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
   return freed_bytes;
 }
 
+/* The execution follows the prepare by one round trip and what the client does in between. A client that is slower than
+ * this prepares again (MAX_XASL_RETRIES). A plan that nobody executes stays this much longer: two rounds of the
+ * eviction daemon. */
+#define XCACHE_PREPARED_GRACE_MSEC 2000
+
+/* Whether a client prepared the entry a moment ago and did not execute it yet. The eviction takes the entry used least
+ * recently and least often, which is a new one when all others run: the client would find its plan gone, prepare it
+ * again and lose it again. */
+static bool
+xcache_is_about_to_execute (const XASL_CACHE_ENTRY * xcache_entry, INT64 now_msec)
+{
+  INT64 prepared_msec = __atomic_load_n (&xcache_entry->prepared_msec, __ATOMIC_RELAXED);
+
+  return prepared_msec != 0 && now_msec - prepared_msec < XCACHE_PREPARED_GRACE_MSEC;
+}
+
 /* Zero-allocation non-blocking LRU eviction of unpinned XASL entries without list cache (shmem-evict Tier 2a). */
 size_t
 xcache_evict_no_list_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
@@ -3086,6 +3120,7 @@ xcache_evict_no_list_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
     }
 
   const INT32 deleted_flag = XCACHE_ENTRY_DELETED_BY_ME;
+  const INT64 now_msec = xcache_monotonic_msec ();
   xcache_hashmap_iterator iter = { thread_p, xcache_Hashmap };
   int max_scan = MAX (xcache_Soft_capacity * 2, 4096);
   bool finished = false;
@@ -3099,7 +3134,8 @@ xcache_evict_no_list_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
 	  break;
 	}
       started = true;
-      if (xcache_entry->list_ht_no >= 0 || xcache_entry->xasl_id.cache_flag != 0)
+      if (xcache_entry->list_ht_no >= 0 || xcache_entry->xasl_id.cache_flag != 0
+	  || xcache_is_about_to_execute (xcache_entry, now_msec))
 	{
 	  continue;
 	}
@@ -3136,7 +3172,8 @@ xcache_evict_no_list_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
 	  xcache_Hashmap.end_tran (thread_p);
 	  continue;
 	}
-      if (xcache_entry->list_ht_no >= 0 || !XCACHE_ATOMIC_CAS_CACHE_FLAG (&xcache_entry->xasl_id, 0, deleted_flag))
+      if (xcache_entry->list_ht_no >= 0 || xcache_is_about_to_execute (xcache_entry, now_msec)
+	  || !XCACHE_ATOMIC_CAS_CACHE_FLAG (&xcache_entry->xasl_id, 0, deleted_flag))
 	{
 	  (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
 	  xcache_Hashmap.end_tran (thread_p);
@@ -3163,11 +3200,33 @@ xcache_evict_no_list_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
     }
   if (evicted > 0)
     {
+      ATOMIC_INC_64 (&xcache_Evicted_count, (INT64) evicted);
       xcache_Hashmap.reclaim (thread_p);
     }
   return freed_bytes;
 }
 #endif /* SERVER_MODE */
+
+/*
+ * xcache_note_prepared () - A client is about to execute the entry: the eviction leaves it for a moment.
+ *
+ * return	     : Void.
+ * xcache_entry (in) : XASL cache entry, fixed by the caller.
+ */
+void
+xcache_note_prepared (XASL_CACHE_ENTRY * xcache_entry)
+{
+  __atomic_store_n (&xcache_entry->prepared_msec, xcache_monotonic_msec (), __ATOMIC_RELAXED);
+}
+
+/*
+ * xcache_get_evicted_count () - Number of entries that were evicted for memory since the server started.
+ */
+INT64
+xcache_get_evicted_count (void)
+{
+  return __atomic_load_n (&xcache_Evicted_count, __ATOMIC_RELAXED);
+}
 
 /*
  * xcache_dump () - Dump XASL cache.

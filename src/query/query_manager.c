@@ -124,6 +124,11 @@ struct qmgr_tran_entry
 				 * support, so its whole remote transaction (including work done by earlier
 				 * statements) was rolled back. Committing would silently confirm that loss,
 				 * so the local transaction must be refused at commit time. */
+
+  /* the plan that the last executions did not find in the plan cache (qmgr_note_missing_plan ()) */
+  SHA1Hash missing_plan;
+  int missing_plan_count;	/* executions in a row */
+  INT64 missing_plan_evicted;	/* xcache_get_evicted_count () at the first of them */
 };
 
 typedef struct qmgr_temp_file_list QMGR_TEMP_FILE_LIST;
@@ -825,6 +830,7 @@ qmgr_initialize_tran_entry (QMGR_TRAN_ENTRY * tran_entry_p)
   tran_entry_p->modified_classes_p = NULL;
   tran_entry_p->is_dblink_autocommit = true;
   tran_entry_p->is_dblink_sink_aborted = false;
+  tran_entry_p->missing_plan_count = 0;
   pthread_mutex_init (&tran_entry_p->mutex, NULL);
 }
 
@@ -1217,6 +1223,7 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
 		{
 		  xasl_stream_get_stmt_info (cache_entry_p->stream.buffer, *stream->stmt_info);
 		}
+	      xcache_note_prepared (cache_entry_p);
 	      xcache_unfix (thread_p, cache_entry_p);
 	      goto exit_on_end;
 	    }
@@ -1289,6 +1296,7 @@ xqmgr_prepare_query (THREAD_ENTRY * thread_p, COMPILE_CONTEXT * context, xasl_st
       goto exit_on_error;
     }
   XASL_ID_COPY (stream->xasl_id, &cache_entry_p->xasl_id);
+  xcache_note_prepared (cache_entry_p);
   xcache_unfix (thread_p, cache_entry_p);
 
 exit_on_end:
@@ -1593,6 +1601,34 @@ xqmgr_execute_query (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, QUERY_I
 }
 
 /*
+ * qmgr_note_missing_plan () - The plan to execute is not in the plan cache
+ *   return: whether the client has no try left and lost the plan to the eviction, which shared_memory_limit causes
+ *
+ * Note: The client prepares the statement again and executes it, MAX_XASL_RETRIES times. The application cannot do
+ *	 anything with the error that asks for it, so the last one names the limit.
+ */
+static bool
+qmgr_note_missing_plan (QMGR_TRAN_ENTRY * tran_entry_p, const XASL_ID * xasl_id_p)
+{
+  INT64 evicted = xcache_get_evicted_count ();
+
+  if (tran_entry_p->missing_plan_count == 0
+      || memcmp (&tran_entry_p->missing_plan, &xasl_id_p->sha1, sizeof (SHA1Hash)) != 0)
+    {
+      tran_entry_p->missing_plan = xasl_id_p->sha1;
+      tran_entry_p->missing_plan_count = 0;
+      tran_entry_p->missing_plan_evicted = evicted;
+    }
+  if (++tran_entry_p->missing_plan_count <= MAX_XASL_RETRIES)
+    {
+      return false;
+    }
+  tran_entry_p->missing_plan_count = 0;
+  /* a schema change can take the plan away too */
+  return shmem_is_hard_limit () && evicted != tran_entry_p->missing_plan_evicted;
+}
+
+/*
  * qmgr_fix_xasl_for_execute () - Start the execution of a prepared query: fix its cache entry, lock its classes,
  *				  check the entry and take a clone (xcache_find_xasl_id_for_execute ())
  *   return: error code; ER_QPROC_INVALID_XASLNODE when the plan is gone or stale
@@ -1602,6 +1638,7 @@ qmgr_fix_xasl_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, X
 			   XASL_CLONE * xclone_p)
 {
   int error;
+  QMGR_TRAN_ENTRY *tran_entry_p = &qmgr_Query_table.tran_entries_p[LOG_FIND_THREAD_TRAN_INDEX (thread_p)];
 
   *xasl_cache_entry_p = NULL;
   error = xcache_find_xasl_id_for_execute (thread_p, xasl_id_p, xasl_cache_entry_p, xclone_p);
@@ -1613,10 +1650,16 @@ qmgr_fix_xasl_for_execute (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p, X
   if (*xasl_cache_entry_p == NULL)
     {
       /* XASL cache entry not found. */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       perfmon_inc_stat (thread_p, PSTAT_PC_NUM_INVALID_XASL_ID);
+      if (qmgr_note_missing_plan (tran_entry_p, xasl_id_p))
+	{
+	  shmem_set_limit_error (ARG_FILE_LINE, sizeof (XASL_CACHE_ENTRY));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_XASLNODE, 0);
       return ER_QPROC_INVALID_XASLNODE;
     }
+  tran_entry_p->missing_plan_count = 0;
   if (xclone_p->xasl == NULL || xclone_p->xasl_buf == NULL)
     {
       assert (false);
@@ -3044,6 +3087,7 @@ qmgr_clear_trans_wakeup (THREAD_ENTRY * thread_p, int tran_index, bool is_tran_d
    * function, as do log_commit_local() and logtb_release_tran_index(). Without it the mark reaches
    * whoever is assigned the index next. */
   tran_entry_p->is_dblink_sink_aborted = false;
+  tran_entry_p->missing_plan_count = 0;
 
   /* Each cursor rewind scan releases its shared connection when its query ends.
    * So none should be left here. If a query of the transaction is still running, its scans may

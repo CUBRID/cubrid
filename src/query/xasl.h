@@ -1686,4 +1686,7 @@ xasl_expr_share_spec (const XASL_NODE * xasl)
   return spec;
 }
 
+/* times an execution prepares again a statement whose XASL left the cache */
+#define MAX_XASL_RETRIES 3
+
 #endif /* _XASL_H_ */

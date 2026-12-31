@@ -69,7 +69,6 @@
 
 #define MAX_SERVER_TIME_CACHE	60	/* secs */
 
-#define MAX_XASL_RETRIES 3	/* times an execution prepares again a statement whose XASL left the cache */
 
 #define DB_MAX_SIGNATURE_PLANS 16	/* compilations a statement handle keeps for its other bind signatures */
 
