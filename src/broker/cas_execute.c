@@ -2560,6 +2560,18 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
   hm_qresult_end (srv_handle, FALSE);
 
+  /* The result slots of the previous execution are rebuilt below: the array shrinks to one slot at the first
+   * statement and every slot that is not prepared is cleared.  Release their column information first, or it
+   * is lost on each execution of the handle.  The slot of a prepared first statement keeps the column
+   * information that ux_prepare () set and the client already holds. */
+  if (srv_handle->q_result != NULL)
+    {
+      for (i = (is_prepared == TRUE) ? 1 : 0; i < srv_handle->num_q_result; i++)
+	{
+	  hm_qresult_free_column_list_info (&(srv_handle->q_result[i]));
+	}
+    }
+
   if (is_prepared == TRUE)
     {
       session = (DB_SESSION *) srv_handle->session;
@@ -5506,7 +5518,7 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
     }
 
   net_arg_get_size (&data_size, net_value);
-  if (data_size <= 0)
+  if (net_arg_is_null (type, net_value))
     {
       /* a V13 driver binds a NULL with the type it declared: a NULL of the type the same type's value takes */
       null_type = typed_null && DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (net_buf->client_version, PROTOCOL_V13)
@@ -5663,6 +5675,11 @@ netval_to_dbval (void *net_type, void *net_value, DB_VALUE * out_val, T_NET_BUF 
 	char *value;
 	int val_size;
 	net_arg_get_str (&value, &val_size, net_value);
+	if (value == NULL)
+	  {
+	    /* an empty bit string: db_make_bit () decides NULL by the pointer, not by the size */
+	    value = (char *) "";
+	  }
 	err_code = db_make_bit (&db_val, val_size * 8, value, val_size * 8);
       }
       break;

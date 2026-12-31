@@ -50,6 +50,7 @@ extern void css_process_heartbeat_request (CSS_CONN_ENTRY * conn);
 extern void css_remove_entry_by_conn (CSS_CONN_ENTRY * conn_p, SOCKET_QUEUE_ENTRY ** anchor_p);
 
 extern void css_master_cleanup (int sig);
+extern bool css_master_is_stop_requested (void);
 
 extern SOCKET_QUEUE_ENTRY *css_return_entry_of_server (char *name_p, SOCKET_QUEUE_ENTRY * anchor_p);
 
