@@ -6460,7 +6460,8 @@ qo_node_matches_at_most_once (QO_ENV * env, QO_NODE * node, BITSET * from)
  * relation's own search conditions only, and also counts what the joins on node remove: under the
  * containment assumption of eqjoinsel_inner (), an equi join node.a = other.b keeps
  * min (1, ndv (other.b) / ndv (node.a)) of the rows of node, where ndv (other.b) is reduced by
- * other's search conditions. A table that duplicates rows of node raises calls, not this count. The
+ * other's search conditions; an ANTI JOIN keeps the rest, as PostgreSQL takes 1 - the SEMI JOIN
+ * selectivity (CBRD-29500). A table that duplicates rows of node raises calls, not this count. The
  * search conditions of tables that do not join node itself are not counted.
  */
 static double
@@ -6471,7 +6472,7 @@ qo_node_rows_in_join (QO_ENV * env, QO_NODE * node, BITSET * outer_nodes, double
   QO_TERM *term;
   QO_SEGMENT *mine, *other;
   QO_NODE *other_node;
-  double rows, mine_ndv, other_ndv;
+  double rows, mine_ndv, other_ndv, keep;
   bool added, all_reached;
   int i;
 
@@ -6525,7 +6526,13 @@ qo_node_rows_in_join (QO_ENV * env, QO_NODE * node, BITSET * outer_nodes, double
 
       other_node = QO_SEG_HEAD (other);
       other_ndv = qo_estimate_ndv ((double) QO_NODE_NCARD (other_node), qo_node_filtered_rows (other_node), other_ndv);
-      rows *= MIN (1.0, other_ndv / mine_ndv);
+      keep = MIN (1.0, other_ndv / mine_ndv);
+      if (QO_NODE_PT_JOIN_TYPE (other_node) == PT_JOIN_ANTI)
+	{
+	  /* an ANTI JOIN keeps the rows of node the other side does not match */
+	  keep = 1.0 - keep;
+	}
+      rows *= keep;
     }
 
   return MIN (rows, calls);
