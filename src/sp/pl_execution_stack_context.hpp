@@ -92,6 +92,7 @@ namespace cubpl
        * and code that runs after the SP returns must reach the same verdict as code that ran
        * before it. */
       bool m_is_px_worker;
+      bool m_is_registered;
 
       int reject_client_callback (bool reply_to_java);
 
@@ -177,6 +178,11 @@ namespace cubpl
       void set_parallel_enabled_sp (bool is_parallel_enabled)
       {
 	m_is_parallel_enabled_sp = is_parallel_enabled;
+      }
+
+      void mark_registered () noexcept
+      {
+	m_is_registered = true;
       }
 
       /* The two entry points below are the single chokepoint for everything this stack sends to

@@ -29,6 +29,7 @@
 #include "method_error.hpp"
 
 #include "method_struct_parameter_info.hpp"
+#include "alloc_error.hpp"
 #include "memory_private_allocator.hpp"
 #include "memory_segment.h"
 
@@ -171,30 +172,39 @@ namespace cubpl
       }
 
     execution_stack *stack = cubmem::alloc_new<execution_stack> (m_heap_id, thread_p, this);
-    if (stack)
+    if (stack == nullptr)
       {
-	// update stack index
-	m_stack_idx++;
+	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
+	return nullptr;
+      }
 
-	// push to exec_stack
-	PL_STACK_ID stack_id = stack->get_id ();
-	m_stack_map [stack_id] = stack;
+    const PL_STACK_ID stack_id = stack->get_id ();
+    const int next_idx = m_stack_idx + 1;
+    try
+      {
+	m_stack_map.emplace (stack_id, stack);
 
-	int stack_size = (int) m_exec_stack.size ();
-	if (m_stack_idx < stack_size)
+	const int stack_size = (int) m_exec_stack.size ();
+	if (next_idx < stack_size)
 	  {
-	    m_exec_stack [m_stack_idx] = stack_id;
+	    m_exec_stack[next_idx] = stack_id;
 	  }
 	else
 	  {
 	    m_exec_stack.emplace_back (stack_id);
 	  }
       }
-    else
+    catch (const std::bad_alloc &)
       {
+	m_stack_map.erase (stack_id);
+	cubmem::alloc_delete (m_heap_id, stack);
+	cubmem::ensure_out_of_memory_error (sizeof (execution_stack));
 	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
+	return nullptr;
       }
 
+    m_stack_idx = next_idx;
+    stack->mark_registered ();
     return stack;
   }
 
@@ -243,8 +253,20 @@ namespace cubpl
 	return nullptr;
       }
 
-    m_stack_map [stack->get_id ()] = stack;
+    try
+      {
+	m_stack_map.emplace (stack->get_id (), stack);
+      }
+    catch (const std::bad_alloc &)
+      {
+	cubmem::alloc_delete (m_heap_id, stack);
+	cubmem::ensure_out_of_memory_error (sizeof (execution_stack));
+	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
+	return nullptr;
+      }
+
     tl_px_stack_depth++;
+    stack->mark_registered ();
 
     return stack;
   }

@@ -54,6 +54,7 @@ namespace cubpl
      * while it runs a job inline, so "set and not me" is exactly "I am a px worker". */
     m_is_px_worker = (thread_p != nullptr && thread_p->m_px_orig_thread_entry != nullptr
 		      && thread_p->m_px_orig_thread_entry != thread_p);
+    m_is_registered = false;
     m_client_header.id = sess->get_id ();
     m_java_header.id = sess->get_id ();
   }
@@ -92,6 +93,11 @@ namespace cubpl
     while (!m_data_queue.empty ())
       {
 	m_data_queue.pop ();
+      }
+
+    if (!m_is_registered)
+      {
+	return;
       }
 
     // use local variable
