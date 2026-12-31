@@ -981,8 +981,11 @@ enum
 {
   SHMEM_LIMIT_NORMAL = 0,
   SHMEM_LIMIT_NO_LIMIT = 1,
-  SHMEM_LIMIT_THROWING = 2
+  SHMEM_LIMIT_THROWING = 2,
+  SHMEM_LIMIT_REFUSABLE = 3
 };
+
+#define SHMEM_LARGE_REFUSE_THRESHOLD ((size_t) (1U * 1024U * 1024U))
 
 #if !defined (CS_MODE)
 /* ==========================================================================
@@ -8762,6 +8765,76 @@ shmem_request_can_fit (size_t bytes, size_t limit)
   return (bytes - free_now) <= evictable;
 }
 
+static bool
+shmem_has_room_for (size_t est_bytes)
+{
+  size_t limit = __atomic_load_n (&g_shmem_limit.limit_bytes, __ATOMIC_ACQUIRE);
+  if (limit == 0U || __atomic_load_n (&g_shmem_limit.hard_limit, __ATOMIC_ACQUIRE) == 0U)
+    {
+      return true;
+    }
+  size_t dba_res = __atomic_load_n (&g_shmem_limit.dba_reserve_bytes, __ATOMIC_ACQUIRE);
+  size_t rv_res = __atomic_load_n (&g_shmem_limit.rv_reserve_bytes, __ATOMIC_ACQUIRE);
+  size_t withhold = rv_res + ((dba_res > 0U && !shmem_caller_is_dba_emergency ()) ? dba_res : 0U);
+  size_t eff_limit = (withhold > 0U && limit > withhold) ? (limit - withhold) : limit;
+  size_t check_bytes = (est_bytes > 0U) ? est_bytes : 1U;
+  int64_t held = __atomic_load_n (&g_shmem_limit.held_bytes, __ATOMIC_ACQUIRE);
+  return (check_bytes <= eff_limit && held >= 0 && (uint64_t) held <= (uint64_t) (eff_limit - check_bytes));
+}
+
+bool
+shmem_admit_request (size_t est_bytes)
+{
+  if (__atomic_load_n (&g_shmem_limit.hard_limit, __ATOMIC_ACQUIRE) == 0U
+      || __atomic_load_n (&g_shmem_limit.limit_bytes, __ATOMIC_ACQUIRE) == 0U)
+    {
+      return true;
+    }
+  if (shmem_has_room_for (est_bytes))
+    {
+      return true;
+    }
+  if (__atomic_load_n (&g_shmem_evict_tid, __ATOMIC_RELAXED) == memseg_self_tid ())
+    {
+      return true;
+    }
+  shmem_trim_tier1 ();
+  if (shmem_has_room_for (est_bytes))
+    {
+      return true;
+    }
+  size_t limit = __atomic_load_n (&g_shmem_limit.limit_bytes, __ATOMIC_ACQUIRE);
+  size_t want = (est_bytes > 0U) ? est_bytes : MEMSEG_MIN_EXTENT_BYTES;
+  shmem_evict_cb_t cb = __atomic_load_n (&g_shmem_evict_cb, __ATOMIC_ACQUIRE);
+  if (cb != NULL)
+    {
+      for (int round = 0; round < SHMEM_EVICT_ROUNDS; round++)
+	{
+	  if (limit > 0U && !shmem_request_can_fit (want, limit))
+	    {
+	      break;
+	    }
+	  uint64_t seen_gen = shmem_get_evict_gen_a ();
+	  if (!cb (true, seen_gen, want))
+	    {
+	      break;
+	    }
+	  shmem_trim_tier1 ();
+	  if (shmem_has_room_for (est_bytes))
+	    {
+	      return true;
+	    }
+	}
+    }
+  shmem_dba_claim_cb_t claim_cb = __atomic_load_n (&g_shmem_dba_claim_cb, __ATOMIC_ACQUIRE);
+  if (claim_cb != NULL && claim_cb (want) && shmem_has_room_for (est_bytes))
+    {
+      return true;
+    }
+  shmem_set_limit_error (ARG_FILE_LINE, est_bytes);
+  return false;
+}
+
 static MEMSEG_NOINLINE_COLD bool
 shmem_reclaim_and_charge (size_t bytes)
 {
@@ -9171,6 +9244,7 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
   (void) shmem_rv_policy (heap, &allow_rv_reserve, &skip_reclaim);
   bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
   bool from_err_overflow = false;
+  bool may_refuse = (limit_mode == SHMEM_LIMIT_REFUSABLE) || (size >= SHMEM_LARGE_REFUSE_THRESHOLD);
   size_t map_sz = memseg_align_up (size, MEMSEG_GRANULE_SIZE);
   bool preacc = heap->preaccounted;
   if (!preacc)
@@ -9219,6 +9293,16 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
 	  else if (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ())
 	    {
 	      /* Never wait synchronously on shmem-evict: caller may hold a page latch that Tier 2b needs. */
+	      shmem_trim_tier1 ();
+	      if (!shmem_try_charge (map_sz))
+		{
+		  shmem_wake_evict_async (map_sz);
+		  bypassed = true;
+		}
+	    }
+	  else if (!may_refuse)
+	    {
+	      /* Admission-only policy: non-refusable allocations below 1 MiB are counted and never refused. */
 	      shmem_trim_tier1 ();
 	      if (!shmem_try_charge (map_sz))
 		{
@@ -9371,6 +9455,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
   bool from_rv_reserve = false;
   bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
   bool from_err_overflow = false;
+  bool may_refuse = (limit_mode == SHMEM_LIMIT_REFUSABLE) || (req_chunk >= SHMEM_LARGE_REFUSE_THRESHOLD);
   size_t min_ext_sz = memseg_extent_bytes_for (req_chunk, MEMSEG_MIN_EXTENT_BYTES);
   if (!preacc)
     {
@@ -9448,6 +9533,17 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 	      else if (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ())
 		{
 		  /* Never wait synchronously on shmem-evict: caller may hold a page latch that Tier 2b needs. */
+		  ext_sz = min_ext_sz;
+		  shmem_trim_tier1 ();
+		  if (!shmem_try_charge (ext_sz))
+		    {
+		      shmem_wake_evict_async (ext_sz);
+		      bypassed = true;
+		    }
+		}
+	      else if (!may_refuse)
+		{
+		  /* Admission-only policy: non-refusable allocations below 1 MiB are counted and never refused. */
 		  ext_sz = min_ext_sz;
 		  shmem_trim_tier1 ();
 		  if (!shmem_try_charge (ext_sz))
@@ -9976,6 +10072,64 @@ shmem_heap_realloc_no_limit (shmem_id_t id, void *ptr, size_t new_size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   return shmem_realloc_by_ptr_ex (&g_shared_heaps[id], ptr, new_size, SHMEM_LIMIT_NO_LIMIT);
+}
+
+void *
+shmem_heap_alloc_refusable (shmem_id_t id, size_t size)
+{
+  assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
+  return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_REFUSABLE);
+}
+
+void *
+shmem_heap_calloc_refusable (shmem_id_t id, size_t num, size_t size)
+{
+  assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
+  if (size != 0 && num > SIZE_MAX / size)
+    {
+      return NULL;
+    }
+  size_t total = num * size;
+  bool already_zero = false;
+  void *p = shmem_alloc_by_ptr_ex (&g_shared_heaps[id], total, &already_zero, SHMEM_LIMIT_REFUSABLE);
+  if (p != NULL)
+    {
+      size_t zlen = total > 0 ? total : 1;
+      if (!already_zero)
+	{
+	  memset (p, 0, zlen);
+	}
+#if !defined (NDEBUG)
+      else
+	{
+	  shmem_assert_zero_block (p, zlen);
+	}
+#endif
+    }
+  return p;
+}
+
+void *
+shmem_heap_realloc_refusable (shmem_id_t id, void *ptr, size_t new_size)
+{
+  assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
+  return shmem_realloc_by_ptr_ex (&g_shared_heaps[id], ptr, new_size, SHMEM_LIMIT_REFUSABLE);
+}
+
+char *
+shmem_heap_strdup_refusable (shmem_id_t id, const char *str)
+{
+  if (str == NULL)
+    {
+      return NULL;
+    }
+  size_t len = strlen (str) + 1U;
+  char *p = (char *) shmem_heap_alloc_refusable (id, len);
+  if (p != NULL)
+    {
+      memcpy (p, str, len);
+    }
+  return p;
 }
 
 #if defined (SERVER_MODE) && !defined (WINDOWS)

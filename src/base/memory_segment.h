@@ -299,6 +299,11 @@ extern void *shmem_heap_alloc_aligned (shmem_id_t id, size_t alignment, size_t s
 extern void *shmem_heap_alloc_no_limit (shmem_id_t id, size_t size);
 extern void *shmem_heap_alloc_aligned_no_limit (shmem_id_t id, size_t alignment, size_t size);
 extern void *shmem_heap_realloc_no_limit (shmem_id_t id, void *ptr, size_t new_size);
+extern void *shmem_heap_alloc_refusable (shmem_id_t id, size_t size);
+extern void *shmem_heap_calloc_refusable (shmem_id_t id, size_t num, size_t size);
+extern void *shmem_heap_realloc_refusable (shmem_id_t id, void *ptr, size_t new_size);
+extern char *shmem_heap_strdup_refusable (shmem_id_t id, const char *str);
+extern bool shmem_admit_request (size_t est_bytes);
 extern void *shmem_heap_alloc_throwing (shmem_id_t id, size_t size);
 extern void *shmem_heap_alloc_aligned_throwing (shmem_id_t id, size_t alignment, size_t size);
 extern void *shmem_heap_calloc (shmem_id_t id, size_t num, size_t size);
@@ -702,6 +707,10 @@ extern void *memseg_alloc_mmon (UINTPTR heap_id, size_t size, const char *file, 
 #define shmem_strdup(id, s)      shmem_heap_strdup ((id), (s))
 #endif /* WINDOWS */
 #define shmem_realloc_no_limit(id, p, sz) shmem_heap_realloc_no_limit ((id), (p), (sz))
+#define shmem_alloc_refusable(id, size)   shmem_heap_alloc_refusable ((id), (size))
+#define shmem_calloc_refusable(id, n, sz) shmem_heap_calloc_refusable ((id), (n), (sz))
+#define shmem_realloc_refusable(id, p, sz) shmem_heap_realloc_refusable ((id), (p), (sz))
+#define shmem_strdup_refusable(id, s)     shmem_heap_strdup_refusable ((id), (s))
 #define shmem_free(p)            shmem_heap_free ((void *) (p))
 #define shmem_free_and_init(p) \
   do { \
@@ -718,6 +727,10 @@ extern void *memseg_alloc_mmon (UINTPTR heap_id, size_t size, const char *file, 
 #define shmem_calloc(id, n, sz)  calloc ((n), (sz))
 #define shmem_realloc(id, p, sz) realloc ((p), (sz))
 #define shmem_realloc_no_limit(id, p, sz) realloc ((p), (sz))
+#define shmem_alloc_refusable(id, size)   malloc (size)
+#define shmem_calloc_refusable(id, n, sz) calloc ((n), (sz))
+#define shmem_realloc_refusable(id, p, sz) realloc ((p), (sz))
+#define shmem_strdup_refusable(id, s)     strdup (s)
 #define shmem_strdup(id, s)      strdup (s)
 #define shmem_free(p)            free ((void *) (p))
 #define shmem_free_and_init(p)   free_and_init (p)
