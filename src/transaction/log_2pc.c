@@ -632,7 +632,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	  /*
 	   * This is the coordinatoor root
 	   */
-	  lock_unlock_all_shared_get_all_exclusive (thread_p, NULL);
+	  (void) lock_unlock_all_shared_get_all_exclusive (thread_p, NULL);
 	}
 
 #ifdef LOG_2PC_ACK_RECV_REQUIRED
@@ -1948,7 +1948,11 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   stats_lsa = tdes->tail_lsa;
 #endif
 
-  lock_unlock_all_shared_get_all_exclusive (thread_p, &acq_locks);
+  if (lock_unlock_all_shared_get_all_exclusive (thread_p, &acq_locks) != NO_ERROR)
+    {
+      log_2pc_release_prepared_slot (thread_p, tdes);
+      return TRAN_UNACTIVE_UNKNOWN;
+    }
 
   /*
    * Indicate that we are willing to commit the transaction

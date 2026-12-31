@@ -11951,7 +11951,7 @@ lock_copy_key_for_log (LK_RES_KEY * dest, const LK_RES_KEY * src)
  *     Note: This function must be called during the two phase commit
  *           protocol of a distributed transaction.
  */
-void
+int
 lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_LOCKS * acqlocks)
 {
 #if !defined (SERVER_MODE)
@@ -11961,6 +11961,7 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
       acqlocks->nlocks = 0;
       acqlocks->locks = NULL;
     }
+  return NO_ERROR;
 #else /* !SERVER_MODE */
   int tran_index;
   LK_TRAN_LOCK *tran_lock;
@@ -11997,15 +11998,22 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
 	  acqlocks->nlocks += 1;
 	}
 
+      if (acqlocks->nlocks == 0)
+	{
+	  acqlocks->locks = NULL;
+	  pthread_mutex_unlock (&tran_lock->hold_mutex);
+	  return NO_ERROR;
+	}
+
       /* allocate momory space for saving exclusive lock information */
       acqlocks->locks = (LK_ACQ_LOCK *) shmem_alloc (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks);
       if (acqlocks->locks == NULL)
 	{
+	  size_t req_bytes = SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks;
 	  pthread_mutex_unlock (&tran_lock->hold_mutex);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  (size_t) (SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, req_bytes);
 	  acqlocks->nlocks = 0;
-	  return;
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
 
       /* This buffer is written verbatim into the 2PC prepare record. Zero it so the padding that follows each
@@ -12053,6 +12061,7 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
       /* release transaction lock hold mutex */
       pthread_mutex_unlock (&tran_lock->hold_mutex);
     }
+  return NO_ERROR;
 #endif /* !SERVER_MODE */
 }
 
