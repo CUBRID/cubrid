@@ -2228,6 +2228,7 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
   char io_page_buf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
   FILEIO_PAGE *io_page_p = (FILEIO_PAGE *) PTR_ALIGN (io_page_buf, MAX_ALIGNMENT);
   off_t offset;
+  const long long requested_kbytes = (long long) npages * (long long) (page_size / 1024);
   DKNPAGES max_npages;
   struct stat buf;
   bool is_raw_device = false;
@@ -2281,15 +2282,9 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
    */
   if (npages > max_npages || (offset < npages && npages > 1))
     {
-      if (offset < npages)
-	{
-	  /* Overflow */
-	  offset = FILEIO_GET_FILE_SIZE (page_size, VOL_MAX_NPAGES (page_size));
-	}
-
       if (max_npages >= 0)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_FORMAT_OUT_OF_SPACE, 5, vol_label_p, npages, (offset / 1024),
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_FORMAT_OUT_OF_SPACE, 5, vol_label_p, npages, requested_kbytes,
 		  max_npages, FILEIO_GET_FILE_SIZE (page_size / 1024, max_npages));
 	}
       else
@@ -2374,7 +2369,7 @@ fileio_format (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *
 	  if (er_errid () != ER_INTERRUPTED && er_errid () != ER_IO_SYNC)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_FORMAT_OUT_OF_SPACE, 5, vol_label_p, npages,
-		      (offset / 1024), max_npages, (long long) ((page_size / 1024) * max_npages));
+		      requested_kbytes, max_npages, (long long) ((page_size / 1024) * max_npages));
 	    }
 
 	  fileio_dismount (thread_p, vol_fd);
