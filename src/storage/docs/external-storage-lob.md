@@ -107,6 +107,11 @@ no later binding renames a file that a restored row refers to. Preserve the loca
 states, this rule, and rollback name restoration in
 `tx_lob_locator_clear()` in [transaction_transient.cpp](../../transaction/transaction_transient.cpp).
 
+A rollback to a savepoint calls `tx_lob_locator_clear()` before the undo (`log_abort_partial()`). A LOB made before the
+savepoint may have been moved to the directory of a column created after it, and the undo removes that directory with
+the files in it (`RVHF_LOB_REMOVE_DIR`), so the file must be moved back first. A statement rollback
+(`xtran_server_end_topop()`) calls it after the undo, because DDL cannot run inside such an operation.
+
 ## Gotchas
 
 - External storage is not purely server-side. Check `SERVER_MODE`, `SA_MODE`, and `CS_MODE` paths before changing API
