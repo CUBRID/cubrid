@@ -151,6 +151,7 @@ namespace cubthread
 
       concurrency_slot_pool *const m_owner_pool;
       concurrency_slot_pool *m_holder_pool;
+      concurrency_slot *m_next_free;
 
       bool m_wait; // soft wait
       bool m_steal_on_demand; // the wait gives the slot up only while a core of the worker pool needs one
@@ -218,7 +219,68 @@ namespace cubthread
 
       const void *m_parent;
 
-      thr_sh_queue<std::unique_ptr<concurrency_slot>> m_available_slots;
+      class available_slot_queue
+      {
+	public:
+	  available_slot_queue () noexcept = default;
+	  available_slot_queue (const available_slot_queue &) = delete;
+	  available_slot_queue &operator= (const available_slot_queue &) = delete;
+	  ~available_slot_queue ()
+	  {
+	    while (!empty ())
+	      {
+		(void) pop ();
+	      }
+	  }
+
+	  void push (std::unique_ptr<concurrency_slot> slot) noexcept
+	  {
+	    assert (slot && slot->m_next_free == nullptr);
+	    concurrency_slot *raw = slot.release ();
+	    raw->m_next_free = nullptr;
+	    if (m_tail != nullptr)
+	      {
+		m_tail->m_next_free = raw;
+	      }
+	    else
+	      {
+		m_head = raw;
+	      }
+	    m_tail = raw;
+	    ++m_size;
+	  }
+
+	  std::unique_ptr<concurrency_slot> pop () noexcept
+	  {
+	    assert (m_head != nullptr);
+	    concurrency_slot *raw = m_head;
+	    m_head = raw->m_next_free;
+	    if (m_head == nullptr)
+	      {
+		m_tail = nullptr;
+	      }
+	    raw->m_next_free = nullptr;
+	    --m_size;
+	    return std::unique_ptr<concurrency_slot> (raw);
+	  }
+
+	  bool empty () const noexcept
+	  {
+	    return m_head == nullptr;
+	  }
+
+	  std::size_t size () const noexcept
+	  {
+	    return m_size;
+	  }
+
+	private:
+	  concurrency_slot *m_head = nullptr;
+	  concurrency_slot *m_tail = nullptr;
+	  std::size_t m_size = 0;
+      };
+
+      available_slot_queue m_available_slots;
 
       bool m_surplus;
       std::chrono::time_point<std::chrono::steady_clock> m_surplus_since;

@@ -127,6 +127,7 @@ namespace cubthread
   concurrency_slot::concurrency_slot (concurrency_slot_pool *owner_pool)
     : m_owner_pool (owner_pool)
     , m_holder_pool (nullptr)
+    , m_next_free (nullptr)
     , m_wait (false)
     , m_steal_on_demand (false)
     , m_wait_since ()
@@ -135,10 +136,12 @@ namespace cubthread
 
   concurrency_slot::~concurrency_slot ()
   {
+    assert (m_next_free == nullptr);
   }
 
   void concurrency_slot::reset ()
   {
+    assert (m_next_free == nullptr);
     m_holder_pool = nullptr;
     m_wait = false;
     m_steal_on_demand = false;
@@ -215,7 +218,7 @@ namespace cubthread
   concurrency_slot_pool::concurrency_slot_pool (void *parent, std::mutex &mtx)
     : concurrency_slot_subscriber (concurrency_slot_daemon::get_publisher ())
     , m_parent (parent)
-    , m_available_slots (shmem_heap_id (SHMEM_ID_THREAD_MGR))
+    , m_available_slots ()
     , m_surplus (false)
     , m_surplus_since ()
     , m_slot_count (0)
@@ -242,7 +245,7 @@ namespace cubthread
 	  {
 	    throw std::bad_alloc ();
 	  }
-	m_available_slots.emplace (std::unique_ptr<concurrency_slot> (slot));
+	m_available_slots.push (std::unique_ptr<concurrency_slot> (slot));
       }
     m_slot_count = concurrency;
     m_target_count = concurrency;
@@ -264,7 +267,6 @@ namespace cubthread
   void
   concurrency_slot_pool::adjust_concurrency (std::size_t concurrency, std::unique_lock<std::mutex> &ulock)
   {
-    thr_sh_vec<std::unique_ptr<concurrency_slot>> bucket (shmem_heap_id (SHMEM_ID_THREAD_MGR));
     std::size_t i;
 
     m_target_count = concurrency;
@@ -284,10 +286,10 @@ namespace cubthread
       }
     else if (m_slot_count > concurrency)
       {
+	available_slot_queue bucket;
 	while (m_slot_count > concurrency && !m_available_slots.empty ())
 	  {
-	    auto slot = std::move (m_available_slots.front ());
-	    m_available_slots.pop ();
+	    auto slot = m_available_slots.pop ();
 	    if (slot->m_owner_pool == this)
 	      {
 		slot.reset ();
@@ -296,12 +298,12 @@ namespace cubthread
 	      }
 	    else
 	      {
-		bucket.emplace_back (std::move (slot));
+		bucket.push (std::move (slot));
 	      }
 	  }
-	for (auto &slot : bucket)
+	while (!bucket.empty ())
 	  {
-	    m_available_slots.push (std::move (slot));
+	    m_available_slots.push (bucket.pop ());
 	  }
 
 	check_surplus_slots ();
@@ -326,8 +328,7 @@ namespace cubthread
 	return nullptr;
       }
 
-    std::unique_ptr<concurrency_slot> slot = std::move (m_available_slots.front ());
-    m_available_slots.pop ();
+    std::unique_ptr<concurrency_slot> slot = m_available_slots.pop ();
 
     assert (slot);
     slot->set_holder_pool (this);
@@ -376,8 +377,7 @@ namespace cubthread
 
     if (!m_available_slots.empty ())
       {
-	thread_p->m_slot = std::move (m_available_slots.front ());
-	m_available_slots.pop ();
+	thread_p->m_slot = m_available_slots.pop ();
 
 	assert (thread_p->m_slot);
 	thread_p->m_slot->set_holder_pool (this);
@@ -496,7 +496,7 @@ namespace cubthread
     slot = give_to_waiter (std::move (slot), ulock);
     if (slot)
       {
-	m_available_slots.emplace (std::move (slot));
+	m_available_slots.push (std::move (slot));
       }
 
     check_surplus_slots ();
@@ -589,8 +589,7 @@ namespace cubthread
       {
 	while (m_available_slots.size () >= SLOT_SURPLUS_THRESHOLD)
 	  {
-	    slots.emplace_back (std::move (m_available_slots.front ()));
-	    m_available_slots.pop ();
+	    slots.emplace_back (m_available_slots.pop ());
 	  }
 
 	check_surplus_slots ();
@@ -648,8 +647,7 @@ namespace cubthread
 	return nullptr;
       }
 
-    std::unique_ptr<concurrency_slot> slot = std::move (m_available_slots.front ());
-    m_available_slots.pop ();
+    std::unique_ptr<concurrency_slot> slot = m_available_slots.pop ();
     check_surplus_slots ();
 
     return slot;
