@@ -17303,6 +17303,7 @@ btree_seq_find_oid_from_ovfl (THREAD_ENTRY * thread_p, BTID_INT * btid_int, OID 
  * If this function could not generate common prefix key
  * (ex: key domain == integer)
  * copy key2 to prefix_key (because Index separator use key2 in general case)
+ * So it does when the prefix takes more space in the index than key2.
  */
 /* TODO: change key generation
  * (db_string_unique_prefix, pr_midxkey_unique_prefix)
@@ -17344,6 +17345,20 @@ btree_get_prefix_separator (const DB_VALUE * key1, const DB_VALUE * key2, DB_VAL
     {
       assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
       return ER_FAILED;
+    }
+
+  /* An index keeps a long string compressed, but not its prefix when that is short, so the prefix can take more space
+   * than key2 does. The nodes above were checked to have room for a key as long as the keys of the leaf (max_key_len),
+   * and key2 is one of them. */
+  if (TP_IS_CHAR_TYPE (DB_VALUE_DOMAIN_TYPE (key2))
+      && btree_get_disk_size_of_key (prefix_key) > btree_get_disk_size_of_key ((DB_VALUE *) key2))
+    {
+      pr_clear_value (prefix_key);
+      if (pr_clone_value (key2, prefix_key) != NO_ERROR)
+	{
+	  assert_release (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
+	  return ER_FAILED;
+	}
     }
 
 #if !defined(NDEBUG)
