@@ -12064,12 +12064,17 @@ pt_resolve_cte_specs (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
 	}
     }
 
-  /* check if there are nested WITHs */
-  cte_list = parser_walk_tree (parser, cte_list, pt_count_with_clauses, &nested_with_count, NULL, NULL);
-  if (nested_with_count > 0)
+  /* check if there are nested WITHs, once: the first walk is of the statement as it was written. A later walk is of
+   * the translated statement, where a view that keeps its WITH clause has put that clause below a definition. */
+  if (!with->info.with_clause.nested_checked)
     {
-      PT_ERRORm (parser, with, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NESTED_WITH);
-      return NULL;
+      cte_list = parser_walk_tree (parser, cte_list, pt_count_with_clauses, &nested_with_count, NULL, NULL);
+      if (nested_with_count > 0)
+	{
+	  PT_ERRORm (parser, with, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_NESTED_WITH);
+	  return NULL;
+	}
+      with->info.with_clause.nested_checked = true;
     }
 
   /* STEP 1: Check if CTE is recursive - find if CTE definition contains self references and resolve them */
