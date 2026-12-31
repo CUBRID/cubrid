@@ -23352,7 +23352,7 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 		}
 	      goto analytic_exit_on_error;
 	    }
-	  else
+	  else if (qo_plan != NULL)
 	    {
 	      /* register the eval list in the plan for printing purposes */
 	      qo_plan->analytic_eval_list = xasl->proc.buildlist.a_eval_list;
@@ -39352,6 +39352,12 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
   PT_NODE *attr, *node;
   int i, seg_idx, covered_count = 0;
   bool is_desc, is_desc_index;
+
+  /* the optimizer gave up: the simple plan made instead supplies no order */
+  if (qo_plan == NULL)
+    {
+      return 0;
+    }
 
   switch (qo_plan->plan_type)
     {
