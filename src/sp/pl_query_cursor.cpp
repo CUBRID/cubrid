@@ -34,18 +34,21 @@ namespace cubpl
   query_cursor::query_cursor (cubthread::entry *thread_p, QUERY_ID qid, bool oid_included)
     : m_thread (thread_p)
     , m_query_id (qid)
+    , m_query_no (0)
     , m_query_entry (nullptr)
     , m_current_row_index (0)
     , m_is_oid_included (oid_included)
     , m_is_opened (false)
     , m_ends_query_unopened (false)
-    , m_query_ended (false)
     , m_query_closed (false)
-    , m_scan_thread (nullptr)
+    , m_is_fetching (false)
     , m_fetch_count (1000) // FIXME: change the fixed value, 1000
-    , m_query_entry_no (0)
   {
-    //
+    QMGR_QUERY_ENTRY *query_entry = qmgr_get_query_entry (thread_p, qid, LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+    if (query_entry != nullptr)
+      {
+	m_query_no = query_entry->alloc_no;
+      }
   }
 
   query_cursor::~query_cursor ()
@@ -53,84 +56,155 @@ namespace cubpl
     close ();
   }
 
-  int
+  /*
+   * find_query () - look up the query of this cursor
+   *   return: false when it ended: an abort or the client may end it between two fetches
+   *
+   * Note: a holdable query that outlived a commit is loaded from the session (qmgr_get_query_entry ()).
+   */
+  bool
+  query_cursor::find_query ()
+  {
+    m_query_entry = qmgr_get_query_entry (m_thread, m_query_id, LOG_FIND_THREAD_TRAN_INDEX (m_thread));
+    if (m_query_entry != nullptr && (m_query_entry->alloc_no != m_query_no || m_query_entry->list_id == nullptr))
+      {
+	/* another query has the id now */
+	m_query_entry = nullptr;
+      }
+    return m_query_entry != nullptr;
+  }
+
+  void
   query_cursor::reset ()
   {
     m_current_row_index = 0;
-    int tran_index = LOG_FIND_THREAD_TRAN_INDEX (m_thread);
-    m_query_entry = qmgr_get_query_entry (m_thread, m_query_id, tran_index);
-    if (m_query_entry && m_query_entry->list_id)
+    m_current_tuple.resize (m_query_entry->list_id->type_list.type_cnt);
+    for (DB_VALUE &val : m_current_tuple)
       {
-	m_query_entry_no = m_query_entry->alloc_no;
-	assert (m_query_entry_no != 0);         // see qmgr_allocate_query_entry()
-	m_current_tuple.resize (m_query_entry->list_id->type_list.type_cnt);
-	for (DB_VALUE &val : m_current_tuple)
-	  {
-	    db_make_null (&val);
-	  }
-
-	return NO_ERROR;
+	db_make_null (&val);
       }
-
-    return ER_FAILED;
   }
 
   int
   query_cursor::open ()
   {
-    if (m_query_ended)
+    assert (!m_is_opened && m_query_entry != nullptr);
+
+    reset ();
+    if (qfile_open_list_scan (m_query_entry->list_id, &m_scan_id) != NO_ERROR)
       {
-	/* the result went with the transaction, or the client ended it */
 	return ER_FAILED;
       }
-    if (m_is_opened == false)
+    m_is_opened = true;
+    m_is_fetching = true;
+    return NO_ERROR;
+  }
+
+  /*
+   * start_fetch () - open the scan, or go on where the last fetch left it
+   *   return: ER_FAILED when nothing can be read, e.g. the query ended (EXECUTE IMMEDIATE 'ROLLBACK' after a FETCH).
+   *	       NO_ERROR also after the last row, when next_row () returns S_END
+   *
+   * Note: Between two fetches the scan holds nothing of the thread or of the query: no page is fixed, the memory of its
+   *	   tuple is freed, and the copy of the list in it is not counted in m_qlist_count of the thread (end_fetch ()).
+   *	   So anyone may end the query and free its list, and the scan can be closed after that, on any thread.
+   */
+  int
+  query_cursor::start_fetch ()
+  {
+    assert (!m_is_fetching);
+
+    if (m_query_closed)
       {
-	if (reset () == NO_ERROR && qfile_open_list_scan (m_query_entry->list_id, &m_scan_id) == NO_ERROR)
-	  {
-	    m_is_opened = true;
-	    m_scan_thread = thread_get_thread_entry_info ();
-	  }
+	return NO_ERROR;
       }
-    return m_is_opened ? NO_ERROR : ER_FAILED;
+    if (!find_query ())
+      {
+	close_scan ();
+	return ER_FAILED;
+      }
+    if (!m_is_opened)
+      {
+	return open ();
+      }
+
+    qfile_update_qlist_count (m_thread, &m_scan_id.list_id, 1);
+    m_is_fetching = true;
+    if (m_scan_id.position == S_ON && qfile_start_scan_fix (m_thread, &m_scan_id) != NO_ERROR)
+      {
+	close ();
+	return ER_FAILED;
+      }
+    return NO_ERROR;
+  }
+
+  /*
+   * end_fetch () - leave the scan where it is, holding nothing (see start_fetch ())
+   */
+  void
+  query_cursor::end_fetch ()
+  {
+    if (!m_is_fetching)
+      {
+	/* closed after the last row */
+	return;
+      }
+
+    if (m_scan_id.position == S_ON)
+      {
+	qfile_end_scan_fix (m_thread, &m_scan_id);
+      }
+    if (m_scan_id.tplrec.tpl != nullptr)
+      {
+	/* a tuple with overflow pages was copied to the private heap of the thread */
+	db_private_free_and_init (m_thread, m_scan_id.tplrec.tpl);
+	m_scan_id.tplrec.size = 0;
+      }
+    qfile_update_qlist_count (m_thread, &m_scan_id.list_id, -1);
+    m_query_entry = nullptr;
+    m_is_fetching = false;
+  }
+
+  /*
+   * end_scan () - close the scan, during a fetch or between two
+   */
+  void
+  query_cursor::end_scan ()
+  {
+    if (!m_is_opened)
+      {
+	return;
+      }
+
+    if (!m_is_fetching)
+      {
+	/* closing the scan uncounts the copy of the list in it, which end_fetch () did already */
+	qfile_update_qlist_count (thread_get_thread_entry_info (), &m_scan_id.list_id, 1);
+      }
+    qfile_close_scan (m_thread, &m_scan_id);
+    m_is_opened = false;
+    m_is_fetching = false;
   }
 
   void
   query_cursor::close ()
   {
-    if (m_query_ended)
-      {
-	/* the scan was closed, and an abort or the client ended the query */
-	clear ();
-	m_is_opened = false;
-	m_ends_query_unopened = false;
-	return;
-      }
     if (m_is_opened || m_ends_query_unopened)
       {
-	if (m_is_opened)
-	  {
-	    qfile_close_scan (m_thread, &m_scan_id);
-	  }
+	end_scan ();
 
-	if (m_query_entry == nullptr || m_query_entry->list_id == NULL || m_query_entry->alloc_no != m_query_entry_no)
-	  {
-	    int tran_index = LOG_FIND_THREAD_TRAN_INDEX (m_thread);
-	    m_query_entry = qmgr_get_query_entry (m_thread, m_query_id, tran_index);
-	  }
-
-	if (m_query_entry)
+	if (find_query ())
 	  {
 	    // Since the list was not created in this thread,
 	    // incrementing the count of the list (m_qlist_count) is required
 	    // to make the assertion on m_qlist_count in qexec_execute_query() hold
 	    qfile_update_qlist_count (m_thread, m_query_entry->list_id, 1);
 	    qfile_close_list (m_thread, m_query_entry->list_id);
-	  }
 
-	// clear query entry
-	xqmgr_end_query (m_thread, m_query_id);
+	    // clear query entry
+	    xqmgr_end_query (m_thread, m_query_id);
+	  }
 	clear ();
-	m_is_opened = false;
 	m_ends_query_unopened = false;
 	m_query_closed = true;
       }
@@ -142,11 +216,7 @@ namespace cubpl
   void
   query_cursor::leave_query_to_client ()
   {
-    if (m_is_opened)
-      {
-	qfile_close_scan (m_thread, &m_scan_id);
-      }
-    m_is_opened = false;
+    end_scan ();
     m_ends_query_unopened = false;
   }
 
@@ -166,7 +236,6 @@ namespace cubpl
   query_cursor::clear ()
   {
     m_query_entry = nullptr;
-    m_query_entry_no = 0;
     m_current_tuple.clear ();
     m_current_row_index = 0;
     m_fetch_count = 0;
@@ -186,22 +255,7 @@ namespace cubpl
       {
 	m_current_row_index++;
 
-	assert (m_query_entry != NULL);
-	if (m_query_entry->list_id == NULL || m_query_entry->alloc_no != m_query_entry_no)
-	  {
-	    int tran_index = LOG_FIND_THREAD_TRAN_INDEX (m_thread);
-	    m_query_entry = qmgr_get_query_entry (m_thread, m_query_id, tran_index);
-	    if (m_query_entry && m_query_entry->list_id)
-	      {
-		m_query_entry_no = m_query_entry->alloc_no;
-	      }
-	    else
-	      {
-		qfile_close_scan (m_thread, &m_scan_id);
-		return S_ERROR; // control reaches here when this method is called after ROLLBACK
-	      }
-	  }
-
+	assert (m_query_entry != NULL && m_query_entry->list_id != NULL);
 	QFILE_LIST_ID *list_id = m_query_entry->list_id;
 	int i;
 	for (i = 0; i < list_id->type_list.type_cnt; i++)
@@ -253,19 +307,6 @@ namespace cubpl
 	return;
       }
 
-    if (m_thread != nullptr && LOG_FIND_THREAD_TRAN_INDEX (m_thread) != LOG_FIND_THREAD_TRAN_INDEX (thread_p))
-      {
-	/* the request of the owner is over, and the thread has no transaction or serves another one. The end of the
-	 * request unfixed the page of the scan and cleared the memory of its tuple (net_server_request ()). */
-	if (m_is_opened)
-	  {
-	    m_scan_id.curr_pgptr = nullptr;
-	    m_scan_id.tplrec.tpl = nullptr;
-	    m_scan_id.tplrec.size = 0;
-	  }
-	m_thread = thread_p;
-      }
-
     /* the new owner reads the query from the first row (an SP receives a cursor a function returned) */
     close_scan ();
 
@@ -274,9 +315,9 @@ namespace cubpl
   }
 
   /*
-   * close_scan () - close only the scan, which belongs to the thread that opened it, and keep the query: the next
-   *		     fetch opens a scan again and reads from the first row, as a client does. The query is the cursor's
-   *		     still, and close () ends it, when the cursor is destroyed at the latest.
+   * close_scan () - close only the scan and keep the query: the next fetch opens a scan again and reads from the first
+   *		     row, as a client does. The query is the cursor's still, and close () ends it, when the cursor is
+   *		     destroyed at the latest.
    */
   void
   query_cursor::close_scan ()
@@ -286,66 +327,8 @@ namespace cubpl
 	return;
       }
 
-    cubthread::entry *thread_p = thread_get_thread_entry_info ();
-    if (thread_p != m_scan_thread)
-      {
-	/* the copy of the list in the scan was counted in m_qlist_count of the thread that opened the scan, and
-	 * closing the scan uncounts it on this thread: count it here, for the assertion in qexec_execute_query () */
-	qfile_update_qlist_count (thread_p, &m_scan_id.list_id, 1);
-      }
-    qfile_close_scan (m_thread, &m_scan_id);
-    m_is_opened = false;
+    end_scan ();
     m_ends_query_unopened = true;
-  }
-
-  /*
-   * end_scan_before_abort () - the transaction is about to abort: when that ends the query of this cursor and frees
-   *				its list, close the scan while the list is still there, and forget the query
-   *   thread_p(in): the thread that aborts
-   *   tran_index(in): the transaction
-   */
-  void
-  query_cursor::end_scan_before_abort (cubthread::entry *thread_p, int tran_index)
-  {
-    if (m_query_ended || !qmgr_is_query_ended_with_tran (thread_p, m_query_id, tran_index))
-      {
-	return;
-      }
-
-    end_scan_of_ended_query ();
-  }
-
-  /*
-   * end_scan_of_ended_query () - someone else is about to end the query of this cursor and free its list: close the
-   *				  scan while the list is still there, and forget the query. The cursor reads nothing
-   *				  more (callback_fetch () reports it closed) and does not end the query again.
-   */
-  void
-  query_cursor::end_scan_of_ended_query ()
-  {
-    close_scan ();
-    m_query_entry = nullptr;
-    m_ends_query_unopened = false;
-    m_query_ended = true;
-  }
-
-  /*
-   * is_query_ended () - whether an abort or the client ended the query of this cursor
-   */
-  bool
-  query_cursor::is_query_ended () const
-  {
-    return m_query_ended;
-  }
-
-  /*
-   * holds_query () - whether the query of this cursor is still there to be read or ended by it: the cursor did not end
-   *		      it (close ()), nor did an abort or the client. Otherwise the query id may name another query now.
-   */
-  bool
-  query_cursor::holds_query () const
-  {
-    return !m_query_ended && !m_query_closed;
   }
 
   cubthread::entry *
@@ -392,6 +375,15 @@ namespace cubpl
   query_cursor::get_query_id ()
   {
     return m_query_id;
+  }
+
+  /*
+   * get_query_no () - the number of the query of this cursor (QMGR_QUERY_ENTRY::alloc_no)
+   */
+  UINT64
+  query_cursor::get_query_no () const
+  {
+    return m_query_no;
   }
 
   bool

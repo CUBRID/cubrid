@@ -45,21 +45,17 @@ namespace cubpl
       query_cursor (cubthread::entry *thread_p, QUERY_ID qid, bool is_oid_included = false);
       ~query_cursor ();
 
-      int open ();
+      int start_fetch ();
+      void end_fetch ();
       void close ();
       void leave_query_to_client ();
       void close_scan ();
-      void end_scan_before_abort (cubthread::entry *thread_p, int tran_index);
-      void end_scan_of_ended_query ();
-      bool is_query_ended () const;
-      bool holds_query () const;
+      bool find_query ();
 
       bool is_opened () const;
 
       /* an abort left the query to this cursor: nothing else ends it, even if the cursor was not opened */
       void set_ends_query_unopened ();
-
-      int reset ();
 
       void change_owner (cubthread::entry *thread_p);
 
@@ -73,6 +69,7 @@ namespace cubpl
       void clear ();
 
       QUERY_ID get_query_id ();
+      UINT64 get_query_no () const;
       int get_current_index ();
       std::vector<DB_VALUE> get_current_tuple ();
       OID *get_current_oid ();
@@ -85,10 +82,15 @@ namespace cubpl
       cubthread::entry *get_owner () const;
 
     private:
+      int open ();
+      void reset ();
+      void end_scan ();
+
       cubthread::entry *m_thread; /* which thread owns this cursor */
 
       QUERY_ID m_query_id;		/* Query id for this cursor */
-      QMGR_QUERY_ENTRY *m_query_entry; /* Query entry for this cursor */
+      UINT64 m_query_no;		/* the number of the query: the query id is used again when the query ended */
+      QMGR_QUERY_ENTRY *m_query_entry; /* Query entry for this cursor, valid from find_query () to the end of the fetch */
       QFILE_LIST_SCAN_ID m_scan_id;	/* scan on list_id */
 
       std::vector<DB_VALUE> m_current_tuple;
@@ -98,13 +100,10 @@ namespace cubpl
       bool m_is_oid_included;		/* Cursor has first hidden oid col. */
       bool m_is_opened;
       bool m_ends_query_unopened;	/* close () ends the query of a cursor not opened too */
-      bool m_query_ended;		/* an abort or the client ended the query: nothing is left to read or to end */
       bool m_query_closed;		/* close () ended the query, after the last row or on an error */
-      cubthread::entry *m_scan_thread;	/* the thread that opened the scan */
+      bool m_is_fetching;		/* from start_fetch () to end_fetch (): the scan is bound to the thread */
 
       int m_fetch_count; /* # of rows to fetch */
-
-      unsigned int m_query_entry_no;
   };
 }		// namespace cubmethod
 

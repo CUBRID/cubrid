@@ -120,6 +120,7 @@ struct session_query_entry
   int num_tmp;			/* number of temp files allocated */
   int total_count;		/* total number of file pages allocated for the entire query */
   QUERY_FLAG query_flag;
+  UINT64 alloc_no;		/* the number of the query (QMGR_QUERY_ENTRY) */
 
   SESSION_QUERY_ENTRY *next;
 };
@@ -2588,6 +2589,7 @@ qentry_to_sentry (QMGR_QUERY_ENTRY * qentry_p)
   sqentry_p->num_tmp = qentry_p->num_tmp;
   sqentry_p->total_count = qentry_p->total_count;
   sqentry_p->query_flag = qentry_p->query_flag;
+  sqentry_p->alloc_no = qentry_p->alloc_no;
 
   sqentry_p->next = NULL;
 
@@ -2657,6 +2659,7 @@ sentry_to_qentry (const SESSION_QUERY_ENTRY * sentry_p, QMGR_QUERY_ENTRY * qentr
   qentry_p->total_count = sentry_p->total_count;
   qentry_p->query_status = QUERY_COMPLETED;
   qentry_p->query_flag = sentry_p->query_flag;
+  qentry_p->alloc_no = sentry_p->alloc_no;
   XASL_ID_SET_NULL (&qentry_p->xasl_id);
   qentry_p->xasl_ent = NULL;
   qentry_p->er_msg = NULL;
@@ -2861,7 +2864,8 @@ session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
   link_p = &state_p->queries;
   while ((sentry_p = *link_p) != NULL)
     {
-      if (state_p->pl_session_p != NULL && state_p->pl_session_p->leave_query_to_cursor (sentry_p->query_id))
+      if (state_p->pl_session_p != NULL
+	  && state_p->pl_session_p->leave_query_to_cursor (sentry_p->query_id, sentry_p->alloc_no))
 	{
 	  link_p = &sentry_p->next;
 	  continue;
@@ -2871,55 +2875,6 @@ session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
       free_and_init (sentry_p);
     }
 #endif /* SERVER_MODE */
-}
-
-/*
- * session_end_pl_cursor_scans_before_abort () - close the scans of the PL cursors that read a query of the client
- *						 transaction about to be aborted
- * thread_p (in) : active thread
- * tran_index (in) : the transaction about to be aborted
- *
- * Note: The abort ends the queries of the transaction and frees their lists (qmgr_clear_trans_wakeup () of
- *	 log_abort_local ()), also those a cursor of a running SP reads (EXECUTE IMMEDIATE 'ROLLBACK' in a function that
- *	 fetched from it, or a COMMIT that DBLink turns into an abort). A scan left open would be closed later on a list
- *	 file the abort already gave back, so it is closed while the list is still there.
- */
-void
-session_end_pl_cursor_scans_before_abort (THREAD_ENTRY * thread_p, int tran_index)
-{
-#if defined (SERVER_MODE)
-  SESSION_STATE *state_p = NULL;
-
-  state_p = session_get_client_tran_state (&thread_p);
-  if (state_p != NULL && state_p->pl_session_p != NULL && tran_index == thread_p->tran_index)
-    {
-      state_p->pl_session_p->end_cursor_scans_before_abort (thread_p, tran_index);
-    }
-#endif /* SERVER_MODE */
-}
-
-/*
- * session_leave_client_end_to_pl_cursor () - the client asks to end a query: whether a PL cursor reads it and ends it
- *					      instead
- * return : true when the query must not be ended for the client
- * thread_p (in) : active thread
- * query_id (in) : the query the client ends
- *
- * Note: see cubpl::session::leave_client_end_to_cursor ().
- */
-bool
-session_leave_client_end_to_pl_cursor (THREAD_ENTRY * thread_p, QUERY_ID query_id)
-{
-#if defined (SERVER_MODE)
-  SESSION_STATE *state_p = NULL;
-
-  state_p = session_get_client_tran_state (&thread_p);
-  if (state_p != NULL && state_p->pl_session_p != NULL)
-    {
-      return state_p->pl_session_p->leave_client_end_to_cursor (query_id);
-    }
-#endif /* SERVER_MODE */
-  return false;
 }
 
 /*

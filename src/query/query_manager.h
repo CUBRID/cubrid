@@ -141,11 +141,11 @@ struct qmgr_query_entry
   struct xasl_unpack_info *xasl_unpack_info;	/* a one-shot (not cached) XASL's unpack info, set while the query runs:
 						 * the stream its parallel workers unpack again (NULL for a cached
 						 * clone) */
-  unsigned int alloc_no;	/* incremented on every retrieval from the free list (qmgr_allocate_query_entry()) */
+  UINT64 alloc_no;		/* the number of the query, unlike query_id never used again (qmgr_allocate_query_entry()). A
+				 * holdable result keeps it in the session */
 };
 
 extern QMGR_QUERY_ENTRY *qmgr_get_query_entry (THREAD_ENTRY * thread_p, QUERY_ID query_id, int trans_ind);
-extern bool qmgr_is_query_ended_with_tran (THREAD_ENTRY * thread_p, QUERY_ID query_id, int tran_index);
 extern int qmgr_allocate_tran_entries (THREAD_ENTRY * thread_p, int trans_cnt);
 extern void qmgr_dump (void);
 extern int qmgr_initialize (THREAD_ENTRY * thread_p);

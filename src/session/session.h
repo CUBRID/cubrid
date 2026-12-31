@@ -73,8 +73,6 @@ extern int session_load_query_entry_info (THREAD_ENTRY * thread_p, QMGR_QUERY_EN
 extern int session_remove_query_entry_info (THREAD_ENTRY * thread_p, const QUERY_ID query_id);
 extern void session_remove_query_entry_all (THREAD_ENTRY * thread_p);
 extern void session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p);
-extern void session_end_pl_cursor_scans_before_abort (THREAD_ENTRY * thread_p, int tran_index);
-extern bool session_leave_client_end_to_pl_cursor (THREAD_ENTRY * thread_p, QUERY_ID query_id);
 extern int session_clear_query_entry_info (THREAD_ENTRY * thread_p, const QUERY_ID query_id);
 extern bool session_is_queryid_idle (THREAD_ENTRY * thread_p, const QUERY_ID query_id, QUERY_ID * max_query_id_uses);
 

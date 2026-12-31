@@ -762,7 +762,7 @@ exit:
 	return error;
       }
 
-    if (cursor->get_is_opened () == false && cursor->open () != NO_ERROR && cursor->is_query_ended ())
+    if (cursor->start_fetch () != NO_ERROR)
       {
 	/* an abort or the client ended the query, e.g. EXECUTE IMMEDIATE 'ROLLBACK' after a FETCH */
 	cubmem::block b = pack_data_block (METHOD_RESPONSE_ERROR, ER_SP_INVALID_CURSOR,
@@ -813,6 +813,7 @@ exit:
 	    break;
 	  }
       }
+    cursor->end_fetch ();
 
     cubmem::block blk;
     if (s_code != S_ERROR)

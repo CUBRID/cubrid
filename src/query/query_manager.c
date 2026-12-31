@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <atomic>
 
 #include "query_manager.h"
 
@@ -159,6 +160,9 @@ struct qmgr_query_table
 QMGR_QUERY_TABLE qmgr_Query_table = { NULL, 0, NULL,
   {{PTHREAD_MUTEX_INITIALIZER, NULL, 0}, {PTHREAD_MUTEX_INITIALIZER, NULL, 0}}
 };
+
+/* the last number given to a query (QMGR_QUERY_ENTRY::alloc_no) */
+static std::atomic<UINT64> qmgr_Last_alloc_no { 0 };
 
 #if !defined(SERVER_MODE)
 static struct drand48_data qmgr_rand_buf;
@@ -322,7 +326,6 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
     {
       tran_entry_p->free_query_entry_list_p = query_p->next;
       pthread_mutex_unlock (&tran_entry_p->mutex);
-      query_p->alloc_no++;
     }
   else
     {
@@ -341,7 +344,6 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
 	    }
 
 	  query_p->list_id = NULL;
-	  query_p->alloc_no = 1;
 
 	  tran_entry_p->num_query_entries++;
 	}
@@ -384,6 +386,9 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
 	}
     }
   assert (usable == true);
+
+  /* a holdable result loaded from the session gets its number back (session_load_query_entry_info ()) */
+  query_p->alloc_no = ++qmgr_Last_alloc_no;
 
   /* initialize per query temp file VFID structure */
   query_p->next = NULL;
@@ -567,38 +572,6 @@ qmgr_find_query_entry (QMGR_QUERY_ENTRY * query_list_p, QUERY_ID query_id)
     }
 
   return query_p;
-}
-
-/*
- * qmgr_is_query_ended_with_tran () - whether the end of the transaction ends the query and frees its list
- *   return: true for a query in the query entries of the transaction that is not in progress
- *   query_id(in):
- *   tran_index(in):
- *
- * Note: A holdable query that outlived a commit is in the session state only, until a reader loads it again
- *	 (qmgr_get_query_entry ()). qmgr_clear_trans_wakeup () ends every entry of the transaction, the loaded ones
- *	 too, except those in progress under a running SP.
- */
-bool
-qmgr_is_query_ended_with_tran (THREAD_ENTRY * thread_p, QUERY_ID query_id, int tran_index)
-{
-  QMGR_QUERY_ENTRY *query_p = NULL;
-  QMGR_TRAN_ENTRY *tran_entry_p;
-  bool ended;
-
-  if (qmgr_Query_table.tran_entries_p == NULL || tran_index < 0 || tran_index >= qmgr_Query_table.num_trans)
-    {
-      return false;
-    }
-
-  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
-
-  pthread_mutex_lock (&tran_entry_p->mutex);
-  query_p = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_id);
-  ended = query_p != NULL && query_p->query_status != QUERY_IN_PROGRESS;
-  pthread_mutex_unlock (&tran_entry_p->mutex);
-
-  return ended;
 }
 
 /*
