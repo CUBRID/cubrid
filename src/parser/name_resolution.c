@@ -8497,10 +8497,11 @@ pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_
   if (name->node_type == PT_NAME)
     {
       DB_OBJECT *classop;
+      MOP synonym_mop;
       SM_CLASS *class_;
 
       class_name = name->info.name.original;
-      classop = db_find_class_with_purpose (class_name, for_update);
+      classop = sm_find_class_and_synonym (class_name, for_update, &synonym_mop);
       if (classop != NULL)
 	{
 	  if (for_update)
@@ -8516,9 +8517,9 @@ pt_make_flat_name_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * spec_
 
 	  if (au_fetch_class (classop, &class_, fetchmode, type) == NO_ERROR)
 	    {
-	      if (intl_identifier_casecmp (class_name, class_->header.ch_name) != 0)
+	      if (synonym_mop != NULL)
 		{
-		  pt_add_synonym (parser, class_name, classop, NULL);
+		  pt_add_synonym (parser, class_name, synonym_mop, classop, NULL);
 		}
 
 	      /* This is the case when the loaddb utility is executed with the --no-user-specified-name option as the dba user. */

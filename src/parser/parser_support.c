@@ -14513,7 +14513,7 @@ pt_convert_dblink_synonym (PARSER_CONTEXT * parser, PT_NODE * spec, void *is_ins
 	  /* remote table */
 	  char *synonym_name, *s;
 
-	  pt_add_synonym (parser, spec->info.spec.entity_name->info.name.original, NULL, class_name);
+	  pt_add_synonym (parser, spec->info.spec.entity_name->info.name.original, synonym_mop, NULL, class_name);
 
 	  /* for alias */
 	  synonym_name = (char *) spec->info.spec.entity_name->info.name.original;

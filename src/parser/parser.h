@@ -253,7 +253,7 @@ extern "C"
   extern PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement);
-  extern void pt_add_synonym (PARSER_CONTEXT * parser, const char *synonym_name, DB_OBJECT * target,
+  extern void pt_add_synonym (PARSER_CONTEXT * parser, const char *synonym_name, MOP synonym_mop, DB_OBJECT * target,
 			      const char *remote_target);
   extern void pt_forget_synonyms (PARSER_CONTEXT * parser, const PT_NODE * statement);
   extern void pt_record_compiled_objects (PARSER_CONTEXT * parser, PT_NODE * statement);

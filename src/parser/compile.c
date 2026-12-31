@@ -956,6 +956,7 @@ pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   return: none; a failure is an error of the parser
  *   parser(in/out):
  *   synonym_name(in):
+ *   synonym_mop(in): the synonym found by the name
  *   target(in): the target, NULL for a remote table
  *   remote_target(in): <table>@<server>, NULL for a local target
  *
@@ -963,10 +964,10 @@ pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
  *       removes specs.
  */
 void
-pt_add_synonym (PARSER_CONTEXT * parser, const char *synonym_name, DB_OBJECT * target, const char *remote_target)
+pt_add_synonym (PARSER_CONTEXT * parser, const char *synonym_name, MOP synonym_mop, DB_OBJECT * target,
+		const char *remote_target)
 {
   PT_NODE *synonym;
-  MOP synonym_mop;
 
   for (synonym = parser->synonyms; synonym != NULL && synonym->etc == NULL; synonym = synonym->next)
     {
@@ -975,21 +976,6 @@ pt_add_synonym (PARSER_CONTEXT * parser, const char *synonym_name, DB_OBJECT * t
 	{
 	  return;
 	}
-    }
-
-  synonym_mop = db_find_synonym (synonym_name);
-  if (synonym_mop == NULL)
-    {
-      if (er_errid () == ER_SYNONYM_NOT_EXIST)
-	{
-	  /* loaddb finds a class by its name without the owner */
-	  er_clear ();
-	}
-      else
-	{
-	  PT_ERRORc (parser, NULL, db_error_string (3));
-	}
-      return;
     }
 
   synonym = parser_new_node (parser, PT_NAME);
