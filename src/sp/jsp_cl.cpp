@@ -133,6 +133,10 @@
 
 static bool is_prepare_call[MAX_CALL_COUNT] = { false, };
 
+/* Counts the stored routine DDL of this client, committed or not.
+ * A CALL compiled at another count may hold the old parameter modes. */
+static CUB_THREAD_LOCAL unsigned int sp_ddl_version = 0;
+
 static SP_TYPE_ENUM jsp_map_pt_misc_to_sp_type (PT_MISC_TYPE pt_enum);
 static SP_MODE_ENUM jsp_map_pt_misc_to_sp_mode (PT_MISC_TYPE pt_enum);
 static PT_MISC_TYPE jsp_map_sp_type_to_pt_misc (SP_TYPE_ENUM sp_type);
@@ -187,6 +191,42 @@ jsp_find_pkg (const char *unique_name)
   AU_RESTORE (save);
 
   return mop;
+}
+
+/*
+ * jsp_sp_ddl_version
+ *   return: the count of the stored routine DDL of this client, plus its local schema version
+ *           and its schema undo epoch
+ *
+ * Note: a rollback, a partial one included, can undo a stored routine DDL that a CALL was compiled
+ *       after. A stored routine DDL marks the transaction as a class change does.
+ *       So the schema undo epoch counts that rollback, and the CALL is compiled again.
+ *       A rollback in a transaction without such a change does not count.
+ *       The local schema version moves on a class DDL, a GRANT, a REVOKE and a user change.
+ *       A CALL compiled before them is compiled again once as well.
+ *       A CALL compiled without the EXECUTE privilege skips the check of its OUT arguments.
+ *       A GRANT moves the local schema version, so the CALL is compiled again and checked.
+ *       A stored routine DDL does not move it: the object templates of a running statement
+ *       would be refused then, e.g. a REPLACE whose DELETE trigger changes a routine owner.
+ */
+unsigned int
+jsp_sp_ddl_version (void)
+{
+  return sp_ddl_version + sm_local_schema_version () + (unsigned int) tran_get_schema_undo_epoch ();
+}
+
+/*
+ * jsp_bump_sp_ddl_version
+ *
+ * Note: called before the change, so a failed or rolled back DDL also counts.
+ *       A handler compiled before it is then only compiled once more.
+ */
+void
+jsp_bump_sp_ddl_version (void)
+{
+  sp_ddl_version++;
+  /* a rollback of this transaction moves the schema undo epoch then */
+  tran_set_schema_changed ();
 }
 
 /*
@@ -3837,6 +3877,8 @@ jsp_create_package (PARSER_CONTEXT *parser, PT_NODE *statement)
   CHECK_MODIFICATION_ERROR ();
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
 
+  jsp_bump_sp_ddl_version ();
+
   // get unique_name, owner_name, and owner
   {
     unique_name = PT_NODE_PKG_NAME (statement);
@@ -4082,6 +4124,8 @@ jsp_alter_package (PARSER_CONTEXT *parser, PT_NODE *statement)
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
   assert (statement->info.pkg.recompile || statement->info.pkg.owner || statement->info.pkg.comment);
 
+  jsp_bump_sp_ddl_version ();
+
   unique_name = PT_NODE_PKG_NAME (statement);
   sm_downcase_name (unique_name, downcased, DB_MAX_IDENTIFIER_LENGTH + 1);
   unique_name = downcased;
@@ -4265,6 +4309,8 @@ jsp_drop_package (PARSER_CONTEXT *parser, PT_NODE *statement)
 
   CHECK_MODIFICATION_ERROR ();
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));  // unreachable here if it is true
+
+  jsp_bump_sp_ddl_version ();
 
   // validate all packages before setting a savepoint
   for (PT_NODE *name_node = statement->info.pkg.name; name_node != NULL; name_node = name_node->next)
@@ -4584,6 +4630,8 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
 
   CHECK_MODIFICATION_ERROR ();
   assert (!prm_get_bool_value (PRM_ID_BLOCK_DDL_STATEMENT));    // unreachable here if it is true
+
+  jsp_bump_sp_ddl_version ();
 
   sp_info.is_system_generated = is_system_generated;
 
@@ -5412,6 +5460,8 @@ drop_stored_procedure (const char *name, SP_TYPE_ENUM expected_type, bool allow_
   int err;
   char unique_name[DB_MAX_IDENTIFIER_LENGTH + 1];
   unique_name[0] = '\0';
+
+  jsp_bump_sp_ddl_version ();
 
   AU_SAVE_AND_DISABLE (save);
 

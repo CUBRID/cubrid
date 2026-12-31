@@ -447,7 +447,8 @@ qo_check_condition_null (PARSER_CONTEXT * parser, PT_NODE * path_spec, PT_NODE *
 
   where = parser_copy_tree_list (parser, query_where);
 
-  /* ON terms are in the WHERE clause at this point; a false ON term of an outer or anti join removes no row */
+  /* ON terms are in the WHERE clause at this point; a false ON term of an outer or anti join removes no row. A term with
+   * a row number removes one only after the row was numbered. */
   for (prev = NULL, term = where; term != NULL; term = next)
     {
       next = term->next;
@@ -461,7 +462,7 @@ qo_check_condition_null (PARSER_CONTEXT * parser, PT_NODE * path_spec, PT_NODE *
 	  location = term->info.value.location;
 	}
 
-      if (location > 0)
+      if (location > 0 || pt_term_has_inst_num (parser, term))
 	{
 	  if (prev != NULL)
 	    {
@@ -1863,6 +1864,12 @@ bool
 qo_expr_rejects_null (PARSER_CONTEXT * parser, PT_NODE * expr, UINTPTR spec_id, PT_NODE * name)
 {
   QO_NULL_TARGET target;
+
+  if (pt_term_has_inst_num (parser, expr))
+    {
+      /* the row has its number when the term rejects it, so it may not be left out before */
+      return false;
+    }
 
   target.spec_id = spec_id;
   target.name = name;
@@ -4350,7 +4357,7 @@ qo_fold_is_and_not_null (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE ** whe
 	      continue;
 	    }
 
-	  if (sibling->info.expr.location != node->info.expr.location)
+	  if (sibling->info.expr.location != node->info.expr.location || pt_term_has_inst_num (parser, sibling))
 	    {
 	      continue;
 	    }
@@ -4499,7 +4506,8 @@ qo_collect_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *
 
     case PT_EXPR:
       if (node->info.expr.op == PT_PRIOR || node->info.expr.op == PT_NEXT_VALUE
-	  || node->info.expr.op == PT_CURRENT_VALUE || node->info.expr.op == PT_CURRENT_VALUE_BY_OID)
+	  || node->info.expr.op == PT_CURRENT_VALUE || node->info.expr.op == PT_CURRENT_VALUE_BY_OID
+	  || PT_IS_INSTNUM (node))
 	{
 	  info->give_up = true;
 	}
@@ -4558,7 +4566,8 @@ qo_collect_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *
  *
  * Note: pt_is_pseudo_const () is the test the planner makes for an indexable term. It accepts any column, so the
  *	 walk rejects a bound that reads the spec of the column itself; it also rejects a subquery, a serial, a
- *	 method call and PRIOR. A bound that reads no spec is a constant, which the caller pairs on its own.
+ *	 method call, PRIOR and a row number, whose term may not take in a term evaluated before the row is numbered.
+ *	 A bound that reads no spec is a constant, which the caller pairs on its own.
  */
 static bool
 qo_get_comp_pair_bound_spec (PARSER_CONTEXT * parser, PT_NODE * col, PT_NODE * bound, QO_COMP_PAIR_BOUND_INFO * info)
@@ -8897,6 +8906,12 @@ qo_extract_or_restrictions (PARSER_CONTEXT * parser, PT_NODE * spec_list, PT_NOD
        * same tree has extracted from: UPDATE and DELETE rewrite their subqueries twice, and the
        * second pass would add a second set of restrictions next to the first */
       if (PT_EXPR_INFO_IS_FLAGED (cnf, PT_EXPR_INFO_OR_DERIVED | PT_EXPR_INFO_OR_EXTRACTED))
+	{
+	  continue;
+	}
+
+      /* a restriction would drop a row before it is numbered */
+      if (pt_term_has_inst_num (parser, cnf))
 	{
 	  continue;
 	}

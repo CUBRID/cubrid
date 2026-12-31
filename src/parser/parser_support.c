@@ -2580,6 +2580,12 @@ pt_where_rejects_column_null (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE 
 	  continue;
 	}
 
+      if (pt_term_has_inst_num (parser, term))
+	{
+	  /* it rejects the NULL only after the row was numbered */
+	  continue;
+	}
+
       if (skip_subquery_terms)
 	{
 	  PT_NODE *save_next = term->next;
@@ -3715,6 +3721,35 @@ pt_has_inst_num (PARSER_CONTEXT * parser, PT_NODE * node)
   bool has_inst_num = false;
 
   (void) parser_walk_tree (parser, node, pt_is_inst_num_node, &has_inst_num, pt_is_inst_num_node_post, &has_inst_num);
+
+  return has_inst_num;
+}
+
+/*
+ * pt_term_has_inst_num () - check if one term of a condition has ROWNUM or INST_NUM () of its own block
+ *   return: true if it has; a number in a subquery numbers the rows of the subquery and does not count
+ *   parser(in):
+ *   term(in): a term; the terms it links with next are not searched
+ *
+ * Note: the row gets its number after it passed the terms without a number, and the term is evaluated then. A row the
+ *	 term drops has used up its number, so nothing derived from such a term may drop a row before that: no filter, no
+ *	 key range, no outer join made inner, no NULL key taken as rejected.
+ */
+bool
+pt_term_has_inst_num (PARSER_CONTEXT * parser, PT_NODE * term)
+{
+  PT_NODE *save_next;
+  bool has_inst_num;
+
+  if (term == NULL)
+    {
+      return false;
+    }
+
+  save_next = term->next;
+  term->next = NULL;
+  has_inst_num = pt_has_inst_num (parser, term);
+  term->next = save_next;
 
   return has_inst_num;
 }

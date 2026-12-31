@@ -2914,6 +2914,7 @@ qo_analyze_term (QO_TERM * term, int term_type)
   PARSER_CONTEXT *parser = NULL;
   bool merge_applies;
   bool lhs_indexable, rhs_indexable;
+  bool inst_num;
   PT_NODE *pt_expr = NULL, *lhs_expr = NULL, *rhs_expr = NULL, *func_arg = NULL;
   QO_NODE *head_node = NULL, *tail_node = NULL;
   QO_SEGMENT *head_seg = NULL, *tail_seg = NULL;
@@ -3113,9 +3114,21 @@ qo_analyze_term (QO_TERM * term, int term_type)
       QO_TERM_SET_FLAG (term, QO_TERM_OR_PRED);
     }				/* if (pt_expr->or_next == NULL) */
 
-  /* get nodes from segments */
-  qo_seg_nodes (env, &lhs_segs, &lhs_nodes);
-  qo_seg_nodes (env, &rhs_segs, &rhs_nodes);
+  inst_num = pt_has_inst_num (parser, pt_expr);
+  if (inst_num)
+    {
+      /* A term with a row number is evaluated on the joined row, once the row has its number, whatever columns it reads:
+       * it belongs to no node, so that no scan, key range, key filter or join edge takes it. Its segments stay, so that
+       * the plans below carry its columns up to there (qo_compute_projected_segs ()). */
+      lhs_indexable = rhs_indexable = false;
+      merge_applies = false;
+    }
+  else
+    {
+      /* get nodes from segments */
+      qo_seg_nodes (env, &lhs_segs, &lhs_nodes);
+      qo_seg_nodes (env, &rhs_segs, &rhs_nodes);
+    }
 
   /* do LHS and RHS of the term belong to the different node? */
   if (!bitset_intersects (&lhs_nodes, &rhs_nodes))
@@ -3468,9 +3481,6 @@ qo_analyze_term (QO_TERM * term, int term_type)
     }
   else if (n == 0)
     {
-      bool inst_num = false;
-
-      (void) parser_walk_tree (parser, pt_expr, pt_check_instnum_pre, NULL, pt_check_instnum_post, &inst_num);
       QO_TERM_CLASS (term) = inst_num ? QO_TC_TOTALLY_AFTER_JOIN : QO_TC_OTHER;
     }
   else if (n == 1)
@@ -4856,7 +4866,11 @@ check_subquery_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 	      if (node == env->subqueries[i].node)
 		{
 		  bitset_add (&(env->subqueries[i].terms), QO_TERM_IDX (info->term));
-		  bitset_add (&(QO_TERM_SUBQUERIES (info->term)), i);
+		  if (QO_TERM_CLASS (info->term) != QO_TC_TOTALLY_AFTER_JOIN)
+		    {
+		      bitset_add (&(QO_TERM_SUBQUERIES (info->term)), i);
+		    }
+		  /* else: it runs with the term, on the joined row (qo_to_xasl ()); no plan pins it, as none has its term */
 		  break;
 		}
 	    }
@@ -9281,6 +9295,13 @@ qo_get_ils_prefix_length (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_
       return 0;			/* not applicable */
     }
 
+  if (pt_has_inst_num (env->parser, tree->info.query.q.select.where)
+      || pt_has_inst_num (env->parser, tree->info.query.q.select.list))
+    {
+      /* ROWNUM numbers every row the scan returns, before DISTINCT, and a loose scan skips some of them */
+      return 0;			/* not applicable */
+    }
+
   if (pt_has_analytic (env->parser, tree))
     {
       /* an analytic function of this block is computed over every row the scan returns, before DISTINCT, while a
@@ -12136,7 +12157,8 @@ qo_discover_sort_limit_nodes (QO_ENV * env)
    */
   for (i = 0; i < env->nterms; i++)
     {
-      if (QO_TERM_CLASS (&env->terms[i]) == QO_TC_AFTER_JOIN || QO_TERM_CLASS (&env->terms[i]) == QO_TC_OTHER)
+      if (QO_TERM_CLASS (&env->terms[i]) == QO_TC_AFTER_JOIN || QO_TERM_CLASS (&env->terms[i]) == QO_TC_OTHER
+	  || QO_TERM_CLASS (&env->terms[i]) == QO_TC_TOTALLY_AFTER_JOIN)
 	{
 	  goto abandon_stop_limit;
 	}
