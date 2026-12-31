@@ -5113,8 +5113,10 @@ workmem_heap_clear (UINTPTR heap_id)
   workmem_heap_t *heap = (workmem_heap_t *) heap_id;
   assert (!workmem_heap_is_long_lived (heap));
 #if !defined (NDEBUG)
-  /* Alternate unmap and warm-extent paths so optdebug covers both dangling-pointer traps and warm-extent asserts. */
-  if ((heap->debug_clear_count++ & 1ULL) == 0ULL)
+  /* Alternate unmap and warm-extent paths so optdebug covers both dangling-pointer traps and warm-extent asserts. After
+   * the first requests of a heap unmap at one of 16 only: the unmaps slow down each request of a busy connection. */
+  uint64_t clear_count = heap->debug_clear_count++;
+  if ((clear_count & (clear_count < 16ULL ? 1ULL : 15ULL)) == 0ULL)
     {
       workmem_heap_drop_spare_caches (heap);
       workmem_heap_clear_internal (heap, true, true, false);
