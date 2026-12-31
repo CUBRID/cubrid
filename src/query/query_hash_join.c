@@ -49,6 +49,7 @@
 #include "object_domain.h"
 #include "object_domain_convert.h"
 #include "object_primitive.h"
+#include "page_buffer.h"
 #include "perf_monitor.h"
 #include "qfile_tuple_layout.h"
 #include "query_evaluator.h"
@@ -77,6 +78,7 @@
 #include "xasl_iteration.hpp"
 #include "xasl_unpack_info.hpp"
 #endif /* SERVER_MODE */
+#include "alloc_error.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -4104,6 +4106,7 @@ struct hjoin_ht0_build_ctx
   hjoin_ht0_build_lane_out *outs;
 /* *INDENT-OFF* */
   std::atomic<int> next_lane;
+  std::atomic<int> worker_err;
 /* *INDENT-ON* */
 };
 
@@ -4225,16 +4228,25 @@ public:
   void execute (cubthread::entry & thread_ref) override
   {
     workmem_worker_guard mem_guard (0, nullptr, m_ctx->bs->qctx, false);
-    (void) thread_ref;
     int n_lanes = m_ctx->bs->num_lanes;
-    for (;;)
+    try
       {
-	int l = m_ctx->next_lane.fetch_add (1, std::memory_order_relaxed);
-	if (l >= n_lanes)
+	for (;;)
 	  {
-	    break;
+	    int l = m_ctx->next_lane.fetch_add (1, std::memory_order_relaxed);
+	    if (l >= n_lanes)
+	      {
+		break;
+	      }
+	    hjoin_ht0_build_run_lane (m_ctx, l);
 	  }
-	hjoin_ht0_build_run_lane (m_ctx, l);
+      }
+    catch (const std::bad_alloc &)
+      {
+	cubmem::ensure_out_of_memory_error ();
+	int expected = NO_ERROR;
+	m_ctx->worker_err.compare_exchange_strong (expected, ER_OUT_OF_VIRTUAL_MEMORY, std::memory_order_relaxed);
+	pgbuf_unfix_all (&thread_ref);
       }
   }
   void retire () override
@@ -4275,6 +4287,7 @@ hjoin_build_link_ht0 (HJOIN_BUILD_STATE * bs, HJOIN_HT * ht, bool from_retain, s
   ctx.from_retain = from_retain;
   ctx.outs = outs;
   ctx.next_lane.store (0, std::memory_order_relaxed);
+  ctx.worker_err.store (NO_ERROR, std::memory_order_relaxed);
 
 #if defined (SERVER_MODE)
   auto *wm = static_cast < parallel_query::worker_manager * >(px_worker_manager_p);
@@ -4316,7 +4329,7 @@ hjoin_build_link_ht0 (HJOIN_BUILD_STATE * bs, HJOIN_HT * ht, bool from_retain, s
       }
   }
 
-  int err = NO_ERROR;
+  int err = ctx.worker_err.load (std::memory_order_relaxed);
   for (int l = 0; l < n_lanes; l++)
     {
       if (outs[l].coll_chunks != NULL)
@@ -8204,6 +8217,7 @@ public:
       m_ovf_buf (nullptr),
       m_ovf_cap (0),
       m_handlers_initialized (false),
+      m_stats_merged (false),
       m_local_reversed (false),
       m_local_probe_rows (0),
       m_local_matched_rows (0),
@@ -8248,32 +8262,63 @@ public:
 				  is_worker ? qctx : nullptr,
 				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
 
-    int err_code = initialize (thread_ref);
-    {
-      std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
-      if (err_code != NO_ERROR)
+    bool init_notified = false;
+    bool finalized = false;
+    auto init_guard = make_scope_exit ([this, &init_notified] ()
+				       {
+					 if (!init_notified)
+					   {
+					     std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
+					     m_ctx->init_failed = true;
+					     m_ctx->init_done_cnt++;
+					     if (m_ctx->init_done_cnt == m_ctx->num_workers)
+					       {
+						 m_ctx->done_cv.notify_one ();
+					       }
+					     init_notified = true;
+					   }
+				       });
+    try
+      {
+	int err_code = initialize (thread_ref);
 	{
-	  m_ctx->init_failed = true;
-	  m_ctx->err_messages.move_top_error_message_to_this ();
-	  if (m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+	  std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
+	  if (err_code != NO_ERROR)
 	    {
-	      m_ctx->interrupt.set_code (
-		parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	      m_ctx->init_failed = true;
+	      m_ctx->err_messages.move_top_error_message_to_this ();
+	      if (m_ctx->interrupt.get_code () == parallel_query::interrupt::interrupt_code::NO_INTERRUPT)
+		{
+		  m_ctx->interrupt.set_code (
+		    parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+		}
+	    }
+	  m_ctx->init_done_cnt++;
+	  init_notified = true;
+	  if (m_ctx->init_done_cnt == m_ctx->num_workers)
+	    {
+	      m_ctx->done_cv.notify_one ();
 	    }
 	}
-      m_ctx->init_done_cnt++;
-      if (m_ctx->init_done_cnt == m_ctx->num_workers)
-	{
-	  m_ctx->done_cv.notify_one ();
-	}
-    }
 
-    if (err_code == NO_ERROR)
-      {
-	wave_loop (thread_ref);
+	if (err_code == NO_ERROR)
+	  {
+	    wave_loop (thread_ref);
+	  }
+
+	finalize (thread_ref);
+	finalized = true;
       }
-
-    finalize (thread_ref);
+    catch (const std::bad_alloc &)
+      {
+	cubmem::ensure_out_of_memory_error ();
+	set_worker_error ();
+	if (!finalized)
+	  {
+	    finalize (thread_ref);
+	  }
+	pgbuf_unfix_all (&thread_ref);
+      }
   }
 
 private:
@@ -9370,30 +9415,42 @@ private:
 	db_private_free_and_init (&thread_ref, m_scan_func_ptr);
       }
 
-    if (m_handlers_initialized)
+    bool handlers_init = m_handlers_initialized;
+    m_handlers_initialized = false;
+    if (handlers_init)
       {
-	if (m_ctx->is_buildvalue)
+	try
 	  {
-	    m_ctx->bv_rh->write_finalize (&thread_ref);
+	    if (m_ctx->is_buildvalue)
+	      {
+		m_ctx->bv_rh->write_finalize (&thread_ref);
+	      }
+	    else
+	      {
+		m_ctx->list_rh->write_finalize (&thread_ref);
+	      }
 	  }
-	else
+	catch (const std::bad_alloc &)
 	  {
-	    m_ctx->list_rh->write_finalize (&thread_ref);
+	    cubmem::ensure_out_of_memory_error ();
+	    set_worker_error ();
 	  }
       }
 
-    {
-      std::lock_guard<std::mutex> lk (m_ctx->stat_mu);
-      m_ctx->p2_probe_rows += m_local_probe_rows;
-      m_ctx->p2_matched_rows += m_local_matched_rows;
-      m_ctx->p2_work.fetches += m_own.fetches;
-      m_ctx->p2_work.ioreads += m_own.ioreads;
-      hjoin_stat_range_add (&m_ctx->p2_usec, (UINT64) MAX (m_own.usec, 0), m_ctx->p2_merged++ == 0);
-      if (m_local_reversed)
-	{
-	  m_ctx->p2_reversed = true;
-	}
-    }
+    if (!m_stats_merged)
+      {
+	m_stats_merged = true;
+	std::lock_guard<std::mutex> lk (m_ctx->stat_mu);
+	m_ctx->p2_probe_rows += m_local_probe_rows;
+	m_ctx->p2_matched_rows += m_local_matched_rows;
+	m_ctx->p2_work.fetches += m_own.fetches;
+	m_ctx->p2_work.ioreads += m_own.ioreads;
+	hjoin_stat_range_add (&m_ctx->p2_usec, (UINT64) MAX (m_own.usec, 0), m_ctx->p2_merged++ == 0);
+	if (m_local_reversed)
+	  {
+	    m_ctx->p2_reversed = true;
+	  }
+      }
 
     hjoin_upstream_clear (&m_w_upstream);
 
@@ -9441,10 +9498,13 @@ private:
     if (m_xasl_tree != nullptr)
       {
 	qexec_clear_worker_xasl (&thread_ref, m_xasl_tree, m_xasl);
+	m_xasl_tree = nullptr;
+	m_xasl = nullptr;
       }
     else if (m_xasl != nullptr)
       {
 	qexec_clear_xasl (&thread_ref, m_xasl, true, false);
+	m_xasl = nullptr;
       }
 
     pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
@@ -9453,15 +9513,18 @@ private:
 	if (m_xasl_clone.xasl != nullptr)
 	  {
 	    xcache_retire_clone (&thread_ref, m_xasl_cache_entry, &m_xasl_clone);
+	    m_xasl_clone.xasl = nullptr;
 	  }
 	if (m_xasl_cache_entry != nullptr)
 	  {
 	    xcache_unfix (&thread_ref, m_xasl_cache_entry);
+	    m_xasl_cache_entry = nullptr;
 	  }
       }
     else if (m_xasl_unpack_info != nullptr)
       {
 	free_xasl_unpack_info (&thread_ref, m_xasl_unpack_info);
+	m_xasl_unpack_info = nullptr;
       }
     pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
 
@@ -9499,6 +9562,7 @@ private:
   char *m_ovf_buf;
   size_t m_ovf_cap;
   bool m_handlers_initialized;
+  bool m_stats_merged;
   bool m_local_reversed;
   UINT64 m_local_probe_rows;
   UINT64 m_local_matched_rows;
@@ -11454,21 +11518,40 @@ public:
 				  is_worker ? qctx : nullptr,
 				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
 
-    int err = initialize (thread_ref);
-    if (err != NO_ERROR)
+    bool finalized = false;
+    try
       {
-	/* Match px_scan_task::execute: an init failure before write_initialize() leaves active_results
-	 * un-decremented, so it must overwrite even INST_NUM_SATISFIED to unblock result_handler::read(). */
+	int err = initialize (thread_ref);
+	if (err != NO_ERROR)
+	  {
+	    /* Match px_scan_task::execute: an init failure before write_initialize() leaves active_results
+	     * un-decremented, so it must overwrite even INST_NUM_SATISFIED to unblock result_handler::read(). */
+	    m_exch->err_messages.move_top_error_message_to_this ();
+	    m_exch->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    m_exch->work_q->abort ();
+	    m_exch->free_q->abort ();
+	    finalize (thread_ref);
+	    finalized = true;
+	    return;
+	  }
+
+	loop (thread_ref);
+	finalize (thread_ref);
+	finalized = true;
+      }
+    catch (const std::bad_alloc &)
+      {
+	cubmem::ensure_out_of_memory_error ();
 	m_exch->err_messages.move_top_error_message_to_this ();
 	m_exch->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
 	m_exch->work_q->abort ();
 	m_exch->free_q->abort ();
-	finalize (thread_ref);
-	return;
+	if (!finalized)
+	  {
+	    finalize (thread_ref);
+	  }
+	pgbuf_unfix_all (&thread_ref);
       }
-
-    loop (thread_ref);
-    finalize (thread_ref);
   }
 
   void retire () override
@@ -11764,15 +11847,28 @@ private:
 	db_private_free_and_init (&thread_ref, m_scan_func_ptr);
       }
 
-    if (m_handlers_initialized)
+    bool handlers_init = m_handlers_initialized;
+    m_handlers_initialized = false;
+    if (handlers_init)
       {
-	if (m_exch->is_buildvalue)
+	try
 	  {
-	    m_exch->bv_rh->write_finalize (&thread_ref);
+	    if (m_exch->is_buildvalue)
+	      {
+		m_exch->bv_rh->write_finalize (&thread_ref);
+	      }
+	    else
+	      {
+		m_exch->list_rh->write_finalize (&thread_ref);
+	      }
 	  }
-	else
+	catch (const std::bad_alloc &)
 	  {
-	    m_exch->list_rh->write_finalize (&thread_ref);
+	    cubmem::ensure_out_of_memory_error ();
+	    m_exch->err_messages.move_top_error_message_to_this ();
+	    m_exch->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    m_exch->work_q->abort ();
+	    m_exch->free_q->abort ();
 	  }
       }
 
@@ -11821,10 +11917,13 @@ private:
     if (m_xasl_tree != nullptr)
       {
 	qexec_clear_worker_xasl (&thread_ref, m_xasl_tree, m_xasl);
+	m_xasl_tree = nullptr;
+	m_xasl = nullptr;
       }
     else if (m_xasl != nullptr)
       {
 	qexec_clear_xasl (&thread_ref, m_xasl, true, false);
+	m_xasl = nullptr;
       }
 
     pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
@@ -11833,21 +11932,35 @@ private:
 	if (m_xasl_clone.xasl != nullptr)
 	  {
 	    xcache_retire_clone (&thread_ref, m_xasl_cache_entry, &m_xasl_clone);
+	    m_xasl_clone.xasl = nullptr;
 	  }
 	if (m_xasl_cache_entry != nullptr)
 	  {
 	    xcache_unfix (&thread_ref, m_xasl_cache_entry);
+	    m_xasl_cache_entry = nullptr;
 	  }
       }
     else if (m_xasl_unpack_info != nullptr)
       {
 	free_xasl_unpack_info (&thread_ref, m_xasl_unpack_info);
+	m_xasl_unpack_info = nullptr;
       }
     pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
 
     if (thread_ref.m_px_stats != nullptr)
       {
-	m_exch->add_px_stats (thread_ref.m_px_stats);
+	try
+	  {
+	    m_exch->add_px_stats (thread_ref.m_px_stats);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    cubmem::ensure_out_of_memory_error ();
+	    m_exch->err_messages.move_top_error_message_to_this ();
+	    m_exch->interrupt.set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    m_exch->work_q->abort ();
+	    m_exch->free_q->abort ();
+	  }
       }
     perfmon_destroy_parallel_stats (&thread_ref);
   }

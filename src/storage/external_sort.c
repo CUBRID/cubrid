@@ -64,6 +64,7 @@
 
 #include <algorithm>
 #include <functional>
+#include "alloc_error.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -8236,7 +8237,20 @@ sort_merge_nruns_queue_cb (cubthread::entry & thread_ref, SORT_PARAM * ctx, SORT
       tsc_getticks (&start_tick);
     }
 
-  error = sort_merge_nruns (thread_p, ctx);
+  bool caught_bad_alloc = false;
+  try
+  {
+    error = sort_merge_nruns (thread_p, ctx);
+  }
+  catch (const std::bad_alloc &)
+  {
+    error = cubmem::ensure_out_of_memory_error ();
+    caught_bad_alloc = true;
+  }
+  if (caught_bad_alloc)
+    {
+      pgbuf_unfix_all (thread_p);
+    }
 
   if (thread_is_on_trace (ctx->px_orig_thread_p))
     {
@@ -8585,42 +8599,60 @@ sort_put_result_for_parallel (cubthread::entry & thread_ref, SORT_PARAM * sort_p
       tsc_getticks (&start_tick);
     }
 
-  if (sort_param->px_type == SORT_ORDER_BY)
-    {
-      sort_info_p = (SORT_INFO *) sort_param->put_arg;
-      ori_sort_info_p = (SORT_INFO *) sort_param->ori_sort_param->put_arg;
-      if (sort_param->file_contents[0].start_index == 0)
-	{
-	  /* first file : use origin output temp file */
-	  sort_info_p->output_file = ori_sort_info_p->output_file;
-	}
-      else
-	{
-	  sort_info_p->output_file =
-	    qfile_open_list (thread_p, &ori_sort_info_p->input_file->type_list, ori_sort_info_p->sort_list_p,
-			     ori_sort_info_p->input_file->query_id, ori_sort_info_p->flag | QFILE_FLAG_NO_MEMBUF, NULL);
-	}
-    }
+  bool caught_bad_alloc = false;
+  try
+  {
+    if (sort_param->px_type == SORT_ORDER_BY)
+      {
+	sort_info_p = (SORT_INFO *) sort_param->put_arg;
+	ori_sort_info_p = (SORT_INFO *) sort_param->ori_sort_param->put_arg;
+	if (sort_param->file_contents[0].start_index == 0)
+	  {
+	    /* first file : use origin output temp file */
+	    sort_info_p->output_file = ori_sort_info_p->output_file;
+	  }
+	else
+	  {
+	    sort_info_p->output_file =
+	      qfile_open_list (thread_p, &ori_sort_info_p->input_file->type_list, ori_sort_info_p->sort_list_p,
+			       ori_sort_info_p->input_file->query_id, ori_sort_info_p->flag | QFILE_FLAG_NO_MEMBUF,
+			       NULL);
+	  }
+      }
 
-  /* write last temp file */
-  if ((sort_info_p != NULL && sort_info_p->output_file == NULL)
-      || sort_put_result_from_tmpfile (thread_p, sort_param, sort_param->file_contents[0].start_index) != NO_ERROR)
-    {
-      px_status = PX_ERR_FAILED;
-    }
-  else
-    {
-      px_status = PX_DONE;
-    }
+    /* write last temp file */
+    if ((sort_info_p != NULL && sort_info_p->output_file == NULL)
+	|| sort_put_result_from_tmpfile (thread_p, sort_param, sort_param->file_contents[0].start_index) != NO_ERROR)
+      {
+	px_status = PX_ERR_FAILED;
+      }
+    else
+      {
+	px_status = PX_DONE;
+      }
+  }
+  catch (const std::bad_alloc &)
+  {
+    cubmem::ensure_out_of_memory_error ();
+    px_status = PX_ERR_FAILED;
+    caught_bad_alloc = true;
+  }
 
-  if (sort_param->px_type == SORT_ORDER_BY)
+  if (sort_param->px_type == SORT_ORDER_BY && sort_info_p != NULL)
     {
-      qfile_close_list (thread_p, sort_info_p->output_file);
+      if (sort_info_p->output_file != NULL)
+	{
+	  qfile_close_list (thread_p, sort_info_p->output_file);
+	}
       if (sort_info_p->output_recdes.data)
 	{
 	  db_private_free_and_init (NULL, sort_info_p->output_recdes.data);
 	  sort_info_p->output_recdes.data = NULL;
 	}
+    }
+  if (caught_bad_alloc)
+    {
+      pgbuf_unfix_all (thread_p);
     }
 
   if (thread_is_on_trace (sort_param->px_orig_thread_p))

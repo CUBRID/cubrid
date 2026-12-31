@@ -39,6 +39,7 @@
 #include <cstring>
 #include <new>
 #include <sstream>
+#include "alloc_error.hpp"
 #include "memory_private_allocator.hpp"
 #include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -312,10 +313,7 @@ namespace cubload
 	  }
 	catch (const std::bad_alloc &)
 	  {
-	    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 0);
-	      }
+	    cubmem::ensure_out_of_memory_error ();
 	    m_session.fail ();
 	    m_session.wait_for_previous_batch (m_batch_id);
 	    notify_done ();
@@ -326,13 +324,21 @@ namespace cubload
 	const class_entry *cls_entry = m_session.get_class_registry ().get_class_entry (m_clsid);
 	if (cls_entry == NULL)
 	  {
-	    if (!is_syntax_check_only)
+	    try
 	      {
-		driver->get_error_handler ().on_failure_with_line (LOADDB_MSG_TABLE_IS_MISSING);
+		if (!is_syntax_check_only)
+		  {
+		    driver->get_error_handler ().on_failure_with_line (LOADDB_MSG_TABLE_IS_MISSING);
+		  }
+		else
+		  {
+		    driver->get_error_handler ().on_error_with_line (LOADDB_MSG_TABLE_IS_MISSING);
+		  }
 	      }
-	    else
+	    catch (const std::bad_alloc &)
 	      {
-		driver->get_error_handler ().on_error_with_line (LOADDB_MSG_TABLE_IS_MISSING);
+		cubmem::ensure_out_of_memory_error ();
+		m_session.fail ();
 	      }
 
 	    driver->clear ();
@@ -352,7 +358,19 @@ namespace cubload
 	logtb_assign_tran_index (&thread_ref, NULL_TRANID, TRAN_ACTIVE, &worker_credential, NULL, TRAN_LOCK_INFINITE_WAIT,
 				 TRAN_DEFAULT_ISOLATION_LEVEL ());
 	int tran_index = thread_ref.tran_index;
-	m_session.register_tran_start (tran_index);
+	try
+	  {
+	    m_session.register_tran_start (tran_index);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    cubmem::ensure_out_of_memory_error ();
+	    logtb_free_tran_index (&thread_ref, tran_index);
+	    m_session.fail ();
+	    m_session.wait_for_previous_batch (m_batch_id);
+	    notify_done ();
+	    return;
+	  }
 
 	int error_code = NO_ERROR;
 	bool parser_result = false;
@@ -427,12 +445,8 @@ namespace cubload
 	  }
 	catch (const std::bad_alloc &)
 	  {
-	    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 0);
-	      }
+	    error_code = cubmem::ensure_out_of_memory_error ();
 	    report_failure ("Batch");
-	    error_code = ER_OUT_OF_VIRTUAL_MEMORY;
 	    parser_result = false;
 	  }
 
@@ -493,10 +507,7 @@ namespace cubload
 		  }
 		catch (const std::bad_alloc &)
 		  {
-		    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
-		      {
-			er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 0);
-		      }
+		    cubmem::ensure_out_of_memory_error ();
 		    m_session.fail ();
 		  }
 	      }
@@ -702,10 +713,7 @@ namespace cubload
 	  }
 	catch (const std::bad_alloc &)
 	  {
-	    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
-	      {
-		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, 0);
-	      }
+	    cubmem::ensure_out_of_memory_error ();
 	    m_session.fail ();
 	  }
       }
@@ -1313,11 +1321,7 @@ namespace cubload
 	      task->discard_unaccepted ();
 	      load_delete (m_heap_id, task);
 	      fail ();
-	      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (load_task));
-		}
-	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	      return cubmem::ensure_out_of_memory_error (sizeof (load_task));
 	    }
 
 	  ++m_active_task_count;
@@ -1536,11 +1540,7 @@ namespace cubload
 	static_cast<load_task *> (task)->discard_unaccepted ();
 	load_delete (m_heap_id, static_cast<load_task *> (task));
 	fail ();
-	if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
-	  {
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (load_task));
-	  }
-	return ER_OUT_OF_VIRTUAL_MEMORY;
+	return cubmem::ensure_out_of_memory_error (sizeof (load_task));
       }
 
     fetch_status (status, true);

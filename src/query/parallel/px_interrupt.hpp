@@ -116,14 +116,14 @@ namespace parallel_query
 	  }
 	std::lock_guard<std::mutex> lock (m_mutex);
 	int err_id = err_level.err_id;
-	if (m_first_message != nullptr)
+	try
 	  {
-	    m_error_messages.push_back (m_first_message);
-	    m_first_message = nullptr;
-	  }
-	else
-	  {
-	    try
+	    if (m_first_message != nullptr)
+	      {
+		m_error_messages.push_back (m_first_message);
+		m_first_message = nullptr;
+	      }
+	    else
 	      {
 		m_error_messages.reserve (m_error_messages.size () + 1);
 #if defined (SERVER_MODE)
@@ -138,12 +138,12 @@ namespace parallel_query
 		  }
 		m_error_messages.push_back (msg);
 	      }
-	    catch (const std::bad_alloc &)
-	      {
-		// the leader has the error of another worker
-		err_level.clear_error ();
-		return err_id;
-	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    // the leader has the error of another worker, or no memory remains to record this one
+	    err_level.clear_error ();
+	    return err_id;
 	  }
 	m_error_messages.back()->swap (err_level);
 	return err_id;

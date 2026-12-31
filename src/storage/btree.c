@@ -10403,53 +10403,71 @@ btree_capacity_parallel_worker (cubthread::entry & thread_ref, BTREE_CAPACITY_WO
   BTREE_INIT_SCAN (&env.btree_scan);
   env.btree_scan.btid_int = *ctx->btid_int;	/* shallow copy: shares the key domains and sys_btid */
 
-  for (i = arg->next_child->fetch_add (1, std::memory_order_relaxed); i < ctx->n_children;
-       i = arg->next_child->fetch_add (1, std::memory_order_relaxed))
-    {
-      PAGE_PTR child_page = NULL;
-      BTREE_CAPACITY child_cpc;
+  bool caught_bad_alloc = false;
+  try
+  {
+    for (i = arg->next_child->fetch_add (1, std::memory_order_relaxed); i < ctx->n_children;
+	 i = arg->next_child->fetch_add (1, std::memory_order_relaxed))
+      {
+	PAGE_PTR child_page = NULL;
+	BTREE_CAPACITY child_cpc;
 
-      if (arg->failed->load (std::memory_order_relaxed))
-	{
-	  break;
-	}
+	if (arg->failed->load (std::memory_order_relaxed))
+	  {
+	    break;
+	  }
 
-      child_page = pgbuf_fix (&thread_ref, &ctx->children[i], OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
-      if (child_page == NULL)
-	{
-	  /* pgbuf_fix signals by NULL, so the code has to come from the error stack */
-	  scan_error = er_errid ();
-	  goto worker_failed;
-	}
+	child_page = pgbuf_fix (&thread_ref, &ctx->children[i], OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+	if (child_page == NULL)
+	  {
+	    /* pgbuf_fix signals by NULL, so the code has to come from the error stack */
+	    scan_error = er_errid ();
+	    goto worker_failed;
+	  }
 
 #if !defined (NDEBUG)
-      (void) pgbuf_check_page_ptype (&thread_ref, child_page, PAGE_BTREE);
+	(void) pgbuf_check_page_ptype (&thread_ref, child_page, PAGE_BTREE);
 #endif /* !NDEBUG */
 
-      /* btree_get_subtree_capacity memsets child_cpc on entry */
-      scan_error = btree_get_subtree_capacity (&thread_ref, child_page, &child_cpc, &env);
-      if (scan_error != NO_ERROR)
-	{
-	  pgbuf_unfix_and_init (&thread_ref, child_page);
-	  goto worker_failed;
-	}
-      pgbuf_unfix_and_init (&thread_ref, child_page);
+	/* btree_get_subtree_capacity memsets child_cpc on entry */
+	scan_error = btree_get_subtree_capacity (&thread_ref, child_page, &child_cpc, &env);
+	if (scan_error != NO_ERROR)
+	  {
+	    pgbuf_unfix_and_init (&thread_ref, child_page);
+	    goto worker_failed;
+	  }
+	pgbuf_unfix_and_init (&thread_ref, child_page);
 
-      btree_capacity_accum_merge (arg->accum, &child_cpc);
-      continue;			/* next child; do not fall into worker_failed */
+	btree_capacity_accum_merge (arg->accum, &child_cpc);
+	continue;		/* next child; do not fall into worker_failed */
 
-    worker_failed:
-      /* first error wins: a later failure must not overwrite the root cause, e.g. ER_INTERRUPTED */
-      first_failure = false;
-      if (arg->failed->compare_exchange_strong (first_failure, true, std::memory_order_relaxed))
-	{
-	  arg->fail_errid->store (scan_error, std::memory_order_relaxed);
-	}
-      er_clear ();
-      break;
-    }
+      worker_failed:
+	/* first error wins: a later failure must not overwrite the root cause, e.g. ER_INTERRUPTED */
+	first_failure = false;
+	if (arg->failed->compare_exchange_strong (first_failure, true, std::memory_order_relaxed))
+	  {
+	    arg->fail_errid->store (scan_error, std::memory_order_relaxed);
+	  }
+	er_clear ();
+	break;
+      }
+  }
+  catch (const std::bad_alloc &)
+  {
+    first_failure = false;
+    if (arg->failed->compare_exchange_strong (first_failure, true, std::memory_order_relaxed))
+      {
+	arg->fail_errid->store (ER_OUT_OF_VIRTUAL_MEMORY, std::memory_order_relaxed);
+      }
+    er_clear ();
+    caught_bad_alloc = true;
+  }
 
   btree_scan_clear_key (&env.btree_scan);
+  if (caught_bad_alloc)
+    {
+      pgbuf_unfix_all (&thread_ref);
+    }
   thread_ref.pop_resource_tracks ();
   /* last, after the worker's last statistic: the pool would destroy the array with this entry */
   arg->px_stats = perfmon_take_parallel_stats (&thread_ref);

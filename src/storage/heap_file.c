@@ -11707,99 +11707,109 @@ heap_capacity_parallel_worker (cubthread::entry & thread_ref, HEAP_CAPACITY_WORK
 	}
     }
 
-  for (ps = arg->slice->get_next (); !VSID_IS_NULL (&ps.vsid); ps = arg->slice->get_next ())
-    {
-      VPID vpid;
+  try
+  {
+    for (ps = arg->slice->get_next (); !VSID_IS_NULL (&ps.vsid); ps = arg->slice->get_next ())
+      {
+	VPID vpid;
 
-      vpid.volid = ps.vsid.volid;
-      vpid.pageid = SECTOR_FIRST_PAGEID (ps.vsid.sectid);
+	vpid.volid = ps.vsid.volid;
+	vpid.pageid = SECTOR_FIRST_PAGEID (ps.vsid.sectid);
 
-      for (int off = 0; off < DISK_SECTOR_NPAGES; off++, vpid.pageid++)
-	{
-	  PAGE_PTR page;
+	for (int off = 0; off < DISK_SECTOR_NPAGES; off++, vpid.pageid++)
+	  {
+	    PAGE_PTR page;
 
-	  /* another worker hit a genuine error: stop early, skip the rest of this sector's pages */
-	  if (arg->failed->load (std::memory_order_relaxed))
-	    {
-	      break;
-	    }
+	    /* another worker hit a genuine error: stop early, skip the rest of this sector's pages */
+	    if (arg->failed->load (std::memory_order_relaxed))
+	      {
+		break;
+	      }
 
-	  /* the file header page is not a heap page (serial avoids it via the heap chain walk) */
-	  if (vpid.volid == arg->hfid->vfid.volid && vpid.pageid == arg->hfid->vfid.fileid)
-	    {
-	      continue;
-	    }
-	  if (!bit64_is_set (ps.page_bitmap, off))
-	    {
-	      continue;
-	    }
+	    /* the file header page is not a heap page (serial avoids it via the heap chain walk) */
+	    if (vpid.volid == arg->hfid->vfid.volid && vpid.pageid == arg->hfid->vfid.fileid)
+	      {
+		continue;
+	      }
+	    if (!bit64_is_set (ps.page_bitmap, off))
+	      {
+		continue;
+	      }
 
-	  /* one heap page at a time (independent sector pages, not a chain), so pgbuf_fix is enough --
-	   * the serial path holds two pages while walking the chain and needs pgbuf_ordered_fix.
-	   * REC_BIGONE overflow pages are read separately, in heap->overflow order. */
-	  page =
-	    pgbuf_fix (&thread_ref, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
-	  if (page == NULL)
-	    {
-	      error_code = er_errid ();
-	      if (error_code != NO_ERROR && error_code != ER_PB_BAD_PAGEID)
-		{
-		  /* genuine error: record errid and abort so the caller propagates it (no serial retry) */
-		  arg->fail_errid->store (error_code, std::memory_order_relaxed);
-		  arg->failed->store (true, std::memory_order_relaxed);
-		  er_clear ();
-		  break;
-		}
-	      /* deallocated since the snapshot (DDL/vacuum race); skip it. Serial cannot reach this:
-	       * it walks the chain with OLD_PAGE_PREVENT_DEALLOC and fails instead. */
-	      er_clear ();
-	      continue;
-	    }
+	    /* one heap page at a time (independent sector pages, not a chain), so pgbuf_fix is enough --
+	     * the serial path holds two pages while walking the chain and needs pgbuf_ordered_fix.
+	     * REC_BIGONE overflow pages are read separately, in heap->overflow order. */
+	    page =
+	      pgbuf_fix (&thread_ref, &vpid, OLD_PAGE_MAYBE_DEALLOCATED, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+	    if (page == NULL)
+	      {
+		error_code = er_errid ();
+		if (error_code != NO_ERROR && error_code != ER_PB_BAD_PAGEID)
+		  {
+		    /* genuine error: record errid and abort so the caller propagates it (no serial retry) */
+		    arg->fail_errid->store (error_code, std::memory_order_relaxed);
+		    arg->failed->store (true, std::memory_order_relaxed);
+		    er_clear ();
+		    break;
+		  }
+		/* deallocated since the snapshot (DDL/vacuum race); skip it. Serial cannot reach this:
+		 * it walks the chain with OLD_PAGE_PREVENT_DEALLOC and fails instead. */
+		er_clear ();
+		continue;
+	      }
 
-	  /* pgbuf_fix refuses the page only while it is still PAGE_UNKNOWN, so one deallocated after
-	   * the snapshot and already reused comes back here. Skip whatever is no longer a heap page. */
-	  if (pgbuf_get_page_ptype (&thread_ref, page) != PAGE_HEAP)
-	    {
-	      pgbuf_unfix_and_init (&thread_ref, page);
-	      continue;
-	    }
+	    /* pgbuf_fix refuses the page only while it is still PAGE_UNKNOWN, so one deallocated after
+	     * the snapshot and already reused comes back here. Skip whatever is no longer a heap page. */
+	    if (pgbuf_get_page_ptype (&thread_ref, page) != PAGE_HEAP)
+	      {
+		pgbuf_unfix_and_init (&thread_ref, page);
+		continue;
+	      }
 
-	  /* bestspace pages are heap metadata, not user data, and the serial loop skips them too;
-	   * counting them here would make the parallel numbers differ from serial. */
-	  if (heap_page_is_bestspace (&thread_ref, page))
-	    {
-	      pgbuf_unfix_and_init (&thread_ref, page);
-	      continue;
-	    }
+	    /* bestspace pages are heap metadata, not user data, and the serial loop skips them too;
+	     * counting them here would make the parallel numbers differ from serial. */
+	    if (heap_page_is_bestspace (&thread_ref, page))
+	      {
+		pgbuf_unfix_and_init (&thread_ref, page);
+		continue;
+	      }
 
-	  /* not linked to the heap, so the serial chain walk cannot reach it: allocated but not published yet
-	   * (bulk load links its pages on commit postpone), or unlinked by vacuum or compactdb and not deallocated
-	   * yet. This is the predicate bestspace uses. */
-	  if (heap_page_is_not_in_heap (&thread_ref, page))
-	    {
-	      pgbuf_unfix_and_init (&thread_ref, page);
-	      continue;
-	    }
+	    /* not linked to the heap, so the serial chain walk cannot reach it: allocated but not published yet
+	     * (bulk load links its pages on commit postpone), or unlinked by vacuum or compactdb and not deallocated
+	     * yet. This is the predicate bestspace uses. */
+	    if (heap_page_is_not_in_heap (&thread_ref, page))
+	      {
+		pgbuf_unfix_and_init (&thread_ref, page);
+		continue;
+	      }
 
-	  error_code = heap_capacity_accumulate_one_page (&thread_ref, page, arg->accum, NULL);
-	  if (error_code != NO_ERROR)
-	    {
-	      /* capture the errid before anything else runs; the callee may have flattened it to
-	       * ER_FAILED, so take the one still on the stack */
-	      arg->fail_errid->store (er_errid (), std::memory_order_relaxed);
-	      arg->failed->store (true, std::memory_order_relaxed);
-	      er_clear ();
-	      pgbuf_unfix_and_init (&thread_ref, page);
-	      break;
-	    }
-	  pgbuf_unfix_and_init (&thread_ref, page);
-	}
+	    error_code = heap_capacity_accumulate_one_page (&thread_ref, page, arg->accum, NULL);
+	    if (error_code != NO_ERROR)
+	      {
+		/* capture the errid before anything else runs; the callee may have flattened it to
+		 * ER_FAILED, so take the one still on the stack */
+		arg->fail_errid->store (er_errid (), std::memory_order_relaxed);
+		arg->failed->store (true, std::memory_order_relaxed);
+		er_clear ();
+		pgbuf_unfix_and_init (&thread_ref, page);
+		break;
+	      }
+	    pgbuf_unfix_and_init (&thread_ref, page);
+	  }
 
-      if (arg->failed->load (std::memory_order_relaxed))
-	{
-	  break;
-	}
-    }
+	if (arg->failed->load (std::memory_order_relaxed))
+	  {
+	    break;
+	  }
+      }
+  }
+  catch (const std::bad_alloc &)
+  {
+    arg->fail_errid->store (ER_OUT_OF_VIRTUAL_MEMORY, std::memory_order_relaxed);
+    arg->failed->store (true, std::memory_order_relaxed);
+    er_clear ();
+    pgbuf_unfix_all (&thread_ref);
+  }
 
   /* last, after the worker's last statistic: the pool would destroy the array with this entry */
   arg->px_stats = perfmon_take_parallel_stats (&thread_ref);

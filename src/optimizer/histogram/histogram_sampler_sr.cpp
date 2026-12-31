@@ -72,6 +72,7 @@
 #include "thread_entry_task.hpp"
 #include "thread_manager.hpp"
 #endif /* SERVER_MODE */
+#include "alloc_error.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -1958,8 +1959,16 @@ cleanup:
 	  }
 	} qctx_guard (m_qctx, m_active_workers);
 
-	m_result->error = scan_ftab_partition_multi (&thread_ref, &m_class_oid, &m_hfid, m_attr_ids, m_attr_cnt,
-			  m_snapshot, m_part, m_result->collectors, &m_result->total_rows, m_abort);
+	try
+	  {
+	    m_result->error = scan_ftab_partition_multi (&thread_ref, &m_class_oid, &m_hfid, m_attr_ids, m_attr_cnt,
+			      m_snapshot, m_part, m_result->collectors, &m_result->total_rows, m_abort);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    m_result->error = cubmem::ensure_out_of_memory_error ();
+	    pgbuf_unfix_all (&thread_ref);
+	  }
 	m_result->pages_seen = m_part.pages_seen ();
 	m_result->pages_kept = m_part.pages_kept ();
 	if (m_result->error != NO_ERROR)
