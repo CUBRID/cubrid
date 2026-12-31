@@ -150,7 +150,7 @@ class heap_pending_record
     oos_small_vector<retained_value, 4> m_values;
     OID m_reused_stubs_class = OID_INITIALIZER;
     OID m_internal_lob_class = OID_INITIALIZER;
-    cubmem::vector<int> m_reused_lob_attrs { shmem_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE) };
+    cubmem::vector<int> m_reused_lob_attrs { shmem_heap_id_unlimited (SHMEM_ID_HEAP_CACHE) };
     bool m_lob_stubs_not_reusable = false;
     THREAD_ENTRY *m_scratch_owner = nullptr;
     std::size_t m_payload_used = 0;

@@ -961,7 +961,7 @@ PGBUF_COPY_BUFFER_HANDLE
 pgbuf_copy_buffer_alloc (void)
 {
   struct pgbuf_copy_buffer *buf =
-    (struct pgbuf_copy_buffer *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, PGBUF_COPY_BUFFER_ALLOC_SIZE);
+    (struct pgbuf_copy_buffer *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, PGBUF_COPY_BUFFER_ALLOC_SIZE);
 
   if (buf == NULL)
     {

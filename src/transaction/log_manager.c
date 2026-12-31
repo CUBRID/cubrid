@@ -11242,7 +11242,7 @@ log_get_undo_image_from_buffer (THREAD_ENTRY * thread_p, LOG_LSA * lsa, int udat
     }
   else
     {
-      area = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_RECOVERY, udata_size);
+      area = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, udata_size);
       if (area == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, udata_size);
@@ -11384,7 +11384,7 @@ log_get_undo_record (THREAD_ENTRY * thread_p, LOG_PAGE * log_page_p, LOG_LSA pro
 	}
       else
 	{
-	  area = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_RECOVERY, udata_size);
+	  area = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, udata_size);
 	  if (area == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, udata_size);
