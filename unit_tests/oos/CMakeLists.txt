@@ -53,6 +53,7 @@ set(SA_MODE_TESTS
   test_oos_record_flags
   test_oos_read_time_bound
   test_oos_vacuum_retry_schedule
+  test_vacuum_block_data_queue
   test_oos_reference_errors
   test_byte_span_writer
   test_oos_tde_gate
@@ -99,6 +100,10 @@ set(SERVER_MODE_TESTS
   test_oos_server_crash_recovery
   test_oos_update_reuse_server
   test_pgbuf_conditional_latch_server
+  test_pgbuf_ordered_refix_server
+  test_pgbuf_oldest_unflush_lsa_server
+  test_pgbuf_peek_stats_server
+  test_vacuum_block_handoff_server
 )
 
 foreach(test_name ${SERVER_MODE_TESTS})
@@ -297,6 +302,31 @@ set_tests_properties(oos_cleanup_server_crash_db
   PROPERTIES FIXTURES_CLEANUP OOS_SERVER_CRASH_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
 )
 
+# test_vacuum_block_handoff_server crashes and restarts the server, and it overflows the log block buffer of vacuum, so
+# it owns a database, with small log blocks.
+add_test(NAME oos_setup_vacuum_handoff_db
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "CUBRID_DATABASES=$ENV{CUBRID_DATABASES}"
+    "PATH=$ENV{PATH}"
+    "CUBRID_VACUUM_LOG_BLOCK_PAGES=4"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/setup_isolated_db.sh" vacuumhandoffdb
+)
+set_tests_properties(oos_setup_vacuum_handoff_db
+  PROPERTIES FIXTURES_SETUP OOS_VACUUM_HANDOFF_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
+)
+
+add_test(NAME oos_cleanup_vacuum_handoff_db
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CUBRID=$ENV{CUBRID}"
+    "CUBRID_DATABASES=$ENV{CUBRID_DATABASES}"
+    "PATH=$ENV{PATH}"
+    bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/cleanup_isolated_db.sh" vacuumhandoffdb
+)
+set_tests_properties(oos_cleanup_vacuum_handoff_db
+  PROPERTIES FIXTURES_CLEANUP OOS_VACUUM_HANDOFF_DB RESOURCE_LOCK OOS_DATABASES_REGISTRY TIMEOUT 60
+)
+
 add_test(NAME oos_setup_serial_db
   COMMAND ${CMAKE_COMMAND} -E env
     "CUBRID=$ENV{CUBRID}"
@@ -451,8 +481,10 @@ add_test(NAME test_oos_tde_gate COMMAND test_oos_tde_gate)
 add_test(NAME test_oos_vacuum_retry_schedule COMMAND test_oos_vacuum_retry_schedule)
 # pure-logic test for the per-block deferred-heap vacuum retry filter (CBRD-28819); no DB fixture.
 add_test(NAME test_oos_vacuum_retry_filter COMMAND test_oos_vacuum_retry_filter)
+# pure-logic test for the queue that hands log blocks over to vacuum (CBRD-28863); no DB fixture.
+add_test(NAME test_vacuum_block_data_queue COMMAND test_vacuum_block_data_queue)
 set_tests_properties(test_oos_record_flags test_oos_read_time_bound test_byte_span_writer test_oos_tde_gate
-  test_oos_vacuum_retry_schedule test_oos_vacuum_retry_filter
+  test_oos_vacuum_retry_schedule test_oos_vacuum_retry_filter test_vacuum_block_data_queue
   PROPERTIES TIMEOUT 30)
 
 set_tests_properties(
@@ -509,11 +541,43 @@ set_tests_properties(
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
 )
 
-# A page buffer test (CBRD-28379) that reuses the in-process server boot and the unittestdb fixture of the OOS tests.
+# Page buffer tests (CBRD-28379, CBRD-28573) that reuse the in-process server boot and the unittestdb fixture of the
+# OOS tests.
 add_test(NAME test_pgbuf_conditional_latch_server COMMAND test_pgbuf_conditional_latch_server)
+add_test(NAME test_pgbuf_ordered_refix_server COMMAND test_pgbuf_ordered_refix_server)
 set_tests_properties(
-  test_pgbuf_conditional_latch_server
+  test_pgbuf_conditional_latch_server test_pgbuf_ordered_refix_server
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# Page buffer peek stats NULL-queue initialization test (CBRD-27267).
+add_test(NAME test_pgbuf_peek_stats_server COMMAND test_pgbuf_peek_stats_server)
+set_tests_properties(
+  test_pgbuf_peek_stats_server
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_NUM_PRIVATE_CHAINS=0"
+)
+
+# No log block is lost when the vacuum master is late, or when there is no memory to keep the block (CBRD-28863). One
+# test per case, because the restart cases boot the database twice.
+add_test(NAME test_vacuum_block_handoff_late_master COMMAND test_vacuum_block_handoff_server
+  --gtest_filter=VacuumBlockHandoff.LateMasterLosesNoBlock)
+add_test(NAME test_vacuum_block_handoff_restart COMMAND test_vacuum_block_handoff_server
+  --gtest_filter=VacuumBlockHandoff.RestartAfterShutdownFindsRefusedBlocks)
+add_test(NAME test_vacuum_block_handoff_crash COMMAND test_vacuum_block_handoff_server
+  --gtest_filter=VacuumBlockHandoff.RestartAfterCrashFindsRefusedBlocks)
+set_tests_properties(
+  test_vacuum_block_handoff_late_master test_vacuum_block_handoff_restart test_vacuum_block_handoff_crash
+  PROPERTIES FIXTURES_REQUIRED OOS_VACUUM_HANDOFF_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+
+# Another page buffer test (CBRD-28528). The double write buffer is off, so that a page flush writes the volume itself
+# and the test can make that write fail.
+add_test(NAME test_pgbuf_oldest_unflush_lsa_server COMMAND test_pgbuf_oldest_unflush_lsa_server)
+set_tests_properties(
+  test_pgbuf_oldest_unflush_lsa_server
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_DOUBLE_WRITE_BUFFER_SIZE=0"
 )
 
 # A transaction older than a heap DROP must not write a heap that reuses the dropped file, or vacuum skips its
@@ -540,6 +604,7 @@ string(CONCAT oos_real_vacuum_latch_timeout_filter
   "OosRealVacuumHeaderHeld.RelocatedRowOosReclaimedAfterHeaderLookupFailure:"
   "OosRealVacuumHeaderHeld.UnrelatedHeapVacuumedWhileHeaderLookupKeepsFailing:"
   "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHeaderLookupKeepsFailing:"
+  "OosRealVacuumHeaderHeld.UnrelatedRowInSameBlockVacuumedWhileHomePageFixTimesOut:"
   "OosRealVacuumHeaderHeld.LiveOosRowInsidVacuumDoesNotWaitForHeldHeapHeader"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout
@@ -547,6 +612,7 @@ add_test(NAME test_oos_real_vacuum_latch_timeout
 )
 string(CONCAT oos_real_vacuum_latch_timeout_retry_filter
   "OosRealVacuumHeaderHeld.FailingHeapCostsOneLookupPerRun:"
+  "OosRealVacuumHeaderHeld.SkippedPageIsVacuumedWhileHeaderLookupOfAnotherHeapKeepsFailing:"
   "OosRealVacuumHeaderHeld.ShortFailureLeavesTheBlockToARunOneSecondLater"
 )
 add_test(NAME test_oos_real_vacuum_latch_timeout_retry

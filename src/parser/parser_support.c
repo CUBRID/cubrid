@@ -1041,6 +1041,13 @@ pt_find_aggregate_functions_pre (PARSER_CONTEXT * parser, PT_NODE * tree, void *
 	      else if (select_stack->next == NULL)
 		{
 		  info->base_count++;
+
+		  if (tree->info.function.all_or_distinct == PT_ALL && tree->info.function.function_type != PT_MIN
+		      && tree->info.function.function_type != PT_MAX)
+		    {
+		      /* SUM (1) needs each row, as COUNT (*) does */
+		      info->disable_loose_scan = true;
+		    }
 		}
 	    }
 	}
@@ -1516,18 +1523,21 @@ pt_is_ddl_node_type (PT_NODE_TYPE node_type)
     case PT_ALTER_STORED_PROCEDURE:
     case PT_ALTER_TRIGGER:
     case PT_ALTER_USER:
+    case PT_ALTER_PACKAGE:
     case PT_CREATE_ENTITY:
     case PT_CREATE_INDEX:
     case PT_CREATE_SERIAL:
     case PT_CREATE_STORED_PROCEDURE:
     case PT_CREATE_TRIGGER:
     case PT_CREATE_USER:
+    case PT_CREATE_PACKAGE:
     case PT_DROP:
     case PT_DROP_INDEX:
     case PT_DROP_SERIAL:
     case PT_DROP_STORED_PROCEDURE:
     case PT_DROP_TRIGGER:
     case PT_DROP_USER:
+    case PT_DROP_PACKAGE:
     case PT_GRANT:
     case PT_RENAME:
     case PT_REVOKE:
@@ -2567,6 +2577,12 @@ pt_where_rejects_column_null (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE 
       if (!pt_is_comp_op (term->info.expr.op) || qo_check_nullable_op (term))
 	{
 	  /* not a comparison, or one that can be true on a NULL operand */
+	  continue;
+	}
+
+      if (pt_term_has_inst_num (parser, term))
+	{
+	  /* it rejects the NULL only after the row was numbered */
 	  continue;
 	}
 
@@ -3710,6 +3726,35 @@ pt_has_inst_num (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_term_has_inst_num () - check if one term of a condition has ROWNUM or INST_NUM () of its own block
+ *   return: true if it has; a number in a subquery numbers the rows of the subquery and does not count
+ *   parser(in):
+ *   term(in): a term; the terms it links with next are not searched
+ *
+ * Note: the row gets its number after it passed the terms without a number, and the term is evaluated then. A row the
+ *	 term drops has used up its number, so nothing derived from such a term may drop a row before that: no filter, no
+ *	 key range, no outer join made inner, no NULL key taken as rejected.
+ */
+bool
+pt_term_has_inst_num (PARSER_CONTEXT * parser, PT_NODE * term)
+{
+  PT_NODE *save_next;
+  bool has_inst_num;
+
+  if (term == NULL)
+    {
+      return false;
+    }
+
+  save_next = term->next;
+  term->next = NULL;
+  has_inst_num = pt_has_inst_num (parser, term);
+  term->next = save_next;
+
+  return has_inst_num;
+}
+
+/*
  * pt_has_expr_of_inst_in_sel_list () - check if tree has an EXPR node having INST_NUM in select list
  *   return: true if tree has EXPR node having INST_NUM
  *   parser(in):
@@ -4720,15 +4765,16 @@ pt_alloc_packing_buf (int size)
     }
   else if (packing_heap_num_slot == packing_level - 1)
     {
-      packing_heap_num_slot += PACKING_MMGR_BLOCK_SIZE;
+      size_t new_size = (packing_heap_num_slot + PACKING_MMGR_BLOCK_SIZE) * sizeof (HL_HEAPID);
+      HL_HEAPID *new_packing_heap = (HL_HEAPID *) realloc (packing_heap, new_size);
 
-      packing_heap = (HL_HEAPID *) realloc (packing_heap, packing_heap_num_slot * sizeof (HL_HEAPID));
-      if (packing_heap == NULL)
+      if (new_packing_heap == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  PACKING_MMGR_BLOCK_SIZE * sizeof (HL_HEAPID));
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_size);
 	  return NULL;
 	}
+      packing_heap = new_packing_heap;
+      packing_heap_num_slot += PACKING_MMGR_BLOCK_SIZE;
 
       for (i = 0; i < PACKING_MMGR_BLOCK_SIZE; i++)
 	{
@@ -4778,7 +4824,8 @@ pt_free_packing_buf (int slot)
       sig->~pl_signature ();
     }
 
-  if (packing_heap && slot >= 0 && packing_heap[slot])
+  /* a level that allocated nothing, or could not get its slot, can be above the last slot */
+  if (packing_heap && slot >= 0 && slot < packing_heap_num_slot && packing_heap[slot])
     {
       db_destroy_ostk_heap (packing_heap[slot]);
       packing_heap[slot] = 0;
@@ -5608,15 +5655,11 @@ pt_rewrite_to_auto_param (PARSER_CONTEXT * parser, PT_NODE * value)
 
       /* Copy the DB_VALUE to parser->host_variables */
       host_var_val = parser->host_variables + host_var->info.host_var.index;
+      db_make_null (host_var_val);
       val = pt_value_to_db (parser, value);
-      /* TODO Is it ok to ignore errors here? */
-      if (val != NULL)
+      if (val != NULL && pr_clone_value (val, host_var_val) != NO_ERROR)
 	{
-	  (void) pr_clone_value (val, host_var_val);
-	}
-      else
-	{
-	  db_make_null (host_var_val);
+	  PT_ERRORc (parser, value, er_msg ());
 	}
     }
   parser_free_tree (parser, value);
@@ -6383,7 +6426,7 @@ pt_assign_host_var_positions (PARSER_CONTEXT * parser, PT_NODE * statement, PT_N
 {
   PT_HOST_VAR_POSITION_WALK walk;
 
-  /* the semantic compilation of PL static SQL only prints the text again: its execution binds and derives */
+  /* the semantic compilation of PL static SQL only makes its text from the original: its execution binds and derives */
   if (statement == NULL || parser->host_var_count <= 0 || parser->host_variables == NULL
       || parser->host_var_expected_domains == NULL || pt_has_error (parser) || parser->flag.is_parsing_static_sql)
     {
@@ -9340,7 +9383,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                 "CONCAT ('GRANT ', "
                 "GROUP_CONCAT([auth_type] ORDER BY 1 SEPARATOR ', '), "
                 "' ON ',"
-                "IF ([object_type]=5, 'PROCEDURE ', ''), "
+                "CASE [object_type] WHEN 5 THEN 'PROCEDURE ' WHEN 6 THEN 'PACKAGE ' ELSE '' END, "
                 "[unique_name], "
                 "' TO ',"
                 "[grantee_name],"
@@ -9401,6 +9444,33 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
                                 ") "
                         ") "
         "UNION ALL "
+                "SELECT "
+                        "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
+                        "CAST ([a].[grantee].[name] AS VARCHAR(255)) AS [grantee_name], " /* string -> varchar(255) */
+                        "[a].[object_type] AS [object_type], "
+                        "[p].[unique_name] AS [unique_name], "
+                        "[a].[auth_type] AS [auth_type], "
+                        "[a].[is_grantable] AS [is_grantable] "
+                "FROM "
+                        "[_db_auth] AS [a], [_db_package] AS [p] "
+                "WHERE "
+                        "[a].[object_of] = [p] "
+                        "AND [a].[object_type] = 6 "
+                        "AND MOD ([p].[flags], 2) = 0 " /* PKG_FLAGS_SYSTEM_GENERATED */
+                        "AND ( "
+                        "[a].[grantee].[name] = '%1$s' "
+                        "OR "
+                        "SET {[a].[grantee].[name]} SUBSETEQ ("
+                                "SELECT "
+                                        "SUM (SET {[t].[g].[name]}) "
+                                "FROM "
+                                        /* AU_USER_CLASS_NAME */
+                                        "[_db_user] AS [u], TABLE ([u].[groups]) AS [t] ([g]) "
+                                "WHERE "
+                                        "[u].[name] = '%1$s'"
+                                ") "
+                        ") "
+        "UNION ALL "
                 /* unique_name holds the name of the system object, so the outer query prints "ON <name>" */
                 "SELECT "
                         "CAST ([a].[grantor].[name] AS VARCHAR(255)) AS [grantor_name], " /* string -> varchar(255) */
@@ -9434,7 +9504,7 @@ pt_make_query_show_grants (PARSER_CONTEXT * parser, const char *original_user_na
         "ORDER BY 1;";
   // *INDENT-ON*
 
-  const int buffer_size = 4096;	// length of query (2131) + identifier (255) * 6 + WHEN clauses (256) < 4096
+  const int buffer_size = 8192;	// length of query (2795) + identifier (255) * 8 + WHEN clauses (256) < 8192
   char buffer[buffer_size];
   memset (buffer, 0, buffer_size);
   char system_object_when_clauses[256];
@@ -9707,6 +9777,19 @@ pt_split_delete_stmt (PARSER_CONTEXT * parser, PT_NODE * delete_stmt)
 	  if (last_new_del_stmt != NULL)
 	    {
 	      last_new_del_stmt->info.delete_.hint = delete_stmt->info.delete_.hint;
+	      /* the table lists stay behind: an index skip scan hint that names tables must not reach the others */
+	      if (delete_stmt->info.delete_.index_ss_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS;
+		}
+	      if (delete_stmt->info.delete_.index_ss_asc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_ASC;
+		}
+	      if (delete_stmt->info.delete_.index_ss_desc_hint != NULL)
+		{
+		  last_new_del_stmt->info.delete_.hint &= ~PT_HINT_INDEX_SS_DESC;
+		}
 	      last_new_del_stmt->flag.recompile = delete_stmt->flag.recompile;
 	      if ((last_new_del_stmt->info.delete_.hint & PT_HINT_LK_TIMEOUT)
 		  && delete_stmt->info.delete_.waitsecs_hint != NULL)
@@ -10710,61 +10793,6 @@ pt_check_grammar_charset_collation (PARSER_CONTEXT * parser, PT_NODE * charset_n
     }
 
   return NO_ERROR;
-}
-
-/*
- * pt_make_tuple_value_reference () - create a PT_TUPLE_VALUE node for a
- *				      SELECT list of a SELECT statement
- * return : new node or NULL
- * parser (in)	    : parser context
- * name (in)	    : name node
- * select_list (in) : select list of a query
- * cursor_p (in)    : cursor for the query
- */
-PT_NODE *
-pt_make_tuple_value_reference (PARSER_CONTEXT * parser, PT_NODE * name, PT_NODE * select_list, CURSOR_ID * cursor_p)
-{
-  int index = 0;
-  PT_NODE *node = NULL, *new_col = NULL, *last_node = NULL, *next = NULL;
-
-  assert_release (select_list != NULL);
-
-  for (node = select_list, index = 0; node != NULL; node = node->next, index++)
-    {
-      if (pt_check_path_eq (parser, node, name) == 0)
-	{
-	  /* found it, just make a tuple_value reference to it */
-	  next = name->next;
-	  name->next = NULL;
-	  name = pt_tuple_value (parser, name, cursor_p, index);
-	  name->next = next;
-	  return name;
-	}
-      last_node = node;
-    }
-
-  next = name->next;
-  name->next = NULL;
-
-  /* add it to the end of the select_list */
-  new_col = parser_copy_tree (parser, name);
-  if (new_col == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "allocate new node");
-      return NULL;
-    }
-  last_node->next = new_col;
-
-  /* change name to tuple value */
-  name = pt_tuple_value (parser, name, cursor_p, index);
-  if (name == NULL)
-    {
-      PT_INTERNAL_ERROR (parser, "allocate new node");
-      return NULL;
-    }
-  name->next = next;
-
-  return name;
 }
 
 /*
@@ -12094,6 +12122,35 @@ pt_recompile_for_limit_optimizations (PARSER_CONTEXT * parser, PT_NODE * stateme
     }
 
   return false;
+}
+
+/*
+ * pt_is_limit_unseen () - whether the LIMIT or ORDERBY_NUM () bound of a query is a host variable whose value this
+ *			   compilation does not have, as at the prepare of a driver
+ * return : true/false
+ * parser (in) : parser context
+ * statement (in) : statement
+ */
+bool
+pt_is_limit_unseen (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  DB_VALUE limit_val;
+  bool unseen;
+
+  if (parser->flag.set_host_var || parser->host_var_count == 0)
+    {
+      return false;
+    }
+
+  /* a host variable without a value reads as NULL (pt_get_query_limit_from_limit ()); so does LIMIT NULL, for which
+   * the check of the first execution gives the answer the prepare would */
+  if (pt_get_query_limit_value (parser, statement, &limit_val, true) != NO_ERROR)
+    {
+      return false;
+    }
+  unseen = DB_IS_NULL (&limit_val);
+  pr_clear_value (&limit_val);
+  return unseen;
 }
 
 /*
@@ -17177,56 +17234,6 @@ pt_static_sql_token_ending_at (const PT_STATIC_SQL_EDIT_LIST * list, int positio
   return (low < list->token_count && list->tokens[low].end == position) ? low : -1;
 }
 
-/*
- * pt_static_sql_path_start () - start of the name or the path expression (e.g. rec.field) in the text
- *   return: start of the first token, or -1 if the tokens ending at the given position are not the label
- *   list(in): text and the tokens of it
- *   end(in): end of the last name
- *   label(in): name or path expression of the PL/CSQL variable
- *
- * Note: each name of the label is compared with an identifier token, so white spaces and comments around the dots
- *	 are skipped as the lexer does.
- */
-static int
-pt_static_sql_path_start (const PT_STATIC_SQL_EDIT_LIST * list, int end, const char *label)
-{
-  int i = pt_static_sql_token_ending_at (list, end);
-  int part_end = (int) strlen (label);
-
-  while (i >= 0)
-    {
-      const PT_STATIC_SQL_TOKEN *token = &list->tokens[i];
-      int part_start = part_end;
-
-      while (part_start > 0 && label[part_start - 1] != '.')
-	{
-	  part_start--;
-	}
-
-      if ((token->kind != PT_SS_TOKEN_IDENT && token->kind != PT_SS_TOKEN_QUOTED)
-	  || !pt_static_sql_token_equals_n (list->text, token->start, token->end, label + part_start,
-					    part_end - part_start))
-	{
-	  return -1;
-	}
-
-      if (part_start == 0)
-	{
-	  return token->start;
-	}
-
-      /* the previous name follows a dot */
-      if (!pt_static_sql_token_is (list, i - 1, '.'))
-	{
-	  return -1;
-	}
-      i -= 2;
-      part_end = part_start - 1;
-    }
-
-  return -1;
-}
-
 static void
 pt_static_sql_add_edit (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * list, int start, int end, const char *text,
 			int host_var_index)
@@ -17289,126 +17296,15 @@ pt_static_sql_tokenize (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * list)
   return true;
 }
 
-static PT_NODE *
-pt_collect_static_sql_edits_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
-{
-  PT_STATIC_SQL_EDIT_LIST *list = (PT_STATIC_SQL_EDIT_LIST *) arg;
-
-  if (list->failed)
-    {
-      *continue_walk = PT_STOP_WALK;
-      return node;
-    }
-
-  switch (node->node_type)
-    {
-    case PT_HOST_VAR:
-      if (node->info.host_var.label != NULL && node->info.host_var.index >= 0
-	  && node->info.host_var.index < parser->host_var_count)
-	{
-	  /* a PL/CSQL variable replaced by pt_parameterize_for_static_sql (): the end of the name or the path
-	   * expression (e.g. rec.field) is kept in parser->static_sql_host_vars, and the start is found from the
-	   * tokens ending there */
-	  int end = (parser->static_sql_host_vars != NULL)
-	    ? parser->static_sql_host_vars[node->info.host_var.index].end : -1;
-	  int start = (end > 0) ? pt_static_sql_path_start (list, end, node->info.host_var.label) : -1;
-	  char *hv = NULL;
-
-	  if (start < 0 || (hv = (char *) parser_alloc (parser, 16)) == NULL)
-	    {
-	      list->failed = true;
-	      break;
-	    }
-	  sprintf (hv, "?:%d", node->info.host_var.index);
-	  pt_static_sql_add_edit (parser, list, start, end, hv, node->info.host_var.index);
-	}
-      break;
-
-    default:
-      break;
-    }
-
-  return node;
-}
-
-/*
- * pt_static_sql_remove_into () - remove the INTO (or TO) clause of the top query, found in the text at the top level
- */
-static void
-pt_static_sql_remove_into (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * list, int into_count)
-{
-  int i, depth = 0, into = -1, targets = 0;
-  const PT_STATIC_SQL_TOKEN *tokens = list->tokens;
-
-  for (i = 0; i < list->token_count; i++)
-    {
-      if (pt_static_sql_token_is (list, i, '('))
-	{
-	  depth++;
-	}
-      else if (pt_static_sql_token_is (list, i, ')'))
-	{
-	  depth--;
-	}
-      else if (tokens[i].kind == PT_SS_TOKEN_IDENT && depth == 0
-	       && ((tokens[i].end - tokens[i].start == 4 && strncasecmp (list->text + tokens[i].start, "into", 4) == 0)
-		   || (tokens[i].end - tokens[i].start == 2
-		       && strncasecmp (list->text + tokens[i].start, "to", 2) == 0)))
-	{
-	  into = i;
-	  break;
-	}
-    }
-
-  if (into < 0)
-    {
-      list->failed = true;
-      return;
-    }
-
-  /* targets: name [. name ...] [, name [. name ...] ...] */
-  for (i = into + 1; i < list->token_count; i += 2)
-    {
-      if (tokens[i].kind != PT_SS_TOKEN_IDENT && tokens[i].kind != PT_SS_TOKEN_QUOTED)
-	{
-	  list->failed = true;
-	  return;
-	}
-      targets++;
-
-      while (pt_static_sql_token_is (list, i + 1, '.'))
-	{
-	  i += 2;
-	  if (i >= list->token_count || (tokens[i].kind != PT_SS_TOKEN_IDENT && tokens[i].kind != PT_SS_TOKEN_QUOTED))
-	    {
-	      list->failed = true;
-	      return;
-	    }
-	}
-
-      /* the next target is past the ',' (the loop header steps over both) */
-      if (!pt_static_sql_token_is (list, i + 1, ','))
-	{
-	  break;
-	}
-    }
-
-  if (i >= list->token_count || targets != into_count)
-    {
-      list->failed = true;
-      return;
-    }
-
-  /* from INTO to the end of the last target */
-  pt_static_sql_add_edit (parser, list, tokens[into].start, tokens[i].end, " ", -1);
-}
-
 /*
  * pt_record_static_sql_star () - record a column list implied in the text, expanded by name resolution
  *   return: none
  *   parser(in):
  *   kind(in): kind of the implied list
- *   pos(in): position in the text (see PT_STATIC_SQL_STAR_KIND)
+ *   start(in): start of the text the list replaces (see PT_STATIC_SQL_STAR), -1 if unknown
+ *   end(in): end of the text the list replaces, start if the list is inserted there
+ *   qualifier_start(in): start of the qualifier of PT_SS_STAR_QUALIFIED, otherwise -1
+ *   qualifier_end(in): end of the qualifier of PT_SS_STAR_QUALIFIED, otherwise -1
  *   columns(in): expanded names
  *   qualify(in): qualify the columns with their range variables
  *
@@ -17416,8 +17312,8 @@ pt_static_sql_remove_into (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * li
  *	 are fixed at compile time as they are in the compiled statement.
  */
 void
-pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind, int pos, PT_NODE * columns,
-			   bool qualify)
+pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind, int start, int end,
+			   int qualifier_start, int qualifier_end, PT_NODE * columns, bool qualify)
 {
   PT_STATIC_SQL_STAR *star;
 
@@ -17434,7 +17330,10 @@ pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind
     }
 
   star->kind = kind;
-  star->pos = pos;
+  star->start = start;
+  star->end = end;
+  star->qualifier_start = qualifier_start;
+  star->qualifier_end = qualifier_end;
   star->columns = parser_copy_tree_list (parser, columns);
   star->qualify = qualify;
   star->next = parser->static_sql_stars;
@@ -17447,37 +17346,190 @@ pt_record_static_sql_star (PARSER_CONTEXT * parser, PT_STATIC_SQL_STAR_KIND kind
 }
 
 /*
- * pt_static_sql_merge_insert () - index of the INSERT token of "WHEN NOT MATCHED THEN INSERT" in the text, or -1
+ * pt_record_static_sql_range () - record a part of the original text of a static SQL, found by the grammar
+ *   return: none
+ *   parser(in):
+ *   kind(in): what the part is
+ *   node(in): the node the part belongs to (see PT_STATIC_SQL_RANGE_KIND), or NULL
+ *   start(in): start of the part in the text
+ *   end(in): end of the part in the text, start if the part is empty
+ *   ref_end(in): end of the name that a PT_SS_RANGE_ORDER_BY_NAME is the same as, otherwise -1
+ *
+ * Note: a part that could not be recorded is not found later, and the text of the static SQL is not made.
  */
-static int
-pt_static_sql_merge_insert (const PT_STATIC_SQL_EDIT_LIST * list)
+void
+pt_record_static_sql_range (PARSER_CONTEXT * parser, PT_STATIC_SQL_RANGE_KIND kind, const PT_NODE * node, int start,
+			    int end, int ref_end)
 {
-  static const char *keywords[] = { "not", "matched", "then", "insert" };
-  int i, k, found = -1;
+  PT_STATIC_SQL_RANGE *range = (PT_STATIC_SQL_RANGE *) parser_alloc (parser, sizeof (PT_STATIC_SQL_RANGE));
 
-  for (i = 3; i < list->token_count; i++)
+  if (range == NULL)
     {
-      for (k = 0; k < 4; k++)
-	{
-	  const PT_STATIC_SQL_TOKEN *token = &list->tokens[i - 3 + k];
+      return;
+    }
 
-	  if (token->kind != PT_SS_TOKEN_IDENT
-	      || !pt_static_sql_token_equals (list->text, token->start, token->end, keywords[k]))
-	    {
-	      break;
-	    }
-	}
-      if (k == 4)
+  range->kind = kind;
+  range->node = node;
+  range->start = start;
+  range->end = end;
+  range->ref_end = ref_end;
+  range->next = parser->static_sql_ranges;
+  parser->static_sql_ranges = range;
+}
+
+/*
+ * pt_find_static_sql_range () - the part of the text of a static SQL that the grammar recorded for a node
+ *   return: the part, or NULL
+ */
+const PT_STATIC_SQL_RANGE *
+pt_find_static_sql_range (const PARSER_CONTEXT * parser, PT_STATIC_SQL_RANGE_KIND kind, const PT_NODE * node)
+{
+  const PT_STATIC_SQL_RANGE *range;
+
+  for (range = parser->static_sql_ranges; range != NULL; range = range->next)
+    {
+      if (range->kind == kind && range->node == node)
 	{
-	  if (found >= 0)
-	    {
-	      return -1;
-	    }
-	  found = i;
+	  return range;
 	}
     }
 
-  return found;
+  return NULL;
+}
+
+/*
+ * pt_static_sql_name_start () - start of a name or a path expression (e.g. rec.field) in the text
+ *   return: the start of its first name, or -1 if unknown
+ *
+ * Note: the end is buffer_pos of the node. White spaces and comments around the dots are in between.
+ *	 The first name of a path expression may have been replaced by name resolution (e.g. with the OID of a class).
+ */
+int
+pt_static_sql_name_start (const PT_NODE * name)
+{
+  while (name != NULL && name->node_type == PT_DOT_)
+    {
+      if (name->buffer_pos_start >= 0)
+	{
+	  /* set by the grammar */
+	  return name->buffer_pos_start;
+	}
+      name = name->info.dot.arg1;
+    }
+
+  return (name != NULL && name->node_type == PT_NAME) ? name->buffer_pos_start : -1;
+}
+
+typedef struct pt_static_sql_names PT_STATIC_SQL_NAMES;
+struct pt_static_sql_names
+{
+  int *ranges;			/* start and end of each name */
+  int count;
+  int alloc;
+};
+
+static PT_NODE *
+pt_static_sql_name_ranges_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_STATIC_SQL_NAMES *names = (PT_STATIC_SQL_NAMES *) arg;
+
+  if (node->node_type != PT_NAME && node->node_type != PT_DOT_)
+    {
+      return node;
+    }
+
+  if (node->node_type == PT_DOT_)
+    {
+      /* a path expression is a name as a whole */
+      *continue_walk = PT_LIST_WALK;
+    }
+
+  if (names->count == names->alloc)
+    {
+      int new_alloc = (names->alloc == 0) ? 8 : names->alloc * 2;
+      int *new_ranges = (int *) parser_alloc (parser, new_alloc * 2 * sizeof (int));
+
+      if (new_ranges == NULL)
+	{
+	  names->count = -1;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+      if (names->count > 0)
+	{
+	  memcpy (new_ranges, names->ranges, names->count * 2 * sizeof (int));
+	}
+      names->ranges = new_ranges;
+      names->alloc = new_alloc;
+    }
+
+  names->ranges[names->count * 2] = pt_static_sql_name_start (node);
+  names->ranges[names->count * 2 + 1] = node->buffer_pos;
+  names->count++;
+
+  return node;
+}
+
+/*
+ * pt_static_sql_name_ranges () - the places in the text of the names and the path expressions in an expression,
+ *				   in the order they are walked
+ *   return: the number of the names, -1 on error
+ *   parser(in):
+ *   tree(in): the expression (not the list it may be in)
+ *   ranges(out): start and end of each name
+ */
+int
+pt_static_sql_name_ranges (PARSER_CONTEXT * parser, PT_NODE * tree, int **ranges)
+{
+  PT_STATIC_SQL_NAMES names = { NULL, 0, 0 };
+  PT_NODE *next;
+
+  *ranges = NULL;
+  if (tree == NULL)
+    {
+      return 0;
+    }
+
+  next = tree->next;
+  tree->next = NULL;
+  (void) parser_walk_tree (parser, tree, pt_static_sql_name_ranges_pre, &names, NULL, NULL);
+  tree->next = next;
+
+  *ranges = names.ranges;
+  return names.count;
+}
+
+/*
+ * pt_record_static_sql_order_by_names () - record the names of an ORDER BY expression that the grammar replaced
+ *					     with the select list item it matches
+ *   return: none
+ *   parser(in):
+ *   ranges(in): the places of the names of the expression (see pt_static_sql_name_ranges ())
+ *   count(in): the number of the names
+ *   col(in): the select list item
+ *
+ * Note: the expression is kept in the text, and the grammar replaces it again when the text is parsed at runtime.
+ *	 A PL/CSQL variable in it is the same as the one in the item, which is replaced with a host variable by name
+ *	 resolution: it is replaced in the text with the same host variable (see pt_collect_static_sql_edits ()).
+ *	 The names of the item and of the expression print the same, so they come in the same order.
+ */
+void
+pt_record_static_sql_order_by_names (PARSER_CONTEXT * parser, const int *ranges, int count, PT_NODE * col)
+{
+  int *col_ranges;
+  int i;
+
+  if (pt_static_sql_name_ranges (parser, col, &col_ranges) != count)
+    {
+      /* the names are left in the text, and the text fails to be verified (see make_static_sql_text ()) */
+      return;
+    }
+
+  for (i = 0; i < count; i++)
+    {
+      pt_record_static_sql_range (parser, PT_SS_RANGE_ORDER_BY_NAME, NULL, ranges[i * 2], ranges[i * 2 + 1],
+				  col_ranges[i * 2 + 1]);
+    }
 }
 
 /*
@@ -17558,11 +17610,15 @@ pt_static_sql_expand_stars (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * l
 
   for (star = parser->static_sql_stars; star != NULL && !list->failed; star = star->next)
     {
-      int i = (star->kind == PT_SS_MERGE_INSERT_COLUMNS) ? pt_static_sql_merge_insert (list)
-	: pt_static_sql_token_ending_at (list, star->pos);
       const char *text = NULL;
 
-      if (i < 0)
+      if (star->columns == NULL)
+	{
+	  /* a class without columns: nothing to write */
+	  continue;
+	}
+
+      if (star->start < 0 || star->end < star->start || star->end > list->text_len)
 	{
 	  list->failed = true;
 	  return;
@@ -17571,71 +17627,41 @@ pt_static_sql_expand_stars (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * l
       switch (star->kind)
 	{
 	case PT_SS_STAR_ALL:
-	  /* select * */
-	  if (!pt_static_sql_token_is (list, i, '*'))
+	case PT_SS_STAR_QUALIFIED:
+	  /* "*" of "select *" or of "select qualifier.*" */
+	  if (star->end != star->start + 1 || list->text[star->start] != '*')
 	    {
 	      list->failed = true;
 	      return;
 	    }
-	  text = pt_static_sql_column_list (parser, star->columns, NULL, 0, star->qualify);
-	  if (text != NULL)
+	  if (star->kind == PT_SS_STAR_ALL)
 	    {
-	      pt_static_sql_add_edit (parser, list, list->tokens[i].start, list->tokens[i].end, text, -1);
+	      text = pt_static_sql_column_list (parser, star->columns, NULL, 0, star->qualify);
 	    }
-	  break;
-
-	case PT_SS_STAR_QUALIFIED:
-	  /* select qualifier.*: the qualifier can be a path of names (e.g. owner.class) */
-	  {
-	    int first = i;
-
-	    if (list->tokens[i].kind == PT_SS_TOKEN_PUNCT || !pt_static_sql_token_is (list, i + 1, '.')
-		|| !pt_static_sql_token_is (list, i + 2, '*'))
-	      {
-		list->failed = true;
-		return;
-	      }
-	    while (pt_static_sql_token_is (list, first - 1, '.') && first - 2 >= 0
-		   && list->tokens[first - 2].kind != PT_SS_TOKEN_PUNCT)
-	      {
-		first -= 2;
-	      }
-	    text = pt_static_sql_column_list (parser, star->columns, list->text + list->tokens[first].start,
-					      list->tokens[i].end - list->tokens[first].start, false);
-	    if (text != NULL)
-	      {
-		pt_static_sql_add_edit (parser, list, list->tokens[i + 2].start, list->tokens[i + 2].end, text, -1);
-	      }
-	  }
+	  else if (star->qualifier_start >= 0 && star->qualifier_start < star->qualifier_end
+		   && star->qualifier_end <= star->start)
+	    {
+	      text = pt_static_sql_column_list (parser, star->columns, list->text + star->qualifier_start,
+						star->qualifier_end - star->qualifier_start, false);
+	    }
 	  break;
 
 	case PT_SS_INSERT_COLUMNS:
 	case PT_SS_MERGE_INSERT_COLUMNS:
-	  /* insert into class values ...: the column list is added after the class name,
-	   * or after INSERT of "when not matched then insert values ..." */
+	  /* insert into class values ...: the column list is written after the class name (or the partition clause),
+	   * or in place of "()", and after INSERT of "when not matched then insert values ..." */
 	  {
 	    const char *columns = pt_static_sql_column_list (parser, star->columns, NULL, 0, false);
 
-	    /* insert into class partition (name) values ...: the name of the partition replaced the class name
-	     * (see pt_resolve_partition_spec ()), and the column list is added after the partition clause */
-	    if (star->kind == PT_SS_INSERT_COLUMNS && pt_static_sql_token_is (list, i - 1, '(')
-		&& pt_static_sql_token_is (list, i + 1, ')') && i - 2 >= 0
-		&& list->tokens[i - 2].kind == PT_SS_TOKEN_IDENT
-		&& pt_static_sql_token_equals (list->text, list->tokens[i - 2].start, list->tokens[i - 2].end,
-					       "partition"))
-	      {
-		i++;
-	      }
-
-	    if (columns != NULL && (list->tokens[i].kind != PT_SS_TOKEN_PUNCT || pt_static_sql_token_is (list, i, ')')))
+	    if (columns != NULL)
 	      {
 		char *buf = (char *) parser_alloc (parser, (int) strlen (columns) + 4);
 
 		if (buf != NULL)
 		  {
-		    sprintf (buf, " (%s)", columns);
+		    /* in place of "()", or after the class name */
+		    sprintf (buf, (star->start < star->end) ? "(%s)" : " (%s)", columns);
 		    text = buf;
-		    pt_static_sql_add_edit (parser, list, list->tokens[i].end, list->tokens[i].end, text, -1);
 		  }
 	      }
 	  }
@@ -17645,7 +17671,9 @@ pt_static_sql_expand_stars (PARSER_CONTEXT * parser, PT_STATIC_SQL_EDIT_LIST * l
       if (text == NULL)
 	{
 	  list->failed = true;
+	  return;
 	}
+      pt_static_sql_add_edit (parser, list, star->start, star->end, text, -1);
     }
 }
 
@@ -17664,6 +17692,22 @@ pt_static_sql_compare_edits (const void *a, const void *b)
 }
 
 /*
+ * pt_static_sql_host_var_text () - "?:N" for the host variable of index N
+ */
+static const char *
+pt_static_sql_host_var_text (PARSER_CONTEXT * parser, int index)
+{
+  char *hv = (char *) parser_alloc (parser, 16);
+
+  if (hv != NULL)
+    {
+      sprintf (hv, "?:%d", index);
+    }
+
+  return hv;
+}
+
+/*
  * pt_collect_static_sql_edits () - collect the edits of the original text of a PL/CSQL static SQL statement
  *   return: none
  *   parser(in):
@@ -17671,13 +17715,17 @@ pt_static_sql_compare_edits (const void *a, const void *b)
  *
  * Note: sets parser->static_sql_edit_status to 1 with the edits sorted by position,
  *	 or to -1 if the statement can not be expressed with text edits.
+ *	 The places of the edits are known by the parser: a PL/CSQL variable replaced with a host variable (see
+ *	 pt_parameterize_for_static_sql ()), the parts of the text recorded by the grammar (see
+ *	 pt_record_static_sql_range ()) and the column lists implied in the text (see pt_record_static_sql_star ()).
  */
 void
 pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   PT_STATIC_SQL_EDIT_LIST list;
-  int i, j;
-  int *seen_host_vars = NULL;
+  const PT_STATIC_SQL_RANGE *range;
+  int i;
+  bool *replaced = NULL;
   PT_NODE *query = NULL;
 
   if (parser->static_sql_edit_status != 0 || statement == NULL)
@@ -17691,19 +17739,71 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
       return;
     }
 
-  /* the text is tokenized with the parameters of the creator; the rewritten query is parsed again with those of the
-   * caller, as any other SQL (e.g. ansi_quotes, no_backslash_escapes, pipes_as_concat, default_week_format) */
   memset (&list, 0, sizeof (list));
   list.text = parser->original_buffer;
   list.text_len = (int) strlen (parser->original_buffer);
-  list.backslash_escapes = !prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES) && !parser->flag.strings_have_no_escapes;
-  list.ansi_quotes = prm_get_bool_value (PRM_ID_ANSI_QUOTES);
-  if (!pt_static_sql_tokenize (parser, &list))
+
+  if (parser->host_var_count > 0)
     {
-      return;
+      replaced = (bool *) parser_alloc (parser, parser->host_var_count * sizeof (bool));
+      if (replaced == NULL)
+	{
+	  return;
+	}
+      memset (replaced, 0, parser->host_var_count * sizeof (bool));
     }
 
-  (void) parser_walk_tree (parser, statement, pt_collect_static_sql_edits_pre, &list, NULL, NULL);
+  /* each PL/CSQL variable, also one that a rewrite removed from the tree (e.g. the ORDER BY of an IN subquery in a
+   * derived table, removed by the type check of the derived table during name resolution): the statement compiled
+   * again at runtime removes it again, and the caller binds it by its label */
+  for (i = 0; i < parser->host_var_count && parser->static_sql_host_vars != NULL; i++)
+    {
+      const PT_STATIC_SQL_HOST_VAR *pl_var;
+      const char *hv;
+
+      if (i >= parser->static_sql_host_var_count)
+	{
+	  break;
+	}
+      pl_var = &parser->static_sql_host_vars[i];
+      if (pl_var->label == NULL)
+	{
+	  /* a host variable written in the text ("?") */
+	  continue;
+	}
+      if (pl_var->start < 0 || pl_var->end <= pl_var->start || pl_var->end > list.text_len
+	  || (hv = pt_static_sql_host_var_text (parser, i)) == NULL)
+	{
+	  return;
+	}
+      pt_static_sql_add_edit (parser, &list, pl_var->start, pl_var->end, hv, i);
+      replaced[i] = true;
+    }
+
+  for (range = parser->static_sql_ranges; range != NULL && !list.failed; range = range->next)
+    {
+      if (range->kind != PT_SS_RANGE_ORDER_BY_NAME)
+	{
+	  continue;
+	}
+
+      /* the name of the select list item is a PL/CSQL variable or not */
+      for (i = 0; i < parser->host_var_count && parser->static_sql_host_vars != NULL; i++)
+	{
+	  if (i < parser->static_sql_host_var_count && parser->static_sql_host_vars[i].label != NULL
+	      && parser->static_sql_host_vars[i].end == range->ref_end)
+	    {
+	      const char *hv = pt_static_sql_host_var_text (parser, i);
+
+	      if (range->start < 0 || range->end <= range->start || range->end > list.text_len || hv == NULL)
+		{
+		  return;
+		}
+	      pt_static_sql_add_edit (parser, &list, range->start, range->end, hv, i);
+	      break;
+	    }
+	}
+    }
 
   if (!list.failed && PT_IS_QUERY (statement))
     {
@@ -17716,7 +17816,12 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
       if (query != NULL && query->info.query.into_list != NULL)
 	{
-	  pt_static_sql_remove_into (parser, &list, pt_length_of_list (query->info.query.into_list));
+	  range = pt_find_static_sql_range (parser, PT_SS_RANGE_INTO, query);
+	  if (range == NULL || range->start < 0 || range->end <= range->start || range->end > list.text_len)
+	    {
+	      return;
+	    }
+	  pt_static_sql_add_edit (parser, &list, range->start, range->end, " ", -1);
 	}
     }
 
@@ -17730,99 +17835,25 @@ pt_collect_static_sql_edits (PARSER_CONTEXT * parser, PT_NODE * statement)
       return;
     }
 
-  /* a PL/CSQL variable can be removed from the tree before this (e.g. the ORDER BY of an IN subquery in a derived
-   * table, removed by the type check of the derived table during name resolution): its position was recorded by
-   * pt_parameterize_for_static_sql (), so it is replaced there. the statement compiled again at runtime removes it
-   * again, and the caller binds it by its label */
-  if (parser->static_sql_host_vars != NULL)
-    {
-      for (i = 0; i < parser->host_var_count && !list.failed; i++)
-	{
-	  const PT_STATIC_SQL_HOST_VAR *pl_var = &parser->static_sql_host_vars[i];
-	  int start;
-	  char *hv;
-
-	  for (j = 0; j < list.count; j++)
-	    {
-	      if (list.edits[j].host_var_index == i)
-		{
-		  break;
-		}
-	    }
-	  if (j < list.count || pl_var->label == NULL || pl_var->end <= 0)
-	    {
-	      continue;
-	    }
-
-	  start = pt_static_sql_path_start (&list, pl_var->end, pl_var->label);
-	  if (start < 0 || (hv = (char *) parser_alloc (parser, 16)) == NULL)
-	    {
-	      return;
-	    }
-	  sprintf (hv, "?:%d", i);
-	  pt_static_sql_add_edit (parser, &list, start, pl_var->end, hv, i);
-	}
-      if (list.failed)
-	{
-	  return;
-	}
-    }
-
   if (list.count > 1)
     {
       qsort (list.edits, list.count, sizeof (PT_STATIC_SQL_EDIT), pt_static_sql_compare_edits);
-
-      /* the same edit can be collected more than once: an insertion, or a host variable copied by the parser
-       * (see pt_parameterize_for_static_sql ()) */
-      for (i = 1, j = 0; i < list.count; i++)
-	{
-	  if (list.edits[i].start == list.edits[j].start && list.edits[i].end == list.edits[j].end
-	      && list.edits[i].host_var_index == list.edits[j].host_var_index)
-	    {
-	      if (list.edits[i].host_var_index >= 0)
-		{
-		  /* a host variable edit has the text made from its index (see pt_collect_static_sql_edits_pre ()) */
-		  assert (strcmp (list.edits[i].text, list.edits[j].text) == 0);
-		  continue;
-		}
-	      if (strcmp (list.edits[i].text, list.edits[j].text) == 0)
-		{
-		  continue;
-		}
-	    }
-	  list.edits[++j] = list.edits[i];
-	}
-      list.count = j + 1;
     }
 
-  /* edits must not overlap, and every host variable must be replaced exactly once */
-  if (parser->host_var_count > 0)
+  /* edits must not overlap */
+  for (i = 1; i < list.count; i++)
     {
-      seen_host_vars = (int *) parser_alloc (parser, parser->host_var_count * sizeof (int));
-      if (seen_host_vars == NULL)
+      if (list.edits[i].start < list.edits[i - 1].end)
 	{
 	  return;
 	}
-      memset (seen_host_vars, 0, parser->host_var_count * sizeof (int));
     }
 
-  for (i = 0; i < list.count; i++)
-    {
-      if (i > 0 && list.edits[i].start < list.edits[i - 1].end)
-	{
-	  return;
-	}
-      if (list.edits[i].host_var_index >= 0)
-	{
-	  if (seen_host_vars[list.edits[i].host_var_index]++ != 0)
-	    {
-	      return;
-	    }
-	}
-    }
+  /* every host variable must be in the text: a host variable written in the text ("?") is not expected in a static
+   * SQL, whose host variables are its PL/CSQL variables */
   for (i = 0; i < parser->host_var_count; i++)
     {
-      if (seen_host_vars[i] != 1)
+      if (!replaced[i])
 	{
 	  return;
 	}
@@ -17990,7 +18021,7 @@ pt_trigger_text_qualify_function (PARSER_CONTEXT * parser, PT_TRIGGER_TEXT_INFO 
     {
       return;
     }
-  if (!jsp_is_exist_stored_procedure (name))
+  if (!jsp_is_existing_stored_procedure (name))
     {
       /* a lookup that failed leaves its error and does not tell the function is not a stored one */
       if (er_errid () != NO_ERROR)
@@ -18261,7 +18292,7 @@ pt_trigger_text_names_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       name = node->info.method_call.method_name;
       if (info->resolved && name != NULL && name->node_type == PT_NAME && name->info.name.original != NULL
 	  && strchr (name->info.name.original, '.') == NULL
-	  && (jsp_is_exist_stored_procedure (name->info.name.original) || er_errid () != NO_ERROR))
+	  && (jsp_is_existing_stored_procedure (name->info.name.original) || er_errid () != NO_ERROR))
 	{
 	  info->list.failed = true;
 	}
@@ -18327,6 +18358,121 @@ pt_trigger_text_depends_on_parameters (const PT_STATIC_SQL_EDIT_LIST * list)
     }
 
   return false;
+}
+
+/*
+ * pt_external_lob_function_name () - the function of BFILE/CFILE that a function of BLOB/CLOB was before CBRD-26929
+ *   return: name of the function, or NULL if the name is not one of them
+ *   name(in):
+ *   length(in): length of the name
+ */
+const char *
+pt_external_lob_function_name (const char *name, int length)
+{
+  static const char *const names[][2] = {
+    {"bit_to_blob", "bit_to_bfile"},
+    {"blob_from_file", "bfile_from_file"},
+    {"blob_length", "bfile_length"},
+    {"blob_to_bit", "bfile_to_bit"},
+    {"char_to_blob", "char_to_bfile"},
+    {"char_to_clob", "char_to_cfile"},
+    {"clob_from_file", "cfile_from_file"},
+    {"clob_length", "cfile_length"},
+    {"clob_to_char", "cfile_to_char"}
+  };
+
+  for (size_t i = 0; i < sizeof (names) / sizeof (names[0]); i++)
+    {
+      if (pt_static_sql_token_equals (name, 0, length, names[i][0]))
+	{
+	  return names[i][1];
+	}
+    }
+
+  return NULL;
+}
+
+/*
+ * pt_text_with_external_lob_names () - the text of a PL/CSQL block with BLOB, CLOB and their functions as BFILE, CFILE
+ *                                      and theirs (see read_blob_clob_as_external)
+ *   return: the text, or NULL if out of memory
+ *   parser(in):
+ *   text(in):
+ *
+ * Note: only a call of a function and the type of a CAST are changed. A string literal is not, even when it is a
+ *       dynamic SQL.
+ */
+char *
+pt_text_with_external_lob_names (PARSER_CONTEXT * parser, const char *text)
+{
+  PT_STATIC_SQL_EDIT_LIST list;
+  char *result, *p;
+  int i, copied = 0;
+
+  /* the lexical options are those of the lexer of PL/CSQL */
+  memset (&list, 0, sizeof (list));
+  list.text = text;
+  list.text_len = (int) strlen (text);
+  list.backslash_escapes = false;
+  list.ansi_quotes = true;
+
+  if (!pt_static_sql_tokenize (parser, &list))
+    {
+      return NULL;
+    }
+
+  /* a name gets longer by one character */
+  result = (char *) parser_alloc (parser, list.text_len + list.token_count + 1);
+  if (result == NULL)
+    {
+      return NULL;
+    }
+
+  p = result;
+  for (i = 0; i < list.token_count; i++)
+    {
+      const PT_STATIC_SQL_TOKEN *token = &list.tokens[i];
+      const char *name = NULL;
+
+      if (token->kind == PT_SS_TOKEN_PUNCT || text[token->start] == '\'')
+	{
+	  continue;
+	}
+
+      if (pt_static_sql_token_is (&list, i + 1, '('))
+	{
+	  if (!pt_static_sql_token_is (&list, i - 1, '.'))
+	    {
+	      name = pt_external_lob_function_name (text + token->start, token->end - token->start);
+	    }
+	}
+      else if (token->kind == PT_SS_TOKEN_IDENT && pt_static_sql_token_is (&list, i + 1, ')')
+	       && i > 0 && token[-1].kind == PT_SS_TOKEN_IDENT
+	       && pt_static_sql_token_equals (text, token[-1].start, token[-1].end, "as"))
+	{
+	  if (pt_static_sql_token_equals (text, token->start, token->end, "blob"))
+	    {
+	      name = "bfile";
+	    }
+	  else if (pt_static_sql_token_equals (text, token->start, token->end, "clob"))
+	    {
+	      name = "cfile";
+	    }
+	}
+
+      if (name != NULL)
+	{
+	  memcpy (p, text + copied, token->start - copied);
+	  p += token->start - copied;
+	  strcpy (p, name);
+	  p += strlen (name);
+	  copied = token->end;
+	  parser->flag.has_blob_clob_as_external = 1;
+	}
+    }
+  strcpy (p, text + copied);
+
+  return result;
 }
 
 /*
@@ -18506,38 +18652,4 @@ pt_trigger_text_is_update_object (const char *text)
 
   return (pt_static_sql_next_token (&list, end, &start, &end) == PT_SS_TOKEN_IDENT
 	  && pt_static_sql_token_equals (text, start, end, "object"));
-}
-
-/*
- * pt_keep_static_sql_tree () - keep what the rewritten query of a PL/CSQL static SQL needs from the statement right
- *				after name resolution
- *   return: none
- *   parser(in):
- *   statement(in): the statement right after name resolution
- *
- * Note: an INSERT on a view is printed before view translation. The translated tree does not always print as a
- *	 statement that compiles again (the assignments of an ON DUPLICATE KEY UPDATE still name the view), and the
- *	 DEFAULTs of the view, evaluated after the rows of the source, can not be written in its text.
- */
-void
-pt_keep_static_sql_tree (PARSER_CONTEXT * parser, PT_NODE * statement)
-{
-  unsigned int save_custom;
-  PT_NODE *entity;
-
-  if (statement == NULL || statement->node_type != PT_INSERT || statement->info.insert.spec == NULL)
-    {
-      return;
-    }
-
-  entity = statement->info.insert.spec->info.spec.entity_name;
-  if (statement->info.insert.default_values != NULL
-      || (entity != NULL && entity->node_type == PT_NAME && entity->info.name.db_object != NULL
-	  && db_is_vclass (entity->info.name.db_object) > 0))
-    {
-      save_custom = parser->custom_print;
-      parser->custom_print |= PT_CONVERT_RANGE | PT_PRINT_ALIAS;
-      parser->static_sql_untranslated_text = parser_print_tree (parser, statement);
-      parser->custom_print = save_custom;
-    }
 }

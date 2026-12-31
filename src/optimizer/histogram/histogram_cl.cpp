@@ -386,7 +386,8 @@ analyze_classes_multi_by_reservoir (THREAD_ENTRY *thread_p, const char *tbl_name
   int error =
 	  histogram_build_multi_by_reservoir_request (class_oid, n, attr_ids.data (), attr_types.data (),
 	      attr_unique.data (), max_number_of_buckets, 0, with_fullscan, sample_seed, null_freqs.data (),
-	      blobs.data (), blob_lens.data (), ndvs.data (), &total_rows, out_pages_seen, out_pages_kept);
+	      blobs.data (), blob_lens.data (), ndvs.data (), &total_rows, out_pages_seen, out_pages_kept,
+	      out_ndv_info);
   if (error != NO_ERROR)
     {
       for (int i = 0; i < n; i++)
@@ -758,7 +759,6 @@ struct bind_refresh_spec
 
 struct bind_refresh_ctx
 {
-  std::vector<UINTPTR> priced;	/* specs whose columns a fingerprint prices with a value */
   std::vector<bind_refresh_spec> specs;
   std::vector<std::pair<DB_OBJECT *, bool>> checked;	/* class, and whether its check succeeded */
   bool failed;			/* a scratch allocation failed: refresh nothing */
@@ -877,100 +877,110 @@ bind_refresh_check_class (bind_refresh_ctx *ctx, DB_OBJECT *classop)
   return ok;
 }
 
-/* collect the specs whose columns the fingerprint prices with a value: the predicates bind_term_walk ()
- * prices (histogram_split_hv_range (), histogram_split_hv_predicate ()). Only their classes are checked;
- * a statement without one is not checked at all */
-static PT_NODE *
-bind_refresh_priced_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+/* the predicates of a statement that a fingerprint prices with a value, and the specs of their columns, both in
+ * tree order */
+struct bind_priced_nodes
 {
-  bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
-  PT_NODE *name = NULL;
+  std::vector<PT_NODE *> terms;	/* what histogram_split_hv_range () or histogram_split_hv_predicate () takes */
+  std::vector<PT_NODE *> specs;	/* with a class list; only those of a priced column once the walk is over */
+  bool failed;			/* a scratch allocation failed: the lists are not complete */
+};
 
-  if (!histogram_split_hv_range (parser, node, &name) && !histogram_split_hv_predicate (parser, node, &name, NULL,
-      NULL))
-    {
-      return node;
-    }
-  if (name != NULL && name->node_type == PT_DOT_)
-    {
-      name = pt_get_end_path_node (name);
-    }
-  if (name == NULL || name->node_type != PT_NAME)
-    {
-      return node;
-    }
-  for (UINTPTR id : ctx->priced)
-    {
-      if (id == name->info.name.spec_id)
-	{
-	  return node;
-	}
-    }
+static PT_NODE *
+bind_priced_nodes_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+{
+  bind_priced_nodes *found = (bind_priced_nodes *) arg;
+
   try
     {
-      ctx->priced.push_back (name->info.name.spec_id);
+      if (node->node_type == PT_SPEC)
+	{
+	  if (node->info.spec.flat_entity_list != NULL)
+	    {
+	      found->specs.push_back (node);
+	    }
+	}
+      else if (histogram_split_hv_range (parser, node, NULL)
+	       || histogram_split_hv_predicate (parser, node, NULL, NULL, NULL))
+	{
+	  found->terms.push_back (node);
+	}
     }
   catch (const std::bad_alloc &)
     {
-      ctx->failed = true;
+      found->failed = true;
       *continue_walk = PT_STOP_WALK;
     }
   return node;
 }
 
-/* bring the class cache of every class the statement reads up to the statistics on the server, and
- * remember for each spec its class list for the name walk */
-static PT_NODE *
-bind_refresh_class_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_walk)
+/* find the predicates and the specs in one walk. Only the classes of these specs are checked by the refresh; a
+ * statement without a priced predicate is not checked at all */
+static void
+bind_find_priced_nodes (PARSER_CONTEXT *parser, PT_NODE *statement, bind_priced_nodes &found)
 {
-  bind_refresh_ctx *ctx = (bind_refresh_ctx *) arg;
-  bind_refresh_spec spec;
-  std::size_t i;
-
-  if (node == NULL || node->node_type != PT_SPEC || node->info.spec.flat_entity_list == NULL)
+  found.failed = false;
+  (void) parser_walk_tree (parser, statement, bind_priced_nodes_walk, &found, NULL, NULL);
+  if (found.failed)
     {
-      return node;
+      return;
     }
-  for (i = 0; i < ctx->priced.size (); i++)
+
+  std::size_t kept = 0;
+  for (PT_NODE *spec : found.specs)
     {
-      if (ctx->priced[i] == node->info.spec.id)
+      for (PT_NODE *term : found.terms)
 	{
-	  break;
+	  PT_NODE *name = NULL;
+
+	  if (!histogram_split_hv_range (parser, term, &name))
+	    {
+	      (void) histogram_split_hv_predicate (parser, term, &name, NULL, NULL);
+	    }
+	  if (name != NULL && name->info.name.spec_id == spec->info.spec.id)
+	    {
+	      found.specs[kept++] = spec;
+	      break;
+	    }
 	}
     }
-  if (i == ctx->priced.size ())
-    {
-      /* no column of this spec is priced with a value */
-      return node;
-    }
+  found.specs.resize (kept);
+}
 
-  spec.spec_id = node->info.spec.id;
-  spec.classes = node->info.spec.flat_entity_list;
-  spec.refreshed = true;
+/* bring the class cache of every class of a priced spec up to the statistics on the server, and remember for
+ * each spec its class list for the name walk */
+static void
+bind_refresh_classes (bind_refresh_ctx *ctx, PT_NODE *const *spec_nodes, int n_specs)
+{
   try
     {
-      for (PT_NODE *c = spec.classes; c != NULL; c = c->next)
+      for (int i = 0; i < n_specs; i++)
 	{
-	  if (c->node_type != PT_NAME || c->info.name.db_object == NULL
-	      || !bind_refresh_check_class (ctx, c->info.name.db_object))
+	  bind_refresh_spec spec;
+
+	  spec.spec_id = spec_nodes[i]->info.spec.id;
+	  spec.classes = spec_nodes[i]->info.spec.flat_entity_list;
+	  spec.refreshed = true;
+	  for (PT_NODE *c = spec.classes; c != NULL; c = c->next)
 	    {
-	      spec.refreshed = false;
+	      if (c->node_type != PT_NAME || c->info.name.db_object == NULL
+		  || !bind_refresh_check_class (ctx, c->info.name.db_object))
+		{
+		  spec.refreshed = false;
+		}
+	      if (ctx->aborted)
+		{
+		  return;
+		}
 	    }
-	  if (ctx->aborted)
-	    {
-	      *continue_walk = PT_STOP_WALK;
-	      return node;
-	    }
+	  ctx->specs.push_back (spec);
 	}
-      ctx->specs.push_back (spec);
     }
   catch (const std::bad_alloc &)
     {
       /* the check is optional: without memory for its bookkeeping, price with the copies as they are */
       ctx->failed = true;
-      *continue_walk = PT_STOP_WALK;
     }
-  return node;
 }
 
 /* the histogram the optimizer would attach to the column now: qo_get_attr_info () goes over the spec's
@@ -1091,16 +1101,12 @@ bind_refresh_name_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *c
  * reach the fingerprint within that time (0 checks at every fingerprint).
  */
 static void
-bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refresh_ctx &ctx, BIND_TERM_MEMO *memo)
+bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, PT_NODE *const *spec_nodes, int n_specs,
+			 bind_refresh_ctx &ctx, BIND_TERM_MEMO *memo)
 {
   ctx.failed = false;
   ctx.aborted = false;
-  (void) parser_walk_tree (parser, statement, bind_refresh_priced_walk, &ctx, NULL, NULL);
-  if (ctx.failed || ctx.priced.empty ())
-    {
-      return;
-    }
-  (void) parser_walk_tree (parser, statement, bind_refresh_class_walk, &ctx, NULL, NULL);
+  bind_refresh_classes (&ctx, spec_nodes, n_specs);
   if (ctx.failed || ctx.aborted || ctx.specs.empty ())
     {
       return;
@@ -1121,6 +1127,34 @@ bind_refresh_histograms (PARSER_CONTEXT *parser, PT_NODE *statement, bind_refres
 /* the checked specs of the statement being fingerprinted, for the probes of a column the compile did
  * not annotate (histogram_init_reader_from_lhs ()); NULL outside bind_term_vector () */
 static CUB_THREAD_LOCAL_PSR const bind_refresh_ctx *bind_fp_active_refresh = NULL;
+
+/* what the statement being fingerprinted remembers of its last fingerprint; NULL outside bind_term_vector () */
+static CUB_THREAD_LOCAL_PSR BIND_TERM_MEMO *bind_fp_active_memo = NULL;
+
+/* the sums of a histogram do not move with the values: give the reader those of the last execution, or compute
+ * them now and remember them.
+ * histogram (in): the copy on the statement's column. It is never freed nor written while the statement lives, so
+ * its address tells it apart; the class cache's own blob is not such a copy */
+static void
+bind_reuse_histogram_sums (const DB_VALUE *histogram, hist::HistogramReader &reader)
+{
+  BIND_TERM_MEMO *memo = bind_fp_active_memo;
+  int i;
+
+  for (i = 0; i < BIND_WATCH_MAX_TERMS && memo->sum_histogram[i] != NULL; i++)
+    {
+      if (memo->sum_histogram[i] == histogram)
+	{
+	  reader.set_aggregates (memo->sum_nonmcv_distinct[i], memo->sum_mcv_freq[i]);
+	  return;
+	}
+    }
+  i = memo->next_sum;
+  memo->sum_histogram[i] = const_cast<DB_VALUE *> (histogram);
+  memo->sum_nonmcv_distinct[i] = reader.nonmcv_distinct ();
+  memo->sum_mcv_freq[i] = reader.mcv_total_frequency ();
+  memo->next_sum = (i + 1) % BIND_WATCH_MAX_TERMS;
+}
 
 /* the histogram of a column without an annotation, chosen as the optimizer chooses it among the classes
  * of its spec. false when the spec is not one the refresh checked: the caller then reads the class cache
@@ -1213,6 +1247,10 @@ histogram_init_reader_from_lhs (PT_NODE *lhs, hist::HistogramReader &reader)
       return false;
     }
 
+  if (bind_fp_active_memo != NULL && histogram_value == lhs->info.name.histogram)
+    {
+      bind_reuse_histogram_sums (histogram_value, reader);
+    }
   return true;
 }
 
@@ -4493,7 +4531,11 @@ histogram_stmt_has_histogram_hv_predicate (PARSER_CONTEXT *parser, PT_NODE *stat
       return false;
     }
 
-  bind_refresh_histograms (parser, statement, refresh, NULL);
+  bind_priced_nodes found;
+
+  bind_find_priced_nodes (parser, statement, found);
+  bind_refresh_histograms (parser, statement, found.specs.data (), found.failed ? 0 : (int) found.specs.size (),
+			   refresh, NULL);
   bind_refresh_last_aborted = refresh.aborted;
   if (refresh.aborted)
     {
@@ -4889,6 +4931,22 @@ bind_term_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continue_
   return node;
 }
 
+#if !defined (NDEBUG)
+/* are the kept predicates and specs those a walk finds now? */
+static bool
+bind_kept_nodes_hold (PARSER_CONTEXT *parser, PT_NODE *statement, const BIND_TERM_MEMO *memo)
+{
+  bind_priced_nodes found;
+
+  bind_find_priced_nodes (parser, statement, found);
+  return found.failed
+	 || (found.terms.size () == (std::size_t) memo->n_term_nodes
+	     && found.specs.size () == (std::size_t) memo->n_spec_nodes
+	     && std::equal (found.terms.begin (), found.terms.end (), memo->term_node)
+	     && std::equal (found.specs.begin (), found.specs.end (), memo->spec_node));
+}
+#endif
+
 /* price every predicate under the current values, in tree order. false = nothing priceable,
  * which the caller reads as "stop watching". */
 static bool
@@ -4901,8 +4959,42 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
   ctx->count = 0;
 
   bind_refresh_ctx refresh;
+  bind_priced_nodes found;
+  PT_NODE *const *terms, *const *specs;
+  int n_terms, n_specs;
 
-  bind_refresh_histograms (parser, statement, refresh, memo);
+  found.failed = false;
+  if (memo != NULL && memo->tree_changes != 0 && memo->tree_changes == parser_tree_change_count (parser))
+    {
+      /* the tree is the one of the last execution */
+      terms = memo->term_node;
+      n_terms = memo->n_term_nodes;
+      specs = memo->spec_node;
+      n_specs = memo->n_spec_nodes;
+      assert (bind_kept_nodes_hold (parser, statement, memo));
+    }
+  else
+    {
+      bind_find_priced_nodes (parser, statement, found);
+      terms = found.terms.data ();
+      n_terms = (int) found.terms.size ();
+      specs = found.specs.data ();
+      n_specs = found.failed ? 0 : (int) found.specs.size ();
+      if (memo != NULL)
+	{
+	  memo->tree_changes = 0;
+	  if (!found.failed && n_terms <= BIND_WATCH_MAX_TERMS && n_specs <= BIND_WATCH_MAX_TERMS)
+	    {
+	      std::copy (terms, terms + n_terms, memo->term_node);
+	      std::copy (specs, specs + n_specs, memo->spec_node);
+	      memo->n_term_nodes = n_terms;
+	      memo->n_spec_nodes = n_specs;
+	      memo->tree_changes = parser_tree_change_count (parser);
+	    }
+	}
+    }
+
+  bind_refresh_histograms (parser, statement, specs, n_specs, refresh, memo);
   bind_refresh_last_aborted = refresh.aborted;
   if (refresh.aborted)
     {
@@ -4914,12 +5006,27 @@ bind_term_vector (PARSER_CONTEXT *parser, PT_NODE *statement, bind_term_ctx *ctx
   bind_fp_active_parser = parser;
   bind_fp_active_statement = statement;
   bind_fp_active_refresh = &refresh;
+  bind_fp_active_memo = memo;
 
-  (void) parser_walk_tree (parser, statement, bind_term_walk, ctx, NULL, NULL);
+  if (found.failed)
+    {
+      /* no memory for the lists: price from the tree */
+      (void) parser_walk_tree (parser, statement, bind_term_walk, ctx, NULL, NULL);
+    }
+  else
+    {
+      for (int i = 0; i < n_terms; i++)
+	{
+	  int unused = PT_CONTINUE_WALK;
+
+	  (void) bind_term_walk (parser, terms[i], ctx, &unused);
+	}
+    }
 
   bind_fp_active_parser = NULL;
   bind_fp_active_statement = NULL;
   bind_fp_active_refresh = NULL;
+  bind_fp_active_memo = NULL;
 
   return ctx->count > 0;
 }
@@ -5169,7 +5276,9 @@ struct bind_target_term
 {
   UINTPTR spec_id;
   PT_NODE *name;
-  bool equality;
+  bool equality;		/* some predicate on the column is an equality */
+  bool all_equality;		/* every predicate on the column is an equality */
+  int values;			/* the values those equalities compare it with (the elements of an IN list) */
   bool has_mcv;
 };
 
@@ -5177,6 +5286,7 @@ struct bind_target_ctx
 {
   PARSER_CONTEXT *parser;
   int specs;			/* specs over real classes anywhere in the statement, subqueries included */
+  bool ordered;			/* some query of the statement groups, orders or limits its rows */
   int terms;
   bind_target_term term[BIND_WATCH_MAX_TERMS];
 };
@@ -5193,8 +5303,9 @@ bind_target_column_has_mcv (PT_NODE *name)
   return reader.mcv_count () > 0;
 }
 
+/* values (in): how many values an equality compares the column with; not read for another predicate */
 static void
-bind_target_add (bind_target_ctx *ctx, PT_NODE *name, bool equality)
+bind_target_add (bind_target_ctx *ctx, PT_NODE *name, bool equality, int values)
 {
   int i;
 
@@ -5211,6 +5322,8 @@ bind_target_add (bind_target_ctx *ctx, PT_NODE *name, bool equality)
 	  && intl_identifier_casecmp (ctx->term[i].name->info.name.original, name->info.name.original) == 0)
 	{
 	  ctx->term[i].equality = ctx->term[i].equality || equality;
+	  ctx->term[i].all_equality = ctx->term[i].all_equality && equality;
+	  ctx->term[i].values += values;
 	  return;
 	}
     }
@@ -5219,6 +5332,8 @@ bind_target_add (bind_target_ctx *ctx, PT_NODE *name, bool equality)
   ctx->term[i].spec_id = name->info.name.spec_id;
   ctx->term[i].name = name;
   ctx->term[i].equality = equality;
+  ctx->term[i].all_equality = equality;
+  ctx->term[i].values = values;
   ctx->term[i].has_mcv = bind_target_column_has_mcv (name);
 }
 
@@ -5240,16 +5355,28 @@ bind_target_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continu
       return node;
     }
 
+  if ((node->node_type == PT_SELECT
+       && (node->info.query.q.select.group_by != NULL || node->info.query.order_by != NULL
+	   || node->info.query.limit != NULL || node->info.query.orderby_for != NULL
+	   || node->info.query.all_distinct == PT_DISTINCT))
+      || (node->node_type == PT_UPDATE && node->info.update.order_by != NULL))
+    {
+      ctx->ordered = true;
+      return node;
+    }
+
   if (histogram_split_hv_range (parser, node, &name))
     {
       PT_NODE *r;
       bool equality = false;
+      int values = 0;
 
       for (r = node->info.expr.arg2; r != NULL; r = r->or_next)
 	{
 	  if (r->node_type == PT_EXPR && r->info.expr.op == PT_BETWEEN_EQ_NA)
 	    {
 	      equality = true;
+	      values++;
 	    }
 	  else
 	    {
@@ -5257,7 +5384,7 @@ bind_target_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continu
 	      break;
 	    }
 	}
-      bind_target_add (ctx, name, equality);
+      bind_target_add (ctx, name, equality, values);
       return node;
     }
 
@@ -5265,7 +5392,7 @@ bind_target_walk (PARSER_CONTEXT *parser, PT_NODE *node, void *arg, int *continu
     {
       /* an aggregate equal to a value does not pin the column's rows */
       bind_target_add (ctx, name, node->info.expr.op == PT_EQ && node->info.expr.arg1->node_type != PT_FUNCTION
-		       && node->info.expr.arg2->node_type != PT_FUNCTION);
+		       && node->info.expr.arg2->node_type != PT_FUNCTION, 1);
     }
   return node;
 }
@@ -5346,10 +5473,74 @@ bind_target_spec_is_unique_pinned (PARSER_CONTEXT *parser, PT_NODE *statement, b
   return false;
 }
 
+/* can the values of this predicate move the plan of a statement over one table? The table is read by a scan of it
+ * or through one of its indexes, and what the values move is the rows the predicate keeps:
+ *   - equalities whose most common value keeps fewer than BIND_WATCH_ROW_FLOOR rows never leave the range where two
+ *     fingerprints are taken as the same (bind_fingerprint_distance ()): the statement would check its values for a
+ *     second plan it cannot get;
+ *   - without an index on the column, the table is scanned whatever the values are, unless another index gives the
+ *     rows in an order the statement asks for: whether that saves more than the scan does depends on the rows kept.
+ * An answer of true for a predicate that moves nothing only widens the watch. */
+static bool
+bind_target_moves_single_table_plan (PARSER_CONTEXT *parser, PT_NODE *statement, const bind_target_ctx *ctx,
+				     const bind_target_term *term)
+{
+  hist::HistogramReader reader;
+  const char *class_name;
+  DB_OBJECT *classop;
+  SM_CLASS_CONSTRAINT *c;
+
+  if (term->all_equality && histogram_init_reader_from_lhs (term->name, reader))
+    {
+      double max_freq = 0.0;
+      std::uint32_t i;
+
+      for (i = 0; i < reader.mcv_count (); i++)
+	{
+	  max_freq = MAX (max_freq, reader.mcv_freq (i));
+	}
+      if (max_freq * static_cast<double> (reader.total_rows ()) * term->values < BIND_WATCH_ROW_FLOOR)
+	{
+	  return false;
+	}
+    }
+
+  if (ctx->ordered)
+    {
+      return true;
+    }
+  class_name = histogram_spec_class_name (parser, statement, term->name);
+  classop = (class_name != NULL) ? db_find_class (class_name) : NULL;
+  if (classop == NULL)
+    {
+      er_clear ();
+      return true;
+    }
+  for (c = sm_class_constraints (classop); c != NULL; c = c->next)
+    {
+      SM_ATTRIBUTE **att;
+
+      if (!SM_IS_CONSTRAINT_INDEX_FAMILY (c->type) || c->attributes == NULL)
+	{
+	  continue;
+	}
+      for (att = c->attributes; *att != NULL; att++)
+	{
+	  if (term->name->info.name.original != NULL
+	      && intl_identifier_casecmp (term->name->info.name.original, (*att)->header.name) == 0)
+	    {
+	      return true;
+	    }
+	}
+    }
+  return false;
+}
+
 bool
 histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement)
 {
   bind_target_ctx ctx;
+  bool found = false;
   int i;
 
   /* judged whether or not this session has the feature on: the flag lives in the cached plan,
@@ -5362,6 +5553,7 @@ histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement)
     }
   ctx.parser = parser;
   ctx.specs = 0;
+  ctx.ordered = false;
   ctx.terms = 0;
 
   /* the MCV test below reads the column's histogram; give the probes the statement so a column
@@ -5371,23 +5563,13 @@ histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement)
 
   (void) parser_walk_tree (parser, statement, bind_target_walk, &ctx, NULL, NULL);
 
-  bind_fp_active_parser = NULL;
-  bind_fp_active_statement = NULL;
-
-  /* single-table queries are out of scope by contract: their worst case is a full scan, so the
-   * table bounds the damage, while a join's error multiplies at every probe with no bound.
-   * The specs are counted over the whole statement, subqueries included: an IN or EXISTS
-   * subquery is usually rewritten into a join, and a correlated one runs once per outer row, so
-   * it multiplies the error just the same (a server-side UPDATE or DELETE has a single target
-   * table and reaches the others only that way). An uncorrelated scalar subquery is counted too;
-   * that only widens the watch. Use the hint when a single-table statement really needs
-   * watching. */
-  if (ctx.specs < 2 || ctx.terms == 0)
-    {
-      return false;
-    }
-
-  for (i = 0; i < ctx.terms; i++)
+  /* the specs are counted over the whole statement, subqueries included: an IN or EXISTS subquery is usually
+   * rewritten into a join, and a correlated one runs once per outer row (a server-side UPDATE or DELETE has a
+   * single target table and reaches the others only that way). A join is watched for any column with most-common
+   * values: its error multiplies at every probe. A statement over one table is watched only where the values can
+   * choose between two ways to read it (bind_target_moves_single_table_plan ()): a plan of a rare value reads most
+   * of the table through the index for a common one, many times the cost of a scan (CBRD-29324). */
+  for (i = 0; i < ctx.terms && ctx.specs > 0 && !found; i++)
     {
       /* without most-common values the estimate does not move with the value, so watching the
        * column would cost without ever finding anything */
@@ -5395,17 +5577,16 @@ histogram_bind_watch_candidate (PARSER_CONTEXT *parser, PT_NODE *statement)
 	{
 	  continue;
 	}
-      /* a heuristic: a failed class lookup answers "not pinned", which only widens the watch */
+      /* heuristics: a failed class lookup answers "moves the plan" and "not pinned", which only widens the watch */
       er_stack_push ();
-      bool pinned = bind_target_spec_is_unique_pinned (parser, statement, &ctx, ctx.term[i].spec_id);
+      found = (ctx.specs > 1 || bind_target_moves_single_table_plan (parser, statement, &ctx, &ctx.term[i]))
+	      && !bind_target_spec_is_unique_pinned (parser, statement, &ctx, ctx.term[i].spec_id);
       er_stack_pop ();
-      if (pinned)
-	{
-	  continue;
-	}
-      return true;
     }
-  return false;
+
+  bind_fp_active_parser = NULL;
+  bind_fp_active_statement = NULL;
+  return found;
 }
 
 /*===========================================================================*/

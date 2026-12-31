@@ -94,5 +94,7 @@ extern FN_RETURN fn_stream_read_open (SOCKET sock_fd, int argc, void **argv, T_N
 				      T_REQ_INFO * req_info);
 extern FN_RETURN fn_stream_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
 extern FN_RETURN fn_stream_release (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ_INFO * req_info);
+extern FN_RETURN fn_internal_lob_read (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf,
+				       T_REQ_INFO * req_info);
 
 #endif /* _CAS_FUNCTION_H_ */
