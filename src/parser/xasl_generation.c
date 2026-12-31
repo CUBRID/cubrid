@@ -5612,7 +5612,7 @@ pt_to_aggregate (PARSER_CONTEXT * parser, PT_NODE * select_node, OUTPTR_LIST * o
    * term was added or the column carries a NOT NULL constraint. That both confirms the query
    * is a safe single-column MIN/MAX candidate and rules out the leading NULL keys that would
    * otherwise be returned as a wrong result (CBRD-24890). */
-  if (!select_node->info.query.q.select.group_by && !select_node->info.query.order_by
+  if (plan != NULL && !select_node->info.query.q.select.group_by && !select_node->info.query.order_by
       && !select_node->info.query.orderby_for && from->next == NULL
       && PT_SELECT_INFO_IS_FLAGED (select_node, PT_SELECT_INFO_MINMAX_NULL_FILTERED))
     {
