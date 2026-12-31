@@ -7789,7 +7789,8 @@ struct alignas (64) shmem_limit_line
   size_t dba_reserve_bytes;
   size_t rv_reserve_bytes;
   uint32_t rv_reserve_waiters;
-  uint32_t rv_wait_pad;
+  uint32_t hard_limit;
+  uint64_t reclaim_epoch;
   uint64_t eviction_count;
   uint64_t evict_gen_a;
   uint64_t evict_wait_count;
@@ -7801,7 +7802,7 @@ struct alignas (64) shmem_limit_line
 };
 
 static shmem_shard_t g_shared_shards[SHMEM_MAX_TOTAL_SHARDS];
-static shmem_limit_line g_shmem_limit = { 0, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0, 0U, 0 };
+static shmem_limit_line g_shmem_limit = { 0, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0ULL, 0, 0U, 0 };
 
 static shmem_evict_cb_t g_shmem_evict_cb = NULL;
 static shmem_evictable_cb_t g_shmem_evictable_cb = NULL;
@@ -7994,6 +7995,12 @@ shmem_tcache_flush_all (shmem_tcache_t * tc)
     }
 }
 
+static inline uint64_t
+shmem_get_reclaim_epoch (void)
+{
+  return __atomic_load_n (&g_shmem_limit.reclaim_epoch, __ATOMIC_RELAXED);
+}
+
 #if defined (SERVER_MODE)
 void
 shmem_tcache_flush (shmem_tcache_t * tc)
@@ -8003,7 +8010,7 @@ shmem_tcache_flush (shmem_tcache_t * tc)
       return;
     }
   shmem_tcache_flush_all (tc);
-  tc->seen_reclaim_epoch = memseg_get_reclaim_epoch ();
+  tc->seen_reclaim_epoch = shmem_get_reclaim_epoch ();
 }
 
 void
@@ -8051,7 +8058,7 @@ shmem_tcache_get (void)
     {
       return NULL;
     }
-  tc->seen_reclaim_epoch = memseg_get_reclaim_epoch ();
+  tc->seen_reclaim_epoch = shmem_get_reclaim_epoch ();
   pthread_mutex_lock (&g_shared_tcache_list_lock);
   tc->prev = NULL;
   tc->next = g_shared_tcache_list;
@@ -8140,10 +8147,11 @@ shmem_get_non_preaccounted_held_bytes (void)
 }
 
 void
-shmem_set_budget (size_t min_required_bytes, size_t limit_bytes)
+shmem_set_budget (size_t min_required_bytes, size_t limit_bytes, bool hard_limit)
 {
   __atomic_store_n (&g_shmem_limit.min_required_bytes, min_required_bytes, __ATOMIC_RELEASE);
   __atomic_store_n (&g_shmem_limit.limit_bytes, limit_bytes, __ATOMIC_RELEASE);
+  __atomic_store_n (&g_shmem_limit.hard_limit, hard_limit ? 1U : 0U, __ATOMIC_RELEASE);
   __atomic_store_n (&g_shmem_limit.proactive_last_held, 0, __ATOMIC_RELAXED);
   __atomic_store_n (&g_shmem_limit.proactive_last_ns, 0ULL, __ATOMIC_RELAXED);
 }
@@ -8158,6 +8166,12 @@ size_t
 shmem_get_limit_bytes (void)
 {
   return __atomic_load_n (&g_shmem_limit.limit_bytes, __ATOMIC_ACQUIRE);
+}
+
+bool
+shmem_is_hard_limit (void)
+{
+  return __atomic_load_n (&g_shmem_limit.hard_limit, __ATOMIC_ACQUIRE) != 0U;
 }
 
 void
@@ -8360,6 +8374,51 @@ shmem_get_evict_wait_stats (uint64_t * wait_count, uint64_t * wait_usecs)
     }
 }
 
+static void
+shmem_maybe_wake_proactive (int64_t next, size_t limit)
+{
+  size_t step = limit / 64U;
+  if (step < (size_t) 4U * 1024U * 1024U)
+    {
+      step = (size_t) 4U *1024U * 1024U;
+    }
+  int64_t last_held = __atomic_load_n (&g_shmem_limit.proactive_last_held, __ATOMIC_RELAXED);
+  bool fire = (last_held == 0 || (uint64_t) next >= (uint64_t) last_held + step);
+  uint64_t now_ns = 0ULL;
+  if (!fire)
+    {
+      struct timespec ts;
+      if (clock_gettime (CLOCK_MONOTONIC, &ts) == 0)
+	{
+	  now_ns = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+	  uint64_t last_ns = __atomic_load_n (&g_shmem_limit.proactive_last_ns, __ATOMIC_RELAXED);
+	  if (now_ns >= last_ns + 1000000000ULL)
+	    {
+	      fire = true;
+	    }
+	}
+    }
+  if (fire)
+    {
+      shmem_evict_cb_t cb = __atomic_load_n (&g_shmem_evict_cb, __ATOMIC_ACQUIRE);
+      if (cb != NULL && __atomic_load_n (&g_shmem_evict_tid, __ATOMIC_RELAXED) != memseg_self_tid ()
+	  && __atomic_exchange_n (&g_shmem_limit.proactive_pending, 1U, __ATOMIC_ACQ_REL) == 0U)
+	{
+	  if (now_ns == 0ULL)
+	    {
+	      struct timespec ts;
+	      if (clock_gettime (CLOCK_MONOTONIC, &ts) == 0)
+		{
+		  now_ns = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+		}
+	    }
+	  __atomic_store_n (&g_shmem_limit.proactive_last_held, next, __ATOMIC_RELAXED);
+	  __atomic_store_n (&g_shmem_limit.proactive_last_ns, now_ns, __ATOMIC_RELAXED);
+	  (void) cb (false, 0ULL, 0U);
+	}
+    }
+}
+
 static bool
 shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve)
 {
@@ -8368,6 +8427,29 @@ shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve)
       return true;
     }
   size_t limit = __atomic_load_n (&g_shmem_limit.limit_bytes, __ATOMIC_ACQUIRE);
+  bool hard = (__atomic_load_n (&g_shmem_limit.hard_limit, __ATOMIC_ACQUIRE) != 0U);
+  if (!hard)
+    {
+      int64_t next =
+	__atomic_fetch_add (&g_shmem_limit.held_bytes, (int64_t) bytes, __ATOMIC_ACQ_REL) + (int64_t) bytes;
+      if (__builtin_expect (limit > 0U, 1))
+	{
+	  size_t high_water = (limit / 10U) * 9U;
+	  size_t low_water = (limit / 20U) * 17U;
+	  if (__builtin_expect (high_water > 0U && (uint64_t) next >= (uint64_t) high_water, 0))
+	    {
+	      shmem_maybe_wake_proactive (next, limit);
+	    }
+	  else if (__builtin_expect ((uint64_t) next < (uint64_t) low_water, 1))
+	    {
+	      if (__atomic_load_n (&g_shmem_limit.proactive_last_held, __ATOMIC_RELAXED) != 0)
+		{
+		  __atomic_store_n (&g_shmem_limit.proactive_last_held, 0, __ATOMIC_RELAXED);
+		}
+	    }
+	}
+      return true;
+    }
   if (__builtin_expect (limit == 0U, 0))
     {
       __atomic_fetch_add (&g_shmem_limit.held_bytes, (int64_t) bytes, __ATOMIC_RELEASE);
@@ -8399,46 +8481,7 @@ shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve)
 	  size_t low_water = (eff_limit / 20U) * 17U;
 	  if (__builtin_expect (high_water > 0U && (uint64_t) next >= (uint64_t) high_water, 0))
 	    {
-	      size_t step = limit / 64U;
-	      if (step < (size_t) 4U * 1024U * 1024U)
-		{
-		  step = (size_t) 4U *1024U * 1024U;
-		}
-	      int64_t last_held = __atomic_load_n (&g_shmem_limit.proactive_last_held, __ATOMIC_RELAXED);
-	      bool fire = (last_held == 0 || (uint64_t) next >= (uint64_t) last_held + step);
-	      uint64_t now_ns = 0ULL;
-	      if (!fire)
-		{
-		  struct timespec ts;
-		  if (clock_gettime (CLOCK_MONOTONIC, &ts) == 0)
-		    {
-		      now_ns = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
-		      uint64_t last_ns = __atomic_load_n (&g_shmem_limit.proactive_last_ns, __ATOMIC_RELAXED);
-		      if (now_ns >= last_ns + 1000000000ULL)
-			{
-			  fire = true;
-			}
-		    }
-		}
-	      if (fire)
-		{
-		  shmem_evict_cb_t cb = __atomic_load_n (&g_shmem_evict_cb, __ATOMIC_ACQUIRE);
-		  if (cb != NULL && __atomic_load_n (&g_shmem_evict_tid, __ATOMIC_RELAXED) != memseg_self_tid ()
-		      && __atomic_exchange_n (&g_shmem_limit.proactive_pending, 1U, __ATOMIC_ACQ_REL) == 0U)
-		    {
-		      if (now_ns == 0ULL)
-			{
-			  struct timespec ts;
-			  if (clock_gettime (CLOCK_MONOTONIC, &ts) == 0)
-			    {
-			      now_ns = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
-			    }
-			}
-		      __atomic_store_n (&g_shmem_limit.proactive_last_held, next, __ATOMIC_RELAXED);
-		      __atomic_store_n (&g_shmem_limit.proactive_last_ns, now_ns, __ATOMIC_RELAXED);
-		      (void) cb (false, 0ULL, 0U);
-		    }
-		}
+	      shmem_maybe_wake_proactive (next, limit);
 	    }
 	  else if (__builtin_expect ((uint64_t) next < (uint64_t) low_water, 1))
 	    {
@@ -8461,6 +8504,10 @@ shmem_try_charge (size_t bytes)
 static inline bool
 shmem_under_pressure_fast (void)
 {
+  if (__builtin_expect (__atomic_load_n (&g_shmem_limit.hard_limit, __ATOMIC_RELAXED) == 0U, 1))
+    {
+      return false;
+    }
   size_t limit = __atomic_load_n (&g_shmem_limit.limit_bytes, __ATOMIC_RELAXED);
   if (__builtin_expect (limit == 0U, 0))
     {
@@ -8633,7 +8680,8 @@ shmem_trim_empty_extents (void)
 void
 shmem_trim_tier1 (void)
 {
-  __atomic_fetch_add (&g_memseg_reclaim_epoch.v, 1ULL, __ATOMIC_ACQ_REL);
+  /* Shared reclaim epoch is separate from g_memseg_reclaim_epoch so workmem heaps stay warm. */
+  __atomic_fetch_add (&g_shmem_limit.reclaim_epoch, 1ULL, __ATOMIC_ACQ_REL);
 #if defined (SERVER_MODE)
   THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
   if (thread_p != NULL && !thread_p->is_cleared () && thread_p->shared_tcache != NULL)
@@ -8748,8 +8796,8 @@ shmem_rv_wait_and_charge (shmem_heap_t * heap, shmem_shard_t * sh, size_t req_ch
       *reused_out = NULL;
     }
   __atomic_add_fetch (&g_shmem_limit.rv_reserve_waiters, 1U, __ATOMIC_SEQ_CST);
-  /* Bump reclaim epoch so threads flush shared_tcache once on their next free (zero extra hot-path loads). */
-  __atomic_fetch_add (&g_memseg_reclaim_epoch.v, 1ULL, __ATOMIC_ACQ_REL);
+  /* Bump shared reclaim epoch so threads flush shared_tcache once on their next free without touching workmem heaps. */
+  __atomic_fetch_add (&g_shmem_limit.reclaim_epoch, 1ULL, __ATOMIC_ACQ_REL);
   int max_rounds = (__atomic_load_n (&g_shmem_evict_cb, __ATOMIC_ACQUIRE) != NULL)
     ? SHMEM_RV_WAIT_ROUNDS : SHMEM_RV_RECOVERY_WAIT_ROUNDS;
   bool ok = false;
@@ -9102,7 +9150,7 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out)
 	      shmem_wake_evict_async (map_sz);
 	      if (shmem_try_charge_ex (map_sz, true))
 		{
-		  __atomic_fetch_add (&g_memseg_reclaim_epoch.v, 1ULL, __ATOMIC_ACQ_REL);
+		  __atomic_fetch_add (&g_shmem_limit.reclaim_epoch, 1ULL, __ATOMIC_ACQ_REL);
 		}
 	      else if (!shmem_rv_wait_and_charge (heap, NULL, 0U, map_sz, NULL))
 		{
@@ -9287,7 +9335,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk)
 		  shmem_wake_evict_async (ext_sz);
 		  if (shmem_try_charge_ex (ext_sz, true))
 		    {
-		      __atomic_fetch_add (&g_memseg_reclaim_epoch.v, 1ULL, __ATOMIC_ACQ_REL);
+		      __atomic_fetch_add (&g_shmem_limit.reclaim_epoch, 1ULL, __ATOMIC_ACQ_REL);
 		      from_rv_reserve = true;
 		    }
 		  else
@@ -9336,7 +9384,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk)
 	      retry_charged = shmem_try_charge_ex (min_ext_sz, true);
 	      if (retry_charged)
 		{
-		  __atomic_fetch_add (&g_memseg_reclaim_epoch.v, 1ULL, __ATOMIC_ACQ_REL);
+		  __atomic_fetch_add (&g_shmem_limit.reclaim_epoch, 1ULL, __ATOMIC_ACQ_REL);
 		  retry_from_rv = true;
 		}
 	    }
@@ -9928,7 +9976,7 @@ shmem_free_fast (memseg_extent_meta_t * meta, void *ptr)
 		  shmem_tcache_t *tc = shmem_tcache_get ();
 		  if (__builtin_expect (tc != NULL, 1))
 		    {
-		      uint64_t epoch = memseg_get_reclaim_epoch ();
+		      uint64_t epoch = shmem_get_reclaim_epoch ();
 		      if (__builtin_expect (workmem_under_pressure_fast () || tc->seen_reclaim_epoch != epoch, 0))
 			{
 			  shmem_tcache_flush_all (tc);

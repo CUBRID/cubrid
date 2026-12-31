@@ -296,9 +296,10 @@ extern void shmem_tcache_destroy (shmem_tcache_t ** tc_p);
 #endif
 extern bool memseg_try_free (void *ptr);
 extern int64_t shmem_get_non_preaccounted_held_bytes (void);
-extern void shmem_set_budget (size_t min_required_bytes, size_t limit_bytes);
+extern void shmem_set_budget (size_t min_required_bytes, size_t limit_bytes, bool hard_limit);
 extern size_t shmem_get_min_required_bytes (void);
 extern size_t shmem_get_limit_bytes (void);
+extern bool shmem_is_hard_limit (void);
 typedef bool (*shmem_evict_cb_t) (bool urgent, uint64_t seen_gen, size_t wanted_bytes);
 extern void shmem_set_evict_cb (shmem_evict_cb_t cb);
 typedef size_t (*shmem_evictable_cb_t) (void);

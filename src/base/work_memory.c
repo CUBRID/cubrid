@@ -182,27 +182,30 @@ workmem_measure_boot_shared_bytes (void)
  * workmem_compute_shared_budget () - fixed two-space split between shared_memory_limit and work memory
  */
 static size_t
-workmem_compute_shared_budget (uint64_t non_buf_ram, size_t min_required, size_t * shared_limit_out)
+workmem_compute_shared_budget (uint64_t non_buf_ram, size_t min_required, size_t * shared_limit_out, bool * hard_out)
 {
   UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
-  bool shared_is_auto = prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
-    || (cfg_shared_limit == PRM_SHARED_MEMORY_LIMIT_AUTO);
+  /* Only an explicit positive value enforces a hard limit; -1, 0, and default all use the computed soft goal. */
+  bool is_hard = !prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
+    && cfg_shared_limit > 0ULL && cfg_shared_limit != PRM_SHARED_MEMORY_LIMIT_UNLIMITED;
   uint64_t plan_cap = MIN ((uint64_t) xcache_get_max_memory_size (), non_buf_ram / 2U);
   uint64_t free_room = MAX (WORKMEM_SHARED_MIN_FREE_ROOM, non_buf_ram / 20U);
 
-  if (shared_is_auto)
+  if (!is_hard)
     {
-      uint64_t auto_lim = (uint64_t) min_required + plan_cap + free_room;
-      *shared_limit_out = (size_t) auto_lim;
-      return (size_t) auto_lim;
-    }
-  if (cfg_shared_limit == 0ULL)
-    {
-      /* Enforcement disabled; still reserve boot fixed + plan cache cap out of work_avail. */
-      *shared_limit_out = 0U;
-      return (size_t) ((uint64_t) min_required + plan_cap);
+      uint64_t soft_goal = (uint64_t) min_required + plan_cap + free_room;
+      *shared_limit_out = (size_t) soft_goal;
+      if (hard_out != NULL)
+	{
+	  *hard_out = false;
+	}
+      return (size_t) soft_goal;
     }
   *shared_limit_out = (size_t) cfg_shared_limit;
+  if (hard_out != NULL)
+    {
+      *hard_out = true;
+    }
   return (size_t) cfg_shared_limit;
 }
 
@@ -217,7 +220,7 @@ workmem_detect_available_ram (size_t * total, size_t * left, bool * is_reduced)
   uint64_t non_buf_ram = workmem_detect_non_buffer_ram (&eff_bytes);
   size_t min_required = shmem_get_min_required_bytes ();
   size_t shared_limit = 0U;
-  size_t shared_budget = workmem_compute_shared_budget (non_buf_ram, min_required, &shared_limit);
+  size_t shared_budget = workmem_compute_shared_budget (non_buf_ram, min_required, &shared_limit, NULL);
 
   *total = (size_t) eff_bytes;
   *left = (non_buf_ram > (uint64_t) shared_budget) ? (size_t) (non_buf_ram - (uint64_t) shared_budget) : 0U;
@@ -397,15 +400,15 @@ shmem_pre_recovery_init (void)
   if (!g_wm_cfg.shmem_initialized)
     {
       UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
-      bool shared_is_auto = prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
-	|| (cfg_shared_limit == PRM_SHARED_MEMORY_LIMIT_AUTO);
-      if (!shared_is_auto && cfg_shared_limit > 0ULL)
+      bool is_hard = !prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
+	&& cfg_shared_limit > 0ULL && cfg_shared_limit != PRM_SHARED_MEMORY_LIMIT_UNLIMITED;
+      if (is_hard)
 	{
 #if defined (SERVER_MODE)
 	  size_t rv_reserve = (cfg_shared_limit > (UINT64) SHMEM_RV_RESERVE_BYTES) ? SHMEM_RV_RESERVE_BYTES : 0U;
 	  shmem_set_rv_reserve_bytes (rv_reserve);
 #endif
-	  shmem_set_budget (0U, (size_t) cfg_shared_limit);
+	  shmem_set_budget (0U, (size_t) cfg_shared_limit, true);
 	}
     }
   pthread_mutex_unlock (&g_wm_config_mutex);
@@ -418,7 +421,7 @@ shmem_post_recovery_reset (void)
   if (!g_wm_cfg.shmem_initialized)
     {
       shmem_set_rv_reserve_bytes (0U);
-      shmem_set_budget (0U, 0U);
+      shmem_set_budget (0U, 0U, false);
     }
   pthread_mutex_unlock (&g_wm_config_mutex);
 }
@@ -444,11 +447,11 @@ shmem_initialize (void)
       size_t reserve = base_reserve + dba_reserve + rv_reserve;
       size_t fixed = (min_required > reserve) ? (min_required - reserve) : 0U;
       UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
-      bool shared_is_auto = prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
-	|| (cfg_shared_limit == PRM_SHARED_MEMORY_LIMIT_AUTO);
+      bool is_hard = !prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
+	&& cfg_shared_limit > 0ULL && cfg_shared_limit != PRM_SHARED_MEMORY_LIMIT_UNLIMITED;
       size_t shared_limit = 0U;
 
-      if (!shared_is_auto && cfg_shared_limit > 0ULL && cfg_shared_limit < (UINT64) min_required)
+      if (is_hard && cfg_shared_limit < (UINT64) min_required)
 	{
 	  if (er_is_initialized ())
 	    {
@@ -460,8 +463,8 @@ shmem_initialize (void)
 	  return error_code;
 	}
 
-      (void) workmem_compute_shared_budget (non_buf_ram, min_required, &shared_limit);
-      if (!shared_is_auto && cfg_shared_limit > 0ULL)
+      (void) workmem_compute_shared_budget (non_buf_ram, min_required, &shared_limit, &is_hard);
+      if (is_hard)
 	{
 	  size_t xcache_max = xcache_get_max_memory_size ();
 	  if (xcache_max > 0U && cfg_shared_limit < (UINT64) min_required + (UINT64) xcache_max)
@@ -476,13 +479,19 @@ shmem_initialize (void)
 		}
 	      xcache_cap_memory_limit (cap);
 	    }
+	  shmem_set_reserve_bytes (reserve);
+	  shmem_set_dba_reserve_bytes ((shared_limit > dba_reserve + rv_reserve) ? dba_reserve
+				       : ((shared_limit > dba_reserve) ? dba_reserve : 0U));
+	  shmem_set_rv_reserve_bytes ((shared_limit > dba_reserve + rv_reserve) ? rv_reserve : 0U);
+	  shmem_set_budget (min_required, shared_limit, true);
 	}
-
-      shmem_set_reserve_bytes (reserve);
-      shmem_set_dba_reserve_bytes ((shared_limit > dba_reserve + rv_reserve) ? dba_reserve
-				   : ((shared_limit > dba_reserve) ? dba_reserve : 0U));
-      shmem_set_rv_reserve_bytes ((shared_limit > dba_reserve + rv_reserve) ? rv_reserve : 0U);
-      shmem_set_budget (min_required, shared_limit);
+      else
+	{
+	  shmem_set_reserve_bytes (base_reserve);
+	  shmem_set_dba_reserve_bytes (0U);
+	  shmem_set_rv_reserve_bytes (0U);
+	  shmem_set_budget (min_required, shared_limit, false);
+	}
       g_wm_cfg.shmem_initialized = true;
     }
   pthread_mutex_unlock (&g_wm_config_mutex);
@@ -569,14 +578,67 @@ shmem_still_needed (size_t wanted, size_t margin)
 static void
 shmem_evict_execute (cubthread::entry & entry_p)
 {
+  static bool s_goal_crossed_logged = false;
+  static uint64_t s_below_goal_since_ns = 0ULL;
+  static uint64_t s_soft_next_evict_ns = 0ULL;
+
   shmem_set_evict_tid (shmem_self_tid ());
   bool do_a = __atomic_exchange_n (&g_shmem_evict_req_a, false, __ATOMIC_ACQ_REL);
   bool do_b = __atomic_exchange_n (&g_shmem_evict_req_b, false, __ATOMIC_ACQ_REL) || shmem_consume_proactive_evict ();
   size_t wanted = __atomic_exchange_n (&g_shmem_evict_wanted_bytes, 0U, __ATOMIC_ACQ_REL);
+  bool hard = shmem_is_hard_limit ();
   size_t limit = shmem_get_limit_bytes ();
+  int64_t held_now = shmem_get_held_bytes ();
+  uint64_t now_ns = 0ULL;
+  bool soft_over_goal = false;
+
+  if (!hard && limit > 0U)
+    {
+      struct timespec ts;
+      if (clock_gettime (CLOCK_MONOTONIC, &ts) == 0)
+	{
+	  now_ns = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+	}
+      if (held_now > (int64_t) limit)
+	{
+	  s_below_goal_since_ns = 0ULL;
+	  if (!s_goal_crossed_logged && er_is_initialized ())
+	    {
+	      er_stack_push ();
+	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_SHARED_MEMORY_GOAL_EXCEEDED, 2,
+		      (size_t) held_now, limit);
+	      er_stack_pop ();
+	      s_goal_crossed_logged = true;
+	    }
+	  if (now_ns < s_soft_next_evict_ns)
+	    {
+	      /* Stay paused while still over the soft goal so the daemon does not spin. */
+	      return;
+	    }
+	  soft_over_goal = true;
+	  do_a = true;
+	}
+      else
+	{
+	  s_soft_next_evict_ns = 0ULL;
+	  if (s_goal_crossed_logged)
+	    {
+	      if (s_below_goal_since_ns == 0ULL)
+		{
+		  s_below_goal_since_ns = now_ns;
+		}
+	      else if (now_ns >= s_below_goal_since_ns + 60ULL * 1000000000ULL)
+		{
+		  s_goal_crossed_logged = false;
+		  s_below_goal_since_ns = 0ULL;
+		}
+	    }
+	}
+    }
+
   size_t withhold = shmem_get_dba_reserve_bytes () + shmem_get_rv_reserve_bytes ();
   size_t normal_ceil = (withhold > 0U && limit > withhold) ? (limit - withhold) : limit;
-  if (!do_a && limit > 0U && shmem_get_held_bytes () > (int64_t) normal_ceil)
+  if (!do_a && limit > 0U && held_now > (int64_t) normal_ceil)
     {
       /* Refill the RV reserve promptly when async wake runs above the normal ceiling. */
       do_a = true;
@@ -614,10 +676,17 @@ shmem_evict_execute (cubthread::entry & entry_p)
 	  need = shmem_still_needed (wanted, margin);
 	}
 
-      pthread_mutex_lock (&g_shmem_evict_mutex);
-      (void) shmem_finish_evict_round_a ();
-      pthread_cond_broadcast (&g_shmem_evict_done_cond);
-      pthread_mutex_unlock (&g_shmem_evict_mutex);
+      if (hard)
+	{
+	  pthread_mutex_lock (&g_shmem_evict_mutex);
+	  (void) shmem_finish_evict_round_a ();
+	  pthread_cond_broadcast (&g_shmem_evict_done_cond);
+	  pthread_mutex_unlock (&g_shmem_evict_mutex);
+	}
+      else
+	{
+	  (void) shmem_finish_evict_round_a ();
+	}
     }
 
   size_t target_b = 0U;
@@ -637,6 +706,14 @@ shmem_evict_execute (cubthread::entry & entry_p)
       /* Tier 2b: runs after evict_gen_a broadcast (or proactively at 90%). */
       (void) qfile_evict_list_cache_trylock (&entry_p, target_b);
       shmem_trim_tier1 ();
+    }
+
+  if (soft_over_goal && now_ns > 0ULL)
+    {
+      int64_t held_after = shmem_get_held_bytes ();
+      uint64_t pause_ns = (held_after > (int64_t) limit && (held_now - held_after) < (int64_t) (1024U * 1024U))
+	? (5ULL * 1000000000ULL) : (1ULL * 1000000000ULL);
+      s_soft_next_evict_ns = now_ns + pause_ns;
     }
 }
 
