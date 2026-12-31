@@ -6615,6 +6615,48 @@ stran_can_end_after_query_execution (THREAD_ENTRY *thread_p, int query_flag, QFI
 }
 
 /*
+ * sqmgr_end_queries_of_refused_execute - end the closed queries that came with an execute the server does not run
+ *
+ *   thrd(in):
+ *   request(in): the request of sqmgr_execute_query ()
+ *   reqlen(in):
+ *
+ * NOTE: The client forgets them when it sends the execute, and cannot tell a refused one from one that ran and failed.
+ *       It keeps them only for an execute that commits. The error of the caller stays.
+ */
+void
+sqmgr_end_queries_of_refused_execute (THREAD_ENTRY *thread_p, char *request, int reqlen)
+{
+  QUERY_FLAG query_flag;
+  QUERY_ID query_id;
+  int n_query_ids = 0, i;
+  char *ptr;
+
+  er_stack_push ();
+
+  if (net_check_request_remaining (request, reqlen, request, OR_XASL_ID_SIZE + OR_INT_SIZE * 5 + OR_CACHE_TIME_SIZE))
+    {
+      /* skip XASL_ID, dbval_cnt and data_size, then the cache time and query_timeout */
+      ptr = or_unpack_int (request + OR_XASL_ID_SIZE + OR_INT_SIZE * 2, &query_flag);
+      ptr = or_unpack_int (ptr + OR_CACHE_TIME_SIZE + OR_INT_SIZE, &n_query_ids);
+      if (!IS_QUERY_EXECUTE_WITH_COMMIT (query_flag)
+	  && net_check_request_count (request, reqlen, ptr, n_query_ids, INT_MAX, OR_PTR_SIZE, PTR_ALIGNMENT))
+	{
+	  for (i = 0; i < n_query_ids; i++)
+	    {
+	      ptr = or_unpack_ptr (ptr, &query_id);
+	      if (query_id > 0)
+		{
+		  (void) xqmgr_end_query (thread_p, query_id);
+		}
+	    }
+	}
+    }
+
+  er_stack_pop ();
+}
+
+/*
  * sqmgr_execute_query - Process a SERVER_QM_EXECUTE request
  *
  * return:error or no error

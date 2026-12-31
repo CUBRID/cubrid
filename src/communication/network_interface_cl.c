@@ -8234,7 +8234,8 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   /* emptied before the request, because a stored procedure it calls closes queries of its own meanwhile.
    * The queries stay for a request that will not run: one of a statement that has to fail is not sent
    * (net_client_check_stmt_fail ()), and the server refuses one of a prepared transaction
-   * (net_server_request_is_refused_when_prepared ()). */
+   * (net_server_request_is_refused_when_prepared ()). One that shared_memory_limit refuses still ends them on the
+   * server (sqmgr_end_queries_of_refused_execute ()). */
   if (n_end_queries > 0 && !IS_QUERY_EXECUTE_WITH_COMMIT (flag) && !er_stmt_fail_blocks_request ()
       && !tran_is_2pc_prepared ())
     {

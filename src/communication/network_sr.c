@@ -1200,6 +1200,10 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
       if (net_server_request_needs_admission (request) && !net_server_registers_replicator (request, buffer, size)
 	  && !shmem_admit_request_limited (0U))
 	{
+	  if (request == NET_SERVER_QM_QUERY_EXECUTE)
+	    {
+	      sqmgr_end_queries_of_refused_execute (thread_p, buffer, size);
+	    }
 	  return_error_to_client (thread_p, rid);
 	  css_send_abort_to_client (conn, rid);
 	  goto end;
