@@ -2074,16 +2074,42 @@ cleanup:
 	memory.release ();
 	return NO_ERROR;	/* caller runs the serial single scan */
       }
+    struct wm_guard_t
+    {
+      parallel_query::worker_manager *&wm;
+      ~wm_guard_t ()
+      {
+	if (wm != NULL)
+	  {
+	    wm->release_workers ();	/* also frees wm */
+	    wm = NULL;
+	  }
+      }
+    } wm_guard { wm };
 
     MVCC_SNAPSHOT *snapshot = logtb_get_mvcc_snapshot (thread_p);
     if (snapshot == NULL)
       {
 	ASSERT_ERROR ();
-	wm->release_workers ();	/* also frees wm */
 	return er_errid ();
       }
     bool oom = false;
     cubmem::vector<multi_worker_result> results (qhid);
+    struct collectors_guard_t
+    {
+      cubmem::vector<multi_worker_result> &results;
+      ~collectors_guard_t ()
+      {
+	for (std::size_t wi = 0; wi < results.size (); wi++)
+	  {
+	    for (std::size_t ci = 0; ci < results[wi].collectors.size (); ci++)
+	      {
+		delete_col_collector (results[wi].collectors[ci]);
+		results[wi].collectors[ci] = NULL;
+	      }
+	  }
+      }
+    } collectors_guard { results };
     results.reserve (degree);
     for (w = 0; w < degree; w++)
       {
@@ -2114,14 +2140,6 @@ cleanup:
 
     if (oom)
       {
-	for (w = 0; w < degree; w++)
-	  {
-	    for (c = 0; c < attr_cnt; c++)
-	      {
-		delete_col_collector (results[w].collectors[c]);
-	      }
-	  }
-	wm->release_workers ();	/* also frees wm */
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
 
@@ -2198,6 +2216,7 @@ cleanup:
 	      }
 	  }
 	wm->release_workers ();	/* the full scan reserves its own */
+	wm = NULL;
 	return parallel_scan_merge_multi (thread_p, class_oid, hfid, attr_ids, attr_types, attr_unique, attr_cnt,
 					  sample_size, true /* with_fullscan */, sample_seed, memory, qctx_scope,
 					  merged, out_total_rows, out_sample_fraction, did_parallel, out_pages_seen,
@@ -2222,6 +2241,7 @@ cleanup:
       }
     /* once the error is this thread's: the section's end clears an interrupt that has been answered by one */
     wm->release_workers ();
+    wm = NULL;
 
     if (error == NO_ERROR)
       {
@@ -2508,6 +2528,18 @@ cleanup:
 	parallel_query::worker_manager *bwm = parallel_query::worker_manager::try_reserve_workers (bdeg);
 	if (bwm != NULL)
 	  {
+	    struct bwm_guard_t
+	    {
+	      parallel_query::worker_manager *&wm;
+	      ~bwm_guard_t ()
+	      {
+		if (wm != NULL)
+		  {
+		    wm->release_workers ();
+		    wm = NULL;
+		  }
+	      }
+	    } bwm_guard { bwm };
 	    bdeg = bwm->get_reserved_workers ();
 	    if (bdeg >= 2)
 	      {
@@ -2534,7 +2566,6 @@ cleanup:
 		assert (active_workers.load (std::memory_order_acquire) == 0);
 		built_parallel = (pushed > 0);
 	      }
-	    bwm->release_workers ();
 	  }
       }
 
