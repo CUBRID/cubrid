@@ -2354,9 +2354,10 @@ qo_get_name_cnt_by_spec_no_on (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
   SPEC_CNT_INFO *info = (SPEC_CNT_INFO *) arg;
   *continue_walk = PT_CONTINUE_WALK;
 
-  /* ignore on_cond of my spec */
-  if ((pt_is_expr_node (node) && node->info.expr.location == info->spec->info.spec.location)
-      || (pt_is_value_node (node) && node->info.value.location == info->spec->info.spec.location)
+  /* ignore on_cond of my spec; the first spec has none, and its location 0 is also that of every node outside an ON */
+  if ((info->spec->info.spec.location > 0
+       && ((pt_is_expr_node (node) && node->info.expr.location == info->spec->info.spec.location)
+	   || (pt_is_value_node (node) && node->info.value.location == info->spec->info.spec.location)))
       || (node->node_type == PT_SPEC && node->info.spec.id == info->spec->info.spec.id))
     {
       *continue_walk = PT_LIST_WALK;
@@ -3417,7 +3418,7 @@ qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
     PT_NODE *backup_from = NULL;
     PT_NODE *backup_where = NULL;
 
-    /* qo_get_name_cnt_by_spec_no_on does not check PT_EXPR in the select_list.
+    /* qo_get_name_cnt_by_spec_no_on also skips the ON of a subquery that has the location of the spec.
      * qo_get_name_cnt_by_spec increases my_spec_cnt too much if from exists.
      * So I check both.
      */
