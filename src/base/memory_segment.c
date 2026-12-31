@@ -5102,6 +5102,13 @@ workmem_heap_clear (UINTPTR heap_id)
     }
   workmem_heap_t *heap = (workmem_heap_t *) heap_id;
   assert (!workmem_heap_is_long_lived (heap));
+#if !defined (NDEBUG)
+  /* Unmap every request-heap extent and large block at request end so any dangling pointer fails on first use. */
+  workmem_heap_drop_spare_caches (heap);
+  workmem_heap_clear_internal (heap, true, true, false);
+  workmem_check_pressure_fast ();
+  return;
+#endif
   bool pressure = workmem_under_pressure_fast () || (heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ());
   if (__builtin_expect (!pressure, 1))
     {
