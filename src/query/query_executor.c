@@ -27565,6 +27565,12 @@ qexec_end_mainblock_iterations (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_
 	  QFILE_SET_FLAG (ls_flag, QFILE_FLAG_ALL);
 	}
       QFILE_SET_FLAG (ls_flag, XASL_LIST_BACKWARD_FLAG (xasl));
+      /* a UNION ALL that runs once takes over a subquery list file; one that runs again copies it, because a subquery
+       * may not run again before it does (CBRD-29114) */
+      if (XASL_IS_FLAGED (xasl, XASL_ZERO_CORR_LEVEL))
+	{
+	  QFILE_SET_FLAG (ls_flag, QFILE_FLAG_TAKEOVER);
+	}
 
       /* For UNION_PROC, DIFFERENCE_PROC, and INTERSECTION_PROC, if they do not have 'order by'(xasl->orderby_list),
        * then the list file to be open at here will be the last one. Otherwise, the last list file will be open at
@@ -31891,8 +31897,11 @@ qexec_execute_cte (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_
 	    }
 	  else
 	    {
-	      /* copy non_rec_part->list_id to xasl->list_id (final results) */
-	      t_list_id = qfile_combine_two_list (thread_p, xasl->list_id, non_recursive_part->list_id, ls_flag);
+	      /* copy non_rec_part->list_id to xasl->list_id (final results); both lists are this CTE's own, and the
+	       * non-recursive part's is destroyed right below */
+	      t_list_id =
+		qfile_combine_two_list (thread_p, xasl->list_id, non_recursive_part->list_id,
+					ls_flag | QFILE_FLAG_TAKEOVER);
 	      if (t_list_id == NULL)
 		{
 		  GOTO_EXIT_ON_ERROR;
