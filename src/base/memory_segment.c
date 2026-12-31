@@ -8775,7 +8775,7 @@ shmem_has_room_for (size_t est_bytes)
     }
   size_t dba_res = __atomic_load_n (&g_shmem_limit.dba_reserve_bytes, __ATOMIC_ACQUIRE);
   size_t rv_res = __atomic_load_n (&g_shmem_limit.rv_reserve_bytes, __ATOMIC_ACQUIRE);
-  size_t withhold = rv_res + ((dba_res > 0U && !shmem_caller_is_dba_emergency ()) ? dba_res : 0U);
+  size_t withhold = rv_res + ((dba_res > 0U && !shmem_caller_is_dba_emergency ())? dba_res : 0U);
   size_t eff_limit = (withhold > 0U && limit > withhold) ? (limit - withhold) : limit;
   size_t check_bytes = (est_bytes > 0U) ? est_bytes : 1U;
   int64_t held = __atomic_load_n (&g_shmem_limit.held_bytes, __ATOMIC_ACQUIRE);

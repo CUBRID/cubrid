@@ -735,7 +735,7 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
     size_t est_backup_bytes = (size_t) session_p->bkup.iosize + (size_t) size + FILEIO_BACKUP_HEADER_IO_SIZE;
     if (num_threads > 0)
       {
-	est_backup_bytes += (size_t) num_threads * ((size_t) size + sizeof (FILEIO_NODE));
+	est_backup_bytes += (size_t) num_threads *((size_t) size + sizeof (FILEIO_NODE));
       }
     if (!shmem_admit_request (est_backup_bytes))
       {
