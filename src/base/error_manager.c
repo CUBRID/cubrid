@@ -1937,7 +1937,9 @@ er_log (int err_id)
 
   /* LOG THE MESSAGE */
 
-  er_time = time (NULL);
+  /* time () can be a tick behind gettimeofday (), so take the second and the millisecond from one read */
+  gettimeofday (&tv, NULL);
+  er_time = tv.tv_sec;
   er_tm_p = localtime_r (&er_time, &er_tm);
   if (er_tm_p == NULL)
     {
@@ -1945,8 +1947,6 @@ er_log (int err_id)
     }
   else
     {
-      gettimeofday (&tv, NULL);
-
       size_t bufsize = sizeof (time_array);
       size_t len = strftime (time_array, bufsize, "%m/%d/%y %H:%M:%S", er_tm_p);
 
@@ -2315,7 +2315,9 @@ _er_log_debug_internal (const char *file_name, const int line_no, const char *fm
 
   out = (er_Msglog_fh != NULL) ? er_Msglog_fh : stderr;
 
-  er_time = time (NULL);
+  /* time () can be a tick behind gettimeofday (), so take the second and the millisecond from one read */
+  gettimeofday (&tv, NULL);
+  er_time = tv.tv_sec;
 
   er_tm_p = localtime_r (&er_time, &er_tm);
   if (er_tm_p == NULL)
@@ -2324,8 +2326,6 @@ _er_log_debug_internal (const char *file_name, const int line_no, const char *fm
     }
   else
     {
-      gettimeofday (&tv, NULL);
-
       size_t bufsize = sizeof (time_array);
       size_t len = strftime (time_array, bufsize, "%m/%d/%y %H:%M:%S", er_tm_p);
 

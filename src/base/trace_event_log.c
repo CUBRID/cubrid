@@ -363,7 +363,9 @@ trace_event_log_start (THREAD_ENTRY * thread_p, const char *log_name, const char
 	}
     }
 
-  er_time = time (NULL);
+  /* time () can be a tick behind gettimeofday (), so take the second and the millisecond from one read */
+  gettimeofday (&tv, NULL);
+  er_time = tv.tv_sec;
 #if defined (SERVER_MODE) && !defined (WINDOWS)
   er_tm_p = localtime_r (&er_time, &er_tm);
 #else /* SERVER_MODE && !WINDOWS */
@@ -378,7 +380,6 @@ trace_event_log_start (THREAD_ENTRY * thread_p, const char *log_name, const char
     {
       size_t len;
 
-      gettimeofday (&tv, NULL);
       len = strftime (time_array, sizeof (time_array), "%m/%d/%y %H:%M:%S", er_tm_p);
       snprintf (time_array + len, sizeof (time_array) - len, ".%03ld", tv.tv_usec / 1000);
     }

@@ -230,7 +230,9 @@ log_dump_log_info (const char *logname_info, bool also_stdout, const char *fmt, 
       return ER_LOG_MOUNT_FAIL;
     }
 
-  log_time = time (NULL);
+  /* time () can be a tick behind gettimeofday (), so take the second and the millisecond from one read */
+  gettimeofday (&tv, NULL);
+  log_time = tv.tv_sec;
   log_tm_p = localtime_r (&log_time, &log_tm);
   if (log_tm_p == NULL)
     {
@@ -238,7 +240,6 @@ log_dump_log_info (const char *logname_info, bool also_stdout, const char *fmt, 
     }
   else
     {
-      gettimeofday (&tv, NULL);
       strftime (time_array, 128, "%m/%d/%y %H:%M:%S", log_tm_p);
       snprintf (time_array_of_log_info, 255, "Time: %s.%03ld - ", time_array, tv.tv_usec / 1000);
     }
