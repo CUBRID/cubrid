@@ -6521,7 +6521,7 @@ static void prm_set_compound (SYSPRM_PARAM * param, const char **compound_param_
 			      bool set_flag);
 static int prm_get_next_param_value (char **data, char **prm, char **value);
 static int sysprm_compare_values (SYSPRM_PARAM * prm);
-static void sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM * prm);
+static int sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM * prm);
 static SESSION_PARAM *sysprm_alloc_session_parameters (void);
 static SYSPRM_ERR sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check,
 					     SYSPRM_VALUE * new_value);
@@ -6865,7 +6865,7 @@ sysprm_load_session_parameters ()
 	  sprm->prm_id = (PARAM_ID) i;
 	  sprm->flag = (GET_PRM (i)->dynamic_flag);
 	  sprm->datatype = GET_PRM (i)->datatype;
-	  sysprm_set_sysprm_value_from_parameter (&sprm->value, GET_PRM (i));
+	  (void) sysprm_set_sysprm_value_from_parameter (&sprm->value, GET_PRM (i));
 	  sysprm_update_session_prm_flag_allocated (sprm);
 	}
       else
@@ -9233,12 +9233,22 @@ sysprm_obtain_parameters (char *data, SYSPRM_ASSIGN_VALUE ** prm_values_ptr)
 	      SYSPRM_PARAM sub_client_prm = *prm;
 
 	      sub_client_prm.value.v = PRM_SUB_CLIENT_SESSION_PARAM (prm->id)->value;
-	      sysprm_set_sysprm_value_from_parameter (&prm_value->value, &sub_client_prm);
+	      if (sysprm_set_sysprm_value_from_parameter (&prm_value->value, &sub_client_prm) != NO_ERROR)
+		{
+		  error = PRM_ERR_NO_MEM_FOR_PRM;
+		  sysprm_free_assign_values (&prm_value);
+		  break;
+		}
 	    }
 	  else
 #endif
 	    {
-	      sysprm_set_sysprm_value_from_parameter (&prm_value->value, prm);
+	      if (sysprm_set_sysprm_value_from_parameter (&prm_value->value, prm) != NO_ERROR)
+		{
+		  error = PRM_ERR_NO_MEM_FOR_PRM;
+		  sysprm_free_assign_values (&prm_value);
+		  break;
+		}
 	    }
 	}
       else
@@ -9246,7 +9256,12 @@ sysprm_obtain_parameters (char *data, SYSPRM_ASSIGN_VALUE ** prm_values_ptr)
 	  memset (&prm_value->value, 0, sizeof (SYSPRM_VALUE));
 	}
 #else /* CS_MODE */
-      sysprm_set_sysprm_value_from_parameter (&prm_value->value, prm);
+      if (sysprm_set_sysprm_value_from_parameter (&prm_value->value, prm) != NO_ERROR)
+	{
+	  error = PRM_ERR_NO_MEM_FOR_PRM;
+	  sysprm_free_assign_values (&prm_value);
+	  break;
+	}
 #endif /* !CS_MODE */
 
       /* append prm_value to prm_value_list */
@@ -9294,25 +9309,18 @@ xsysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments)
 /*
  * xsysprm_obtain_server_parameters () - get parameter values from server
  *
- * return	   : void
+ * return	   : NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
  * prm_values (in) : list of parameters
  *
  * NOTE: Obtains value for parameters that are for server only. For parameters
  *       that are client/server, values should be obtained from client UNLESS
  *       it has PRM_GET_SERVER flag.
  */
-static bool
-sysprm_set_value_failed (const SYSPRM_VALUE * prm_value, const SYSPRM_PARAM * prm)
-{
-  return (prm->datatype == PRM_STRING && PRM_GET_STRING (prm->value) != NULL && prm_value->str == NULL)
-    || (prm->datatype == PRM_INTEGER_LIST && PRM_GET_INTEGER_LIST (prm->value) != NULL
-	&& prm_value->integer_list == NULL);
-}
-
-void
+int
 xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values)
 {
   SYSPRM_PARAM *prm = NULL;
+  int error;
 
   for (; prm_values != NULL; prm_values = prm_values->next)
     {
@@ -9321,13 +9329,14 @@ xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values)
       if ((PRM_IS_FOR_SERVER (prm) && !PRM_IS_FOR_CLIENT (prm)) || PRM_IS_GET_SERVER (prm))
 	{
 	  /* set value */
-	  sysprm_set_sysprm_value_from_parameter (&prm_values->value, prm);
-	  if (sysprm_set_value_failed (&prm_values->value, prm))
+	  error = sysprm_set_sysprm_value_from_parameter (&prm_values->value, prm);
+	  if (error != NO_ERROR)
 	    {
-	      return;
+	      return error;
 	    }
 	}
     }
+  return NO_ERROR;
 }
 
 /*
@@ -9358,8 +9367,7 @@ xsysprm_get_force_server_parameters (void)
 	    }
 	  memset (change_val, 0x00, sizeof (SYSPRM_ASSIGN_VALUE));
 	  change_val->prm_id = (PARAM_ID) i;
-	  sysprm_set_sysprm_value_from_parameter (&change_val->value, prm);
-	  if (sysprm_set_value_failed (&change_val->value, prm))
+	  if (sysprm_set_sysprm_value_from_parameter (&change_val->value, prm) != NO_ERROR)
 	    {
 	      sysprm_rt_free (change_val);
 	      goto cleanup;
@@ -9421,8 +9429,7 @@ xsysprm_get_pl_context_parameters (int flag)
 	    }
 	  memset (change_val, 0x00, sizeof (SYSPRM_ASSIGN_VALUE));
 	  change_val->prm_id = (PARAM_ID) i;
-	  sysprm_set_sysprm_value_from_parameter (&change_val->value, prm);
-	  if (sysprm_set_value_failed (&change_val->value, prm))
+	  if (sysprm_set_sysprm_value_from_parameter (&change_val->value, prm) != NO_ERROR)
 	    {
 	      sysprm_rt_free (change_val);
 	      goto cleanup;
@@ -13543,11 +13550,11 @@ sysprm_compare_values (SYSPRM_PARAM * prm)
  * sysprm_set_sysprm_value_from_parameter () - set the value of sysprm_value
  *					       from a system parameter.
  *
- * return	  : void.
+ * return	  : NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY.
  * prm_value (in) : sysprm_value.
  * prm (in)	  : system parameter.
  */
-static void
+static int
 sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM * prm)
 {
   size_t size;
@@ -13583,6 +13590,7 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 			(size_t) (strlen (PRM_GET_STRING (prm->value)) + 1));
 		prm_value->str = old_str;
+		return ER_OUT_OF_VIRTUAL_MEMORY;
 	      }
 	    else
 	      {
@@ -13609,6 +13617,7 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
 		prm_value->integer_list = old_list;
+		return ER_OUT_OF_VIRTUAL_MEMORY;
 	      }
 	    else
 	      {
@@ -13628,6 +13637,7 @@ sysprm_set_sysprm_value_from_parameter (SYSPRM_VALUE * prm_value, SYSPRM_PARAM *
       assert_release (0);
       break;
     }
+  return NO_ERROR;
 }
 
 #if defined (CS_MODE)
@@ -14137,7 +14147,7 @@ sysprm_update_cached_session_param_val (const PARAM_ID prm_id)
       assert (cached_session_prm->prm_id == prm_id);
 
       cached_session_prm->flag = sys_prm->dynamic_flag;
-      sysprm_set_sysprm_value_from_parameter (&cached_session_prm->value, sys_prm);
+      (void) sysprm_set_sysprm_value_from_parameter (&cached_session_prm->value, sys_prm);
       sysprm_update_session_prm_flag_allocated (cached_session_prm);
     }
 }

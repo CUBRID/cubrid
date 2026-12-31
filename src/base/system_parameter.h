@@ -871,7 +871,7 @@ extern "C"
   extern SYSPRM_ERR sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool * need_dba);
 #endif
   extern void xsysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments);
-  extern void xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values);
+  extern int xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values);
   extern SYSPRM_ASSIGN_VALUE *xsysprm_get_force_server_parameters (void);
   extern void xsysprm_dump_server_parameters (FILE * fp, unsigned int in_flags, SYSPRM_DUMP_CONDITION if_cond,
 					      unsigned int out_flags, SYSPRM_DUMP_CONDITION of_cond, bool old_style);

@@ -10060,18 +10060,28 @@ sprm_server_obtain_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char *r
       /* reply the error with an empty list */
       rc = PRM_ERR_BAD_VALUE;
     }
-  xsysprm_obtain_server_parameters (prm_values);
-  reply_data_size = sysprm_packed_assign_values_length (prm_values, 0);
-  reply_data = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_data_size);
-  if (reply_data == NULL)
+  else if (xsysprm_obtain_server_parameters (prm_values) != NO_ERROR)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) reply_data_size);
       rc = PRM_ERR_NO_MEM_FOR_PRM;
-      reply_data_size = 0;
+    }
+  if (rc == PRM_ERR_NO_ERROR)
+    {
+      reply_data_size = sysprm_packed_assign_values_length (prm_values, 0);
+      reply_data = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, reply_data_size);
+      if (reply_data == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) reply_data_size);
+	  rc = PRM_ERR_NO_MEM_FOR_PRM;
+	  reply_data_size = 0;
+	}
+      else
+	{
+	  (void) sysprm_pack_assign_values (reply_data, prm_values);
+	}
     }
   else
     {
-      (void) sysprm_pack_assign_values (reply_data, prm_values);
+      reply_data_size = 0;
     }
   ptr = or_pack_int (reply, reply_data_size);
   ptr = or_pack_int (ptr, rc);

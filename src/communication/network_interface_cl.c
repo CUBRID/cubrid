@@ -10734,10 +10734,10 @@ cleanup:
   return rc;
 #else /* CS_MODE */
   THREAD_ENTRY *thread_p = enter_server ();
-  xsysprm_obtain_server_parameters (*prm_values_ptr);
+  int err = xsysprm_obtain_server_parameters (*prm_values_ptr);
   exit_server (*thread_p);
 
-  return PRM_ERR_NO_ERROR;
+  return (err == NO_ERROR) ? PRM_ERR_NO_ERROR : PRM_ERR_NO_MEM_FOR_PRM;
 #endif /* !CS_MODE */
 }
 
