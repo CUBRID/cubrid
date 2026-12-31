@@ -10128,6 +10128,11 @@ pt_print_delete (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_nulstring (parser, q, " NO_PARALLEL_HASH_JOIN ");
 	}
 
+      if (p->info.delete_.hint & PT_HINT_NO_ELIMINATE_JOIN)
+	{
+	  q = pt_append_nulstring (parser, q, " NO_ELIMINATE_JOIN ");
+	}
+
       if (p->info.delete_.hint & PT_HINT_ROW_SNAPSHOT)
 	{
 	  q = pt_append_nulstring (parser, q, " ROW_SNAPSHOT ");
@@ -18145,6 +18150,11 @@ pt_print_update (PARSER_CONTEXT * parser, PT_NODE * p)
       if (p->info.update.hint & PT_HINT_NO_PARALLEL_HASH_JOIN)
 	{
 	  b = pt_append_nulstring (parser, b, " NO_PARALLEL_HASH_JOIN ");
+	}
+
+      if (p->info.update.hint & PT_HINT_NO_ELIMINATE_JOIN)
+	{
+	  b = pt_append_nulstring (parser, b, " NO_ELIMINATE_JOIN ");
 	}
 
       if (p->info.update.hint & PT_HINT_ROW_SNAPSHOT)

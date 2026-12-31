@@ -712,6 +712,7 @@ pt_get_hint (const char *text, PT_HINT hint_table[], PT_NODE * node)
 	case PT_HINT_USE_IDX_DESC:	/* descending index scan */
 	case PT_HINT_NO_COVERING_IDX:	/* do not use covering index scan */
 	case PT_HINT_NO_IDX_DESC:	/* do not use descending index scan */
+	case PT_HINT_NO_ELIMINATE_JOIN:	/* do not eliminate join */
 	case PT_HINT_NO_PARALLEL_HASH_JOIN:	/* disable parallel hash join */
 	case PT_HINT_ROW_SNAPSHOT:	/* read the rows a constant filter selects while planning */
 	case PT_HINT_NO_ROW_SNAPSHOT:	/* do not read them */
@@ -891,12 +892,6 @@ pt_get_hint (const char *text, PT_HINT hint_table[], PT_NODE * node)
 	    }
 	  break;
 	case PT_HINT_DBLINK_NO_PUSH_DOWN_SUBQ:
-	  if (node->node_type == PT_SELECT)
-	    {
-	      node->info.query.q.select.hint = (PT_HINT_ENUM) (node->info.query.q.select.hint | hint_table[i].hint);
-	    }
-	  break;
-	case PT_HINT_NO_ELIMINATE_JOIN:
 	  if (node->node_type == PT_SELECT)
 	    {
 	      node->info.query.q.select.hint = (PT_HINT_ENUM) (node->info.query.q.select.hint | hint_table[i].hint);
