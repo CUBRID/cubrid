@@ -309,9 +309,10 @@ extern int expr_chunk_eval_consume (THREAD_ENTRY * thread_p, EXPR_CHUNK_NODE * n
  * page's visible record of another one ends the chunk before it (heap_page_collect_visible ()).  The first is the
  * one the plan was built from (the attribute caches' last); the scan adds the ones it meets with
  * expr_batch_plan_learn_repr (): NO_ERROR when the plan decodes that representation (its columns and keys sit in it
- * with the same type and domain) and the representation cache holds it until the plan is freed, ER_FAILED when not
- * (no error set); the row path takes a page from a record of a representation it cannot learn.  So reading a
- * collected row never fetches a representation, whose class record fix may let the rows' page go (CBRD-29127). */
+ * with the same type and domain, or were added after it and read as their default values) and the representation
+ * cache holds it until the plan is freed, ER_FAILED when not (no error set); the row path takes a page from a record
+ * of a representation it cannot learn.  So reading a collected row never fetches a representation, whose class record
+ * fix may let the rows' page go (CBRD-29127). */
 extern const REPR_ID *expr_batch_plan_repids (const EXPR_BATCH_PLAN * plan, int *n);
 extern int expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REPR_ID repid);
 
