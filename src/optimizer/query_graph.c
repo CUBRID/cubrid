@@ -13240,11 +13240,12 @@ qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
 
       if (QO_TERM_CLASS (term) == QO_TC_DUMMY_JOIN)
 	{
-	  if (QO_TERM_JOIN_TYPE (term) != JOIN_INNER && BITSET_MEMBER (QO_TERM_NODES (term), QO_NODE_IDX (pk_node))
-	      && BITSET_MEMBER (QO_TERM_NODES (term), QO_NODE_IDX (fk_node)))
+	  if (BITSET_MEMBER (QO_TERM_NODES (term), QO_NODE_IDX (pk_node))
+	      && ((QO_TERM_JOIN_TYPE (term) == JOIN_LEFT && QO_TERM_TAIL (term) == fk_node)
+		  || (QO_TERM_JOIN_TYPE (term) == JOIN_RIGHT && QO_TERM_HEAD (term) == fk_node)))
 	    {
-	      /* the two nodes are outer joined by an ON clause that does not read both of them: not a full join.
-	       * A join term of an outer join is refused below; this one would be skipped before that check */
+	      /* fk_node is the null-supplying side of an outer join whose ON clause does not read both nodes, so a row of
+	       * fk_node can be left out of the join. The preserved side keeps all its rows and is not refused */
 	      return false;
 	    }
 
