@@ -17811,10 +17811,13 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
 	    {
 	      goto error;
 	    }
-	  if (btree_get_disk_size_of_key (prefix_key) > max_key_len)
+	  if (btree_get_disk_size_of_key (prefix_key) > max_key_len
+	      && !(TP_DOMAIN_TYPE (btid->key_type) == DB_TYPE_BIT && VFID_ISNULL (&btid->ovfid)))
 	    {
 	      /* max_key_len does not always count this prefix: a deletion or the insertion of a shorter key can split a
-	       * leaf that CREATE INDEX made, and a prefix that is compressed can still be longer than the key */
+	       * leaf that CREATE INDEX made, and a prefix that is compressed can still be longer than the key.
+	       * For BIT, the next key is not shorter, and it can be an overflow key. A deletion makes no overflow file, so
+	       * an index without one keeps the prefix. */
 	      pr_clear_value (prefix_key);
 	      use_next_key = true;
 	    }
