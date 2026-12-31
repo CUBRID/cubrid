@@ -480,18 +480,18 @@ namespace cubthread
   }
 
 #if defined (SERVER_MODE)
-  void
-  on_bad_alloc_in_worker (entry *thread_p, const char *where, bool is_daemon) noexcept
+  static bool
+  thread_get_resource_holds (entry *thread_p, int &pg_holds, int &cs_holds, int &topop_last) noexcept
   {
-    const char *loc = (where != nullptr && where[0] != '\0') ? where : (is_daemon ? "daemon" : "worker");
-    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+    pg_holds = 0;
+    cs_holds = 0;
+    topop_last = -1;
     if (thread_p == nullptr)
       {
-	return;
+	return false;
       }
-    int pg_holds = (thread_p->m_holder_anchor != nullptr) ? pgbuf_get_hold_count (thread_p) : 0;
-    int cs_holds = thread_p->get_csect_hold_count ();
-    int topop_last = -1;
+    pg_holds = (thread_p->m_holder_anchor != nullptr) ? pgbuf_get_hold_count (thread_p) : 0;
+    cs_holds = thread_p->get_csect_hold_count ();
     if (thread_p->tran_index >= 0 && thread_p->tran_index < log_Gl.trantable.num_total_indices)
       {
 	LOG_TDES *tdes = log_Gl.trantable.all_tdes[thread_p->tran_index];
@@ -500,7 +500,27 @@ namespace cubthread
 	    topop_last = tdes->topops.last;
 	  }
       }
-    if (pg_holds > 0 || cs_holds > 0 || topop_last >= 0)
+    return (pg_holds > 0 || cs_holds > 0 || topop_last >= 0);
+  }
+
+  bool
+  thread_holds_unrecoverable_resource (void) noexcept
+  {
+    int pg_holds = 0;
+    int cs_holds = 0;
+    int topop_last = -1;
+    return thread_get_resource_holds (tl_Entry_p, pg_holds, cs_holds, topop_last);
+  }
+
+  void
+  on_bad_alloc_in_worker (entry *thread_p, const char *where, bool is_daemon) noexcept
+  {
+    const char *loc = (where != nullptr && where[0] != '\0') ? where : (is_daemon ? "daemon" : "worker");
+    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+    int pg_holds = 0;
+    int cs_holds = 0;
+    int topop_last = -1;
+    if (thread_get_resource_holds (thread_p, pg_holds, cs_holds, topop_last))
       {
 	logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
 	    "std::bad_alloc in %s while holding resources (pgbuf=%d, csect=%d, topop=%d)",

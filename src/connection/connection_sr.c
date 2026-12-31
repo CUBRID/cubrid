@@ -689,6 +689,7 @@ css_init_conn_list (void)
   css_Num_free_conn = css_Num_max_conn;
   shmem_set_dba_emergency_cb (css_caller_is_emergency_dba);
   shmem_set_dba_emergency_claim_cb (css_try_claim_emergency_dba_for_caller);
+  shmem_set_holds_resource_cb (cubthread::thread_holds_unrecoverable_resource);
 
   return NO_ERROR;
 
@@ -717,6 +718,7 @@ css_final_conn_list (void)
 
   shmem_set_dba_emergency_cb (NULL);
   shmem_set_dba_emergency_claim_cb (NULL);
+  shmem_set_holds_resource_cb (NULL);
   if (css_Active_conn_anchor != NULL)
     {
       for (conn = css_Active_conn_anchor; conn != NULL; conn = next)

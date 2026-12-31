@@ -206,8 +206,8 @@ namespace cubmem
 	    throw std::bad_alloc ();
 	  }
 	size_t bytes = count * sizeof (T);
-	void *p = (alignof (T) > 16U) ? memseg_alloc_aligned (m_heap_id, alignof (T), bytes)
-		  : memseg_alloc (m_heap_id, bytes);
+	void *p = (alignof (T) > 16U) ? memseg_alloc_aligned_throwing (m_heap_id, alignof (T), bytes)
+		  : memseg_alloc_throwing (m_heap_id, bytes);
 	if (p == nullptr && bytes > 0)
 	  {
 	    throw std::bad_alloc ();
@@ -378,7 +378,7 @@ namespace cubmem
 
   template <typename T>
   inline T *
-  alloc_new_array (HL_HEAPID heap_id, size_t count)
+  alloc_new_array (HL_HEAPID heap_id, size_t count, bool throwing = false)
   {
     if (count == 0)
       {
@@ -387,13 +387,31 @@ namespace cubmem
     const size_t hdr = (alignof (T) > sizeof (size_t)) ? alignof (T) : sizeof (size_t);
     if (count > (SIZE_MAX - hdr) / sizeof (T))
       {
+	if (throwing)
+	  {
+	    throw std::bad_alloc ();
+	  }
 	return nullptr;
       }
     size_t bytes = hdr + count * sizeof (T);
-    char *raw = static_cast<char *> ((alignof (T) > 16U) ? memseg_alloc_aligned (heap_id, alignof (T), bytes)
-				     : memseg_alloc (heap_id, bytes));
+    void *mem;
+    if (throwing)
+      {
+	mem = (alignof (T) > 16U) ? memseg_alloc_aligned_throwing (heap_id, alignof (T), bytes)
+	      : memseg_alloc_throwing (heap_id, bytes);
+      }
+    else
+      {
+	mem = (alignof (T) > 16U) ? memseg_alloc_aligned (heap_id, alignof (T), bytes)
+	      : memseg_alloc (heap_id, bytes);
+      }
+    char *raw = static_cast<char *> (mem);
     if (raw == nullptr)
       {
+	if (throwing)
+	  {
+	    throw std::bad_alloc ();
+	  }
 	return nullptr;
       }
     *reinterpret_cast<size_t *> (raw) = count;

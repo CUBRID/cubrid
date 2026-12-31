@@ -671,6 +671,7 @@ namespace cubthread
   };
 
 #if defined (SERVER_MODE)
+  extern bool thread_holds_unrecoverable_resource (void) noexcept;
   extern void on_bad_alloc_in_worker (entry *thread_p, const char *where, bool is_daemon) noexcept;
 #endif
 

@@ -7815,6 +7815,7 @@ static shmem_evict_cb_t g_shmem_evict_cb = NULL;
 static shmem_evictable_cb_t g_shmem_evictable_cb = NULL;
 static shmem_dba_cb_t g_shmem_dba_cb = NULL;
 static shmem_dba_claim_cb_t g_shmem_dba_claim_cb = NULL;
+static shmem_holds_resource_cb_t g_shmem_holds_resource_cb = NULL;
 static uint64_t g_shmem_evict_tid = 0ULL;
 
 /* Rank-2 leaf wait primitives for an exhausted RV reserve; never held across reclaim or shard locks. */
@@ -8297,6 +8298,19 @@ void
 shmem_set_dba_emergency_claim_cb (shmem_dba_claim_cb_t cb)
 {
   __atomic_store_n (&g_shmem_dba_claim_cb, cb, __ATOMIC_RELEASE);
+}
+
+void
+shmem_set_holds_resource_cb (shmem_holds_resource_cb_t cb)
+{
+  __atomic_store_n (&g_shmem_holds_resource_cb, cb, __ATOMIC_RELEASE);
+}
+
+static inline bool
+shmem_caller_holds_resource (void)
+{
+  shmem_holds_resource_cb_t cb = __atomic_load_n (&g_shmem_holds_resource_cb, __ATOMIC_ACQUIRE);
+  return (cb != NULL && cb ());
 }
 
 void
@@ -9127,7 +9141,8 @@ shmem_rv_policy (const shmem_heap_t * heap, bool * allow_rv_reserve_out, bool * 
 enum
 {
   SHMEM_LIMIT_NORMAL = 0,
-  SHMEM_LIMIT_NO_LIMIT = 1
+  SHMEM_LIMIT_NO_LIMIT = 1,
+  SHMEM_LIMIT_THROWING = 2
 };
 
 static void *
@@ -9152,11 +9167,16 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
 	}
       else if (!shmem_try_charge (map_sz))
 	{
+	  bool bypassed = false;
 	  if (skip_reclaim)
 	    {
-	      return NULL;
+	      bypassed = (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
+	      if (!bypassed)
+		{
+		  return NULL;
+		}
 	    }
-	  if (is_error_mgr && shmem_try_charge_error_overflow (map_sz))
+	  else if (is_error_mgr && shmem_try_charge_error_overflow (map_sz))
 	    {
 	      from_err_overflow = true;
 	    }
@@ -9173,15 +9193,28 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
 		    }
 		  else if (!shmem_rv_wait_and_charge (heap, NULL, 0U, map_sz, NULL))
 		    {
-		      shmem_set_limit_error (ARG_FILE_LINE, map_sz);
-		      return NULL;
+		      bypassed = (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
+		      if (!bypassed)
+			{
+			  shmem_set_limit_error (ARG_FILE_LINE, map_sz);
+			  return NULL;
+			}
 		    }
 		}
 	    }
 	  else if (!shmem_reclaim_and_charge (map_sz))
 	    {
-	      shmem_set_limit_error (ARG_FILE_LINE, map_sz);
-	      return NULL;
+	      bypassed = (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
+	      if (!bypassed)
+		{
+		  shmem_set_limit_error (ARG_FILE_LINE, map_sz);
+		  return NULL;
+		}
+	    }
+	  if (bypassed)
+	    {
+	      /* Throwing allocators cannot safely unwind held pgbuf/csect/topop; stay counted in held_bytes. */
+	      __atomic_fetch_add (&g_shmem_limit.held_bytes, (int64_t) map_sz, __ATOMIC_RELEASE);
 	    }
 	}
     }
@@ -9341,11 +9374,16 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 		{
 		  return borrowed;
 		}
+	      bool bypassed = false;
 	      if (skip_reclaim)
 		{
-		  return NULL;
+		  bypassed = (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
+		  if (!bypassed)
+		    {
+		      return NULL;
+		    }
 		}
-	      if (is_error_mgr && shmem_try_charge_error_overflow (min_ext_sz))
+	      else if (is_error_mgr && shmem_try_charge_error_overflow (min_ext_sz))
 		{
 		  /* Bound error-manager overflow outside the normal limit so limit errors format without recursing. */
 		  ext_sz = min_ext_sz;
@@ -9369,21 +9407,38 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 			  void *reused = NULL;
 			  if (!shmem_rv_wait_and_charge (heap, sh, req_chunk, ext_sz, &reused))
 			    {
-			      shmem_set_limit_error (ARG_FILE_LINE, ext_sz);
-			      return NULL;
+			      bypassed = (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
+			      if (!bypassed)
+				{
+				  shmem_set_limit_error (ARG_FILE_LINE, ext_sz);
+				  return NULL;
+				}
 			    }
-			  if (reused != NULL)
+			  else if (reused != NULL)
 			    {
 			      return reused;
 			    }
-			  from_rv_reserve = true;
+			  else
+			    {
+			      from_rv_reserve = true;
+			    }
 			}
 		    }
 		}
 	      else if (!shmem_reclaim_and_charge (ext_sz))
 		{
-		  shmem_set_limit_error (ARG_FILE_LINE, ext_sz);
-		  return NULL;
+		  bypassed = (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
+		  if (!bypassed)
+		    {
+		      shmem_set_limit_error (ARG_FILE_LINE, ext_sz);
+		      return NULL;
+		    }
+		}
+	      if (bypassed)
+		{
+		  /* Carve only the smallest extent when bypassing refusal for held resources; stay counted. */
+		  ext_sz = min_ext_sz;
+		  __atomic_fetch_add (&g_shmem_limit.held_bytes, (int64_t) ext_sz, __ATOMIC_RELEASE);
 		}
 	    }
 	}
@@ -9700,6 +9755,24 @@ shmem_heap_alloc_aligned_no_limit (shmem_id_t id, size_t alignment, size_t size)
       return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_NO_LIMIT);
     }
   return memseg_alloc_aligned_no_limit (shmem_get_heap_id (id), alignment, size);
+}
+
+void *
+shmem_heap_alloc_throwing (shmem_id_t id, size_t size)
+{
+  assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
+  return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_THROWING);
+}
+
+void *
+shmem_heap_alloc_aligned_throwing (shmem_id_t id, size_t alignment, size_t size)
+{
+  assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
+  if (alignment <= MEMSEG_ALIGN)
+    {
+      return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_THROWING);
+    }
+  return memseg_alloc_aligned_throwing (shmem_get_heap_id (id), alignment, size);
 }
 
 #if !defined (NDEBUG)
@@ -10378,6 +10451,12 @@ memseg_alloc_no_limit (UINTPTR heap_id, size_t size)
   return memseg_alloc_mode (heap_id, size, SHMEM_LIMIT_NO_LIMIT);
 }
 
+void *
+memseg_alloc_throwing (UINTPTR heap_id, size_t size)
+{
+  return memseg_alloc_mode (heap_id, size, SHMEM_LIMIT_THROWING);
+}
+
 static void *
 memseg_alloc_aligned_ex (UINTPTR heap_id, size_t alignment, size_t size, int shmem_mode)
 {
@@ -10472,6 +10551,12 @@ void *
 memseg_alloc_aligned_no_limit (UINTPTR heap_id, size_t alignment, size_t size)
 {
   return memseg_alloc_aligned_ex (heap_id, alignment, size, SHMEM_LIMIT_NO_LIMIT);
+}
+
+void *
+memseg_alloc_aligned_throwing (UINTPTR heap_id, size_t alignment, size_t size)
+{
+  return memseg_alloc_aligned_ex (heap_id, alignment, size, SHMEM_LIMIT_THROWING);
 }
 
 static MEMSEG_NOINLINE_COLD void

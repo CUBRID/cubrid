@@ -55,7 +55,7 @@ mvcc_active_tran::initialize ()
       return;
     }
 #if defined (SERVER_MODE)
-  m_bit_area = cubmem::alloc_new_array<unit_type> (shmem_get_heap_id (SHMEM_ID_MVCC), BITAREA_MAX_SIZE);
+  m_bit_area = cubmem::alloc_new_array<unit_type> (shmem_get_heap_id (SHMEM_ID_MVCC), BITAREA_MAX_SIZE, true);
 #else
   m_bit_area = new unit_type[BITAREA_MAX_SIZE] ();
 #endif
@@ -63,8 +63,17 @@ mvcc_active_tran::initialize ()
   m_bit_area_length = 0;
   m_long_tran_mvccids_capacity = long_tran_max_size ();
 #if defined (SERVER_MODE)
-  m_long_tran_mvccids = cubmem::alloc_new_array<MVCCID> (shmem_get_heap_id (SHMEM_ID_MVCC),
-			m_long_tran_mvccids_capacity);
+  try
+    {
+      m_long_tran_mvccids = cubmem::alloc_new_array<MVCCID> (shmem_get_heap_id (SHMEM_ID_MVCC),
+			    m_long_tran_mvccids_capacity, true);
+    }
+  catch (...)
+    {
+      shmem_delete_array (SHMEM_ID_MVCC, m_bit_area);
+      m_bit_area = NULL;
+      throw;
+    }
 #else
   m_long_tran_mvccids = new MVCCID[m_long_tran_mvccids_capacity] ();
 #endif
