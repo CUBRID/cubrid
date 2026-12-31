@@ -391,7 +391,15 @@ namespace cubthread
 		 pool_size, core_count, std::forward<CtArgs> (args)...);
     if (workerpool)
       {
-	workerpool->initialize (pool_size, core_count);
+	try
+	  {
+	    workerpool->initialize (pool_size, core_count);
+	  }
+	catch (...)
+	  {
+	    destroy_worker_pool (workerpool);
+	    throw;
+	  }
       }
     return workerpool;
 #else // not SERVER_MODE = SA_MODE
@@ -476,7 +484,19 @@ namespace cubthread
 	return nullptr;
       }
 
-    tracker.push_back (new_res);
+    try
+      {
+	tracker.push_back (new_res);
+      }
+    catch (...)
+      {
+	ulock.unlock ();
+	new_res->stop_execution ();
+	shmem_delete (SHMEM_ID_THREAD_MGR, new_res);
+	ulock.lock ();
+	m_available_entries_count += entries_count;
+	throw;
+      }
 
     return new_res;
   }
