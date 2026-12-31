@@ -38,6 +38,7 @@
 static int get_args (int argc, char *argv[]);
 static int open_file (char *infilename, char *outfilename, FILE ** infp, FILE ** outfp);
 static int log_converter (FILE * infp, FILE * outfp);
+static bool is_batch_start (const char *msg_p);
 static void close_file (FILE * infp, FILE * outfp);
 static int log_bind_value (char *str, int bind_len, int lineno, FILE * outfp);
 
@@ -83,6 +84,7 @@ log_converter (FILE * infp, FILE * outfp)
   int exec_h_id = 0;
   int bind_len = 0;
   int query_id = 0;
+  int num_batch = 0;
 
   linebuf_tstr = t_string_make (1000);
   if (linebuf_tstr == NULL)
@@ -118,6 +120,11 @@ log_converter (FILE * infp, FILE * outfp)
 	  msg_p = get_msg_start_ptr (linebuf);
 	  if (strncmp (msg_p, "execute", 7) == 0)
 	    {
+	      if (is_batch_start (msg_p))
+		{
+		  num_batch++;
+		}
+
 	      msg_p = ut_get_execute_type (msg_p, &prepare_flag, &execute_flag);
 	      if (msg_p == NULL)
 		{
@@ -178,12 +185,30 @@ log_converter (FILE * infp, FILE * outfp)
 	}
     }
 
+  if (num_batch > 0)
+    {
+      fprintf (stderr, "batch executions (execute_array, execute_batch) not converted: %d\n", num_batch);
+    }
+
   FREE_MEM (linebuf_tstr);
   return 0;
 
 error:
   FREE_MEM (linebuf_tstr);
   return -1;
+}
+
+/*
+ * is_batch_start () - whether a log message starts a batch execution, which log_converter () does not convert
+ *   return: true for "execute_array srv_h_id <handle> <bind_count> <query>" and "execute_batch <query_count>",
+ *           false for the lines that end them, "execute_array [error:]<code> ..." and "execute_batch end"
+ *   msg_p(in): the message of a log line
+ */
+static bool
+is_batch_start (const char *msg_p)
+{
+  return (strncmp (msg_p, "execute_array srv_h_id ", 23) == 0
+	  || (strncmp (msg_p, "execute_batch ", 14) == 0 && strcmp (msg_p + 14, "end") != 0));
 }
 
 static int
