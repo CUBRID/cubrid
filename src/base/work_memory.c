@@ -579,9 +579,65 @@ shmem_still_needed (size_t wanted, size_t margin)
   return (need_total > (uint64_t) normal_ceil) ? (size_t) (need_total - (uint64_t) normal_ceil) : 0U;
 }
 
+/* What the caches hold that an eviction round can give back: plans, filter predicates and results. */
+static int64_t
+shmem_get_cache_bytes (void)
+{
+  shmem_stat_t stats[SHMEM_ID_COUNT];
+  MEMSEG_HELD_BYTES held;
+
+  shmem_heap_get_stats (stats, SHMEM_ID_COUNT);
+  memseg_get_held_bytes (&held);
+  return (int64_t) (held.plan_cache + held.fpcache_pool + stats[SHMEM_ID_XCACHE_META].live_bytes
+		    + stats[SHMEM_ID_FPCACHE_META].live_bytes + stats[SHMEM_ID_LIST_CACHE].live_bytes);
+}
+
+/* What the rounds without shared_memory_limit know of the last one that took from the caches. */
+typedef struct shmem_soft_round
+{
+  int64_t freed_bytes;		/* what it took from the caches, -1: judged already */
+  int64_t cache_after;		/* what they held after it */
+  int64_t useless_at;		/* the memory outside the caches at the last useless round, 0: none */
+} shmem_soft_round_t;
+
+/*
+ * shmem_soft_may_evict () - Whether a round without shared_memory_limit may take from the caches
+ *
+ *   return: false while that is known to be useless
+ *   round(in/out):
+ *   held_bytes(in): the shared memory in use
+ *   cache_bytes(in): what the caches hold of it
+ *
+ * NOTE: Memory that no eviction gives back, that of released row locks for example, can keep the server over its goal for
+ *	 good. A round is useless when it found little, or when half of what it took is back: those plans are in use. The
+ *	 next one then waits until the memory outside the caches has changed by 1/16. The caches do not count for that, as
+ *	 they grow back by themselves.
+ */
+static bool
+shmem_soft_may_evict (shmem_soft_round_t * round, int64_t held_bytes, int64_t cache_bytes)
+{
+  int64_t other_bytes = MAX (held_bytes - cache_bytes, (int64_t) 1);
+
+  if (round->freed_bytes >= 0)
+    {
+      if (round->freed_bytes < (int64_t) (1024 * 1024) || cache_bytes - round->cache_after >= round->freed_bytes / 2)
+	{
+	  round->useless_at = other_bytes;
+	}
+      round->freed_bytes = -1;
+    }
+  if (round->useless_at > 0 && llabs (other_bytes - round->useless_at) > round->useless_at / 16)
+    {
+      round->useless_at = 0;
+    }
+  return round->useless_at == 0;
+}
+
 static void
 shmem_evict_execute (cubthread::entry & entry_p)
 {
+  static shmem_soft_round_t s_goal_round = { -1, 0, 0 };	/* over the goal: all caches */
+  static shmem_soft_round_t s_early_round = { -1, 0, 0 };	/* from 90% of it: the results only */
   static bool s_goal_crossed_logged = false;
   static uint64_t s_below_goal_since_ns = 0ULL;
   static uint64_t s_soft_next_evict_ns = 0ULL;
@@ -654,6 +710,17 @@ shmem_evict_execute (cubthread::entry & entry_p)
       margin = MIN (margin, (limit - min_req) / 4U);
     }
   size_t need = 0U;
+  shmem_soft_round_t *soft_round = NULL;
+  int64_t cache_before = 0;
+  bool may_evict = true;
+  bool evicts = false;
+
+  if (!hard && (do_a || do_b))
+    {
+      soft_round = soft_over_goal ? &s_goal_round : &s_early_round;
+      cache_before = shmem_get_cache_bytes ();
+      may_evict = shmem_soft_may_evict (soft_round, held_now, cache_before);
+    }
 
   if (hard && (do_a || do_b))
     {
@@ -667,7 +734,8 @@ shmem_evict_execute (cubthread::entry & entry_p)
       /* Tier 2a: finite single pass, strictly non-blocking on rank-1 locks. */
       log_prior_pool_trim_trylock ();
       shmem_trim_tier1 ();
-      need = shmem_still_needed (wanted, margin);
+      need = may_evict ? shmem_still_needed (wanted, margin) : 0U;
+      evicts = need > 0U;
       if (need > 0U)
 	{
 	  (void) xcache_evict_clones_trylock (&entry_p, need);
@@ -706,7 +774,7 @@ shmem_evict_execute (cubthread::entry & entry_p)
       do_b = true;
       target_b = need;
     }
-  else if (do_b && limit > 0U)
+  else if (do_b && may_evict && limit > 0U)
     {
       size_t proactive_margin = limit - (limit / 20U) * 17U;
       target_b = MIN (shmem_still_needed (0U, proactive_margin), (size_t) 4U * 1024U * 1024U);
@@ -715,8 +783,15 @@ shmem_evict_execute (cubthread::entry & entry_p)
   if (do_b && target_b > 0U)
     {
       /* Tier 2b: runs after evict_gen_a broadcast (or proactively at 90%). */
+      evicts = true;
       (void) qfile_evict_list_cache_trylock (&entry_p, target_b);
       shmem_trim_tier1 ();
+    }
+
+  if (soft_round != NULL && evicts)
+    {
+      soft_round->cache_after = shmem_get_cache_bytes ();
+      soft_round->freed_bytes = MAX (cache_before - soft_round->cache_after, (int64_t) 0);
     }
 
   if (soft_over_goal && now_ns > 0ULL)
