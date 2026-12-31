@@ -809,7 +809,7 @@ xcache_alloc_block (size_t size)
     }
   /* a block over an extent of the pool gets a mapping of its own */
   shmem_arena_t *arena =
-    shmem_arena_create ((block_size <= SHMEM_ARENA_MAX_POOL_BLOCK) ? SHMEM_ARENA_HEAD_BYTES + block_size : 0);
+    shmem_arena_create_limited ((block_size <= SHMEM_ARENA_MAX_POOL_BLOCK) ? SHMEM_ARENA_HEAD_BYTES + block_size : 0);
   if (arena == NULL)
     {
       return NULL;
@@ -1585,8 +1585,10 @@ xcache_get_clone (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry, XASL
       /* When clones are activated, the XASL is generated in memory of its own; this way, other threads can use the
        * clone and drop it. The clones of an entry are alike: the last one tells what this one needs. */
 #if defined (SERVER_MODE)
-      arena = shmem_arena_create ((xcache_entry->last_clone_size > 0) ? (size_t) xcache_entry->last_clone_size - 1
-				  : (size_t) xcache_entry->stream.buffer_size * 2);
+      arena =
+	shmem_arena_create_limited ((xcache_entry->last_clone_size >
+				     0) ? (size_t) xcache_entry->last_clone_size -
+				    1 : (size_t) xcache_entry->stream.buffer_size * 2);
       if (arena == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);

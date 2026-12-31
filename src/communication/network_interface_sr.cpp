@@ -11278,7 +11278,7 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
       /* not an error yet */
       er_clear ();
       /* create new session */
-      if (!shmem_admit_request (0U))
+      if (!shmem_admit_request_limited (0U))
 	{
 	  error = er_errid ();
 	  (void) return_error_to_client (thread_p, rid);

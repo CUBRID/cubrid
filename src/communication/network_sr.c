@@ -1175,7 +1175,7 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	  _er_log_debug (ARG_FILE_LINE, "net_server_request(): request %s\n", get_net_request_name (request));
 	}
 
-      if (net_server_request_needs_admission (request) && !shmem_admit_request (0U))
+      if (net_server_request_needs_admission (request) && !shmem_admit_request_limited (0U))
 	{
 	  return_error_to_client (thread_p, rid);
 	  css_send_abort_to_client (conn, rid);

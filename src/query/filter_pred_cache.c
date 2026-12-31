@@ -454,7 +454,7 @@ fpcache_claim (THREAD_ENTRY * thread_p, BTID * btid, or_predicate * or_pred, pre
       /* Use global heap as other threads may also use this filter predicate expression. */
 #if defined (SERVER_MODE)
       size_t expected = (or_pred->pred_stream_size > 0) ? (size_t) or_pred->pred_stream_size * 2 : 0;
-      shmem_arena_t *arena = shmem_fpcache_arena_create (expected);
+      shmem_arena_t *arena = shmem_fpcache_arena_create_limited (expected);
       if (arena == NULL)
 	{
 	  ASSERT_ERROR_AND_SET (error_code);

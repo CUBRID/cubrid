@@ -311,7 +311,7 @@ namespace
       {
 	shmem_charge_external_unlimited (size);
       }
-    else if (!shmem_try_charge_external (size, true))
+    else if (!shmem_try_charge_external_limited (size, true))
       {
 	return NULL;
       }

@@ -737,7 +737,7 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
       {
 	est_backup_bytes += (size_t) num_threads *((size_t) size + sizeof (FILEIO_NODE));
       }
-    if (!shmem_admit_request (est_backup_bytes))
+    if (!shmem_admit_request_limited (est_backup_bytes))
       {
 	goto error;
       }

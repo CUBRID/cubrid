@@ -6993,13 +6993,13 @@ shmem_arena_create_in_pool (shmem_pool_t * pool, size_t expected_bytes)
 }
 
 shmem_arena_t *
-shmem_arena_create (size_t expected_bytes)
+shmem_arena_create_limited (size_t expected_bytes)
 {
   return shmem_arena_create_in_pool (&g_pool, expected_bytes);
 }
 
 shmem_arena_t *
-shmem_fpcache_arena_create (size_t expected_bytes)
+shmem_fpcache_arena_create_limited (size_t expected_bytes)
 {
   return shmem_arena_create_in_pool (&g_fpcache_pool, expected_bytes);
 }
@@ -8782,7 +8782,7 @@ shmem_has_room_for (size_t est_bytes)
 }
 
 bool
-shmem_admit_request (size_t est_bytes)
+shmem_admit_request_limited (size_t est_bytes)
 {
   if (__atomic_load_n (&g_shmem_limit.hard_limit, __ATOMIC_ACQUIRE) == 0U
       || __atomic_load_n (&g_shmem_limit.limit_bytes, __ATOMIC_ACQUIRE) == 0U)
@@ -8965,7 +8965,7 @@ shmem_rv_wait_and_charge (shmem_heap_t * heap, shmem_shard_t * sh, size_t req_ch
 }
 
 bool
-shmem_try_charge_external (size_t bytes, bool allow_reclaim)
+shmem_try_charge_external_limited (size_t bytes, bool allow_reclaim)
 {
   if (shmem_try_charge (bytes))
     {
