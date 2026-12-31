@@ -83,8 +83,8 @@ namespace cubconn::connection
   {
     cubthread::entry *entry;
     css_conn_entry *prev;
-    scoped_conn_entry (cubthread::entry *e, css_conn_entry *c) noexcept
-      : entry (e), prev (e != nullptr ? e->conn_entry : nullptr)
+    explicit scoped_conn_entry (css_conn_entry *c) noexcept
+      : entry (cubthread::tl_Entry_p), prev (entry != nullptr ? entry->conn_entry : nullptr)
     {
       if (entry != nullptr)
 	{
@@ -407,7 +407,7 @@ namespace cubconn::connection
 	    }
 
 	  {
-	    scoped_conn_entry bind_conn (cubthread::tl_Entry_p, conn);
+	    scoped_conn_entry bind_conn (conn);
 	    copy = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, available));
 	  }
 	  if (copy == nullptr)
@@ -472,7 +472,7 @@ namespace cubconn::connection
 	retain_deleter = false;
 
 	{
-	  scoped_conn_entry bind_conn (cubthread::tl_Entry_p, conn);
+	  scoped_conn_entry bind_conn (conn);
 	  coalesced = static_cast<std::byte *> (shmem_heap_alloc (SHMEM_ID_COMM_BUF, pending_size));
 	}
 	if (coalesced == nullptr)
@@ -945,7 +945,7 @@ namespace cubconn::connection
 
     /* push new task into worker pool */
     {
-      scoped_conn_entry bind_conn (m_entry, ctx->m_conn);
+      scoped_conn_entry bind_conn (ctx->m_conn);
       css_push_server_task (*ctx->m_conn, options);
     }
     ctx->m_recv.m_command_flags = 0;
@@ -2557,7 +2557,7 @@ respond:
     rmutex_unlock (m_entry, &ctx->m_conn->rmutex);
 
     {
-      scoped_conn_entry bind_conn (m_entry, ctx->m_conn);
+      scoped_conn_entry bind_conn (ctx->m_conn);
       io_status = ctx->m_recv.m_receiver.drain (ctx->m_conn->fd, m_recv_budget);
     }
     if (io_status == result::PeerReset || io_status == result::Error)
@@ -2870,7 +2870,7 @@ respond:
 	ctx->m_recv.m_eager_counted--;
 	ctx->m_conn->start_request ();
 	{
-	  scoped_conn_entry bind_conn (cubthread::tl_Entry_p, ctx->m_conn);
+	  scoped_conn_entry bind_conn (ctx->m_conn);
 	  css_push_server_task (*ctx->m_conn, cubthread::task_submission_options ());
 	}
       }
