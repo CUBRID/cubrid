@@ -8932,6 +8932,7 @@ typedef enum
 /* It is used to generate unique savepoint names */
 static int update_savepoint_number = 0;
 
+static void free_upd_del_select (PARSER_CONTEXT * parser, PT_NODE * select_statement, PT_NODE * with);
 static QFILE_LIST_ID *get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * column_names,
 						 PT_NODE * column_values, PT_NODE * with, PT_NODE * where,
 						 PT_NODE * order_by, PT_NODE * orderby_for, PT_NODE * using_index,
@@ -8965,6 +8966,26 @@ static int is_server_update_allowed (PARSER_CONTEXT * parser, PT_NODE ** non_nul
 				     int *const server_allowed, const PT_NODE * statement);
 static int delete_object_tuple (DB_OBJECT * obj);
 static int has_unique_constraint (DB_OBJECT * mop);
+
+/*
+ * free_upd_del_select () - free the select pt_to_upd_del_query () made for an UPDATE or DELETE
+ *   return: none
+ *   parser(in): Parser context
+ *   select_statement(in): the select
+ *   with(in): WITH clause of the UPDATE or DELETE
+ *
+ * Note: The select shares the WITH clause of the statement, so it is detached first. A select that mq_translate () made
+ *       again has its own copy of it instead (CBRD-29253), which is freed with the select.
+ */
+static void
+free_upd_del_select (PARSER_CONTEXT * parser, PT_NODE * select_statement, PT_NODE * with)
+{
+  if (select_statement->info.query.with == with)
+    {
+      select_statement->info.query.with = NULL;
+    }
+  parser_free_tree (parser, select_statement);
+}
 
 /*
  * do_translate_client_select () - translate the SELECT that an UPDATE, DELETE or MERGE run by the client makes at its
@@ -9026,7 +9047,7 @@ get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * co
       err = pt_copy_upddel_hints_to_select (parser, update_stmt, statement);
       if (err != NO_ERROR)
 	{
-	  parser_free_tree (parser, statement);
+	  free_upd_del_select (parser, statement, with);
 	  return NULL;
 	}
 
@@ -9054,7 +9075,7 @@ get_select_list_to_update (PARSER_CONTEXT * parser, PT_NODE * from, PT_NODE * co
   if (statement)
     {
       result = (QFILE_LIST_ID *) statement->etc;
-      parser_free_tree (parser, statement);
+      free_upd_del_select (parser, statement, with);
     }
 
   return result;
@@ -11379,8 +11400,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = pt_copy_upddel_hints_to_select (parser, statement, select_statement);
 	      if (err != NO_ERROR)
 		{
-		  select_statement->info.query.with = NULL;
-		  parser_free_tree (parser, select_statement);
+		  free_upd_del_select (parser, select_statement, statement->info.update.with);
 		  AU_RESTORE (au_save);
 		  break;
 		}
@@ -11393,13 +11413,7 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
-	      /* the WITH clause belongs to the UPDATE statement, so detach it before freeing the select. A select that
-	       * mq_translate () made again has its own copy of it instead (CBRD-29253), which is freed with the select */
-	      if (select_statement->info.query.with == statement->info.update.with)
-		{
-		  select_statement->info.query.with = NULL;
-		}
-	      parser_free_tree (parser, select_statement);
+	      free_upd_del_select (parser, select_statement, statement->info.update.with);
 	    }
 	  else
 	    {
@@ -12219,7 +12233,6 @@ select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE 
   int ret = NO_ERROR;
 
   assert (parser->query_id == NULL_QUERY_ID);
-  assert (delete_stmt->info.delete_.with == NULL);
 
   statement = pt_to_upd_del_query (parser, NULL, NULL, delete_stmt->info.delete_.spec, delete_stmt->info.delete_.with,
 				   delete_stmt->info.delete_.class_specs, delete_stmt->info.delete_.search_cond,
@@ -12230,7 +12243,7 @@ select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE 
       ret = pt_copy_upddel_hints_to_select (parser, delete_stmt, statement);
       if (ret != NO_ERROR)
 	{
-	  parser_free_tree (parser, statement);
+	  free_upd_del_select (parser, statement, delete_stmt->info.delete_.with);
 	  return ret;
 	}
       /* If we are updating a proxy, the select is not yet fully translated. if we are updating anything else, this is
@@ -12257,7 +12270,7 @@ select_delete_list (PARSER_CONTEXT * parser, QFILE_LIST_ID ** result_p, PT_NODE 
   if (statement)
     {
       result = (QFILE_LIST_ID *) statement->etc;
-      parser_free_tree (parser, statement);
+      free_upd_del_select (parser, statement, delete_stmt->info.delete_.with);
     }
 
   *result_p = result;
@@ -13214,8 +13227,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	  err = pt_copy_upddel_hints_to_select (parser, statement, select_statement);
 	  if (err != NO_ERROR)
 	    {
-	      select_statement->info.query.with = NULL;
-	      parser_free_tree (parser, select_statement);
+	      free_upd_del_select (parser, select_statement, delete_info->with);
 	      break;
 	    }
 	  /* translate views or virtual classes into base classes; If we are updating a proxy, the SELECT is not yet
@@ -13232,13 +13244,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	      err = do_prepare_select (parser, select_statement);
 	      stream.xasl_id = select_statement->xasl_id;
 	      select_statement->xasl_id = NULL;
-	      /* the WITH clause belongs to the DELETE statement, so detach it before freeing the select. A select that
-	       * mq_translate () made again has its own copy of it instead (CBRD-29253), which is freed with the select */
-	      if (select_statement->info.query.with == delete_info->with)
-		{
-		  select_statement->info.query.with = NULL;
-		}
-	      parser_free_tree (parser, select_statement);
+	      free_upd_del_select (parser, select_statement, delete_info->with);
 	    }
 	  else
 	    {
