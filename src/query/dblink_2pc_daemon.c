@@ -20,6 +20,8 @@
  *
  * global_tran_queue: coordinator -> daemon (participant data for _db_global_tran insert/update).
  * Daemon: 1) recovery from _db_global_tran (state 'A'/'C'); 2) wait on queue; 3) process: persist and send decision.
+ * "The daemon" is a pool of workers that send the decisions, and two daemons that send the failed ones again and delete
+ * the rows of the delivered ones (see the threads below).
  */
 
 #ident "$Id$"
@@ -62,20 +64,34 @@
 #define GLOBAL_TRAN_QUEUE_INIT_SIZE  64
 #define GLOBAL_TRAN_QUEUE_GROW_SIZE  64
 
-/* The deliveries of the first lane whose rows are deleted together (dblink_2pc_daemon_delete_rows ()) */
-#define DBLINK_2PC_DELIVER_BATCH  64
+/* The most decisions delivered for the first time at once, each by a thread of its own */
+#define DBLINK_2PC_WORKER_COUNT  32
+
+/* The most rows deleted by one transaction (dblink_2pc_daemon_delete_rows ()). Its commit waits for the log, up to a
+ * second with the group commit when no other commit asks for a flush, as while the server stops: the batch must be
+ * large enough for the rows delivered in that time. One row lock each, well below lock_escalation. */
+#define DBLINK_2PC_DELETE_BATCH  1024
 
 /*
- * The daemon threads, by the decisions they deliver. The first lane takes the decisions never tried yet, as soon as
- * they are queued. The retry lane takes those that failed before, each once a second. A participant that fails or does
- * not answer holds up only its own decisions, not the commit of a transaction with healthy participants.
+ * The threads, by what they do:
+ *   - the workers (dblink_2pc_Worker_pool) deliver the decisions never tried yet, each one decision, as soon as they are
+ *     queued. A delivery is a connect, an XA end tran and a disconnect, that is, mostly a wait for the participant: one
+ *     thread would hold the commits of all sessions to the rate of its round trips. A delivery takes no more of the
+ *     participant than the session did: the session gave up its own connection when it prepared.
+ *   - the retry daemon delivers those that failed before, each once a second. A participant that fails or does not
+ *     answer holds up its own decisions, not the commit of a transaction with healthy participants.
+ *   - the cleanup daemon deletes the _db_global_tran rows of the delivered decisions. Its commit waits for the log, and
+ *     for the group commit; no delivery waits with it.
  */
 enum
 {
   DBLINK_2PC_LANE_FIRST = 0,
-  DBLINK_2PC_LANE_RETRY,
-  DBLINK_2PC_LANE_COUNT
+  DBLINK_2PC_LANE_RETRY
 };
+
+/* In flight slots: one for each worker, and the last one for the retry daemon */
+#define DBLINK_2PC_RETRY_SLOT  DBLINK_2PC_WORKER_COUNT
+#define DBLINK_2PC_SLOT_COUNT  (DBLINK_2PC_WORKER_COUNT + 1)
 
 /* Dynamic circular queue */
 static GLOBAL_TRAN_QUEUE_ENTRY *global_tran_queue = NULL;
@@ -84,14 +100,29 @@ static int global_tran_queue_head = 0;
 static int global_tran_queue_tail = 0;
 static int global_tran_queue_count = 0;
 static pthread_mutex_t global_tran_queue_mutex = PTHREAD_MUTEX_INITIALIZER;
-/* The entry each lane took off the queue and is delivering; kept so that tranlist --global still shows it */
-static GLOBAL_TRAN_QUEUE_ENTRY global_tran_in_flight[DBLINK_2PC_LANE_COUNT];
-static bool global_tran_in_flight_valid[DBLINK_2PC_LANE_COUNT] = { false, false };
+/* The entries taken off the queue and being delivered; kept so that tranlist --global still shows them */
+static GLOBAL_TRAN_QUEUE_ENTRY global_tran_in_flight[DBLINK_2PC_SLOT_COUNT];
+static bool global_tran_in_flight_valid[DBLINK_2PC_SLOT_COUNT];
 
-static int global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, int end_in_flight_lane);
-static void global_tran_end_in_flight (int lane);
+/* The rows of the delivered decisions, for the cleanup daemon to delete */
+typedef struct dblink_2pc_delivered DBLINK_2PC_DELIVERED;
+struct dblink_2pc_delivered
+{
+  int gtrid;
+  int bqual;
+  OID row_oid;
+  DBLINK_2PC_DELIVERED *next;
+};
+static DBLINK_2PC_DELIVERED *dblink_2pc_Delivered_head = NULL;
+static DBLINK_2PC_DELIVERED *dblink_2pc_Delivered_tail = NULL;
+static bool dblink_2pc_Delivered_deleting = false;	/* the cleanup daemon took some off the list */
+static pthread_mutex_t dblink_2pc_Delivered_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t dblink_2pc_Delivered_cond = PTHREAD_COND_INITIALIZER;	/* none is left to delete */
+
+static int global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, int end_in_flight_slot);
+static void global_tran_end_in_flight (int slot);
 static void global_tran_queue_remove_at (int i);
-static bool dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e, int lane);
+static bool dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e, int lane, int *slot);
 static int dblink_2pc_daemon_count (int lane);
 
 /* *INDENT-OFF* */
@@ -107,9 +138,11 @@ private:
   }
 };
 
-static cubthread::daemon * dblink_2pc_Daemon[DBLINK_2PC_LANE_COUNT] = { NULL, NULL };
-static dblink_2pc_daemon_context_manager * dblink_2pc_Daemon_context_manager[DBLINK_2PC_LANE_COUNT] = { NULL, NULL };
-/* set when the server stops the daemons: a run takes no more decisions then (see dblink_2pc_daemon_deliver) */
+static cubthread::worker_pool * dblink_2pc_Worker_pool = NULL;
+static cubthread::daemon * dblink_2pc_Retry_daemon = NULL;
+static cubthread::daemon * dblink_2pc_Cleanup_daemon = NULL;
+static dblink_2pc_daemon_context_manager * dblink_2pc_Daemon_context_manager = NULL;
+/* set when the server stops the threads: no more decisions are taken then (see dblink_2pc_daemon_deliver_one) */
 static std::atomic_bool dblink_2pc_Daemon_stopping (false);
 /* *INDENT-ON* */
 
@@ -418,33 +451,26 @@ dblink_2pc_daemon_recovery_with_thread (THREAD_ENTRY * thread_p)
  *
  * return: nothing
  *
- *   thread_p(in): the daemon thread
- *   delivered(in): the delivered decisions
- *   count(in): their number
+ *   thread_p(in): the cleanup daemon thread
+ *   delivered(in): the rows, a list
  *
- * Note: One transaction for all of them: its commit waits for the group commit, and a commit for each decision would
- *       make the decisions of one transaction reach its participants one group commit interval apart. When the batch
- *       fails, each row is deleted in a transaction of its own. A row left behind is replayed by the next restart, and
- *       a participant that has ended its branch takes the decision as delivered.
+ * Note: One transaction for all of them, as its commit waits for the log. When the batch fails, each row is deleted in a
+ *       transaction of its own. A row left behind is replayed by the next restart, and a participant that has ended its
+ *       branch takes the decision as delivered.
  */
 static void
-dblink_2pc_daemon_delete_rows (THREAD_ENTRY * thread_p, const GLOBAL_TRAN_QUEUE_ENTRY * delivered, int count)
+dblink_2pc_daemon_delete_rows (THREAD_ENTRY * thread_p, const DBLINK_2PC_DELIVERED * delivered)
 {
+  const DBLINK_2PC_DELIVERED *from, *to, *row;
   int tran_index, error = NO_ERROR;
-  int i, from, to;
-  bool is_batch = (count > 1);
-
-  if (count <= 0)
-    {
-      return;
-    }
+  bool is_batch = (delivered != NULL && delivered->next != NULL);
 
   /* P5: Crash after (6) send decision, before (7) DELETE - recovery: daemon resends decision then DELETE */
   FI_TEST (thread_p, FI_TEST_DBLINK_2PC_CRASH_BETWEEN_6_7, 0);
 
-  for (from = 0; from < count; from = to)
+  for (from = delivered; from != NULL; from = to)
     {
-      to = is_batch ? count : from + 1;
+      to = is_batch ? NULL : from->next;
 
       /* Use a regular (worker) transaction so that delete runs with normal lock/MVCC semantics. */
       tran_index = logtb_assign_tran_index (thread_p, NULL_TRANID, TRAN_ACTIVE, NULL, NULL, TRAN_LOCK_INFINITE_WAIT,
@@ -454,11 +480,9 @@ dblink_2pc_daemon_delete_rows (THREAD_ENTRY * thread_p, const GLOBAL_TRAN_QUEUE_
 	  return;
 	}
 
-      for (i = from, error = NO_ERROR; i < to && error == NO_ERROR; i++)
+      for (row = from, error = NO_ERROR; row != to && error == NO_ERROR; row = row->next)
 	{
-	  error =
-	    dblink_global_tran_delete_row (thread_p, &delivered[i].participant.global_tran_oid, delivered[i].gtrid,
-					   delivered[i].participant.conn_handle);
+	  error = dblink_global_tran_delete_row (thread_p, &row->row_oid, row->gtrid, row->bqual);
 	}
 
       if (error == NO_ERROR)
@@ -481,115 +505,192 @@ dblink_2pc_daemon_delete_rows (THREAD_ENTRY * thread_p, const GLOBAL_TRAN_QUEUE_
 }
 
 /*
- * dblink_2pc_daemon_deliver - deliver decisions of one lane
+ * dblink_2pc_daemon_delete_delivered - delete the rows of the decisions delivered so far
  *
- * return: the number of decisions taken off the queue
+ *   thread_p(in): the cleanup daemon thread
  *
- *   thread_ref(in): the daemon thread
- *   lane(in): DBLINK_2PC_LANE_FIRST or DBLINK_2PC_LANE_RETRY
- *   max_count(in): the most decisions to take
- *
- * Note: A decision that fails goes back on the queue for the retry lane, and the next one is delivered.
- *       Once the server stops the daemons, no more decisions are taken: destroy_daemon () waits for the run to end,
- *       and a run of the retry lane would otherwise try every queued decision of an unresponsive participant, each
- *       until its connect or request timeout. The decisions left on the queue are settled by
- *       dblink_2pc_daemon_stop (), and the next server start delivers them from _db_global_tran.
+ * Note: those delivered while a batch commits make the next batch.
  */
-static int
-dblink_2pc_daemon_deliver (cubthread::entry & thread_ref, int lane, int max_count)
+static void
+dblink_2pc_daemon_delete_delivered (THREAD_ENTRY * thread_p)
 {
-  GLOBAL_TRAN_QUEUE_ENTRY e;
-  GLOBAL_TRAN_QUEUE_ENTRY *delivered = NULL;
-  int ret, num_taken = 0, num_delivered = 0;
-  char send_state;
+  DBLINK_2PC_DELIVERED *batch, *last, *delivered;
+  int count;
 
-  if (max_count <= 0)
+  do
     {
-      return 0;
-    }
+      pthread_mutex_lock (&dblink_2pc_Delivered_mutex);
+      /* the first DBLINK_2PC_DELETE_BATCH of the list */
+      batch = dblink_2pc_Delivered_head;
+      for (count = 0, last = NULL, delivered = batch; count < DBLINK_2PC_DELETE_BATCH && delivered != NULL;
+	   count++, delivered = delivered->next)
+	{
+	  last = delivered;
+	}
+      if (last != NULL)
+	{
+	  dblink_2pc_Delivered_head = last->next;
+	  last->next = NULL;
+	}
+      if (dblink_2pc_Delivered_head == NULL)
+	{
+	  dblink_2pc_Delivered_tail = NULL;
+	}
+      dblink_2pc_Delivered_deleting = (count > 0);
+      if (count == 0)
+	{
+	  pthread_cond_broadcast (&dblink_2pc_Delivered_cond);
+	}
+      pthread_mutex_unlock (&dblink_2pc_Delivered_mutex);
 
-  delivered = (GLOBAL_TRAN_QUEUE_ENTRY *) malloc (max_count * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+      if (count > 0)
+	{
+	  dblink_2pc_daemon_delete_rows (thread_p, batch);
+	}
+      while (batch != NULL)
+	{
+	  delivered = batch;
+	  batch = delivered->next;
+	  free (delivered);
+	}
+    }
+  while (count > 0);
+}
+
+/*
+ * dblink_2pc_daemon_add_delivered - hand the row of a delivered decision to the cleanup daemon
+ */
+static void
+dblink_2pc_daemon_add_delivered (const GLOBAL_TRAN_QUEUE_ENTRY * e)
+{
+  DBLINK_2PC_DELIVERED *delivered = (DBLINK_2PC_DELIVERED *) malloc (sizeof (DBLINK_2PC_DELIVERED));
+
   if (delivered == NULL)
     {
-      /* their rows are deleted one by one below */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (size_t) max_count * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+      /* the row stays, and the next restart replays it: the participant takes the decision as delivered */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (DBLINK_2PC_DELIVERED));
+      return;
     }
 
-  while (num_taken < max_count && !dblink_2pc_Daemon_stopping && dblink_2pc_daemon_dequeue (&e, lane))
+  delivered->gtrid = e->gtrid;
+  delivered->bqual = e->participant.conn_handle;
+  delivered->row_oid = e->participant.global_tran_oid;
+  delivered->next = NULL;
+
+  pthread_mutex_lock (&dblink_2pc_Delivered_mutex);
+  if (dblink_2pc_Delivered_tail == NULL)
     {
-      num_taken++;
-
-      /* Determine decision state */
-      if (e.state == DBLINK_2PC_STATE_PREPARE)
-	{
-	  send_state = DBLINK_2PC_STATE_ABORT;
-	}
-      else
-	{
-	  send_state = e.state;
-	}
-
-      /* Send decision to this single participant */
-      ret = dblink_2pc_send_decision_one_participant (e.gtrid, &e.participant, (send_state == DBLINK_2PC_STATE_COMMIT),
-						      e.last_error_msg, (int) sizeof (e.last_error_msg));
-
-      if (ret != NO_ERROR)
-	{
-	  /* keep the history of the failure with the entry for tranlist --global */
-	  e.state = send_state;
-	  e.last_try_time = (INT64) time (NULL) * 1000;
-	  e.fail_count++;
-	  e.last_error = ret;
-	  if (e.last_error_msg[0] == '\0' && er_errid () != NO_ERROR && er_msg () != NULL)
-	    {
-	      snprintf (e.last_error_msg, sizeof (e.last_error_msg), "%s", er_msg ());
-	    }
-
-	  /* Error: re-enqueue this single participant for the retry lane, and go on with the next one.  The
-	   * completion travels with the entry and keeps its slot, so the commit path stays blocked until the
-	   * retry succeeds or its bound expires - it must not be woken by a decision that was not delivered.
-	   *
-	   * If the entry cannot go back on the queue, settle it here instead: it took a reference and a
-	   * slot when it was queued, and it no longer exists to release them.  Leaving them behind would
-	   * make the commit path wait out its whole bound and leak the completion.  The decision itself is
-	   * not lost - its _db_global_tran row is still there for recovery to replay. */
-	  if (global_tran_queue_push (&e, lane) != NO_ERROR)
-	    {
-	      global_tran_end_in_flight (lane);
-	      dblink_2pc_completion_settle (e.completion);
-	    }
-	  continue;
-	}
-
-      global_tran_end_in_flight (lane);
-
-      /* Delivered: the remote changes are visible now, so release the commit path before doing the
-       * catalog cleanup.  That cleanup is recovery bookkeeping and nobody waits on it. */
-      dblink_2pc_completion_settle (e.completion);
-      e.completion = NULL;
-
-      if (delivered != NULL)
-	{
-	  delivered[num_delivered++] = e;
-	}
-      else
-	{
-	  dblink_2pc_daemon_delete_rows (&thread_ref, &e, 1);
-	}
+      dblink_2pc_Delivered_head = delivered;
     }
-
-  if (delivered != NULL)
+  else
     {
-      dblink_2pc_daemon_delete_rows (&thread_ref, delivered, num_delivered);
-      free (delivered);
+      dblink_2pc_Delivered_tail->next = delivered;
+    }
+  dblink_2pc_Delivered_tail = delivered;
+  pthread_mutex_unlock (&dblink_2pc_Delivered_mutex);
+
+  dblink_2pc_Cleanup_daemon->wakeup ();
+}
+
+/*
+ * dblink_2pc_daemon_deliver_one - deliver the first queued decision of a lane
+ *
+ * return: false when there is none to take
+ *
+ *   lane(in): DBLINK_2PC_LANE_FIRST or DBLINK_2PC_LANE_RETRY
+ *
+ * Note: A decision that fails goes back on the queue for the retry daemon.
+ *       Once the server stops the threads, no more decisions are taken: dblink_2pc_daemon_stop () waits for the
+ *       deliveries to end, and the retry daemon would otherwise try every queued decision of an unresponsive
+ *       participant, each until its connect or request timeout. The decisions left on the queue are settled there, and
+ *       the next server start delivers them from _db_global_tran.
+ */
+static bool
+dblink_2pc_daemon_deliver_one (int lane)
+{
+  GLOBAL_TRAN_QUEUE_ENTRY e;
+  int ret, slot;
+  char send_state;
+
+  if (dblink_2pc_Daemon_stopping || !dblink_2pc_daemon_dequeue (&e, lane, &slot))
+    {
+      return false;
     }
 
-  return num_taken;
+  /* Determine decision state */
+  if (e.state == DBLINK_2PC_STATE_PREPARE)
+    {
+      send_state = DBLINK_2PC_STATE_ABORT;
+    }
+  else
+    {
+      send_state = e.state;
+    }
+
+  /* Send decision to this single participant */
+  ret = dblink_2pc_send_decision_one_participant (e.gtrid, &e.participant, (send_state == DBLINK_2PC_STATE_COMMIT),
+						  e.last_error_msg, (int) sizeof (e.last_error_msg));
+
+  if (ret != NO_ERROR)
+    {
+      /* keep the history of the failure with the entry for tranlist --global */
+      e.state = send_state;
+      e.last_try_time = (INT64) time (NULL) * 1000;
+      e.fail_count++;
+      e.last_error = ret;
+      if (e.last_error_msg[0] == '\0' && er_errid () != NO_ERROR && er_msg () != NULL)
+	{
+	  snprintf (e.last_error_msg, sizeof (e.last_error_msg), "%s", er_msg ());
+	}
+
+      /* Error: re-enqueue this single participant for the retry daemon.  The completion travels with the entry and
+       * keeps its slot, so the commit path stays blocked until the retry succeeds or its bound expires - it must not
+       * be woken by a decision that was not delivered.
+       *
+       * If the entry cannot go back on the queue, settle it here instead: it took a reference and a
+       * slot when it was queued, and it no longer exists to release them.  Leaving them behind would
+       * make the commit path wait out its whole bound and leak the completion.  The decision itself is
+       * not lost - its _db_global_tran row is still there for recovery to replay. */
+      if (global_tran_queue_push (&e, slot) != NO_ERROR)
+	{
+	  global_tran_end_in_flight (slot);
+	  dblink_2pc_completion_settle (e.completion);
+	}
+      return true;
+    }
+
+  global_tran_end_in_flight (slot);
+
+  /* Delivered: the remote changes are visible now, so release the commit path before doing the
+   * catalog cleanup.  That cleanup is recovery bookkeeping and nobody waits on it. */
+  dblink_2pc_completion_settle (e.completion);
+
+  dblink_2pc_daemon_add_delivered (&e);
+
+  return true;
+}
+
+/* A task of the workers: one is pushed for each decision queued for the first time (global_tran_queue_push ()) */
+static void
+dblink_2pc_worker_execute (cubthread::entry & thread_ref)
+{
+  (void) dblink_2pc_daemon_deliver_one (DBLINK_2PC_LANE_FIRST);
 }
 
 static void
-dblink_2pc_daemon_execute (cubthread::entry & thread_ref, int lane)
+dblink_2pc_retry_daemon_execute (cubthread::entry & thread_ref)
+{
+  int count = dblink_2pc_daemon_count (DBLINK_2PC_LANE_RETRY);
+
+  /* each once: one that fails again goes back to the end of the queue, and waits for the next run */
+  while (count-- > 0 && dblink_2pc_daemon_deliver_one (DBLINK_2PC_LANE_RETRY))
+    {
+      ;
+    }
+}
+
+static void
+dblink_2pc_cleanup_daemon_execute (cubthread::entry & thread_ref)
 {
   if (thread_ref.get_system_tdes () == NULL)
     {
@@ -600,34 +701,11 @@ dblink_2pc_daemon_execute (cubthread::entry & thread_ref, int lane)
       thread_ref.claim_system_worker ();
     }
 
-  if (lane == DBLINK_2PC_LANE_RETRY)
-    {
-      /* each once: one that fails again goes back to the end of the queue, and waits for the next run */
-      (void) dblink_2pc_daemon_deliver (thread_ref, lane, dblink_2pc_daemon_count (lane));
-      return;
-    }
-
-  /* while there are any: those queued meanwhile too */
-  while (dblink_2pc_daemon_deliver (thread_ref, lane, DBLINK_2PC_DELIVER_BATCH) > 0)
-    {
-      ;
-    }
-}
-
-static void
-dblink_2pc_daemon_execute_first (cubthread::entry & thread_ref)
-{
-  dblink_2pc_daemon_execute (thread_ref, DBLINK_2PC_LANE_FIRST);
-}
-
-static void
-dblink_2pc_daemon_execute_retry (cubthread::entry & thread_ref)
-{
-  dblink_2pc_daemon_execute (thread_ref, DBLINK_2PC_LANE_RETRY);
+  dblink_2pc_daemon_delete_delivered (&thread_ref);
 }
 
 /*
- * dblink_2pc_is_entry_of_lane - the lane that delivers an entry: the retry lane once a delivery of it failed
+ * dblink_2pc_is_entry_of_lane - the lane that delivers an entry: the retry daemon once a delivery of it failed
  */
 static bool
 dblink_2pc_is_entry_of_lane (const GLOBAL_TRAN_QUEUE_ENTRY * e, int lane)
@@ -657,17 +735,21 @@ dblink_2pc_daemon_count (int lane)
 }
 
 /*
- * dblink_2pc_daemon_dequeue - take the first queued entry of a lane off the queue; it is in flight until the lane ends it
+ * dblink_2pc_daemon_dequeue - take the first queued entry of a lane off the queue; it is in flight until its slot is ended
  *
  * return: true when one was taken
+ *
+ *   e(out): the entry
+ *   lane(in): DBLINK_2PC_LANE_FIRST or DBLINK_2PC_LANE_RETRY
+ *   slot(out): its place in global_tran_in_flight
  */
 static bool
-dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e, int lane)
+dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e, int lane, int *slot)
 {
-  int i;
+  int i, n;
   bool is_taken = false;
 
-  assert (e != NULL);
+  assert (e != NULL && slot != NULL);
 
   pthread_mutex_lock (&global_tran_queue_mutex);
 
@@ -680,13 +762,20 @@ dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e, int lane)
 	  continue;
 	}
 
+      /* there are as many slots as threads, and a thread delivers one entry at a time */
+      n = (lane == DBLINK_2PC_LANE_RETRY) ? DBLINK_2PC_RETRY_SLOT : 0;
+      while (lane == DBLINK_2PC_LANE_FIRST && n < DBLINK_2PC_WORKER_COUNT - 1 && global_tran_in_flight_valid[n])
+	{
+	  n++;
+	}
+      assert (!global_tran_in_flight_valid[n]);
+
       *e = *src;
       global_tran_queue_remove_at (i);
 
-      /* only its lane dequeues, one entry at a time */
-      assert (!global_tran_in_flight_valid[lane]);
-      global_tran_in_flight[lane] = *e;
-      global_tran_in_flight_valid[lane] = true;
+      global_tran_in_flight[n] = *e;
+      global_tran_in_flight_valid[n] = true;
+      *slot = n;
       is_taken = true;
       break;
     }
@@ -697,23 +786,23 @@ dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e, int lane)
 }
 
 /*
- * global_tran_queue_remove_at - take the i-th queued entry out; the entries after it move one place towards the head
+ * global_tran_queue_remove_at - take the i-th queued entry out; the entries before it move one place towards the tail
  *
- * Note: under global_tran_queue_mutex
+ * Note: under global_tran_queue_mutex. The workers take the first entry but for the failed ones, so few or none move.
  */
 static void
 global_tran_queue_remove_at (int i)
 {
   int j;
 
-  for (j = i; j < global_tran_queue_count - 1; j++)
+  for (j = i; j > 0; j--)
     {
       global_tran_queue[(global_tran_queue_head + j) % global_tran_queue_size] =
-	global_tran_queue[(global_tran_queue_head + j + 1) % global_tran_queue_size];
+	global_tran_queue[(global_tran_queue_head + j - 1) % global_tran_queue_size];
     }
-  global_tran_queue_tail = (global_tran_queue_tail - 1 + global_tran_queue_size) % global_tran_queue_size;
+  memset (&global_tran_queue[global_tran_queue_head], 0, sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+  global_tran_queue_head = (global_tran_queue_head + 1) % global_tran_queue_size;
   global_tran_queue_count--;
-  memset (&global_tran_queue[global_tran_queue_tail], 0, sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
 }
 
 int
@@ -735,18 +824,21 @@ dblink_2pc_daemon_enqueue (int gtrid, char state, const DBLINK_CONN_INFO * parti
 }
 
 /*
- * global_tran_queue_push - Append an entry to the queue and wake up the daemon.
+ * global_tran_queue_push - Append an entry to the queue, and have a worker deliver it unless it failed before.
  *
  * return: NO_ERROR, or an error if the queue does not exist or cannot grow
  *
  *   entry(in): the entry to append
- *   end_in_flight_lane(in): the lane that puts back the entry it failed to deliver, or -1; it stops being
+ *   end_in_flight_slot(in): the slot of an entry put back because its delivery failed, or -1; it stops being
  *                           in flight in the same critical section, so tranlist --global always sees it
  */
 static int
-global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, int end_in_flight_lane)
+global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, int end_in_flight_slot)
 {
+  bool is_first;
+
   assert (entry != NULL);
+  is_first = dblink_2pc_is_entry_of_lane (entry, DBLINK_2PC_LANE_FIRST);
 
   pthread_mutex_lock (&global_tran_queue_mutex);
 
@@ -774,30 +866,33 @@ global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, int end_in_flight
   global_tran_queue_tail = (global_tran_queue_tail + 1) % global_tran_queue_size;
   global_tran_queue_count++;
 
-  if (end_in_flight_lane >= 0)
+  if (end_in_flight_slot >= 0)
     {
-      global_tran_in_flight_valid[end_in_flight_lane] = false;
+      global_tran_in_flight_valid[end_in_flight_slot] = false;
     }
 
   pthread_mutex_unlock (&global_tran_queue_mutex);
 
-  /* a decision that failed waits for the next run of the retry lane */
-  if (entry->fail_count == 0 && dblink_2pc_Daemon[DBLINK_2PC_LANE_FIRST] != NULL)
+  /* a decision that failed waits for the next run of the retry daemon */
+  if (is_first)
     {
-      dblink_2pc_Daemon[DBLINK_2PC_LANE_FIRST]->wakeup ();
+      /* *INDENT-OFF* */
+      cubthread::get_manager ()->push_task (dblink_2pc_Worker_pool,
+					    new cubthread::entry_callable_task (dblink_2pc_worker_execute));
+      /* *INDENT-ON* */
     }
 
   return NO_ERROR;
 }
 
 /*
- * global_tran_end_in_flight - The entry the lane was delivering is done with (delivered or dropped).
+ * global_tran_end_in_flight - The entry of the slot is done with (delivered or dropped).
  */
 static void
-global_tran_end_in_flight (int lane)
+global_tran_end_in_flight (int slot)
 {
   pthread_mutex_lock (&global_tran_queue_mutex);
-  global_tran_in_flight_valid[lane] = false;
+  global_tran_in_flight_valid[slot] = false;
   pthread_mutex_unlock (&global_tran_queue_mutex);
 }
 
@@ -816,7 +911,7 @@ dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p)
 {
   DBLINK_2PC_PENDING *pending = NULL;
   const GLOBAL_TRAN_QUEUE_ENTRY *src;
-  int count, i, lane, n = 0;
+  int count, i, slot, n = 0;
 
   assert (pending_p != NULL && count_p != NULL);
 
@@ -832,9 +927,9 @@ dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p)
     }
 
   count = global_tran_queue_count;
-  for (lane = 0; lane < DBLINK_2PC_LANE_COUNT; lane++)
+  for (slot = 0; slot < DBLINK_2PC_SLOT_COUNT; slot++)
     {
-      count += global_tran_in_flight_valid[lane] ? 1 : 0;
+      count += global_tran_in_flight_valid[slot] ? 1 : 0;
     }
   if (count == 0)
     {
@@ -850,16 +945,16 @@ dblink_2pc_daemon_get_pending (DBLINK_2PC_PENDING ** pending_p, int *count_p)
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
-  for (i = -DBLINK_2PC_LANE_COUNT; i < global_tran_queue_count; i++)
+  for (i = -DBLINK_2PC_SLOT_COUNT; i < global_tran_queue_count; i++)
     {
       if (i < 0)
 	{
-	  lane = i + DBLINK_2PC_LANE_COUNT;
-	  if (!global_tran_in_flight_valid[lane])
+	  slot = i + DBLINK_2PC_SLOT_COUNT;
+	  if (!global_tran_in_flight_valid[slot])
 	    {
 	      continue;
 	    }
-	  src = &global_tran_in_flight[lane];
+	  src = &global_tran_in_flight[slot];
 	}
       else
 	{
@@ -915,7 +1010,7 @@ dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
   LOG_TDES *tdes;
   bool in_queue = false, row_not_found = false;
   char what[MAX_LEN_CONNECTION_URL + 128];
-  int i, lane, error;
+  int i, slot, error;
 
   memset (&removed, 0, sizeof (removed));
 
@@ -923,12 +1018,12 @@ dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
 
   if (global_tran_queue != NULL)
     {
-      for (lane = 0; lane < DBLINK_2PC_LANE_COUNT; lane++)
+      for (slot = 0; slot < DBLINK_2PC_SLOT_COUNT; slot++)
 	{
-	  if (global_tran_in_flight_valid[lane] && global_tran_in_flight[lane].gtrid == gtrid
-	      && global_tran_in_flight[lane].participant.conn_handle == bqual)
+	  if (global_tran_in_flight_valid[slot] && global_tran_in_flight[slot].gtrid == gtrid
+	      && global_tran_in_flight[slot].participant.conn_handle == bqual)
 	    {
-	      char state = global_tran_in_flight[lane].state;
+	      char state = global_tran_in_flight[slot].state;
 
 	      pthread_mutex_unlock (&global_tran_queue_mutex);
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_DECISION_IN_FLIGHT, 3,
@@ -1019,7 +1114,12 @@ dblink_2pc_daemon_forget (THREAD_ENTRY * thread_p, int gtrid, int bqual)
   return NO_ERROR;
 }
 
-REGISTER_DAEMON (dblink_2pc_daemon);
+/* *INDENT-OFF* */
+REGISTER_WORKERPOOL (dblink_2pc, []() { return DBLINK_2PC_WORKER_COUNT; });
+/* *INDENT-ON* */
+
+REGISTER_DAEMON (dblink_2pc_retry_daemon);
+REGISTER_DAEMON (dblink_2pc_cleanup_daemon);
 
 void
 dblink_2pc_daemon_init (void)
@@ -1043,37 +1143,27 @@ dblink_2pc_daemon_init (void)
     {
       global_tran_queue_size = GLOBAL_TRAN_QUEUE_INIT_SIZE;
       memset (global_tran_queue, 0, global_tran_queue_size * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+      memset (global_tran_in_flight_valid, 0, sizeof (global_tran_in_flight_valid));
 
-      int lane;
-
-      for (lane = 0; lane < DBLINK_2PC_LANE_COUNT; lane++)
-	{
-	  bool is_first = (lane == DBLINK_2PC_LANE_FIRST);
-	  cubthread::looper looper = cubthread::looper (std::chrono::seconds (1));
-	  cubthread::entry_callable_task * daemon_task =
-	    new cubthread::entry_callable_task (is_first ? dblink_2pc_daemon_execute_first :
-						dblink_2pc_daemon_execute_retry);
-
-	  dblink_2pc_Daemon_context_manager[lane] = new dblink_2pc_daemon_context_manager ();
-	  dblink_2pc_Daemon[lane] =
-	    cubthread::get_manager ()->create_daemon (looper, daemon_task,
-						      is_first ? "dblink_2pc_daemon" : "dblink_2pc_retry_daemon",
-						      dblink_2pc_Daemon_context_manager[lane]);
-	  if (dblink_2pc_Daemon[lane] == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FAILED, 0);
-	      delete daemon_task;
-	      delete dblink_2pc_Daemon_context_manager[lane];
-	      dblink_2pc_Daemon_context_manager[lane] = NULL;
-	      break;
-	    }
-	}
+      /* *INDENT-OFF* */
+      dblink_2pc_Daemon_context_manager = new dblink_2pc_daemon_context_manager ();
+      dblink_2pc_Cleanup_daemon =
+	cubthread::get_manager ()->create_daemon (cubthread::looper (std::chrono::seconds (1)),
+						  new cubthread::entry_callable_task (dblink_2pc_cleanup_daemon_execute),
+						  "dblink_2pc_cleanup", dblink_2pc_Daemon_context_manager);
+      dblink_2pc_Retry_daemon =
+	cubthread::get_manager ()->create_daemon (cubthread::looper (std::chrono::seconds (1)),
+						  new cubthread::entry_callable_task (dblink_2pc_retry_daemon_execute),
+						  "dblink_2pc_retry");
+      dblink_2pc_Worker_pool =
+	thread_create_worker_pool (DBLINK_2PC_WORKER_COUNT, 1, "dblink-2pc", thread_get_entry_manager ());
+      /* *INDENT-ON* */
     }
 
-  if (dblink_2pc_Daemon[DBLINK_2PC_LANE_FIRST] == NULL || dblink_2pc_Daemon[DBLINK_2PC_LANE_RETRY] == NULL)
+  if (dblink_2pc_Cleanup_daemon == NULL || dblink_2pc_Retry_daemon == NULL || dblink_2pc_Worker_pool == NULL)
     {
 #if defined(NDEBUG)
-      exit (EXIT_FAILURE);
+      er_exit_on_fatal_error ();
 #else
       abort ();
 #endif
@@ -1083,32 +1173,55 @@ dblink_2pc_daemon_init (void)
 void
 dblink_2pc_daemon_stop (void)
 {
-  int i, lane;
+  DBLINK_2PC_DELIVERED *delivered;
+  int i;
 
   dblink_2pc_Daemon_stopping = true;
 
-  for (lane = 0; lane < DBLINK_2PC_LANE_COUNT; lane++)
+  /* the threads that deliver first; then the cleanup daemon, once it has deleted the rows of their last deliveries */
+  if (dblink_2pc_Worker_pool != NULL)
     {
-      if (dblink_2pc_Daemon[lane] != NULL)
-	{
-	  cubthread::get_manager ()->destroy_daemon (dblink_2pc_Daemon[lane]);
-	}
-      if (dblink_2pc_Daemon_context_manager[lane] != NULL)
-	{
-	  delete dblink_2pc_Daemon_context_manager[lane];
-	  dblink_2pc_Daemon_context_manager[lane] = NULL;
-	}
+      cubthread::get_manager ()->destroy_worker_pool (dblink_2pc_Worker_pool);
     }
+  if (dblink_2pc_Retry_daemon != NULL)
+    {
+      cubthread::get_manager ()->destroy_daemon (dblink_2pc_Retry_daemon);
+    }
+  if (dblink_2pc_Cleanup_daemon != NULL)
+    {
+      pthread_mutex_lock (&dblink_2pc_Delivered_mutex);
+      /* it deletes nothing before the server has restarted */
+      while (LOG_ISRESTARTED () && (dblink_2pc_Delivered_head != NULL || dblink_2pc_Delivered_deleting))
+	{
+	  pthread_cond_wait (&dblink_2pc_Delivered_cond, &dblink_2pc_Delivered_mutex);
+	}
+      pthread_mutex_unlock (&dblink_2pc_Delivered_mutex);
+
+      cubthread::get_manager ()->destroy_daemon (dblink_2pc_Cleanup_daemon);
+    }
+  if (dblink_2pc_Daemon_context_manager != NULL)
+    {
+      delete dblink_2pc_Daemon_context_manager;
+      dblink_2pc_Daemon_context_manager = NULL;
+    }
+  /* left only when the server stops before it has restarted */
+  while (dblink_2pc_Delivered_head != NULL)
+    {
+      delivered = dblink_2pc_Delivered_head;
+      dblink_2pc_Delivered_head = delivered->next;
+      free (delivered);
+    }
+  dblink_2pc_Delivered_tail = NULL;
 
   /* Settle whatever is still queued before the queue goes away.  These decisions were not delivered
    * and the next server start replays them from _db_global_tran (boot_restart_server), but their
    * completions must not be left counting entries that no longer exist: any commit path still blocked
    * here would otherwise sit out its full bound, and the completions themselves would never be freed.
    *
-   * This depends on the ordering above: destroy_daemon() joins the daemon threads, so by now no entry
-   * is in flight - the one being processed at stop time either completed (and settled itself) or
-   * failed and went back on the queue, where the loop below finds it.  Draining before the join
-   * would miss it.
+   * This depends on the ordering above: the threads that deliver have ended, so by now no entry
+   * is in flight - one being processed at stop time either completed (and settled itself) or
+   * failed and went back on the queue, where the loop below finds it.  Draining before they
+   * end would miss it.
    *
    * A completion settled here can wake its commit path with everything "settled" even though nothing was
    * delivered.  That is accepted: the caller ignores the result and treats it exactly like the
@@ -1124,10 +1237,7 @@ dblink_2pc_daemon_stop (void)
 	  dblink_2pc_completion_settle (global_tran_queue[nth].completion);
 	  global_tran_queue[nth].completion = NULL;
 	}
-      for (lane = 0; lane < DBLINK_2PC_LANE_COUNT; lane++)
-	{
-	  global_tran_in_flight_valid[lane] = false;
-	}
+      memset (global_tran_in_flight_valid, 0, sizeof (global_tran_in_flight_valid));
       pthread_mutex_unlock (&global_tran_queue_mutex);
 
       free_and_init (global_tran_queue);

@@ -3101,8 +3101,11 @@ process_pl (int command_type, int argc, const char **argv, bool show_usage, bool
     }
   else				/* cubrid pl command */
     {
-      buf = (char *) calloc (sizeof (char), buf_size);
-      strncpy (buf, argv[0], buf_size);
+      buf = (char *) calloc (buf_size, sizeof (char));
+      if (buf != NULL)
+	{
+	  strncpy_size (buf, argv[0], buf_size);
+	}
     }
 
   if (command_type != STATUS && buf == NULL)

@@ -175,6 +175,8 @@ struct rtmem_extent_meta
 {
   uint8_t heap_kind;
   uint32_t seg_granule_offset;
+  uint32_t gap_granule_offset;	/* of a work buffer: its granules nobody wrote yet, which are not counted */
+  uint32_t gap_granules;
   void *base;
   size_t size;			/* multiple of 64 KiB */
 #if !defined (NDEBUG)
@@ -3433,8 +3435,9 @@ rtmem_trim_after_free (rtmem_segment_t ** seg_head, size_t * freeable_bytes_p, s
 static rtmem_extent_meta_t *
 rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next_seg_bytes_p,
 		    size_t * freeable_bytes_p, size_t * untunable_bytes_p, rtmem_query_account_t * account,
-		    rtmem_heap_t * cache_heap, uint32_t heap_kind)
+		    rtmem_heap_t * cache_heap, uint32_t heap_kind, uint32_t gap_off = 0, uint32_t gap_cnt = 0)
 {
+  assert (gap_cnt == 0 || heap_kind == RTMEM_KIND_WORKBUF);
   ext_bytes = rtmem_align_up (ext_bytes, RTMEM_GRANULE_SIZE);
   uint32_t need = (uint32_t) (ext_bytes >> RTMEM_GRANULE_SHIFT);
 
@@ -3496,13 +3499,21 @@ rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next
     }
 
   uint32_t reused_resident = 0;
+  uint32_t resident_in_gap = 0;
   for (uint32_t i = 0; i < need; i++)
     {
       if (chosen_seg->granule_state[chosen_off + i] == RTMEM_GRAN_FREE_RESIDENT)
 	{
 	  reused_resident++;
+	  resident_in_gap += (i - gap_off < gap_cnt) ? 1 : 0;
 	}
       chosen_seg->granule_state[chosen_off + i] = RTMEM_GRAN_USED;
+    }
+  if (resident_in_gap > 0)
+    {
+      /* the gap is not counted, so it holds no memory */
+      rtmem_os_decommit ((char *) ext_base + ((size_t) gap_off << RTMEM_GRANULE_SHIFT),
+			 (size_t) gap_cnt << RTMEM_GRANULE_SHIFT);
     }
   chosen_seg->used_granules += need;
   chosen_seg->free_resident_granules -= reused_resident;
@@ -3522,16 +3533,17 @@ rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next
     }
   else if (heap_kind == RTMEM_KIND_WORKBUF)
     {
-      rtmem_add_workbuf ((int64_t) ext_bytes, stripe);
+      rtmem_add_workbuf ((int64_t) (need - gap_cnt) << RTMEM_GRANULE_SHIFT, stripe);
     }
-  if (reused_resident == need)
+  uint32_t new_granules = (need - gap_cnt) - (reused_resident - resident_in_gap);
+  if (new_granules == 0)
     {
       rtmem_forget_growth ();
     }
   else if (heap_kind == RTMEM_KIND_WORKBUF)
     {
       /* counted by its work area, which does not know what is new */
-      rtmem_check_growth_fast (cache_heap->account, (size_t) (need - reused_resident) << RTMEM_GRANULE_SHIFT);
+      rtmem_check_growth_fast (cache_heap->account, (size_t) new_granules << RTMEM_GRANULE_SHIFT);
     }
   if (untunable_bytes_p != NULL)
     {
@@ -3549,6 +3561,8 @@ rtmem_carve_extent (size_t ext_bytes, rtmem_segment_t ** seg_head, size_t * next
   meta->size = ext_bytes;
   meta->segment = chosen_seg;
   meta->seg_granule_offset = chosen_off;
+  meta->gap_granule_offset = gap_off;
+  meta->gap_granules = gap_cnt;
   return meta;
 }
 
@@ -3578,6 +3592,9 @@ rtmem_return_extent (rtmem_extent_meta_t * meta, rtmem_extent_meta_t ** ext_head
   size_t ext_bytes = meta->size;
   uint32_t cnt = (uint32_t) (ext_bytes >> RTMEM_GRANULE_SHIFT);
   uint32_t heap_kind = (meta->qctx_shard != NULL) ? RTMEM_KIND_QUERY_CTX : meta->heap_kind;
+  uint32_t gap_off = off + meta->gap_granule_offset;
+  uint32_t gap_cnt = meta->gap_granules;
+  size_t held_bytes = ext_bytes - ((size_t) gap_cnt << RTMEM_GRANULE_SHIFT);
   rtmem_meta_free (cache_heap, meta);
 
   size_t stripe = rtmem_heap_stripe (cache_heap);
@@ -3587,7 +3604,7 @@ rtmem_return_extent (rtmem_extent_meta_t * meta, rtmem_extent_meta_t ** ext_head
     }
   else if (heap_kind == RTMEM_KIND_WORKBUF)
     {
-      rtmem_add_workbuf (-((int64_t) ext_bytes), stripe);
+      rtmem_add_workbuf (-((int64_t) held_bytes), stripe);
     }
   if (untunable_bytes_p != NULL)
     {
@@ -3618,9 +3635,13 @@ rtmem_return_extent (rtmem_extent_meta_t * meta, rtmem_extent_meta_t ** ext_head
     }
 
   memset (&seg->granule_state[off], RTMEM_GRAN_FREE_RESIDENT, cnt);
-  seg->free_resident_granules += cnt;
-  *freeable_bytes_p += ext_bytes;
-  rtmem_add_freeable ((int64_t) ext_bytes, stripe);
+  if (gap_cnt > 0)
+    {
+      memset (&seg->granule_state[gap_off], RTMEM_GRAN_DECOMMITTED, gap_cnt);
+    }
+  seg->free_resident_granules += cnt - gap_cnt;
+  *freeable_bytes_p += held_bytes;
+  rtmem_add_freeable ((int64_t) held_bytes, stripe);
 
   if (*freeable_bytes_p > retain_cap)
     {
@@ -5909,7 +5930,7 @@ rtmem_arena_destroy (rtmem_arena_t * arena)
  * ========================================================================== */
 
 void *
-rtmem_workbuf_alloc (size_t size)
+rtmem_workbuf_alloc (size_t size, size_t gap_from, size_t gap_to)
 {
   if (size == 0)
     {
@@ -5921,13 +5942,16 @@ rtmem_workbuf_alloc (size_t size)
       return NULL;
     }
   size_t map_sz = rtmem_align_up (size, RTMEM_GRANULE_SIZE);
+  size_t gap_bytes = gap_to - gap_from;
+  assert (gap_from <= gap_to && gap_to <= map_sz && ((gap_from | gap_to) & RTMEM_GRANULE_MASK) == 0);
   rtmem_heap_t *heap = rtmem_current_thread_heap ();
-  rtmem_give_back_before_growth (heap, NULL, map_sz);
+  rtmem_give_back_before_growth (heap, NULL, map_sz - gap_bytes);
   if (heap != NULL && map_sz <= RTMEM_MAX_SEG_BYTES)
     {
       rtmem_extent_meta_t *meta =
 	rtmem_carve_extent (map_sz, &heap->segments_head, &heap->next_seg_bytes, &heap->freeable_bytes,
-			    NULL, NULL, heap, RTMEM_KIND_WORKBUF);
+			    NULL, NULL, heap, RTMEM_KIND_WORKBUF, (uint32_t) (gap_from >> RTMEM_GRANULE_SHIFT),
+			    (uint32_t) (gap_bytes >> RTMEM_GRANULE_SHIFT));
       if (meta == NULL)
 	{
 	  return NULL;
@@ -5952,10 +5976,10 @@ rtmem_workbuf_alloc (size_t size)
     {
       return NULL;
     }
-  rtmem_add_workbuf ((int64_t) map_sz, rtmem_heap_stripe (heap));
+  rtmem_add_workbuf ((int64_t) (map_sz - gap_bytes), rtmem_heap_stripe (heap));
   if (heap != NULL)
     {
-      rtmem_check_growth_fast (heap->account, map_sz);
+      rtmem_check_growth_fast (heap->account, map_sz - gap_bytes);
     }
   return p;
 #else
@@ -5963,8 +5987,33 @@ rtmem_workbuf_alloc (size_t size)
 #endif
 }
 
+/*
+ * rtmem_workbuf_shrink_gap () - the owner of a work buffer is about to write taken_bytes more of it
+ *
+ * Note: A worker of a parallel sort does this for a buffer that the leader took. It is the only one that uses the buffer
+ *       then, and the leader gives the buffer back after the worker has ended.
+ */
 void
-rtmem_workbuf_free (void *ptr, size_t size)
+rtmem_workbuf_shrink_gap (void *ptr, size_t gap_from, size_t gap_to, size_t taken_bytes)
+{
+  rtmem_heap_t *heap = rtmem_current_thread_heap ();
+  rtmem_give_back_before_growth (heap, NULL, taken_bytes);
+  rtmem_extent_meta_t *meta = rtmem_side_table_lookup (ptr);
+  if (meta != NULL && meta->heap_kind == RTMEM_KIND_WORKBUF)
+    {
+      assert (meta->base == ptr);
+      meta->gap_granule_offset = (uint32_t) (gap_from >> RTMEM_GRANULE_SHIFT);
+      meta->gap_granules = (uint32_t) ((gap_to - gap_from) >> RTMEM_GRANULE_SHIFT);
+    }
+  rtmem_add_workbuf ((int64_t) taken_bytes, rtmem_heap_stripe (heap));
+  if (heap != NULL)
+    {
+      rtmem_check_growth_fast (heap->account, taken_bytes);
+    }
+}
+
+void
+rtmem_workbuf_free (void *ptr, size_t size, size_t gap_bytes)
 {
   if (ptr == NULL)
     {
@@ -5989,7 +6038,7 @@ rtmem_workbuf_free (void *ptr, size_t size)
     }
   size_t map_sz = rtmem_align_up (size, RTMEM_GRANULE_SIZE);
   (void) munmap (ptr, map_sz);
-  rtmem_add_workbuf (-((int64_t) map_sz), rtmem_heap_stripe (NULL));
+  rtmem_add_workbuf (-((int64_t) (map_sz - gap_bytes)), rtmem_heap_stripe (NULL));
 #else
   (void) size;
   free (ptr);

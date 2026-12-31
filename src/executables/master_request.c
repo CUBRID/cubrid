@@ -628,22 +628,29 @@ css_process_kill_immediate (CSS_CONN_ENTRY * conn, unsigned short request_id, ch
  *   request_id(in)
  *   server_name(in)
  *
- * Note: The monitor stops reviving the server. If the server has connected to the master, it is also sent a shutdown.
+ * Note: The monitor stops reviving the server, and sends SIGTERM to a revived server that has not connected yet.
+ *       A server that has connected to the master is sent a shutdown.
+ *       The reply is the pid of the server that is stopped, or 0 if there is none, so that the client can wait for its
+ *       end.
  */
 static void
 css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short request_id, char *server_name)
 {
+  int reply = htonl (0);
+
 #if !defined(WINDOWS)
   SOCKET_QUEUE_ENTRY *temp;
   char buffer[MASTER_TO_SRV_MSG_SIZE];
 
   if (!auto_Restart_server)
     {
-      return;
+      goto send_reply;
     }
 
+  reply = htonl (master_Server_monitor->get_reviving_pid (server_name));
+
   /* Queue it before the shutdown, so that the monitor ignores the revive request for the exit of the server.
-   * A server that has not connected yet (being revived) has only its monitor entry removed. */
+   * The monitor sends SIGTERM to a server that has not connected yet (being revived). */
   /* *INDENT-OFF* */
   master_Server_monitor->produce_job (server_monitor::job_type::UNREGISTER_SERVER, -1, "", "", server_name);
   /* *INDENT-ON* */
@@ -663,9 +670,17 @@ css_process_shutdown_reviving_server (CSS_CONN_ENTRY * conn, unsigned short requ
 	  /* Send a shutdown request to the specified cub_server with a timeout of 0.
 	   * Buffer will be unused in the receiving function (css_process_shutdown_request). */
 	  css_process_start_shutdown (temp, 0, buffer);
+	  /* it connected after the client looked for it */
+	  reply = htonl (temp->pid);
 	}
     }
+
+send_reply:
 #endif
+  if (css_send_data (conn, request_id, (char *) &reply, sizeof (int)) != NO_ERRORS)
+    {
+      css_cleanup_info_connection (conn);
+    }
 }
 
 /*
@@ -775,7 +790,12 @@ css_process_shutdown (char *time_buffer)
 	  css_process_start_shutdown (temp, timeout * 60, buffer);
 
 	  /* wait process terminated */
-	  master_util_wait_proc_terminate (temp->pid);
+	  master_util_wait_proc_terminate (temp->pid, css_master_is_stop_requested);
+	  if (css_master_is_stop_requested ())
+	    {
+	      /* the master ends now, as after a signal at any other point */
+	      return;
+	    }
 	}
     }
 

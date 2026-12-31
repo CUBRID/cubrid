@@ -3049,6 +3049,7 @@ css_send_req_with_large_buffer (CSS_CONN_ENTRY *conn, int request, unsigned shor
  size_t
  css_conn_entry::end_working_task ()
  {
+   assert (working_task_count > 0);
    return --working_task_count;
  }
 

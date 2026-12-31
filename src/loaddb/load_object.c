@@ -67,11 +67,11 @@ static void desc_value_write (OR_BUF * buf, DESC_OBJ * obj, SM_ATTRIBUTE * att, 
 static int object_disk_size (DESC_OBJ * obj, int *offset_size_ptr);
 static void put_varinfo (OR_BUF * buf, DESC_OBJ * obj, int offset_size);
 static void put_attributes (OR_BUF * buf, DESC_OBJ * obj);
-static void get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit_flag, int offset_size,
-			      DESC_OOS_POLICY oos_policy);
+static int get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit_flag, int offset_size,
+			     DESC_OOS_POLICY oos_policy);
 static SM_ATTRIBUTE *find_current_attribute (SM_CLASS * class_, int id);
-static void get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bound_bit_flag,
-			  int offset_size, DESC_OOS_POLICY oos_policy);
+static int get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bound_bit_flag,
+			 int offset_size, DESC_OOS_POLICY oos_policy);
 static void init_load_err_filter (void);
 static void default_clear_err_filter (void);
 
@@ -754,7 +754,7 @@ desc_obj_to_disk (DESC_OBJ * obj, RECDES * record, bool * index_flag)
 /*
  * get_desc_current - reads the disk representation of an object and constructs
  * an object descriptor.
- *    return: void
+ *    return: NO_ERROR, or the error that is set
  *    buf(in/out): transformer buffer
  *    class(in): class structure
  *    obj(out): object descriptor
@@ -762,7 +762,7 @@ desc_obj_to_disk (DESC_OBJ * obj, RECDES * record, bool * index_flag)
  * Note:
  *    The most current representation of the class is expected.
  */
-static void
+static int
 get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit_flag, int offset_size,
 		  DESC_OOS_POLICY oos_policy)
 {
@@ -774,6 +774,7 @@ get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit
   bool do_copy = (oos_policy == DESC_OOS_TEXT_LOCATOR) ? false : true;
   int zvar[32];
   int zraw[32];
+  int error = NO_ERROR;
 
   /* need nicer way to store these */
   if (class_->variable_count)
@@ -797,7 +798,9 @@ get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit
 		{
 		  free_and_init (raw_vars);
 		}
-	      return;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      sizeof (int) * class_->variable_count);
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
 	}
       /* get the offsets relative to the end of the header (beginning of variable table) */
@@ -851,7 +854,8 @@ get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit
 	  DB_TYPE att_type_id = att->type->get_id ();
 	  if (oos_policy == DESC_OOS_KEEP_STUB && OR_IS_OOS (raw_vars[j]))
 	    {
-	      if (desc_keep_oos_stub (buf, obj, i) != NO_ERROR)
+	      error = desc_keep_oos_stub (buf, obj, i);
+	      if (error != NO_ERROR)
 		{
 		  goto cleanup;
 		}
@@ -878,6 +882,8 @@ get_desc_current (OR_BUF * buf, SM_CLASS * class_, DESC_OBJ * obj, int bound_bit
 	  free_and_init (raw_vars);
 	}
     }
+
+  return error;
 }
 
 /*
@@ -903,7 +909,7 @@ find_current_attribute (SM_CLASS * class_, int id)
 /*
  * get_desc_old - loads the disk representation of an object into an object
  * descriptor structure.
- *    return: void
+ *    return: NO_ERROR, or the error that is set
  *    buf(in/out): transformer buffer
  *    class(in): class strcuture
  *    repid(in): repid of the stored instance
@@ -915,7 +921,7 @@ find_current_attribute (SM_CLASS * class_, int id)
  *    of an obsolete representation of the object into its
  *    newest representation.
  */
-static void
+static int
 get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bound_bit_flag, int offset_size,
 	      DESC_OOS_POLICY oos_policy)
 {
@@ -932,12 +938,13 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
   bool do_copy = (oos_policy == DESC_OOS_TEXT_LOCATOR) ? false : true;
   int zvar[32];
   int zraw[32];
+  int error = NO_ERROR;
 
   oldrep = classobj_find_representation (class_, repid);
   if (oldrep == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TF_INVALID_REPRESENTATION, 1, sm_ch_name ((MOBJ) class_));
-      return;
+      return ER_TF_INVALID_REPRESENTATION;
     }
 
   if (oldrep->variable_count)
@@ -954,6 +961,8 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
 	  raw_vars = (int *) malloc (sizeof (int) * oldrep->variable_count);
 	  if (vars == NULL || raw_vars == NULL)
 	    {
+	      error = ER_OUT_OF_VIRTUAL_MEMORY;
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (int) * oldrep->variable_count);
 	      goto abort_on_error;
 	    }
 	}
@@ -966,6 +975,8 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
   attmap = (SM_ATTRIBUTE **) malloc (sizeof (SM_ATTRIBUTE *) * total);
   if (attmap == NULL)
     {
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sizeof (SM_ATTRIBUTE *) * total);
       goto abort_on_error;
     }
 
@@ -980,6 +991,8 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
       type = pr_type_from_id (rat->typeid_);
       if (type == NULL)
 	{
+	  error = ER_TF_INVALID_REPRESENTATION;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sm_ch_name ((MOBJ) class_));
 	  goto abort_on_error;
 	}
 
@@ -1010,6 +1023,8 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
       bytes = OR_BOUND_BIT_BYTES (oldrep->fixed_count);
       if ((buf->ptr + bytes) > buf->endptr)
 	{
+	  error = ER_TF_BUFFER_UNDERFLOW;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
 	  goto abort_on_error;
 	}
 
@@ -1035,6 +1050,8 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
       type = pr_type_from_id (rat->typeid_);
       if (type == NULL)
 	{
+	  error = ER_TF_INVALID_REPRESENTATION;
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 1, sm_ch_name ((MOBJ) class_));
 	  goto abort_on_error;
 	}
 
@@ -1052,7 +1069,8 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
 	  DB_TYPE type_id = type->get_id ();
 	  if (oos_policy == DESC_OOS_KEEP_STUB && OR_IS_OOS (raw_vars[i]))
 	    {
-	      if (desc_keep_oos_stub (buf, obj, storage_order) != NO_ERROR)
+	      error = desc_keep_oos_stub (buf, obj, storage_order);
+	      if (error != NO_ERROR)
 		{
 		  goto abort_on_error;
 		}
@@ -1109,8 +1127,11 @@ get_desc_old (OR_BUF * buf, SM_CLASS * class_, int repid, DESC_OBJ * obj, int bo
     }
 
   obj->updated_flag = 1;
-  return;
+  return NO_ERROR;
+
 abort_on_error:
+  assert (error != NO_ERROR);
+
   if (attmap != NULL)
     {
       free (attmap);
@@ -1124,6 +1145,8 @@ abort_on_error:
     {
       free_and_init (raw_vars);
     }
+
+  return error;
 }
 
 /*
@@ -1199,14 +1222,20 @@ desc_disk_to_obj (MOP classop, SM_CLASS * class_, RECDES * record, DESC_OBJ * ob
   bound_bit_flag = repid_bits & OR_BOUND_BIT_FLAG;
   if (repid == class_->repid)
     {
-      get_desc_current (buf, class_, obj, bound_bit_flag, offset_size, oos_policy);
+      rc = get_desc_current (buf, class_, obj, bound_bit_flag, offset_size, oos_policy);
     }
   else
     {
-      get_desc_old (buf, class_, repid, obj, bound_bit_flag, offset_size, oos_policy);
+      rc = get_desc_old (buf, class_, repid, obj, bound_bit_flag, offset_size, oos_policy);
     }
 
   pr_Inhibit_oid_promotion = save;
+  if (rc != NO_ERROR)
+    {
+      return rc;
+    }
+
+  /* an error of a data_readval () is found here: its return value is not looked at */
   if (er_errid () != NO_ERROR)
     {
       return er_errid ();

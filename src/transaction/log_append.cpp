@@ -803,7 +803,9 @@ prior_update_header_mvcc_info (const LOG_LSA &record_lsa, MVCCID mvccid, bool is
       assert (MVCCID_IS_VALID (log_Gl.hdr.newest_block_mvccid));
       assert (is_explicit_mvccid || log_Gl.hdr.oldest_visible_mvccid <= mvccid);
       assert (!log_Gl.hdr.mvcc_op_log_lsa.is_null ());
-      assert (vacuum_get_log_blockid (log_Gl.hdr.mvcc_op_log_lsa.pageid) == vacuum_get_log_blockid (record_lsa.pageid));
+      // the header stands for one block, unless vacuum refused a block (see vacuum_produce_log_block_data)
+      assert (vacuum_get_log_blockid (log_Gl.hdr.mvcc_op_log_lsa.pageid) == vacuum_get_log_blockid (record_lsa.pageid)
+	      || vacuum_is_block_handoff_stopped ());
 
       if (log_Gl.hdr.newest_block_mvccid < mvccid)
 	{
@@ -922,6 +924,14 @@ prior_lsa_next_record_internal (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, LO
 
       /* for correct checkpoint, this state change must be done under the protection of prior_lsa_mutex */
       tdes->state = TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE;
+    }
+  else if (node->log_header.type == LOG_2PC_PREPARE)
+    {
+      /* for correct checkpoint, this state change must be done under the protection of prior_lsa_mutex. otherwise a
+       * checkpoint taken after the record got its LSA could save the transaction as active, and restart would take it
+       * as a loser instead of restoring it as prepared, and roll back a branch that the coordinator may yet decide to
+       * commit. */
+      tdes->state = TRAN_UNACTIVE_2PC_PREPARE;
     }
   else if (node->log_header.type == LOG_SYSOP_END)
     {

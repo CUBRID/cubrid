@@ -42,9 +42,7 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 
-#if defined (__cplusplus)
 #include <cmath>
-#endif
 
 #include "dbtype.h"
 
@@ -7167,7 +7165,8 @@ numeric_coerce_value_to_num (const DB_VALUE *src, DB_VALUE *dest, DB_DATA_STATUS
     }
   else
     {
-      static_assert (SRC != SRC, "missing numeric source conversion");
+      /* always false here: DB_TYPE_NUMERIC is handled above */
+      static_assert (SRC == DB_TYPE_NUMERIC, "missing numeric source conversion");
     }
 
 
