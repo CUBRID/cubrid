@@ -332,7 +332,7 @@ TEST (OosBoundaries, ExpandRejectsCorruptedFourByteOffsetsInsideTheRecord)
   constexpr int length = OR_NON_MVCC_HEADER_SIZE + 40;
   constexpr int value_length = 1;
   int fetches = 0;
-  const heap_oos_value_fetch fetch = [&fetches] (const oos_chain_ref &, DB_BIGINT size, std::vector<char> &value)
+  const heap_oos_value_fetch fetch = [&fetches] (const oos_chain_ref &, DB_BIGINT size, heap_oos_byte_vec &value)
   {
     ++fetches;
     value.assign ((std::size_t) size, 'v');
