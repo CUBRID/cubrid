@@ -62,7 +62,6 @@ namespace test_memalloc
       void start_resource_tracking (void);
 
       THREAD_ENTRY m_thread_entry;
-      int m_rc_track_id;
   };
 
   /* Mallocator - allocator concept to be used with malloc/free

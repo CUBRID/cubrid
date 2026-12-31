@@ -324,7 +324,9 @@ static const char *tzc_Err_messages[] = {
   "Error! Found a link between %s and %s, which are fully defined timezones."
 };
 
+#if !defined (NDEBUG)
 static const int tzc_Err_message_count = -TZC_ERR_LAST_ERROR;
+#endif
 
 extern const char *tz_timezone_names[];
 extern const TZ_COUNTRY tz_countries[];
