@@ -58,9 +58,10 @@ namespace cubconn
       bool prepare ();
       void reset ();
 
-      result drain (int fd, size_t limit = 0);
+      /* has_transaction: the client has one, which it would lose if its request found no memory at the limit */
+      result drain (int fd, bool has_transaction, size_t limit = 0);
       /* counts into stats, not the context's: the worker copies the context's without the receiver lock */
-      result drain (int fd, size_t limit, statistics::metrics<statistics::context> *stats);
+      result drain (int fd, bool has_transaction, size_t limit, statistics::metrics<statistics::context> *stats);
       bool try_release (std::byte *ptr);
       void release (std::byte *ptr);
 
@@ -80,6 +81,7 @@ namespace cubconn
       std::size_t m_bufsize;
 
       int m_tmpsize;
+      bool m_has_transaction { false };
 
       /* allocated from heap */
       cubmem::vector<std::byte *> m_allocated { shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF) };
@@ -90,6 +92,7 @@ namespace cubconn
       result to_result (ssize_t bytes, int errid);
 
       void parse_packet (bool is_buffer);
+      std::byte *allocate_request (size_t size);
 
       result receive_in_allocated (int fd, size_t &consumption, size_t limit);
 

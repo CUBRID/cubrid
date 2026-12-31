@@ -2558,7 +2558,8 @@ respond:
 
     {
       scoped_conn_entry bind_conn (ctx->m_conn);
-      io_status = ctx->m_recv.m_receiver.drain (ctx->m_conn->fd, m_recv_budget);
+      io_status = ctx->m_recv.m_receiver.drain (ctx->m_conn->fd, ctx->m_conn->get_tran_index () != NULL_TRAN_INDEX,
+		  m_recv_budget);
     }
     if (io_status == result::PeerReset || io_status == result::Error)
       {
@@ -2766,7 +2767,8 @@ respond:
     /* STEP 1. Read the socket up to the receive budget.
      * The fd is read without cmutex: must_defer_close_for_eager_receiver () defers the close
      * while this thread holds the socket. */
-    io_status = ctx->m_recv.m_receiver.drain (ctx->m_conn->fd, m_recv_budget, &recv_stats);
+    io_status = ctx->m_recv.m_receiver.drain (ctx->m_conn->fd, ctx->m_conn->get_tran_index () != NULL_TRAN_INDEX,
+		m_recv_budget, &recv_stats);
     if (io_status == result::PeerReset || io_status == result::Error)
       {
 	er_log_conn (__FILE__, __LINE__, "connection::worker->eager_drain: status = %d\n", io_status);
