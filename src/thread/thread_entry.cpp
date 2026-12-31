@@ -178,6 +178,7 @@ namespace cubthread
     , work ()
 #endif /* DEBUG */
     , m_qlist_count (0)
+    , m_is_cut_short (false)
     , read_ovfl_pages_count (0) // For Vacuum only.
     , m_loaddb_driver (NULL)
     , m_px_lock_mutex ()
@@ -459,8 +460,19 @@ namespace cubthread
   }
 
   void
+  entry::set_cut_short (void)
+  {
+    m_is_cut_short = true;
+    if (m_px_orig_thread_entry != NULL)
+      {
+	m_px_orig_thread_entry->m_is_cut_short = true;
+      }
+  }
+
+  void
   entry::end_resource_tracks (void)
   {
+    m_is_cut_short = false;
     if (!ENABLE_TRACKERS)
       {
 	// all trackers are activated by this flag
@@ -497,6 +509,12 @@ namespace cubthread
       {
 	// all trackers are activated by this flag
 	return;
+      }
+    if (m_is_cut_short)
+      {
+	m_alloc_tracker.give_up ();
+	m_element_tracker.give_up ();
+	m_pgbuf_tracker.give_up ();
       }
     m_alloc_tracker.dump_leaks ();
     m_element_tracker.dump_leaks ();

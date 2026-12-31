@@ -120,6 +120,10 @@ typedef enum
 						 * query, before the query starts */
   FI_TEST_QUERY_REPLY_BAD_ALLOC = 400022,	/* throw std::bad_alloc in the request task that executed a query, before
 						 * it sends the reply */
+  FI_TEST_QUERY_RLIKE_BAD_ALLOC = 400023,	/* throw std::bad_alloc where RLIKE is evaluated for a row */
+  FI_TEST_QUERY_SUBQUERY_TASK_ALLOC_FAIL = 400024,	/* fail to allocate the task that runs subqueries in parallel */
+  FI_TEST_QUERY_REQUEST_TASK_ALLOC_FAIL = 400025,	/* fail to allocate the task of a request, once in each thread that
+							 * receives requests */
 
   /* LOG MANAGER */
   FI_TEST_LOG_MANAGER_RANDOM_EXIT_AT_RUN_POSTPONE = 500000,

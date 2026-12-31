@@ -270,6 +270,7 @@ extern int lock_object_ahead_of_waiters (THREAD_ENTRY * thread_p, const OID * oi
 extern void lock_unlock_object_transient (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid, LOCK lock);
 extern bool lock_transient_scope_is_outermost (THREAD_ENTRY * thread_p);
 extern bool lock_transient_scope_start (THREAD_ENTRY * thread_p);
+extern int lock_transient_scope_depth (THREAD_ENTRY * thread_p);
 extern void lock_transient_scope_end (THREAD_ENTRY * thread_p, bool release);
 extern bool lock_row_lock_outlives_statement (THREAD_ENTRY * thread_p, const OID * oid, const OID * class_oid);
 extern int lock_transaction_mvccid (THREAD_ENTRY * thread_p, MVCCID mvccid, LOCK lock, int cond_flag);

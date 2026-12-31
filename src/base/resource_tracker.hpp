@@ -148,6 +148,8 @@ namespace cubbase
       // write what the last level still holds, without stopping there: for an owner of several trackers, whose first
       // pop_track () would stop the server before the others have told theirs
       void dump_leaks (void) const;
+      // stop tracking until all levels are popped: the resources of functions that an exception left are lost, not leaked
+      void give_up (void);
       // clear all tracks.
       void clear_all (void);
 
@@ -479,6 +481,13 @@ namespace cubbase
   resource_tracker<Res>::get_current_map (void)
   {
     return m_tracked_stack.front ();
+  }
+
+  template <typename Res>
+  void
+  resource_tracker<Res>::give_up (void)
+  {
+    m_is_aborted = true;
   }
 
   template <typename Res>

@@ -128,6 +128,7 @@ extern int qexec_clear_partition_expression (THREAD_ENTRY * thread_p, regu_varia
 extern int qexec_clear_xasl_for_parallel_aptr (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final);
 #if defined (SERVER_MODE)
 extern void qexec_end_scans_after_exception (THREAD_ENTRY * thread_p, xasl_node * xasl);
+extern void qexec_end_jobs_after_exception (THREAD_ENTRY * thread_p, xasl_node * xasl);
 #endif /* SERVER_MODE */
 extern qfile_list_id *qexec_get_xasl_list_id (xasl_node * xasl);
 /* merge join primitives shared with the parallel merge (px_merge_join) */
