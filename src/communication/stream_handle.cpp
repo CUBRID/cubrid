@@ -94,6 +94,43 @@ namespace
       stream_handle_table &m_table;
       THREAD_ENTRY *m_thread_p;
   };
+
+  class read_request
+  {
+    public:
+      read_request (stream_handle_table &table, THREAD_ENTRY *thread_p, std::int64_t handle, int tran_index)
+	: m_table (table)
+	, m_thread_p (thread_p)
+	, m_handle (handle)
+	, m_tran_index (tran_index)
+	, m_release_on_exit (true)
+      {
+      }
+
+      void disarm_release ()
+      {
+	m_release_on_exit = false;
+      }
+
+      ~read_request ()
+      {
+	if (m_release_on_exit)
+	  {
+	    m_table.release (m_thread_p, m_handle, m_tran_index);
+	  }
+	m_table.put (m_thread_p, m_handle);
+      }
+
+      read_request (const read_request &) = delete;
+      read_request &operator= (const read_request &) = delete;
+
+    private:
+      stream_handle_table &m_table;
+      THREAD_ENTRY *m_thread_p;
+      std::int64_t m_handle;
+      int m_tran_index;
+      bool m_release_on_exit;
+  };
 }
 
 stream_handle_table::stream_handle_table (cubmem::heap_id heap_id)
@@ -127,11 +164,13 @@ stream_handle_table::issue (THREAD_ENTRY *thread_p, int kind, int tran_index, in
   {
     std::lock_guard<std::mutex> lock (m_mutex);
 
+    cubmem::map<int, int>::iterator cnt_it = m_tran_counts.find (tran_index);
+
     if (desc == NULL || desc->direction != STREAM_DOWNLOAD)
       {
 	error_code = set_handle_error (ER_STREAM_NOT_SUPPORTED, "unknown stream kind");
       }
-    else if (m_tran_counts[tran_index] >= STREAM_HANDLE_MAX_PER_TRAN)
+    else if (cnt_it != m_tran_counts.end () && cnt_it->second >= STREAM_HANDLE_MAX_PER_TRAN)
       {
 	error_code = set_handle_error (ER_STREAM_INVALID_USE, TOO_MANY_HANDLES);
       }
@@ -145,21 +184,44 @@ stream_handle_table::issue (THREAD_ENTRY *thread_p, int kind, int tran_index, in
 	  }
 	while (m_entries.find (value) != m_entries.end ());
 
-	entry &e = m_entries[value];
+	try
+	  {
+	    std::pair<entry_map::iterator, bool> inserted = m_entries.emplace (value, entry {});
+	    entry &e = inserted.first->second;
+	    try
+	      {
+		if (cnt_it == m_tran_counts.end ())
+		  {
+		    m_tran_counts.emplace (tran_index, 1);
+		  }
+		else
+		  {
+		    cnt_it->second++;
+		  }
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		m_entries.erase (inserted.first);
+		throw;
+	      }
 
-	e.tran_index = tran_index;
-	e.trid = trid;
-	e.client_id = client_id;
-	e.counted = true;
-	e.release_pending = false;
-	e.pins = 0;
-	e.source = source;
+	    e.tran_index = tran_index;
+	    e.trid = trid;
+	    e.client_id = client_id;
+	    e.counted = true;
+	    e.release_pending = false;
+	    e.pins = 0;
+	    e.source = source;
+	    m_size++;
 
-	m_tran_counts[tran_index]++;
-	m_size++;
-
-	*handle = value;
-	return NO_ERROR;
+	    *handle = value;
+	    return NO_ERROR;
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (entry));
+	    error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
       }
   }
 
@@ -185,7 +247,16 @@ stream_handle_table::begin_open (THREAD_ENTRY *thread_p, int tran_index, int *er
       return false;
     }
 
-  add_request_locked (tran_index, thread_p, 0);
+  try
+    {
+      add_request_locked (tran_index, thread_p, 0);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (request));
+      *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      return false;
+    }
   return true;
 }
 
@@ -218,8 +289,17 @@ stream_handle_table::get_source (THREAD_ENTRY *thread_p, std::int64_t handle, in
       return NULL;
     }
 
+  try
+    {
+      add_request_locked (tran_index, thread_p, handle);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (request));
+      *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      return NULL;
+    }
   it->second.pins++;
-  add_request_locked (tran_index, thread_p, handle);
   return it->second.source;
 }
 
@@ -647,14 +727,26 @@ stream_download_read (THREAD_ENTRY *thread_p, stream_handle_table &table, std::i
       return error_code;
     }
 
-  error_code = stream_source_read_checked (thread_p, source, buf, stream_read_bound (max), nread, &eof);
+  read_request reading (table, thread_p, handle, tran_index);
+  try
+    {
+      error_code = stream_source_read_checked (thread_p, source, buf, stream_read_bound (max), nread, &eof);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) stream_read_bound (max));
+      *reply_flags |= STREAM_FLAG_RELEASED;
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   if (error_code != NO_ERROR || (eof && (flags & STREAM_FLAG_RELEASE_AT_EOF)))
     {
       /* deferred to the put below, which closes the source; the client is told on a failure too */
-      table.release (thread_p, handle, tran_index);
       *reply_flags |= STREAM_FLAG_RELEASED;
     }
-  table.put (thread_p, handle);
+  else
+    {
+      reading.disarm_release ();
+    }
 
   if (eof)
     {
