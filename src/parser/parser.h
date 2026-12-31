@@ -248,6 +248,7 @@ extern "C"
   extern void pt_prelock_cached_classes (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern PT_NODE *pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern bool pt_is_locked_class_name (const char *name);
+  extern PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern DB_CLASS_MODIFICATION_STATUS pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement);
   extern void pt_add_synonym (PARSER_CONTEXT * parser, const char *synonym_name, DB_OBJECT * target,

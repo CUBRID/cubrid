@@ -105,7 +105,6 @@ static PT_NODE *pt_clear_semi_anti_do_not_fold (PARSER_CONTEXT * parser, PT_NODE
 
 static PT_NODE *pt_set_trigger_obj_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_trigger_obj_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
-static PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int chn, bool refetch_decached);
 static PT_NODE *pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
@@ -851,7 +850,7 @@ cleanup:
  *   arg(in):
  *   continue_walk(out):
  */
-static PT_NODE *
+PT_NODE *
 pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   PT_NODE *classes = NULL;

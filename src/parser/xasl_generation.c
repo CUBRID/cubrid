@@ -4430,6 +4430,9 @@ pt_filter_pseudo_specs (PARSER_CONTEXT * parser, PT_NODE * spec)
       info.spec_parent = NULL;
       info.for_update = false;
       spec = parser_walk_tree (parser, spec, pt_flat_spec_pre, &info, pt_continue_walk, NULL);
+
+      /* added after the compile recorded the CHNs of the statement (pt_record_compiled_objects ()) */
+      spec = parser_walk_tree (parser, spec, pt_set_class_chn, NULL, NULL, NULL);
     }
   return spec;
 }
