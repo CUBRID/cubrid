@@ -1900,8 +1900,9 @@
 #define ER_VACUUM_BLOCK_HANDOFF_STOPPED             -1473
 #define ER_SHARED_MEMORY_LIMIT_TOO_SMALL            -1474
 #define ER_SHARED_MEMORY_LIMIT_XCACHE_CAPPED        -1475
+#define ER_SHARED_MEMORY_GOAL_EXCEEDED              -1476
 
-#define ER_LAST_ERROR                               -1476
+#define ER_LAST_ERROR                               -1477
 
 /*
  * CAUTION!

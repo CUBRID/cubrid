@@ -6093,8 +6093,8 @@ SYSPRM_PARAM prm_Def[] = {
    (PRM_FOR_CLIENT | PRM_FOR_SERVER | PRM_SIZE_UNIT),
    PRM_BIGINT,
    PRM_CLEAR_DYNAMIC_FLAG,
-   {false, {.bi = PRM_SHARED_MEMORY_LIMIT_AUTO}},
-   {false, {.bi = PRM_SHARED_MEMORY_LIMIT_AUTO}},
+   {false, {.bi = PRM_SHARED_MEMORY_LIMIT_UNLIMITED}},
+   {false, {.bi = PRM_SHARED_MEMORY_LIMIT_UNLIMITED}},
    {false, {.bi = (UINT64) INT64_MAX}}, {false, {.bi = 0}},
    (char *) NULL,
    (DUP_PRM_FUNC) NULL,
@@ -8785,10 +8785,13 @@ prm_print (const SYSPRM_PARAM * prm, char *buf, size_t len, PRM_PRINT_MODE print
 
       if (PRM_HAS_SIZE_UNIT (prm))
 	{
-	  if ((prm->id == PRM_ID_WORK_MEMORY_LIMIT && val == PRM_WORK_MEMORY_LIMIT_AUTO)
-	      || (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && val == PRM_SHARED_MEMORY_LIMIT_AUTO))
+	  if (prm->id == PRM_ID_WORK_MEMORY_LIMIT && val == PRM_WORK_MEMORY_LIMIT_AUTO)
 	    {
 	      n = snprintf (buf, len, "%s%s", left_side, PRM_VALUE_DEFAULT);
+	    }
+	  else if (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && val == PRM_SHARED_MEMORY_LIMIT_UNLIMITED)
+	    {
+	      n = snprintf (buf, len, "%s-1", left_side);
 	    }
 	  else
 	    {
@@ -9017,10 +9020,13 @@ sysprm_print_sysprm_value (PARAM_ID prm_id, SYSPRM_VALUE value, char *buf, size_
 
       if (PRM_HAS_SIZE_UNIT (prm))
 	{
-	  if ((prm->id == PRM_ID_WORK_MEMORY_LIMIT && val == PRM_WORK_MEMORY_LIMIT_AUTO)
-	      || (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && val == PRM_SHARED_MEMORY_LIMIT_AUTO))
+	  if (prm->id == PRM_ID_WORK_MEMORY_LIMIT && val == PRM_WORK_MEMORY_LIMIT_AUTO)
 	    {
 	      n = snprintf (buf, len, "%s%s", left_side, PRM_VALUE_DEFAULT);
+	    }
+	  else if (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && val == PRM_SHARED_MEMORY_LIMIT_UNLIMITED)
+	    {
+	      n = snprintf (buf, len, "%s-1", left_side);
 	    }
 	  else
 	    {
@@ -9711,6 +9717,10 @@ prm_check_range (SYSPRM_PARAM * prm, void *value)
 	  val = *((UINT64 *) value);
 	}
 
+      if (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && val == PRM_SHARED_MEMORY_LIMIT_UNLIMITED)
+	{
+	  return PRM_ERR_NO_ERROR;
+	}
       if ((prm->upper_limit.is_null == false && PRM_GET_BIGINT (prm->upper_limit) < val)
 	  || (prm->lower_limit.is_null == false && PRM_GET_BIGINT (prm->lower_limit) > val))
 	{
@@ -9789,7 +9799,7 @@ prm_check_stored_range (const SYSPRM_PARAM * prm, const SYSPRM_VALUE * value)
   else if (PRM_IS_BIGINT (prm))
     {
       if ((prm->id == PRM_ID_WORK_MEMORY_LIMIT && value->bi == PRM_WORK_MEMORY_LIMIT_AUTO)
-	  || (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && value->bi == PRM_SHARED_MEMORY_LIMIT_AUTO))
+	  || (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && value->bi == PRM_SHARED_MEMORY_LIMIT_UNLIMITED))
 	{
 	  return PRM_ERR_NO_ERROR;
 	}
@@ -9959,8 +9969,7 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 #endif /* SERVER_MODE */
 
   if (strcasecmp (value, PRM_VALUE_DEFAULT) == 0
-      || ((prm->id == PRM_ID_SHARED_MEMORY_LIMIT || prm->id == PRM_ID_WORK_MEMORY_LIMIT)
-	  && strcasecmp (value, "auto") == 0))
+      || (prm->id == PRM_ID_WORK_MEMORY_LIMIT && strcasecmp (value, "auto") == 0))
     {
       set_default = true;
     }
@@ -10140,7 +10149,16 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 
 	if (PRM_HAS_SIZE_UNIT (prm))
 	  {
-	    if (util_size_string_to_byte (&val, value) != NO_ERROR)
+	    if (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && value[0] == '-')
+	      {
+		INT64 sval;
+		if (parse_bigint (&sval, value, 10) != 0 || sval != -1)
+		  {
+		    return PRM_ERR_BAD_VALUE;
+		  }
+		val = PRM_SHARED_MEMORY_LIMIT_UNLIMITED;
+	      }
+	    else if (util_size_string_to_byte (&val, value) != NO_ERROR)
 	      {
 		return PRM_ERR_BAD_VALUE;
 	      }
@@ -10673,7 +10691,7 @@ sysprm_set_value_internal (SYSPRM_PARAM * prm, SYSPRM_VALUE value, bool set_flag
   if (set_flag)
     {
       if ((prm->id == PRM_ID_WORK_MEMORY_LIMIT && value.bi == PRM_WORK_MEMORY_LIMIT_AUTO)
-	  || (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && value.bi == PRM_SHARED_MEMORY_LIMIT_AUTO))
+	  || (prm->id == PRM_ID_SHARED_MEMORY_LIMIT && value.bi == PRM_SHARED_MEMORY_LIMIT_UNLIMITED))
 	{
 	  PRM_CLEAR_BIT (PRM_SET, prm->dynamic_flag);
 	  PRM_SET_BIT (PRM_DEFAULT_USED, prm->dynamic_flag);
