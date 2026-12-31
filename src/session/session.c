@@ -3772,7 +3772,8 @@ session_get_session_parameter (THREAD_ENTRY * thread_p, PARAM_ID id)
     {
       thread_p = thread_get_thread_entry_info ();
     }
-  SESSION_STATE *session_p = (thread_p != NULL && thread_p->conn_entry != NULL) ? thread_p->conn_entry->session_p : NULL;
+  SESSION_STATE *session_p = (thread_p != NULL
+			      && thread_p->conn_entry != NULL) ? thread_p->conn_entry->session_p : NULL;
 #else
   SESSION_STATE *session_p = session_get_session_state (thread_p);
 #endif

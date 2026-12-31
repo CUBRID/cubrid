@@ -469,7 +469,8 @@ shmem_initialize (void)
 	{
 	  size_t xcache_max = xcache_get_max_memory_size ();
 	  size_t xcache_floor = MIN (xcache_max, WORKMEM_XCACHE_MIN_BYTES);
-	  if (xcache_max > xcache_floor && effective_limit < (UINT64) min_required + (UINT64) (xcache_max - xcache_floor))
+	  if (xcache_max > xcache_floor
+	      && effective_limit < (UINT64) min_required + (UINT64) (xcache_max - xcache_floor))
 	    {
 	      size_t cap = xcache_floor + (size_t) (effective_limit - (UINT64) min_required);
 	      if (er_is_initialized ())
