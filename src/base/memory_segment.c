@@ -6429,6 +6429,7 @@ static bool shmem_try_charge_ex (size_t bytes, bool allow_rv_reserve, size_t roo
 static void shmem_uncharge (size_t bytes);
 static MEMSEG_NOINLINE_COLD bool shmem_reclaim_and_charge (size_t bytes, size_t room);
 static bool shmem_count_if_never_refused (size_t bytes);
+static bool shmem_count_if_dba_emergency (size_t bytes);
 
 /* Of the last shared allocation of this thread that needed new memory. */
 static thread_local bool tl_Shmem_refused = false;
@@ -6437,7 +6438,8 @@ static char *
 shmem_arena_map (size_t size, void **raw_base, size_t * raw_size)
 {
   tl_Shmem_refused = false;
-  if (!shmem_try_charge (size) && !shmem_count_if_never_refused (size) && !shmem_reclaim_and_charge (size, 0U))
+  if (!shmem_try_charge (size) && !shmem_count_if_never_refused (size) && !shmem_reclaim_and_charge (size, 0U)
+      && !shmem_count_if_dba_emergency (size))
     {
       shmem_set_limit_error (ARG_FILE_LINE, size);
       return NULL;
@@ -8878,8 +8880,10 @@ shmem_admit_request_limited (size_t est_bytes)
 	    }
 	}
     }
+  /* One DBA connection gets in at any amount: it must see what holds the memory. What it takes is counted. */
   shmem_dba_claim_cb_t claim_cb = __atomic_load_n (&g_shmem_dba_claim_cb, __ATOMIC_ACQUIRE);
-  if (claim_cb != NULL && claim_cb (want) && shmem_has_room_for (est_bytes))
+  if (claim_cb != NULL && want <= shmem_get_dba_reserve_bytes ()
+      && (shmem_caller_is_dba_emergency () || claim_cb (want)))
     {
       return true;
     }
@@ -9038,6 +9042,18 @@ shmem_count_if_never_refused (size_t bytes)
       return false;
     }
   shmem_wake_evict_async (bytes);
+  __atomic_fetch_add (&g_shmem_limit.held_bytes, (int64_t) bytes, __ATOMIC_RELEASE);
+  return true;
+}
+
+/* The DBA connection that the gate lets in at any amount gets the plan of its statement too. */
+static bool
+shmem_count_if_dba_emergency (size_t bytes)
+{
+  if (bytes > shmem_get_dba_reserve_bytes () || !shmem_caller_is_dba_emergency ())
+    {
+      return false;
+    }
   __atomic_fetch_add (&g_shmem_limit.held_bytes, (int64_t) bytes, __ATOMIC_RELEASE);
   return true;
 }
