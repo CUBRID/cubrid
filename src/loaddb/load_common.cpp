@@ -62,8 +62,16 @@
  * links, and is compiled in whole, its functions static, so that nothing depends on the names liblz4 exports. The LZ4
  * library of the Windows build has neither, see binary_block_checksum ().
  */
+#if defined (SERVER_MODE)
+#define malloc(s) shmem_heap_alloc (SHMEM_ID_LOADDB, (s))
+#define free(p) shmem_heap_free (p)
+#endif
 #define XXH_INLINE_ALL
 #include "xxhash.h"
+#if defined (SERVER_MODE)
+#undef malloc
+#undef free
+#endif
 #endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
