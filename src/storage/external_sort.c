@@ -9630,7 +9630,11 @@ sort_run_add_new (FILE_CONTENTS * file_contents, int num_pages)
       new_num_pages = (int *) shmem_alloc_limited (SHMEM_ID_FILE_MGR, new_total_elements * sizeof (int));
       if (new_num_pages == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_total_elements * sizeof (int));
+	  if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* a refusal has set it already, with shared_memory_limit as the reason */
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, new_total_elements * sizeof (int));
+	    }
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
       memcpy (new_num_pages, file_contents->num_pages, file_contents->num_slots * sizeof (int));

@@ -8265,7 +8265,8 @@ qfile_lookup_list_cache_entry (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xasl,
       holder = (QFILE_LIST_CACHE_HOLDER *) shmem_alloc_limited (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_CACHE_HOLDER));
       if (holder == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_CACHE_HOLDER));
+	  /* a miss is no error: the caller runs the subquery, which must not start with the error of the refusal */
+	  er_clear ();
 	  return NULL;
 	}
     }
