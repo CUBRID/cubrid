@@ -552,6 +552,7 @@ static int mq_update_analytic_pos (PARSER_CONTEXT * parser, PT_NODE * node_list,
 static void mq_share_view_results (PARSER_CONTEXT * parser, PT_NODE * statement);
 
 static PT_NODE *mq_inline_cte_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static PT_NODE *mq_check_with_clause_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_count_cte_references (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *mq_rewrite_set_operands_with_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * query);
@@ -8210,6 +8211,29 @@ mq_rewrite_set_operands_with_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * 
 }
 
 /*
+ * mq_check_with_clause_pre () - decide which CTEs of a WITH clause are materialized
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(in):
+ *   continue_walk(in):
+ *
+ * Note: This is the pre function of the walk whose post function is mq_rewrite_cte_as_derived (). A statement's WITH
+ *       clause is walked before the rest of the statement, so the CTEs of an outer WITH clause are decided before
+ *       the rewrite of a subquery that has its own WITH clause and refers to them (CBRD-29515).
+ */
+static PT_NODE *
+mq_check_with_clause_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  if (node->node_type == PT_WITH_CLAUSE)
+    {
+      mq_check_cte_inline_or_materialize (parser, node);
+    }
+
+  return node;
+}
+
+/*
  * mq_rewrite_cte_as_derived () -
  *   return:
  *   parser(in):
@@ -8217,7 +8241,8 @@ mq_rewrite_set_operands_with_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * 
  *   arg(in):
  *   continue_walk(in):
  *
- * Note: This function is used to rewrite CTE as a derived table.
+ * Note: This function is used to rewrite CTE as a derived table. mq_check_with_clause_pre () has decided which CTEs
+ *       are materialized.
  */
 static PT_NODE *
 mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -8259,8 +8284,6 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
       return node;
     }
 
-  mq_check_cte_inline_or_materialize (parser, *with_clause);
-
   /* rewrite the main query considering the reference count. */
   node = parser_walk_tree (parser, node, mq_inline_cte_pre, NULL, NULL, NULL);
 
@@ -8294,9 +8317,16 @@ mq_rewrite_cte_as_derived (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 	    }
 	}
     }
-  else
+
+  if (cte_definition_list == NULL)
     {
-      parser_free_tree (parser, *with_clause);
+      /* every CTE is removed, by the first loop or by the second one */
+      (*with_clause)->info.with_clause.cte_definition_list = NULL;
+      if (!PT_IS_SELECT (node) || !PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_IS_UPD_DEL_QUERY))
+	{
+	  parser_free_tree (parser, *with_clause);
+	}
+      /* else the WITH clause belongs to the UPDATE or DELETE the select is made for (pt_to_upd_del_query ()) */
       *with_clause = NULL;
     }
 
@@ -11552,7 +11582,8 @@ mq_translate_subqueries (PARSER_CONTEXT * parser, DB_OBJECT * class_object, PT_N
 
       /* rewrite the CTEs of the query spec as derived tables, as mq_translate_helper () does for the main query */
       query_spec = parser_walk_tree (parser, query_spec, mq_count_cte_references, NULL, pt_continue_walk, NULL);
-      query_spec = parser_walk_tree (parser, query_spec, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
+      query_spec =
+	parser_walk_tree (parser, query_spec, mq_check_with_clause_pre, NULL, mq_rewrite_cte_as_derived, NULL);
       if (query_spec == NULL || pt_has_error (parser))
 	{
 	  return NULL;
@@ -12458,7 +12489,7 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_INTERSECTION:
       /* count the number of CTE references, except for the with clause. */
       node = parser_walk_tree (parser, node, mq_count_cte_references, NULL, pt_continue_walk, NULL);
-      node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
+      node = parser_walk_tree (parser, node, mq_check_with_clause_pre, NULL, mq_rewrite_cte_as_derived, NULL);
       /*
        * The mq_push_paths will convert the expression as CNF. if subquery is
        * in the expression, it may be copied several times. To avoid repeatedly
@@ -12523,7 +12554,7 @@ mq_translate_helper (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_MERGE:
     case PT_DO:
       node = parser_walk_tree (parser, node, mq_count_cte_references, NULL, pt_continue_walk, NULL);
-      node = parser_walk_tree (parser, node, NULL, NULL, mq_rewrite_cte_as_derived, NULL);
+      node = parser_walk_tree (parser, node, mq_check_with_clause_pre, NULL, mq_rewrite_cte_as_derived, NULL);
 
       /*
        * The mq_push_paths will convert the expression as CNF. if subquery is
