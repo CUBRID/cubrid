@@ -1643,7 +1643,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1476 Shared memory held (%1$zu bytes) exceeded the eviction goal (%2$zu bytes). Caches are evicted in the background; allocations continue because shared_memory_limit is not set.
 
-1477 Configured shared_memory_limit (%1$zu bytes) is smaller than the post-recovery minimum (%2$zu bytes); using %2$zu bytes for this run.
+1477 Configured shared_memory_limit (%1$zu bytes) is smaller than the post-recovery minimum (%2$zu bytes); using the minimum for this run.
 
 1478 Last Error
 
