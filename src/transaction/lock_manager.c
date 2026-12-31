@@ -1693,23 +1693,11 @@ lock_initialize_object_lock_structures (void)
    * overflow, the clamp keeps the result within int. Sized at boot only: changing
    * lock_escalation online does not resize this array. */
   const int lock_escalation = prm_get_integer_value (PRM_ID_LK_ESCALATION_AT);
-  const UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
-  const bool has_hard_limit = !prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
-    && cfg_shared_limit > 0ULL && cfg_shared_limit != PRM_SHARED_MEMORY_LIMIT_UNLIMITED;
-  int res_max_alloc = lock_escalation;
-  int entry_max_alloc = lock_escalation;
-  if (has_hard_limit)
-    {
-      const UINT64 cap64 = (cfg_shared_limit / 16ULL) / (sizeof (LK_RES) + sizeof (LK_ENTRY));
-      const int cap = (cap64 < (UINT64) lock_escalation) ? (int) cap64 : lock_escalation;
-      res_max_alloc = MAX (cap, lk_Gl.config.object_res_block_size);
-      entry_max_alloc = MAX (cap, lk_Gl.config.object_entry_block_size);
-    }
   const INT64 scaled_buckets =
     (INT64) lk_Gl.config.num_trans * lock_escalation * LK_OBJ_HASH_SIZE_RATIO_NUM / LK_OBJ_HASH_SIZE_RATIO_DEN;
   const int obj_hash_size = (int) MAX (lk_Gl.config.initial_object_locks, MIN (scaled_buckets, LK_OBJ_HASH_SIZE_MAX));
 
-  lk_Obj_lock_res_desc.max_alloc_cnt = res_max_alloc;
+  lk_Obj_lock_res_desc.max_alloc_cnt = lock_escalation;
   if (lk_Gl.m_obj_hash_table.init (obj_lock_res_Ts, THREAD_TS_OBJ_LOCK_RES, obj_hash_size,
 				   lk_Gl.config.object_res_block_size, lk_Gl.config.object_res_block_count,
 				   lk_Obj_lock_res_desc) != NO_ERROR)
@@ -1718,7 +1706,7 @@ lock_initialize_object_lock_structures (void)
       return ER_FAILED;
     }
 
-  obj_lock_entry_desc.max_alloc_cnt = entry_max_alloc;
+  obj_lock_entry_desc.max_alloc_cnt = lock_escalation;
   if (lf_freelist_init (&lk_Gl.obj_free_entry_list, lk_Gl.config.object_entry_block_count,
 			lk_Gl.config.object_entry_block_size, &obj_lock_entry_desc, &obj_lock_ent_Ts) != NO_ERROR)
     {
