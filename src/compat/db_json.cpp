@@ -132,7 +132,7 @@ db_json_req_delete (T *ptr) noexcept
 #endif
 
 typedef rapidjson::GenericStringBuffer<JSON_ENCODING, JSON_PRIVATE_ALLOCATOR> JSON_STRING_BUFFER;
-typedef rapidjson::Writer<JSON_STRING_BUFFER, JSON_ENCODING, JSON_ENCODING, JSON_MALLOC_ALLOCATOR> JSON_STRING_WRITER;
+typedef rapidjson::Writer<JSON_STRING_BUFFER, JSON_ENCODING, JSON_ENCODING, JSON_STACK_ALLOCATOR> JSON_STRING_WRITER;
 typedef rapidjson::GenericDocument<JSON_ENCODING, rapidjson::MemoryPoolAllocator<JSON_MALLOC_ALLOCATOR>,
 	JSON_MALLOC_ALLOCATOR> JSON_SCHEMA_SOURCE;
 // in a pool: a schema that finds no memory halfway would free the same block two times one by one
@@ -367,8 +367,7 @@ class JSON_VALIDATOR
 
     JSON_SCHEMA_SOURCE m_document;
     JSON_SCHEMA_DOC::AllocatorType m_schema_pool { 4096 };	// the memory of m_schema
-    JSON_SCHEMA_DOC *m_schema;
-    JSON_SCHEMA_VALIDATOR *m_validator;
+    JSON_SCHEMA_DOC *m_schema;	// only read after load (): threads share the validator of a cached domain
     char *m_schema_raw;
     bool m_is_loaded;
 };
@@ -854,7 +853,6 @@ JSON_PATH_MAPPER::CallOnKeyIterate (const JSON_VALUE &key)
 
 JSON_VALIDATOR::JSON_VALIDATOR ()
   : m_schema (NULL),
-    m_validator (NULL),
     m_schema_raw (NULL),
     m_is_loaded (false)
 {
@@ -862,7 +860,6 @@ JSON_VALIDATOR::JSON_VALIDATOR ()
 
 JSON_VALIDATOR::JSON_VALIDATOR (const char *schema_raw)
   : m_schema (NULL),
-    m_validator (NULL),
     m_is_loaded (false)
 {
   m_schema_raw = shmem_strdup_unlimited (SHMEM_ID_DOMAIN_CACHE, schema_raw);
@@ -882,12 +879,6 @@ JSON_VALIDATOR::~JSON_VALIDATOR (void)
     {
       shmem_delete (SHMEM_ID_DOMAIN_CACHE, m_schema);
       m_schema = NULL;
-    }
-
-  if (m_validator != NULL)
-    {
-      shmem_delete (SHMEM_ID_DOMAIN_CACHE, m_validator);
-      m_validator = NULL;
     }
 
   if (m_schema_raw != NULL)
@@ -930,7 +921,7 @@ JSON_VALIDATOR::JSON_VALIDATOR (const JSON_VALIDATOR &copy)
   if (copy.m_document == NULL)
     {
       /* no schema actually */
-      assert (copy.m_schema == NULL && copy.m_validator == NULL && copy.m_schema_raw == NULL);
+      assert (copy.m_schema == NULL && copy.m_schema_raw == NULL);
 
       m_schema_raw = NULL;
     }
@@ -963,11 +954,6 @@ JSON_VALIDATOR::generate_schema_validator (void)
     {
       throw std::bad_alloc ();
     }
-  m_validator = shmem_new_unlimited (SHMEM_ID_DOMAIN_CACHE, JSON_SCHEMA_VALIDATOR, *m_schema);
-  if (m_validator == NULL)
-    {
-      throw std::bad_alloc ();
-    }
 }
 
 /*
@@ -979,7 +965,7 @@ JSON_VALIDATOR::validate (const JSON_DOC *doc) const
 {
   int error_code = NO_ERROR;
 
-  if (m_validator == NULL)
+  if (m_schema == NULL)
     {
       assert (m_schema_raw == NULL);
       return NO_ERROR;
@@ -987,24 +973,26 @@ JSON_VALIDATOR::validate (const JSON_DOC *doc) const
 
   try
     {
-      if (!doc->Accept (*m_validator))
+      // the state of one validation: rapidjson takes memory from CrtAllocator for each value of the document
+      json_request_scope scope;
+      JSON_SCHEMA_VALIDATOR validator (*m_schema);
+
+      if (!doc->Accept (validator))
 	{
 	  JSON_STRING_BUFFER sb1, sb2;
 
-	  m_validator->GetInvalidSchemaPointer ().StringifyUriFragment (sb1);
-	  m_validator->GetInvalidDocumentPointer ().StringifyUriFragment (sb2);
+	  validator.GetInvalidSchemaPointer ().StringifyUriFragment (sb1);
+	  validator.GetInvalidDocumentPointer ().StringifyUriFragment (sb2);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_JSON_INVALIDATED_BY_SCHEMA, 3, sb1.GetString (),
-		  m_validator->GetInvalidSchemaKeyword (), sb2.GetString ());
+		  validator.GetInvalidSchemaKeyword (), sb2.GetString ());
 	  error_code = ER_JSON_INVALIDATED_BY_SCHEMA;
 	}
     }
   catch (const std::bad_alloc &)
     {
-      // shortcut: a nested validator that finds no memory in its constructor stays allocated, until rapidjson frees it
+      // shortcut: a nested validator that finds no memory in its constructor stays allocated, until the request ends
       error_code = db_json_out_of_memory ();
     }
-
-  m_validator->Reset ();
 
   return error_code;
 }

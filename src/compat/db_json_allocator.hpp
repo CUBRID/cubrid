@@ -32,7 +32,26 @@ class JSON_PRIVATE_ALLOCATOR
 
 typedef rapidjson::MemoryPoolAllocator <JSON_PRIVATE_ALLOCATOR> JSON_PRIVATE_MEMPOOL;
 
-// malloc for the stacks of the parser and of the writer, and for a JSON schema
+// for a JSON schema, which stays with its domain
 typedef rapidjson::CrtAllocator JSON_MALLOC_ALLOCATOR;
+
+// for the stacks of the parser and of the writer, which belong to one request
+#if defined (SERVER_MODE)
+typedef JSON_PRIVATE_ALLOCATOR JSON_STACK_ALLOCATOR;
+
+template <>
+struct json_is_private<JSON_PRIVATE_ALLOCATOR>
+{
+  static const bool value = true;
+};
+
+template <>
+struct json_is_private<JSON_PRIVATE_MEMPOOL>
+{
+  static const bool value = true;
+};
+#else
+typedef rapidjson::CrtAllocator JSON_STACK_ALLOCATOR;
+#endif
 
 #endif

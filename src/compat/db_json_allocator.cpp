@@ -41,22 +41,60 @@ json_throw_no_memory (size_t size)
 }
 
 #if defined (SERVER_MODE)
+static thread_local bool tl_Json_request_scope = false;
+
+json_request_scope::json_request_scope ()
+  : m_save (tl_Json_request_scope)
+{
+  tl_Json_request_scope = true;
+}
+
+json_request_scope::~json_request_scope ()
+{
+  tl_Json_request_scope = m_save;
+}
+
 void *
 json_crt_malloc (size_t size)
 {
+  if (tl_Json_request_scope)
+    {
+      return json_private_malloc (size);
+    }
   return shmem_heap_alloc_limited (SHMEM_ID_DOMAIN_CACHE, size);
 }
 
 void *
 json_crt_realloc (void *ptr, size_t new_size)
 {
+  if (tl_Json_request_scope)
+    {
+      return JSON_PRIVATE_ALLOCATOR ().Realloc (ptr, 0, new_size);
+    }
   return shmem_heap_realloc_limited (SHMEM_ID_DOMAIN_CACHE, ptr, new_size);
 }
 
 void
 json_crt_free (void *ptr)
 {
+  if (tl_Json_request_scope)
+    {
+      json_private_free (ptr);
+      return;
+    }
   shmem_heap_free (ptr);
+}
+
+void *
+json_private_malloc (size_t size)
+{
+  return JSON_PRIVATE_ALLOCATOR ().Malloc (size);
+}
+
+void
+json_private_free (void *ptr)
+{
+  JSON_PRIVATE_ALLOCATOR::Free (ptr);
 }
 #endif
 
