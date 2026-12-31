@@ -293,9 +293,6 @@ extern void *shmem_heap_alloc_aligned (shmem_id_t id, size_t alignment, size_t s
  * (c) a single allocation >= SHMEM_LARGE_REFUSE_THRESHOLD (1 MiB), except when the caller holds a page, csect or topop.
  * Every other allocation is counted in held_bytes, wakes eviction, and is never refused; *_no_limit () also skips (c).
  */
-extern void *shmem_heap_alloc_no_limit (shmem_id_t id, size_t size);
-extern void *shmem_heap_alloc_aligned_no_limit (shmem_id_t id, size_t alignment, size_t size);
-extern void *shmem_heap_realloc_no_limit (shmem_id_t id, void *ptr, size_t new_size);
 extern void *shmem_heap_alloc_refusable (shmem_id_t id, size_t size);
 extern void *shmem_heap_calloc_refusable (shmem_id_t id, size_t num, size_t size);
 extern void *shmem_heap_realloc_refusable (shmem_id_t id, void *ptr, size_t new_size);
@@ -544,9 +541,6 @@ extern void workmem_heap_destroy (UINTPTR heap_id);
 /* Core allocation / reallocation / free entry points (work for all tagged heap IDs) */
 extern void *memseg_alloc (UINTPTR heap_id, size_t size);
 extern void *memseg_alloc_aligned (UINTPTR heap_id, size_t alignment, size_t size);
-/* Restricted to the two uses documented at shmem_heap_alloc_no_limit (). */
-extern void *memseg_alloc_no_limit (UINTPTR heap_id, size_t size);
-extern void *memseg_alloc_aligned_no_limit (UINTPTR heap_id, size_t alignment, size_t size);
 extern void *memseg_alloc_throwing (UINTPTR heap_id, size_t size);
 extern void *memseg_alloc_aligned_throwing (UINTPTR heap_id, size_t alignment, size_t size);
 extern void *memseg_realloc (UINTPTR heap_id, void *ptr, size_t new_size);
@@ -703,7 +697,6 @@ extern void *memseg_alloc_mmon (UINTPTR heap_id, size_t size, const char *file, 
 #define shmem_realloc(id, p, sz) shmem_heap_realloc ((id), (p), (sz))
 #define shmem_strdup(id, s)      shmem_heap_strdup ((id), (s))
 #endif /* WINDOWS */
-#define shmem_realloc_no_limit(id, p, sz) shmem_heap_realloc_no_limit ((id), (p), (sz))
 #define shmem_alloc_refusable(id, size)   shmem_heap_alloc_refusable ((id), (size))
 #define shmem_calloc_refusable(id, n, sz) shmem_heap_calloc_refusable ((id), (n), (sz))
 #define shmem_realloc_refusable(id, p, sz) shmem_heap_realloc_refusable ((id), (p), (sz))
@@ -723,7 +716,6 @@ extern void *memseg_alloc_mmon (UINTPTR heap_id, size_t size, const char *file, 
 #define shmem_alloc(id, size)    malloc (size)
 #define shmem_calloc(id, n, sz)  calloc ((n), (sz))
 #define shmem_realloc(id, p, sz) realloc ((p), (sz))
-#define shmem_realloc_no_limit(id, p, sz) realloc ((p), (sz))
 #define shmem_alloc_refusable(id, size)   malloc (size)
 #define shmem_calloc_refusable(id, n, sz) calloc ((n), (sz))
 #define shmem_realloc_refusable(id, p, sz) realloc ((p), (sz))

@@ -565,8 +565,8 @@ namespace
 #if !defined (NDEBUG)
 	    log_prior_check_can_drain (thread_p);
 #endif
-	    /* Drain once without sleeping; if shared_memory_limit is still full, bypass it immediately under use (2)
-	     * of shmem_heap_alloc_no_limit () instead of sleeping up to 10s while holding a page latch. */
+	    /* Drain once without sleeping; if shared_memory_limit is still full, bypass it immediately via
+	     * shmem_charge_external_no_limit () instead of sleeping up to 10s while holding a page latch. */
 	    const int drain_spare = (size_class == 0 && !is_critical)
 				    ? log_prior_noncritical_spare_floor ()
 				    : log_prior_spare_count (size_class);

@@ -683,8 +683,8 @@ namespace cubconn::connection
     m_entry (nullptr),
     m_index (index),
     m_notified (false),
-    m_queue { message_queue (cubmem::unbounded_heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))),
-	      message_queue (cubmem::unbounded_heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))) }
+    m_queue { message_queue (cubmem::heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))),
+	      message_queue (cubmem::heap_allocator<message> (shmem_heap_id (SHMEM_ID_CONN_TABLE))) }
   {
     std::size_t i;
 

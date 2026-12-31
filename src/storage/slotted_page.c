@@ -274,11 +274,7 @@ spage_save_head::~spage_save_head ()
 static inline void *
 spage_save_alloc (size_t size)
 {
-#if defined (SERVER_MODE)
-  return shmem_heap_alloc_no_limit (SHMEM_ID_FILE_IO, size);
-#else
   return shmem_alloc (SHMEM_ID_FILE_IO, size);
-#endif
 }
 
 /*

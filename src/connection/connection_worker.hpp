@@ -253,7 +253,7 @@ namespace cubconn::connection
       /* consumption must happen from only one thread.	    */
       /* shortcut: tbb::concurrent_queue stays broken when the OS itself gives no memory, as before;
        * an intrusive queue whose push allocates nothing removes this. */
-      using message_queue = tbb::concurrent_queue<message, cubmem::unbounded_heap_allocator<message>>;
+      using message_queue = tbb::concurrent_queue<message, cubmem::heap_allocator<message>>;
       message_queue m_queue[static_cast<std::size_t> (queue_type::TYPE_COUNT)];
       /* use a counter to ensure that the handler only processes	*/
       /* requests currently in the queue. this is essential to prevent	*/

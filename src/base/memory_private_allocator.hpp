@@ -151,7 +151,7 @@ namespace cubmem
 
 #if !defined (CS_MODE)
   /* heap_allocator - stateful C++17 allocator targeting any tagged HL_HEAPID (Owners 1..5). */
-  template <typename T, bool NoLimit = false>
+  template <typename T>
   class heap_allocator
   {
     public:
@@ -168,7 +168,7 @@ namespace cubmem
       template <typename U>
       struct rebind
       {
-	using other = heap_allocator<U, NoLimit>;
+	using other = heap_allocator<U>;
       };
 
       explicit heap_allocator (HL_HEAPID heap_id) noexcept
@@ -177,7 +177,7 @@ namespace cubmem
       }
 
       template <typename U>
-      heap_allocator (const heap_allocator<U, NoLimit> &other) noexcept
+      heap_allocator (const heap_allocator<U> &other) noexcept
 	: m_heap_id (other.get_heapid ())
       {
       }
@@ -206,17 +206,8 @@ namespace cubmem
 	    throw std::bad_alloc ();
 	  }
 	size_t bytes = count * sizeof (T);
-	void *p;
-	if constexpr (NoLimit)
-	  {
-	    p = (alignof (T) > 16U) ? memseg_alloc_aligned_no_limit (m_heap_id, alignof (T), bytes)
-		: memseg_alloc_no_limit (m_heap_id, bytes);
-	  }
-	else
-	  {
-	    p = (alignof (T) > 16U) ? memseg_alloc_aligned_throwing (m_heap_id, alignof (T), bytes)
-		: memseg_alloc_throwing (m_heap_id, bytes);
-	  }
+	void *p = (alignof (T) > 16U) ? memseg_alloc_aligned_throwing (m_heap_id, alignof (T), bytes)
+		  : memseg_alloc_throwing (m_heap_id, bytes);
 	if (p == nullptr && bytes > 0)
 	  {
 	    throw std::bad_alloc ();
@@ -241,23 +232,19 @@ namespace cubmem
       HL_HEAPID m_heap_id;
   };
 
-  template <typename T, typename U, bool NoLimit>
+  template <typename T, typename U>
   inline bool
-  operator== (const heap_allocator<T, NoLimit> &a, const heap_allocator<U, NoLimit> &b) noexcept
+  operator== (const heap_allocator<T> &a, const heap_allocator<U> &b) noexcept
   {
     return a.get_heapid () == b.get_heapid ();
   }
 
-  template <typename T, typename U, bool NoLimit>
+  template <typename T, typename U>
   inline bool
-  operator!= (const heap_allocator<T, NoLimit> &a, const heap_allocator<U, NoLimit> &b) noexcept
+  operator!= (const heap_allocator<T> &a, const heap_allocator<U> &b) noexcept
   {
     return a.get_heapid () != b.get_heapid ();
   }
-
-  /* Restricted to connection::worker and connection::coordinator message queues (see memory_segment.h). */
-  template <typename T>
-  using unbounded_heap_allocator = heap_allocator<T, true>;
 
   /* Over-aligned, exception-safe object allocation/deallocation on any tagged HL_HEAPID (Owners 1..5). */
   template <typename T, typename... Args>
