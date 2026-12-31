@@ -693,10 +693,6 @@ struct log_tdes
 
   char *ddl_sql_user_text;	/* SQL user text for the transaction */
   INT64 ddl_start_time;		/* query_start_time of the DDL, given back when a query run by the DDL ends */
-  bool is_statement_going_on;	/* true while a commit inside a statement ends the transaction and not the statement
-				 * (xtran_server_commit_within_statement ()) */
-  LOG_LSA unflushed_commit_lsa;	/* the last commit inside the statement, which did not wait for its log on the disk:
-				 * the commit that ends the statement waits for it. NULL if none */
 
   UINT64 commit_batch_epoch;	/* epoch of the broadcast that ended this index's last flush wait, 0 if none did,
 				 * kept across transactions: the next flush wait is a return while it is current */

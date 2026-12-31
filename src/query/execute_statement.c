@@ -5350,156 +5350,6 @@ static int extract_bt_idx (const char *str);
 static int make_cst_item_value (DB_OBJECT * obj, const char *str, DB_VALUE * db_val);
 
 /*
- * do_replicate_updated_class () - write the replication log of one class of an UPDATE STATISTICS, as the statement that
- *                                 updates only this class with the same options
- *   return: Error code
- *   parser(in): Parser context
- *   statement(in): Parse tree of the statement
- *   class_mop(in): the class
- */
-static int
-do_replicate_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP class_mop)
-{
-  const char *unique_name = sm_get_ch_name (class_mop);
-  const char *dot = (unique_name != NULL) ? strchr (unique_name, '.') : NULL;	/* a system class has no owner */
-  PARSER_VARCHAR *text;
-  PT_NODE *one, *name;
-  unsigned int save_custom;
-  int error = NO_ERROR;
-
-  if (unique_name == NULL)
-    {
-      ASSERT_ERROR_AND_SET (error);
-      return error;
-    }
-  one = parser_new_node (parser, PT_UPDATE_STATS);
-  name = pt_name (parser, (dot != NULL) ? dot + 1 : unique_name);
-  if (one == NULL || name == NULL)
-    {
-      error = ER_OUT_OF_VIRTUAL_MEMORY;
-      goto end;
-    }
-  if (dot != NULL)
-    {
-      name->info.name.resolved = pt_append_string (parser, NULL, unique_name);
-      ((char *) name->info.name.resolved)[dot - unique_name] = '\0';
-    }
-  one->info.update_stats = statement->info.update_stats;
-  one->info.update_stats.class_list = name;
-  one->info.update_stats.is_replicated = false;
-  name = NULL;
-
-  save_custom = parser->custom_print;
-  parser->custom_print |= PT_PRINT_QUOTES;
-  text = pt_print_bytes (parser, one);
-  parser->custom_print = save_custom;
-
-  one->sql_user_text = (char *) pt_get_varchar_bytes (text);
-  one->sql_user_text_len = pt_get_varchar_length (text);
-  error = do_replicate_statement (parser, one);
-
-end:
-  parser_free_tree (parser, name);
-  parser_free_tree (parser, one);
-  return error;
-}
-
-/*
- * do_end_updated_class () - end the work of an auto-commit UPDATE STATISTICS on one of its classes: commit it, with its
- *                           replication log if the statement names the class (PT_UPDATE_STATS_INFO.commit_each_class)
- *   return: Error code; ER_INTERRUPTED if the statement was cancelled
- *   parser(in): Parser context
- *   statement(in): Parse tree of the statement
- *   class_mop(in): the class, whose statistics and histograms are updated
- *   is_last(in): leave the class to the commit that ends the statement
- *
- * NOTE: a statement over many classes holds the lock of every class it has updated, and the MVCCID its first histogram
- *       row took, until it ends: DDL on those classes and the requests behind it wait, and vacuum keeps every row
- *       deleted since. An auto-commit statement has nothing to undo by keeping them.
- *       A statement over a list writes a replication log for each class, with the commit of the class. One log of the
- *       whole statement at its end would come after the DROP of another session on a class that is already committed.
- *       ON ALL CLASSES names no class (no statement can name a system class, au_check_class_authorization ()): its own
- *       text is logged once, at its end as for any statement, so that a replica reads the rows that came while it ran.
- */
-int
-do_end_updated_class (PARSER_CONTEXT * parser, PT_NODE * statement, MOP class_mop, bool is_last)
-{
-  bool is_list = (statement->info.update_stats.all_classes == 0);
-  bool is_committed;
-  int error = NO_ERROR;
-
-  if (is_list && !HA_DISABLED () && log_does_allow_replication ())
-    {
-      /* as at the end of a statement (do_statement ()): the rows go to the server while their logs are suppressed */
-      error = locator_all_flush ();
-      if (error == NO_ERROR)
-	{
-	  error = db_set_suppress_repl_on_transaction (false);
-	}
-      if (error == NO_ERROR)
-	{
-	  error = do_replicate_updated_class (parser, statement, class_mop);
-	  statement->info.update_stats.is_replicated = true;
-	}
-    }
-  if (error == NO_ERROR && !is_last)
-    {
-      error = tran_commit_within_statement (&is_committed);
-      if (is_committed)
-	{
-	  statement->info.update_stats.is_partly_committed = true;
-	}
-    }
-  if (error == NO_ERROR && !HA_DISABLED ())
-    {
-      error = db_set_suppress_repl_on_transaction (true);
-    }
-  return error;
-}
-
-/*
- * do_replicate_failed_update_stats () - write the replication log of an UPDATE STATISTICS ON ALL CLASSES that failed
- *                                       after it had committed some of its classes
- *   return: nothing; the statement keeps its error
- *   parser(in): Parser context
- *   statement(in): Parse tree of the statement
- *
- * NOTE: there is no log when the server has ended the transaction (a deadlock) or the client is gone: the classes that
- *       are committed keep their old statistics on a replica then.
- */
-static void
-do_replicate_failed_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
-{
-  OR_ALIGNED_BUF (1024) a_error_area;
-  char *error_area = OR_ALIGNED_BUF_START (a_error_area);
-  int length = OR_ALIGNED_BUF_SIZE (a_error_area);
-  ER_STMT_FAIL_MARK stmt_fail_saved;
-  bool is_committed;
-
-  if (HA_DISABLED () || !log_does_allow_replication ())
-    {
-      return;
-    }
-
-  /* the end of a transaction clears the error stack too: the error of the statement is kept aside */
-  (void) er_get_area_error (error_area, &length);
-
-  /* what the statement did on the class that failed is undone first; the log then goes in a scope of its own, or the
-   * failure of the statement would refuse its requests (net_client_check_stmt_fail ()) */
-  if (tran_abort () == NO_ERROR)
-    {
-      er_stmt_fail_begin (&stmt_fail_saved);
-      if (do_replicate_statement (parser, statement) == NO_ERROR)
-	{
-	  (void) tran_commit_within_statement (&is_committed);
-	}
-      er_stmt_fail_end (&stmt_fail_saved);
-    }
-
-  (void) er_set_area_error (error_area);
-}
-
-/*
  * do_update_stats() - Updates the statistics of a list of classes or ALL classes
  *   return: Error code
  *   parser(in): Parser context
@@ -5511,9 +5361,6 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
   int error = NO_ERROR;
 
   CHECK_MODIFICATION_ERROR ();
-
-  statement->info.update_stats.is_replicated = false;
-  statement->info.update_stats.is_partly_committed = false;
 
   if (statement->info.update_stats.all_classes != 0
       && (statement->info.update_stats.drop_histogram || statement->info.update_stats.bucket_count > 0))
@@ -5547,12 +5394,8 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
       error = sm_update_all_statistics (statement->info.update_stats.with_fullscan
 					? STATS_WITH_FULLSCAN : STATS_WITH_SAMPLING,
 					statement->info.update_stats.random_seed,
-					statement->info.update_stats.no_histogram, NULL, 0, parser,
-					statement->info.update_stats.commit_each_class ? statement : NULL);
-      if (error != NO_ERROR && statement->info.update_stats.is_partly_committed)
-	{
-	  do_replicate_failed_update_stats (parser, statement);
-	}
+					statement->info.update_stats.no_histogram, NULL, 0,
+					statement->info.update_stats.commit_each_class);
       return error;
     }
   else if (statement->info.update_stats.all_classes < 0)
@@ -5627,7 +5470,6 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 	  struct timeval trace_start, trace_end;
 	  SM_CLASS *sm_class = NULL;
 	  int att_count;
-	  bool is_updated = false;
 
 	  class_mop = cls->info.name.db_object;
 	  /* do not read class_mop->object directly: the MOP can be DECACHED (object == NULL) by the
@@ -5640,9 +5482,19 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 	   * att_count is read now, next to class_type, because the class must not be touched again
 	   * after the statistics calls: it may be decached again by the time the summary needs it. */
 	  error = au_fetch_class_force (class_mop, &sm_class, AU_FETCH_READ);
+	  if (error == NO_ERROR && statement->info.update_stats.commit_each_class && n_tables > 0
+	      && sm_class->class_type == SM_CLASS_CT)
+	    {
+	      error = stats_commit_updated_class ();
+	      if (error == NO_ERROR)
+		{
+		  /* the commit has released the lock of this class, too */
+		  error = au_fetch_class_force (class_mop, &sm_class, AU_FETCH_READ);
+		}
+	    }
 	  if (error != NO_ERROR)
 	    {
-	      if (statement->info.update_stats.is_partly_committed && WS_IS_DELETED (class_mop))
+	      if (WS_IS_DELETED (class_mop))
 		{
 		  /* the locks of the check above went with the first commit, and another session dropped the class: say it
 		   * by its name as the check does, not by its OID */
@@ -5753,7 +5605,6 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 		{
 		  n_tables++;
 		  n_cols += att_count;
-		  is_updated = true;
 		}
 	    }
 
@@ -5764,12 +5615,6 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 		       (trace_end.tv_sec - trace_start.tv_sec) * 1000.0
 		       + (trace_end.tv_usec - trace_start.tv_usec) / 1000.0);
 	      fflush (stdout);
-	    }
-
-	  if (is_updated && statement->info.update_stats.commit_each_class)
-	    {
-	      /* the last use of the class: to read its name again would lock it again */
-	      error = do_end_updated_class (parser, statement, class_mop, cls->next == NULL);
 	    }
 	}
 
@@ -19987,10 +19832,6 @@ do_replicate_statement (PARSER_CONTEXT * parser, PT_NODE * statement)
       break;
 
     case PT_UPDATE_STATS:
-      if (statement->info.update_stats.is_replicated)
-	{
-	  return NO_ERROR;
-	}
       repl_stmt.statement_type = CUBRID_STMT_UPDATE_STATS;
       break;
 

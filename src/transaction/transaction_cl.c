@@ -295,15 +295,12 @@ tran_flush_to_commit (void)
 }
 
 /*
- * tran_commit_internal - tran_commit () and tran_commit_within_statement ()
+ * tran_commit - COMMIT THE CURRENT TRANSACTION
  *
  * return:
  *
  *   retain_lock(in): false = release locks (default)
  *                    true  = retain locks
- *   is_committed(out): NULL for a commit that ends the statement. Otherwise the statement goes on in the next
- *                      transaction, and this tells whether the transaction is committed: a cancel of the statement is an
- *                      error of a commit that is done
  *
  * NOTE: commit the current transaction. All objects that have been
  *              updated by the transaction and are still dirty in the
@@ -318,11 +315,10 @@ tran_flush_to_commit (void)
  *              permanent and all acquired locks are released. Any locks
  *              cached in the workspace are cleared.
  */
-static int
-tran_commit_internal (bool retain_lock, bool * is_committed)
+int
+tran_commit (bool retain_lock)
 {
   TRAN_STATE state;
-  bool is_interrupted = false;
   int error_code = NO_ERROR;
   bool query_end_notify_server;
 
@@ -399,8 +395,7 @@ tran_commit_internal (bool retain_lock, bool * is_committed)
   if (!tran_was_latest_query_committed ())
     {
       /* Forward the commit the transaction manager in the server */
-      state = (is_committed != NULL) ? tran_server_commit_within_statement (&is_interrupted)
-	: tran_server_commit (retain_lock);
+      state = tran_server_commit (retain_lock);
 
       switch (state)
 	{
@@ -408,10 +403,6 @@ tran_commit_internal (bool retain_lock, bool * is_committed)
 	case TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS:
 	  /* Successful commit */
 	  error_code = NO_ERROR;
-	  if (is_committed != NULL)
-	    {
-	      *is_committed = true;
-	    }
 	  break;
 
 	case TRAN_UNACTIVE_ABORTED:
@@ -518,43 +509,7 @@ tran_commit_internal (bool retain_lock, bool * is_committed)
   // A nested SP can perform commit/rollback
   // tran_reset_libcas_function ();
 
-  if (is_interrupted && error_code == NO_ERROR)
-    {
-      /* the end of the transaction above clears the error area */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-      error_code = ER_INTERRUPTED;
-    }
   return error_code;
-}
-
-/*
- * tran_commit - COMMIT THE CURRENT TRANSACTION
- *
- * return:
- *
- *   retain_lock(in): false = release locks (default)
- *                    true  = retain locks
- */
-int
-tran_commit (bool retain_lock)
-{
-  return tran_commit_internal (retain_lock, NULL);
-}
-
-/*
- * tran_commit_within_statement - commit the current transaction inside a statement that goes on in the next one
- *
- * return: ER_INTERRUPTED if the statement was cancelled
- *
- *   is_committed(out): whether the transaction is committed; it may be so with ER_INTERRUPTED, too
- *
- * NOTE: xtran_server_commit_within_statement ()
- */
-int
-tran_commit_within_statement (bool * is_committed)
-{
-  *is_committed = false;
-  return tran_commit_internal (false, is_committed);
 }
 
 /*

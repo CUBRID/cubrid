@@ -151,7 +151,6 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
 {
   TRAN_STATE state;
   int tran_index;
-  LOG_TDES *tdes;
 
   /*
    * Execute some few remaining actions before the log manager is notified of
@@ -167,16 +166,6 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
 
   /* while the transaction is still there for a stream to roll back and a source to close in */
   session_end_tran_streams (thread_p, tran_index);
-
-  tdes = LOG_FIND_TDES (tran_index);
-  if (tdes != NULL && LSA_ISNULL (&tdes->tail_lsa) && tdes->cur_repl_record > 0
-      && (tdes->is_statement_going_on || !LSA_ISNULL (&tdes->unflushed_commit_lsa)))
-    {
-      /* a transaction that has logged nothing ends without its replication records (log_commit_local ()). A statement
-       * that commits inside can end so: its last class was dropped by another session, or it failed after some commits
-       * (do_replicate_failed_update_stats ()) */
-      log_append_empty_record (thread_p, LOG_DUMMY_GENERIC, NULL);
-    }
 
   /* before anything is committed, here or on a DBLink remote */
   if (log_reserve_commit_records (thread_p) != NO_ERROR)
@@ -210,56 +199,6 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
     }
 #endif /* ENABLE_SYSTEMTAP */
 
-  return state;
-}
-
-/*
- * xtran_server_commit_within_statement - commit the current transaction inside a statement that goes on in the next one
- *
- * return: state of operation
- *
- *   is_interrupted(out): the statement was cancelled: it has to end, whether the transaction is committed or not
- *
- * NOTE: The end of a transaction is taken for the end of its statement: it forgets a cancel that nobody has read, and
- *       the text and the start time that tranlist shows. Here they stay with the statement (logtb_clear_tdes ()). A
- *       cancel that comes before the end of the commit is answered here; a later one is found by the next request.
- *       The commit does not wait for its log on the disk (log_change_tran_as_completed ()): the commit that ends the
- *       statement does, and the log goes there in order.
- */
-TRAN_STATE
-xtran_server_commit_within_statement (THREAD_ENTRY * thread_p, bool * is_interrupted)
-{
-  LOG_TDES *tdes = LOG_FIND_CURRENT_TDES (thread_p);
-  TRAN_STATE state;
-  bool continue_checking = true;
-
-  *is_interrupted = false;
-  if (tdes == NULL)
-    {
-      er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_UNKNOWN_TRANINDEX, 1,
-	      LOG_FIND_THREAD_TRAN_INDEX (thread_p));
-      return TRAN_UNACTIVE_UNKNOWN;
-    }
-
-  if (logtb_is_interrupted (thread_p, true, &continue_checking))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-      *is_interrupted = true;
-      return tdes->state;
-    }
-
-  tdes->is_statement_going_on = true;
-  state = xtran_server_commit (thread_p, false);
-  tdes->is_statement_going_on = false;
-  /* the time of a transaction is set with the text of its statement, which came before the first of them */
-  tdes->tran_start_time = log_get_clock_msec ();
-
-  if ((state == TRAN_UNACTIVE_COMMITTED || state == TRAN_UNACTIVE_COMMITTED_INFORMING_PARTICIPANTS)
-      && logtb_is_interrupted (thread_p, true, &continue_checking))
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-      *is_interrupted = true;
-    }
   return state;
 }
 

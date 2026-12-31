@@ -243,7 +243,6 @@ extern int log_drop_lob_locator (const char *locator);
 #endif // CS_MODE
 
 extern TRAN_STATE tran_server_commit (bool retain_lock);
-extern TRAN_STATE tran_server_commit_within_statement (bool * is_interrupted);
 extern TRAN_STATE tran_server_abort (void);
 #ifdef __cplusplus
 extern "C"
@@ -333,10 +332,11 @@ extern int histogram_build_multi_by_reservoir_request (OID * class_oid, int attr
 						       CLASS_ATTR_NDV * out_parts = NULL);
 extern int stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provided_ndv = NULL);
 extern int stats_update_new_index_statistics (OID * class_oid);
-extern int stats_update_all_statistics (int with_fullscan, int print_summary, PARSER_CONTEXT * parser,
-					PT_NODE * each_class_stmt, INT64 run_start_msec);
+extern int stats_commit_updated_class (void);
+extern int stats_update_all_statistics (int with_fullscan, int print_summary, bool commit_each_class,
+					INT64 run_start_msec);
 extern int update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip_mops, int n_skip,
-					     PARSER_CONTEXT * parser, PT_NODE * each_class_stmt, INT64 run_start_msec);
+					     bool commit_each_class, INT64 run_start_msec);
 extern INT64 stats_progress_clock_msec (void);
 extern void stats_log_update_progress (MOP classop, int phase, int state, int seq, int total, INT64 class_start_msec,
 				       INT64 run_start_msec, int error);

@@ -101,7 +101,6 @@
 #include "sp_constants.hpp"
 #include "locator_cl.h"
 #include "execute_schema.h"
-#include "execute_statement.h"
 #include "internal_lob_marker.h"
 #include "internal_lob_stream_kind.h"	/* STREAM_KIND_INTERNAL_LOB_DML */
 #include "authenticate.h"
@@ -2985,21 +2984,21 @@ log_supplement_statement (int ddl_type, int objtype, OID * classoid, OID * objoi
   return ER_NOT_IN_STANDALONE;
 }
 
-#if defined(CS_MODE)
 /*
- * tran_request_commit - send a commit to the server
+ * tran_server_commit -
  *
  * return:
  *
- *   request_id(in): NET_SERVER_TM_SERVER_COMMIT or NET_SERVER_TM_SERVER_COMMIT_WITHIN_STATEMENT
  *   retain_lock(in):
- *   is_interrupted(out): of NET_SERVER_TM_SERVER_COMMIT_WITHIN_STATEMENT, whose reply has it
+ *
+ * NOTE:
  */
-static TRAN_STATE
-tran_request_commit (int request_id, bool retain_lock, bool * is_interrupted)
+TRAN_STATE
+tran_server_commit (bool retain_lock)
 {
+#if defined(CS_MODE)
   TRAN_STATE tran_state = TRAN_UNACTIVE_UNKNOWN;
-  int req_error, tran_state_int, should_conn_reset, interrupted;
+  int req_error, tran_state_int, should_conn_reset;
   int i = 0;
   char *ptr;
   OR_ALIGNED_BUF (OR_INT_SIZE	/* retain_lock */
@@ -3009,9 +3008,8 @@ tran_request_commit (int request_id, bool retain_lock, bool * is_interrupted)
 		  + MAX_ALIGNMENT	/* aligmnent */
     )a_request;
   char *request;
-  OR_ALIGNED_BUF (OR_INT_SIZE * 3) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply;
-  int reply_size = (request_id == NET_SERVER_TM_SERVER_COMMIT) ? OR_INT_SIZE * 2 : OR_INT_SIZE * 3;
   int row_count = 0;
 
   request = OR_ALIGNED_BUF_START (a_request);
@@ -3033,7 +3031,8 @@ tran_request_commit (int request_id, bool retain_lock, bool * is_interrupted)
   assert (CAST_BUFLEN (ptr - request) <= (int) OR_ALIGNED_BUF_SIZE (a_request));
 
   req_error =
-    net_client_request (request_id, request, CAST_BUFLEN (ptr - request), reply, reply_size, NULL, 0, NULL, 0);
+    net_client_request (NET_SERVER_TM_SERVER_COMMIT, request, CAST_BUFLEN (ptr - request), reply,
+			OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, NULL, 0);
   if (!req_error)
     {
       ptr = or_unpack_int (reply, &tran_state_int);
@@ -3048,33 +3047,11 @@ tran_request_commit (int request_id, bool retain_lock, bool * is_interrupted)
 	  db_Connect_status = DB_CONNECTION_STATUS_RESET;
 	  er_log_debug (ARG_FILE_LINE, "tran_server_commit: DB_CONNECTION_STATUS_RESET\n");
 	}
-      if (is_interrupted != NULL)
-	{
-	  ptr = or_unpack_int (ptr, &interrupted);
-	  *is_interrupted = (interrupted != 0);
-	}
     }
 
   net_cleanup_client_queues ();
 
   return tran_state;
-}
-#endif /* CS_MODE */
-
-/*
- * tran_server_commit -
- *
- * return:
- *
- *   retain_lock(in):
- *
- * NOTE:
- */
-TRAN_STATE
-tran_server_commit (bool retain_lock)
-{
-#if defined(CS_MODE)
-  return tran_request_commit (NET_SERVER_TM_SERVER_COMMIT, retain_lock, NULL);
 #else /* CS_MODE */
   TRAN_STATE tran_state = TRAN_UNACTIVE_UNKNOWN;
 
@@ -3086,38 +3063,6 @@ tran_server_commit (bool retain_lock)
 
   return tran_state;
 #endif /* !CS_MODE */
-}
-
-/*
- * tran_server_commit_within_statement - commit the transaction of a statement that goes on
- *
- * return:
- *
- *   is_interrupted(out): the statement was cancelled and has to end; the transaction may be committed all the same
- *
- * NOTE: xtran_server_commit_within_statement ()
- */
-TRAN_STATE
-tran_server_commit_within_statement (bool * is_interrupted)
-{
-  TRAN_STATE tran_state;
-
-  *is_interrupted = false;
-#if defined(CS_MODE)
-  tran_state = tran_request_commit (NET_SERVER_TM_SERVER_COMMIT_WITHIN_STATEMENT, false, is_interrupted);
-  if (*is_interrupted)
-    {
-      /* a committed transaction sends no error */
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-    }
-#else /* CS_MODE */
-  THREAD_ENTRY *thread_p = enter_server ();
-
-  tran_state = xtran_server_commit_within_statement (thread_p, is_interrupted);
-
-  exit_server (*thread_p);
-#endif /* !CS_MODE */
-  return tran_state;
 }
 
 /*
@@ -6806,21 +6751,45 @@ stats_log_update_progress (MOP classop, int phase, int state, int seq, int total
 }
 
 /*
+ * stats_commit_updated_class () - commit the class that an auto-commit UPDATE STATISTICS has updated, and go on with the
+ *                                 statement (PT_UPDATE_STATS_INFO.commit_each_class)
+ *   return: NO_ERROR or error code
+ *
+ * NOTE: a statement over many classes holds the lock of every class it has updated, and the MVCCID its first histogram
+ *       row took, until it ends: DDL on those classes and the requests behind it wait, and vacuum keeps every row
+ *       deleted since. An auto-commit statement has nothing to undo by keeping them.
+ *       It is called when the next class to update is fetched, and not when a class is done: the last class updated is
+ *       left to the commit that ends the statement, which writes no replication log of the statement if it has nothing
+ *       else to log. The lock of the next class is released here, too, so the caller fetches it again.
+ */
+int
+stats_commit_updated_class (void)
+{
+  int error = tran_commit (false);
+
+  if (error == NO_ERROR && !HA_DISABLED ())
+    {
+      /* the statement is replicated as a statement, and the server forgets at each commit that its rows are not
+       * (do_statement (), do_execute_statement ()) */
+      error = db_set_suppress_repl_on_transaction (true);
+    }
+  return error;
+}
+
+/*
  * stats_update_all_statistics -
  *
  * return:
  *   with_fullscan(in): true iff WITH FULLSCAN
  *   print_summary(in): print the summary line here; true only for WITH NO HISTOGRAM, which skips the
  *                      histogram pass that normally prints it
- *   parser(in):
- *   each_class_stmt(in): the statement if it commits when a class is done (do_end_updated_class ()), else NULL
+ *   commit_each_class(in): commit each class before the next one (stats_commit_updated_class ())
  *   run_start_msec(in): stats_progress_clock_msec () when the run started
  *
  * NOTE: the progress of each class goes to the server event log.
  */
 int
-stats_update_all_statistics (int with_fullscan, int print_summary, PARSER_CONTEXT * parser, PT_NODE * each_class_stmt,
-			     INT64 run_start_msec)
+stats_update_all_statistics (int with_fullscan, int print_summary, bool commit_each_class, INT64 run_start_msec)
 {
   int error = NO_ERROR;
   MOP class_mop = NULL;
@@ -6839,6 +6808,15 @@ stats_update_all_statistics (int with_fullscan, int print_summary, PARSER_CONTEX
 
       class_mop = lmops->mops[i];
       error = stats_fetch_listed_class (class_mop, &is_dropped);
+      if (error == NO_ERROR && commit_each_class && n_tables > 0)
+	{
+	  error = stats_commit_updated_class ();
+	  if (error == NO_ERROR)
+	    {
+	      /* the commit has released the lock of this class, too */
+	      error = stats_fetch_listed_class (class_mop, &is_dropped);
+	    }
+	}
       if (is_dropped)
 	{
 	  error = NO_ERROR;
@@ -6865,14 +6843,6 @@ stats_update_all_statistics (int with_fullscan, int print_summary, PARSER_CONTEX
 	    {
 	      n_cols++;
 	    }
-	  if (each_class_stmt != NULL)
-	    {
-	      error = do_end_updated_class (parser, each_class_stmt, class_mop, i == lmops->num - 1);
-	      if (error != NO_ERROR)
-		{
-		  break;
-		}
-	    }
 	}
     }
 
@@ -6898,8 +6868,7 @@ stats_update_all_statistics (int with_fullscan, int print_summary, PARSER_CONTEX
  *   skip_mops(in): classes to leave out of the histogram build (optimizedb --no-histogram-classes). Their
  *                  statistics are still updated and their existing histograms are kept as they are. NULL if none
  *   n_skip(in): number of entries in skip_mops
- *   parser(in):
- *   each_class_stmt(in): the statement if it commits when a class is done (do_end_updated_class ()), else NULL
+ *   commit_each_class(in): commit each class before the next one (stats_commit_updated_class ())
  *   run_start_msec(in): stats_progress_clock_msec () when the run started
  *
  * NOTE: each class is done once, the way UPDATE STATISTICS ON <class> does it: the histogram scan also updates
@@ -6909,7 +6878,7 @@ stats_update_all_statistics (int with_fullscan, int print_summary, PARSER_CONTEX
  */
 int
 update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip_mops, int n_skip,
-				  PARSER_CONTEXT * parser, PT_NODE * each_class_stmt, INT64 run_start_msec)
+				  bool commit_each_class, INT64 run_start_msec)
 {
   int error = NO_ERROR;
   MOP class_mop = NULL;
@@ -6951,6 +6920,15 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
       bool is_dropped;
 
       error = stats_fetch_listed_class (class_mop, &is_dropped);
+      if (error == NO_ERROR && commit_each_class && n_tables > 0)
+	{
+	  error = stats_commit_updated_class ();
+	  if (error == NO_ERROR)
+	    {
+	      /* the commit has released the lock of this class, too */
+	      error = stats_fetch_listed_class (class_mop, &is_dropped);
+	    }
+	}
       if (error != NO_ERROR)
 	{
 	  stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_FINISHED, i + 1,
@@ -7015,17 +6993,6 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
       for (DB_ATTRIBUTE * att = db_get_attributes_force (class_mop); att != NULL; att = db_attribute_next (att))
 	{
 	  n_cols++;
-	}
-      if (each_class_stmt != NULL)
-	{
-	  /* no class is excluded here: only optimizedb excludes any, and it commits once */
-	  error = do_end_updated_class (parser, each_class_stmt, class_mop, i == lmops->num - 1);
-	  if (error != NO_ERROR)
-	    {
-	      AU_RESTORE (save);
-	      locator_free_list_mops (lmops);
-	      return error;
-	    }
 	}
     }
   AU_RESTORE (save);

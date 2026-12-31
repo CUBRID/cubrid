@@ -147,10 +147,6 @@ net_server_init (void)
   req_p->action_attribute = (CHECK_DB_MODIFICATION | SET_DIAGNOSTICS_INFO | OUT_TRANSACTION);
   req_p->processing_function = stran_server_commit;
 
-  req_p = &net_Requests[NET_SERVER_TM_SERVER_COMMIT_WITHIN_STATEMENT];
-  req_p->action_attribute = (CHECK_DB_MODIFICATION | SET_DIAGNOSTICS_INFO | OUT_TRANSACTION);
-  req_p->processing_function = stran_server_commit_within_statement;
-
   req_p = &net_Requests[NET_SERVER_TM_SERVER_ABORT];
   req_p->action_attribute = (SET_DIAGNOSTICS_INFO | OUT_TRANSACTION);
   req_p->processing_function = stran_server_abort;
@@ -1053,7 +1049,7 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
     {
       bool check = true;
 
-      if (request == NET_SERVER_TM_SERVER_COMMIT || request == NET_SERVER_TM_SERVER_COMMIT_WITHIN_STATEMENT)
+      if (request == NET_SERVER_TM_SERVER_COMMIT)
 	{
 	  if (!logtb_has_updated (thread_p))
 	    {

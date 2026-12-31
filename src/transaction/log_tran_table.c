@@ -1788,7 +1788,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
     }
   tdes->m_multiupd_stats.clear ();
   heap_file_order_cache_free (&tdes->file_order_cache);
-  if (tdes->interrupt == (int) true && !tdes->is_statement_going_on)
+  if (tdes->interrupt == (int) true)
     {
       tdes->interrupt = false;
 #if defined (HAVE_ATOMIC_BUILTINS)
@@ -1832,10 +1832,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->first_save_entry = NULL;
   tdes->query_timeout = 0;
   tdes->last_query_deadline = 0;
-  if (!tdes->is_statement_going_on)
-    {
-      tdes->query_start_time = 0;
-    }
+  tdes->query_start_time = 0;
   tdes->tran_start_time = 0;
   XASL_ID_SET_NULL (&tdes->xasl_id);
   tdes->waiting_for_res = NULL;
@@ -1852,7 +1849,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   LSA_SET_NULL (&tdes->wset_gap_lsa);
   tdes->m_log_postpone_cache.reset ();
   tdes->has_supplemental_log = false;
-  if (tdes->ddl_sql_user_text != NULL && !tdes->is_statement_going_on)
+  if (tdes->ddl_sql_user_text != NULL)
     {
       char *old_text;
 
@@ -1867,11 +1864,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 	  free_and_init (old_text);
 	}
     }
-  if (!tdes->is_statement_going_on)
-    {
-      tdes->ddl_start_time = 0;
-      LSA_SET_NULL (&tdes->unflushed_commit_lsa);
-    }
+  tdes->ddl_start_time = 0;
   logtb_tran_clear_update_stats (&tdes->log_upd_stats);
 
   assert (tdes->mvccinfo.id == MVCCID_NULL);
@@ -1980,8 +1973,6 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->num_exec_queries = 0;
   tdes->ddl_sql_user_text = NULL;
   tdes->ddl_start_time = 0;
-  tdes->is_statement_going_on = false;
-  LSA_SET_NULL (&tdes->unflushed_commit_lsa);
 
   for (i = 0; i < MAX_NUM_EXEC_QUERY_HISTORY; i++)
     {
