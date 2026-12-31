@@ -2298,6 +2298,7 @@ cleanup:
 	for (c = 0; c < attr_cnt; c++)
 	  {
 	    delete_col_collector (results[w].collectors[c]);
+	    results[w].collectors[c] = NULL;
 	  }
       }
 
