@@ -5579,6 +5579,12 @@ pt_coerce_expression_argument (PARSER_CONTEXT * parser, PT_NODE * expr, PT_NODE 
       return NO_ERROR;
     }
 
+  if (def_type == PT_TYPE_NULL)
+    {
+      /* the other operand is a NULL, which gives this one no type: a host variable keeps the domain of its position */
+      return NO_ERROR;
+    }
+
   if (def_type == PT_TYPE_LOGICAL)
     {
       /* no cast for type logical. this is an error and we should report it */
