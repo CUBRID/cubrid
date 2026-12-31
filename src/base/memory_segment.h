@@ -287,14 +287,11 @@ shmem_get_heap_id_inline (shmem_id_t id)
 extern void *shmem_heap_alloc (shmem_id_t id, size_t size);
 extern void *shmem_heap_alloc_aligned (shmem_id_t id, size_t alignment, size_t size);
 /*
- * Bypassing shared_memory_limit is restricted to exactly two uses (still counted in held_bytes and visible in memmon):
- * (1) the message queues of connection::worker and connection::coordinator (TBB queue push OOM permanently corrupts
- *     the queue), and
- * (2) a caller that cannot fail safely: a throwing allocator while the thread holds a page, a csect or a topop,
- *     an append of a log record (log_prior_chunk_open on LOG_PRIOR_WAIT_OR_STOP after drain), saved-space tracking
- *     for a page that is changed already (spage_save_head_alloc, spage_add_saved_space), or topop stack growth
- *     (logtb_realloc_topops_stack, because log_sysop_start returns void).
- * Do not add other callers.
+ * Under a positive shared_memory_limit, only these paths may refuse:
+ * (a) work-starting admission gates (shmem_admit_request ()),
+ * (b) unbounded consumers marked with shmem_heap_*_refusable () (plus cache arenas and log_prior_pool growth), and
+ * (c) a single allocation >= SHMEM_LARGE_REFUSE_THRESHOLD (1 MiB), except when the caller holds a page, csect or topop.
+ * Every other allocation is counted in held_bytes, wakes eviction, and is never refused; *_no_limit () also skips (c).
  */
 extern void *shmem_heap_alloc_no_limit (shmem_id_t id, size_t size);
 extern void *shmem_heap_alloc_aligned_no_limit (shmem_id_t id, size_t alignment, size_t size);
@@ -328,7 +325,7 @@ extern size_t shmem_get_evictable_upper_bytes (void);
 extern void shmem_set_evict_tid (uint64_t tid);
 extern uint64_t shmem_self_tid (void);
 extern bool shmem_try_charge_external (size_t bytes, bool allow_reclaim);
-/* Restricted to use (2) documented at shmem_heap_alloc_no_limit (). */
+/* Counts external bytes in held_bytes without refusing (used after drain-wait on paths that cannot fail safely). */
 extern void shmem_charge_external_no_limit (size_t bytes);
 extern void shmem_uncharge_external (size_t bytes);
 extern int64_t shmem_get_held_bytes (void);
