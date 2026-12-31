@@ -27,6 +27,7 @@
 #include "storage_common.h"
 
 #include <algorithm>
+#include "alloc_error.hpp"
 #include "memory_segment.h"
 #include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -331,38 +332,46 @@ namespace cubscan
 	  return ER_FAILED;
 	}
 
-      while (true)
+      try
 	{
-	  error_code = scan_next_internal (thread_p, 0, has_row);
-	  if (error_code != NO_ERROR)
+	  while (true)
 	    {
-	      ASSERT_ERROR ();
-	      sc = S_ERROR;
-	      return error_code;
-	    }
-	  if (!has_row)
-	    {
-	      sid.position = S_AFTER;
-	      sc = S_END;
-	      return NO_ERROR;
-	    }
+	      error_code = scan_next_internal (thread_p, 0, has_row);
+	      if (error_code != NO_ERROR)
+		{
+		  ASSERT_ERROR ();
+		  sc = S_ERROR;
+		  return error_code;
+		}
+	      if (!has_row)
+		{
+		  sid.position = S_AFTER;
+		  sc = S_END;
+		  return NO_ERROR;
+		}
 
-	  if (m_scan_predicate.pred_expr == NULL)
-	    {
-	      break;
-	    }
+	      if (m_scan_predicate.pred_expr == NULL)
+		{
+		  break;
+		}
 
-	  logical = m_scan_predicate.pr_eval_fnc (thread_p, m_scan_predicate.pred_expr, sid.vd, NULL);
-	  if (logical == V_TRUE)
-	    {
-	      break;
+	      logical = m_scan_predicate.pr_eval_fnc (thread_p, m_scan_predicate.pred_expr, sid.vd, NULL);
+	      if (logical == V_TRUE)
+		{
+		  break;
+		}
+	      if (logical == V_ERROR)
+		{
+		  ASSERT_ERROR_AND_SET (error_code);
+		  sc = S_ERROR;
+		  return error_code;
+		}
 	    }
-	  if (logical == V_ERROR)
-	    {
-	      ASSERT_ERROR_AND_SET (error_code);
-	      sc = S_ERROR;
-	      return error_code;
-	    }
+	}
+      catch (const std::bad_alloc &)
+	{
+	  sc = S_ERROR;
+	  return cubmem::ensure_out_of_memory_error ();
 	}
 
       sc = S_SUCCESS;

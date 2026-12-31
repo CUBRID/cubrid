@@ -56,6 +56,7 @@
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
 #include "thread_entry.hpp"	// for thread suspend/wakeup primitives
 #endif /* SERVER_MODE */
+#include "alloc_error.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -5817,20 +5818,27 @@ db_accumulate_json_objectagg (const DB_VALUE * json_key, const DB_VALUE * json_d
   /* *INDENT-OFF* */
   db_json_string key_str (db_json_container_heap_id ());
   /* *INDENT-ON* */
-  error_code = db_value_to_json_key (*json_key, key_str);
-  if (error_code != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return error_code;
-    }
+  try
+  {
+    error_code = db_value_to_json_key (*json_key, key_str);
+    if (error_code != NO_ERROR)
+      {
+	ASSERT_ERROR ();
+	return error_code;
+      }
 
-  // get the current value
-  error_code = db_value_to_json_value (*json_db_val, val_doc);
-  if (error_code != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return error_code;
-    }
+    // get the current value
+    error_code = db_value_to_json_value (*json_db_val, val_doc);
+    if (error_code != NO_ERROR)
+      {
+	ASSERT_ERROR ();
+	return error_code;
+      }
+  }
+  catch (const std::bad_alloc &)
+  {
+    return cubmem::ensure_out_of_memory_error ();
+  }
 
   // append to existing document
   // allocate only first time

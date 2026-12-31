@@ -165,6 +165,7 @@
 #define LOCKSTEP_TAIL_IS_PAD(t, tlen) ((*(t) == 0x20) ? 1 : 0)
 #include "like_match_lockstep.i"
 
+#include "alloc_error.hpp"
 #include "memory_segment.h"
 #include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -2357,14 +2358,21 @@ db_string_escape_str (const char *src_str, size_t src_size, char **res_string, s
   cubmem::vector<size_t> special_idx (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
   // *INDENT-ON*
   *res_string = NULL;
-  for (size_t i = 0; i < src_size; ++i)
-    {
-      unsigned char uc = (unsigned char) src_str[i];
-      if (ESCAPE_CHAR (uc))
-	{
-	  special_idx.push_back (i);
-	}
-    }
+  try
+  {
+    for (size_t i = 0; i < src_size; ++i)
+      {
+	unsigned char uc = (unsigned char) src_str[i];
+	if (ESCAPE_CHAR (uc))
+	  {
+	    special_idx.push_back (i);
+	  }
+      }
+  }
+  catch (const std::bad_alloc &)
+  {
+    return cubmem::ensure_out_of_memory_error (src_size);
+  }
   *dest_size = src_size + special_idx.size () + 2 /* quotes */  + 1 /* string terminator */ ;
   char *result = (char *) db_private_alloc (NULL, *dest_size);
   if (result == NULL)
@@ -5116,32 +5124,40 @@ db_string_rlike (const DB_VALUE * src, const DB_VALUE * pattern, const DB_VALUE 
     LANG_COLLATION *collation = lang_get_collation (coll_id);
     assert (collation != NULL);
 
-    /* extract case sensitivity */
-    cubregex::cubregex_string match_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					 (case_sensitive->data.i != 0) ? "c" : "i");
+    try
+    {
+      /* extract case sensitivity */
+      cubregex::cubregex_string match_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+					   (case_sensitive->data.i != 0) ? "c" : "i");
 
-    /* compile pattern if needed */
-    cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					      db_get_string (pattern), db_get_string_size (pattern));
-    error_status = cubregex::compile (compiled_regex, pattern_string, match_str, collation);
-    if (error_status != NO_ERROR)
-      {
-	goto cleanup;
-      }
+      /* compile pattern if needed */
+      cubregex::cubregex_string pattern_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+						db_get_string (pattern), db_get_string_size (pattern));
+      error_status = cubregex::compile (compiled_regex, pattern_string, match_str, collation);
+      if (error_status != NO_ERROR)
+	{
+	  goto cleanup;
+	}
 
-    cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
-					  db_get_string (src), db_get_string_size (src));
-    error_status = cubregex::search (*result, *compiled_regex, src_string);
-    if (error_status != NO_ERROR)
-      {
-	goto cleanup;
-      }
+      cubregex::cubregex_string src_string (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR),
+					    db_get_string (src), db_get_string_size (src));
+      error_status = cubregex::search (*result, *compiled_regex, src_string);
+      if (error_status != NO_ERROR)
+	{
+	  goto cleanup;
+	}
+    }
+    catch (const std::bad_alloc &)
+    {
+      error_status = cubmem::ensure_out_of_memory_error ();
+      goto cleanup;
+    }
   }
 
 cleanup:
   if (error_status != NO_ERROR)
     {
-      if (prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
+      if (error_status != ER_OUT_OF_VIRTUAL_MEMORY && prm_get_bool_value (PRM_ID_RETURN_NULL_ON_FUNCTION_ERRORS))
 	{
 	  /* we must not return an error code */
 	  *result = V_UNKNOWN;

@@ -67,6 +67,7 @@
 #include <chrono>
 #include <regex>
 #include <unordered_map>
+#include "alloc_error.hpp"
 #include "memory_segment.h"
 #include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
@@ -7723,7 +7724,14 @@ qdata_regexp_function (THREAD_ENTRY * thread_p, FUNCTION_TYPE * function_p, VAL_
       }
 
     cub_compiled_regex *&compiled_regex = function_p->tmp_obj->compiled_regex;
-    error_status = regexp_func (function_p->value, args, no_args, &compiled_regex);
+    try
+    {
+      error_status = regexp_func (function_p->value, args, no_args, &compiled_regex);
+    }
+    catch (const std::bad_alloc &)
+    {
+      error_status = cubmem::ensure_out_of_memory_error ();
+    }
     if (error_status != NO_ERROR)
       {
 	goto exit;
@@ -7782,7 +7790,14 @@ qdata_convert_operands_to_value_and_call (THREAD_ENTRY * thread_p, FUNCTION_TYPE
 
   assert (index == no_args);
 
-  error_status = function_to_call (function_p->value, args, no_args);
+  try
+  {
+    error_status = function_to_call (function_p->value, args, no_args);
+  }
+  catch (const std::bad_alloc &)
+  {
+    error_status = cubmem::ensure_out_of_memory_error ();
+  }
   if (error_status != NO_ERROR)
     {
       goto exit;

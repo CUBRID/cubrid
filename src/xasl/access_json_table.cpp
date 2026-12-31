@@ -135,7 +135,7 @@ namespace cubxasl
 	{
 	  ASSERT_ERROR ();
 	  assert (db_value_is_null (m_output_value_pointer));
-	  return ER_FAILED;
+	  return (error_code == ER_OUT_OF_VIRTUAL_MEMORY) ? error_code : ER_FAILED;
 	}
 
       if (docp.is_null ())
@@ -185,7 +185,7 @@ namespace cubxasl
 	{
 	  ASSERT_ERROR ();
 	  assert (db_value_is_null (m_output_value_pointer));
-	  return ER_FAILED;
+	  return (error_code == ER_OUT_OF_VIRTUAL_MEMORY) ? error_code : ER_FAILED;
 	}
 
       db_make_short (m_output_value_pointer, result ? 1 : 0);

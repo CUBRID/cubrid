@@ -3103,9 +3103,11 @@ JSON_CATCH (return db_json_out_of_memory ())
 
 int
 db_json_path_unquote_object_keys_external (db_json_string &sql_path)
+JSON_TRY
 {
   return db_json_path_unquote_object_keys (sql_path);
 }
+JSON_CATCH (return db_json_out_of_memory ())
 
 /*
  * db_json_path_contains_wildcard () - Check whether a given sql_path contains wildcards
