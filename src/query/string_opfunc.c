@@ -412,7 +412,7 @@ static int get_number_token (const INTL_LANG lang, char *fsp, int *length, char 
 			     INTL_CODESET codeset);
 static inline bool is_format_token (const char *format, const char *token);
 static inline void put_2_digits (char *buf, int n);
-static inline bool is_over_string_max_size (int size);
+static inline bool is_over_string_max_size (INT64 size);
 static TIMESTAMP_FORMAT get_next_format (const char *sp, const INTL_CODESET codeset, DB_TYPE str_type,
 					 int *format_length, const char **next_pos);
 static int get_cur_year (void);
@@ -4766,7 +4766,7 @@ qstr_pad (MISC_OPERAND pad_operand, int pad_length, const unsigned char *pad_cha
     {
       if (pad_length > QSTR_MAX_PRECISION (src_type))
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRECISION_OVERFLOW, 2, pad_length,
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRECISION_OVERFLOW, 2, (size_t) pad_length,
 		  QSTR_MAX_PRECISION (src_type));
 	  return ER_PRECISION_OVERFLOW;
 	}
@@ -4777,9 +4777,7 @@ qstr_pad (MISC_OPERAND pad_operand, int pad_length, const unsigned char *pad_cha
       alloc_size += src_size + pad_reminder_size;
     }
 
-  /* the parameter is never below its lower limit, so a size up to that needs no look at it */
-  if (alloc_size > PRM_STRING_MAX_SIZE_BYTES_LOWER
-      && alloc_size > (INT64) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES))
+  if (is_over_string_max_size (alloc_size))
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_STRING_SIZE_TOO_BIG, 2, (size_t) alloc_size,
 	      (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES));
@@ -20235,9 +20233,9 @@ put_2_digits (char *buf, int n)
  *	 its lower limit, so a size up to that needs no look at it.
  */
 static inline bool
-is_over_string_max_size (int size)
+is_over_string_max_size (INT64 size)
 {
-  return size > PRM_STRING_MAX_SIZE_BYTES_LOWER && size > (int) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES);
+  return size > PRM_STRING_MAX_SIZE_BYTES_LOWER && size > (INT64) prm_get_bigint_value (PRM_ID_STRING_MAX_SIZE_BYTES);
 }
 
 /*
