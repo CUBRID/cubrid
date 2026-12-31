@@ -4152,7 +4152,8 @@ btree_get_disk_size_of_key (DB_VALUE * key)
  *   has_overflow_key(out): true if either of them is an overflow key
  *
  * Note: a separator takes more space than its key in two cases. The non-leaf keys of BIT are VARBIT and have a length in
- *	 front. A VARCHAR key is compressed when it is long, but its prefix is not when that is short.
+ *	 front. A string of 255 bytes or more is compressed, but its prefix is not when that is shorter. A prefix of CHAR (n)
+ *	 is padded to n characters, so it is shorter than 255 bytes only when n is less than 255.
  */
 static int
 btree_get_key_len_to_insert (BTID_INT * btid_int, DB_VALUE * key, bool * has_overflow_key)
@@ -4167,7 +4168,9 @@ btree_get_key_len_to_insert (BTID_INT * btid_int, DB_VALUE * key, bool * has_ove
       btid_int->nonleaf_key_type->type->setval (&sep_key, key, false);
       sep_len = btree_get_disk_size_of_key (&sep_key);
     }
-  else if (TP_DOMAIN_TYPE (btid_int->key_type) == DB_TYPE_VARCHAR
+  else if ((TP_DOMAIN_TYPE (btid_int->key_type) == DB_TYPE_VARCHAR
+	    || (TP_DOMAIN_TYPE (btid_int->key_type) == DB_TYPE_CHAR
+		&& btid_int->key_type->precision < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION))
 	   && db_get_string_size (key) >= OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
     {
       /* the longest prefix that is not compressed */
@@ -17810,8 +17813,8 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
 	    }
 	  if (btree_get_disk_size_of_key (prefix_key) > max_key_len)
 	    {
-	      /* a deletion splits a leaf without btree_get_key_len_to_insert (), and a prefix that is compressed can still
-	       * be longer than the key */
+	      /* max_key_len does not always count this prefix: a deletion or the insertion of a shorter key can split a
+	       * leaf that CREATE INDEX made, and a prefix that is compressed can still be longer than the key */
 	      pr_clear_value (prefix_key);
 	      use_next_key = true;
 	    }
