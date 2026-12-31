@@ -1708,6 +1708,9 @@ tran_reset_libcas_function (void)
 /*
  * tran_set_schema_changed () - mark the transaction as one that has changed a class
  *   return: void
+ *
+ * Note: a stored routine DDL marks it too.
+ *       A CALL compiled after that DDL is compiled again once a rollback undoes it.
  */
 void
 tran_set_schema_changed (void)
@@ -1718,6 +1721,8 @@ tran_set_schema_changed (void)
 /*
  * tran_has_schema_changed () - whether the transaction has changed a class, even if a partial rollback undid the change
  *   return: true if it has
+ *
+ * Note: also true after a stored routine DDL (tran_set_schema_changed ()).
  */
 bool
 tran_has_schema_changed (void)

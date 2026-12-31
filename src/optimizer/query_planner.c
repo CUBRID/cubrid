@@ -16744,6 +16744,12 @@ qo_has_is_not_null_term (QO_NODE * node)
 	  continue;
 	}
 
+      /* the scan returns the rows that such a term drops: they are numbered first */
+      if (QO_TERM_CLASS (term) == QO_TC_TOTALLY_AFTER_JOIN)
+	{
+	  continue;
+	}
+
       expr = QO_TERM_PT_EXPR (term);
       if (!PT_IS_EXPR_NODE (expr))
 	{

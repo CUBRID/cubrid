@@ -528,7 +528,6 @@ static void mq_copy_sql_hint (PARSER_CONTEXT * parser, PT_NODE * dest_query, PT_
 static PT_NODE *mq_find_column_reference (PARSER_CONTEXT * parser, PT_NODE * node, void *void_arg, int *continue_walk);
 static bool mq_has_column_of_specs (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * specs);
 static bool mq_numbering_term_skips_rows (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE * specs);
-static bool mq_numbering_terms_skip_rows (PARSER_CONTEXT * parser, PT_NODE * terms, PT_NODE * specs);
 static bool mq_numbering_column_terms_skip_rows (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * where,
 						 PT_NODE * class_spec, PT_NODE * class_);
 static bool mq_is_rownum_only_predicate (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * node, PT_NODE * order_by,
@@ -3170,6 +3169,13 @@ mq_is_pushable_subquery (PARSER_CONTEXT * parser, PT_NODE * subquery, PT_NODE * 
   if (pt_has_inst_in_where_and_select_list (parser, subquery))
     {
       if (!is_only_spec)
+	{
+	  return NON_PUSHABLE;
+	}
+
+      /* A block with an analytic function numbers its rows after the last sort of the functions, which read the rows
+       * that a condition on the number drops too: the subquery would no longer number and drop its rows first. */
+      if (PT_IS_SELECT (mainquery) && pt_has_analytic (parser, mainquery))
 	{
 	  return NON_PUSHABLE;
 	}
@@ -5983,8 +5989,9 @@ mq_numbering_term_skips_rows (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE *
       return false;
     }
 
-  if (!PT_IS_EXPR_NODE (term))
+  if (!PT_IS_EXPR_NODE (term) || term->or_next != NULL)
     {
+      /* a disjunction as rownum <= 3 or a = 5 keeps later rows by its other predicates */
       return true;
     }
 
@@ -6004,6 +6011,18 @@ mq_numbering_term_skips_rows (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE *
     case PT_GE:
       num = term->info.expr.arg2;
       bound = term->info.expr.arg1;
+      break;
+
+    case PT_RANGE:
+      /* the form that the rewriter gives num < c and num <= c */
+      num = term->info.expr.arg1;
+      bound = term->info.expr.arg2;
+      if (bound->or_next != NULL
+	  || (bound->info.expr.op != PT_BETWEEN_INF_LE && bound->info.expr.op != PT_BETWEEN_INF_LT))
+	{
+	  return true;
+	}
+      bound = bound->info.expr.arg1;
       break;
 
     default:
@@ -6031,7 +6050,7 @@ mq_numbering_term_skips_rows (PARSER_CONTEXT * parser, PT_NODE * term, PT_NODE *
  *   terms(in): CNF list of terms
  *   specs(in): FROM list whose columns change from row to row
  */
-static bool
+bool
 mq_numbering_terms_skip_rows (PARSER_CONTEXT * parser, PT_NODE * terms, PT_NODE * specs)
 {
   PT_NODE *term;

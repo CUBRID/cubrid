@@ -2181,6 +2181,7 @@ $set 8 MSGCAT_SET_PARSER_SEMANTIC
 
 356 Package "%1$s" does not exist.
 357 Invalid %1$s name "%2$s".\n  The system class/vclass name cannot be a %1$s name.
+358 Invalid use of INST_NUM() or ROWNUM.\nIn a query with an analytic function, one condition cannot use the row number together with an attribute or a correlated subquery. Number the rows in a derived table, and write the condition outside it.
 
 
 $set 9 MSGCAT_SET_PARSER_RUNTIME

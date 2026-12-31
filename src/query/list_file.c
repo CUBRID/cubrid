@@ -276,7 +276,7 @@ static int qfile_copy_tuple (THREAD_ENTRY * thread_p, QFILE_LIST_ID * to_list_id
 static void qfile_close_and_free_list_file (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id);
 
 static QFILE_LIST_ID *qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1, QFILE_LIST_ID * list_id2,
-					int flag);
+					int flag, bool takeover);
 
 static SORT_STATUS qfile_get_next_sort_item (THREAD_ENTRY * thread_p, RECDES * recdes, void *arg);
 static int qfile_put_next_sort_item (THREAD_ENTRY * thread_p, const RECDES * recdes, void *arg);
@@ -2719,6 +2719,10 @@ qfile_combine_two_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * lhs_file_p, QFI
   int (*act_right_func) (THREAD_ENTRY * thread_p, QFILE_LIST_ID *, QFILE_TUPLE, int);
   int (*act_both_func) (THREAD_ENTRY * thread_p, QFILE_LIST_ID *, QFILE_TUPLE, int, QFILE_TUPLE, int);
   int lhs_hdr, rhs_hdr = 0;
+  bool takeover = QFILE_IS_FLAG_SET (flag, QFILE_FLAG_TAKEOVER);
+
+  /* the lists opened below are not taken over */
+  flag &= ~QFILE_FLAG_TAKEOVER;
 
   advance_func = NULL;
   act_left_func = NULL;
@@ -2734,7 +2738,7 @@ qfile_combine_two_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * lhs_file_p, QFI
 	  && (!QFILE_IS_FLAG_SET (flag, QFILE_FLAG_BACKWARD)
 	      || (QFILE_LIST_IS_BACKWARD (lhs_file_p) && QFILE_LIST_IS_BACKWARD (rhs_file_p))))
 	{
-	  return qfile_union_list (thread_p, lhs_file_p, rhs_file_p, flag);
+	  return qfile_union_list (thread_p, lhs_file_p, rhs_file_p, flag, takeover);
 	}
     }
 
@@ -3392,13 +3396,16 @@ qfile_close_and_free_list_file (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id
  *   list_id1(in): First list file identifier
  * 	 list_id2(in): Second list file identifier
  * 	 flag(in):
+ *   takeover(in): the first non-empty list file may become the result (QFILE_FLAG_TAKEOVER)
  *
  * Note: This routine takes the union of two list files by getting the
  *              tuples of the both list files and generates a new list file.
- *              The source list files are not affected.
+ *              The first non-empty list file becomes the result when takeover is true, and is then left empty;
+ *              otherwise its tuples are copied, because it may be read again after this union (CBRD-29114).
  */
 static QFILE_LIST_ID *
-qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1_p, QFILE_LIST_ID * list_id2_p, int flag)
+qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1_p, QFILE_LIST_ID * list_id2_p, int flag,
+		  bool takeover)
 {
   QFILE_LIST_ID *result_list_id_p, *base, *tail;
 
@@ -3418,19 +3425,35 @@ qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1_p, QFILE_LIS
       tail = list_id2_p;
     }
 
-  result_list_id_p = qfile_clone_list_id (base, false, QFILE_MOVE_DEPENDENT);
-  if (result_list_id_p == NULL)
+  if (takeover)
     {
-      return NULL;
+      result_list_id_p = qfile_clone_list_id (base, false, QFILE_MOVE_DEPENDENT);
+      if (result_list_id_p == NULL)
+	{
+	  return NULL;
+	}
+
+      if (tail != NULL && qfile_reopen_list_as_append_mode (thread_p, result_list_id_p) != NO_ERROR)
+	{
+	  goto error;
+	}
+    }
+  else
+    {
+      result_list_id_p = qfile_open_list (thread_p, &base->type_list, NULL, base->query_id, flag, NULL);
+      if (result_list_id_p == NULL)
+	{
+	  return NULL;
+	}
+
+      if (qfile_copy_tuple (thread_p, result_list_id_p, base) != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
   if (tail != NULL)
     {
-      if (qfile_reopen_list_as_append_mode (thread_p, result_list_id_p) != NO_ERROR)
-	{
-	  goto error;
-	}
-
       if (qfile_unify_types (result_list_id_p, tail) != NO_ERROR)
 	{
 	  goto error;
@@ -3440,12 +3463,15 @@ qfile_union_list (THREAD_ENTRY * thread_p, QFILE_LIST_ID * list_id1_p, QFILE_LIS
 	{
 	  goto error;
 	}
-
-      qfile_close_list (thread_p, result_list_id_p);
     }
 
-  /* clear base list_id to prevent double free of tfile_vfid */
-  qfile_clear_list_id (base);
+  qfile_close_list (thread_p, result_list_id_p);
+
+  if (takeover)
+    {
+      /* clear base list_id to prevent double free of tfile_vfid */
+      qfile_clear_list_id (base);
+    }
 
   return result_list_id_p;
 

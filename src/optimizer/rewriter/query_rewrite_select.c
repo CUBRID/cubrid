@@ -1864,8 +1864,10 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
   const_order_count = order_move_count = 0;
   need_merge_check = false;
 
-  /* rows numbered after DISTINCT can be moved to neither inst_num () nor groupby_num (), and rows numbered after a
-   * HAVING with groupby_num () cannot be moved to groupby_num (): both bounds would read one counter */
+  /* rows numbered after DISTINCT can be moved to neither inst_num () nor groupby_num (), rows numbered after a
+   * HAVING with groupby_num () cannot be moved to groupby_num (), nor rows numbered after a WHERE with inst_num () to
+   * inst_num (): both bounds would read one counter. An upper bound in WHERE, as rownum <= 5, leaves out no row before a
+   * later one, so both numbers are the same there. */
   keep_one_order = false;
   having_groupby_num = false;
   if (node->info.query.order_by != NULL && node->info.query.all_distinct != PT_DISTINCT
@@ -1874,7 +1876,11 @@ qo_reduce_order_by (PARSER_CONTEXT * parser, PT_NODE * node)
       (void) parser_walk_tree (parser, node->info.query.q.select.having, pt_check_groupbynum_pre, NULL,
 			       pt_check_groupbynum_post, &having_groupby_num);
     }
-  if (node->info.query.order_by != NULL && (node->info.query.all_distinct == PT_DISTINCT || having_groupby_num))
+  if (node->info.query.order_by != NULL
+      && (node->info.query.all_distinct == PT_DISTINCT || having_groupby_num
+	  || (node->info.query.q.select.group_by == NULL
+	      && mq_numbering_terms_skip_rows (parser, node->info.query.q.select.where,
+					       node->info.query.q.select.from))))
     {
       keep_one_order = node->info.query.orderby_for != NULL;
       if (!keep_one_order)
