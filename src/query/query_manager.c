@@ -1399,6 +1399,14 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
       query_p->query_flag &= ~INTERNAL_LOB_STREAM_TO_CLIENT;
     }
 
+  /* Reserve the cloned QFILE_LIST_ID before execution so DML cannot commit work and then fail allocating it. */
+  QFILE_LIST_ID *prealloc_clone = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, DB_SIZEOF (QFILE_LIST_ID));
+  if (prealloc_clone == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) DB_SIZEOF (QFILE_LIST_ID));
+      goto exit_on_error;
+    }
+
   /* execute the query with the value list, if any */
   query_p->list_id = qexec_execute_query (thread_p, xasl_p, dbval_count, dbvals_p, query_p->query_id);
   thread_p->no_logging = false;
@@ -1422,18 +1430,22 @@ qmgr_process_query (THREAD_ENTRY * thread_p, XASL_NODE * xasl_tree, char *xasl_s
 
   assert (query_p->list_id != NULL);
 
-  /* allocate new QFILE_LIST_ID to be returned as the result and copy from the query result; the caller is responsible
-   * to free this */
-  list_id = qfile_clone_list_id (query_p->list_id, false, QFILE_SKIP_DEPENDENT);
-  if (list_id == NULL)
+  /* copy into the pre-allocated QFILE_LIST_ID to be returned as the result; the caller is responsible to free this */
+  if (qfile_copy_list_id (prealloc_clone, query_p->list_id, false, QFILE_SKIP_DEPENDENT) != NO_ERROR)
     {
       goto exit_on_error;
     }
+  list_id = prealloc_clone;
+  prealloc_clone = NULL;
   assert (list_id->sort_list == NULL);
 
   list_id->last_pgptr = NULL;
 
 end:
+  if (prealloc_clone != NULL)
+    {
+      shmem_free_and_init (prealloc_clone);
+    }
 
   if (xasl_buf_info)
     {

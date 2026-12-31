@@ -4317,17 +4317,16 @@ qexec_clear_update_assignment (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, UPDA
   return pg_cnt;
 }
 
+static qfile_list_id *qexec_take_xasl_list_id (xasl_node * xasl, qfile_list_id * prealloc_list_id);
+
 /*
- * qexec_get_xasl_list_id () -
+ * qexec_take_xasl_list_id () -
  *   return: QFILE_LIST_ID *, or NULL
- *   xasl(in)   : XASL Tree procedure block
- *
- * Note: Extract the list file identifier from the head node of the
- * specified XASL tree procedure block. This represents the
- * result of the interpretation of the block.
+ *   xasl(in)             : XASL Tree procedure block
+ *   prealloc_list_id(in) : pre-allocated QFILE_LIST_ID (may be NULL)
  */
-qfile_list_id *
-qexec_get_xasl_list_id (xasl_node * xasl)
+static qfile_list_id *
+qexec_take_xasl_list_id (xasl_node * xasl, qfile_list_id * prealloc_list_id)
 {
   QFILE_LIST_ID *list_id = (QFILE_LIST_ID *) NULL;
   VAL_LIST *single_tuple;
@@ -4336,15 +4335,24 @@ qexec_get_xasl_list_id (xasl_node * xasl)
 
   if (xasl->list_id)
     {
-      /* allocate region for list file identifier */
-      list_id = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
+      list_id = prealloc_list_id;
+      prealloc_list_id = NULL;
       if (list_id == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID));
-	  return (QFILE_LIST_ID *) NULL;
+	  /* allocate region for list file identifier */
+	  list_id = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
+	  if (list_id == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID));
+	      return (QFILE_LIST_ID *) NULL;
+	    }
 	}
 
       qfile_take_list_id (list_id, xasl->list_id);
+    }
+  else if (prealloc_list_id != NULL)
+    {
+      shmem_free_and_init (prealloc_list_id);
     }
 
   single_tuple = xasl->single_tuple;
@@ -4358,6 +4366,21 @@ qexec_get_xasl_list_id (xasl_node * xasl)
     }
 
   return list_id;
+}
+
+/*
+ * qexec_get_xasl_list_id () -
+ *   return: QFILE_LIST_ID *, or NULL
+ *   xasl(in)   : XASL Tree procedure block
+ *
+ * Note: Extract the list file identifier from the head node of the
+ * specified XASL tree procedure block. This represents the
+ * result of the interpretation of the block.
+ */
+qfile_list_id *
+qexec_get_xasl_list_id (xasl_node * xasl)
+{
+  return qexec_take_xasl_list_id (xasl, NULL);
 }
 
 /*
@@ -12159,6 +12182,7 @@ static int
 qexec_merge_listfiles (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE * xasl_state)
 {
   QFILE_LIST_ID *list_id = NULL;
+  QFILE_LIST_ID *prealloc_list_id = NULL;
   ACCESS_SPEC_TYPE *outer_spec = NULL;	/* left */
   ACCESS_SPEC_TYPE *inner_spec = NULL;	/* right */
   QFILE_LIST_MERGE_INFO *merge_infop = &(xasl->proc.mergelist.ls_merge);
@@ -30079,6 +30103,7 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 #endif
   int stat = NO_ERROR;
   QFILE_LIST_ID *list_id = NULL;
+  QFILE_LIST_ID *prealloc_list_id = NULL;
   XASL_STATE xasl_state;
   QFILE_LIST_CACHE_HOLDER *sub_cache_holders = NULL;
   int tran_index;
@@ -30254,6 +30279,19 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
       (void) logtb_get_mvcc_snapshot (thread_p);
     }
 
+  /* Reserve the returned list_id before execution so DML cannot succeed and then fail allocating it. */
+  if (xasl->list_id != NULL)
+    {
+      prealloc_list_id = (QFILE_LIST_ID *) shmem_alloc (SHMEM_ID_LIST_CACHE, sizeof (QFILE_LIST_ID));
+      if (prealloc_list_id == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (QFILE_LIST_ID));
+	  stat = ER_OUT_OF_VIRTUAL_MEMORY;
+	  qexec_failure_line (__LINE__, &xasl_state);
+	  goto query_error;
+	}
+    }
+
   /* execute the query set the query in progress flag so that qmgr_clear_trans_wakeup() will not remove our XASL
    * tree out from under us in the event the transaction is unilaterally aborted during query execution. */
 
@@ -30311,7 +30349,8 @@ query_error:
 	  qfile_close_list (thread_p, xasl->list_id);
 	}
 
-      list_id = qexec_get_xasl_list_id (xasl);
+      list_id = qexec_take_xasl_list_id (xasl, prealloc_list_id);
+      prealloc_list_id = NULL;
 
       (void) qexec_clear_xasl (thread_p, xasl, true, false);
       (void) logtb_set_check_interrupt (thread_p, check_interrupt);
@@ -30326,7 +30365,8 @@ query_error:
       er_clear ();
     }
 
-  list_id = qexec_get_xasl_list_id (xasl);
+  list_id = qexec_take_xasl_list_id (xasl, prealloc_list_id);
+  prealloc_list_id = NULL;
   if (xasl->list_id != NULL && list_id == NULL)
     {
       qmgr_set_query_error (thread_p, query_id);
@@ -43010,6 +43050,7 @@ qexec_topn_tuples_to_list_id (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_ST
 			      QFILE_LIST_ID * merged_results)
 {
   QFILE_LIST_ID *list_id = NULL;
+  QFILE_LIST_ID *prealloc_list_id = NULL;
   QFILE_TUPLE_DESCRIPTOR *tpl_descr = NULL;
   TOPN_TUPLES *topn = NULL;
   BINARY_HEAP *heap = NULL;
@@ -44291,7 +44332,8 @@ qexec_execute_subquery_for_result_cache (THREAD_ENTRY * thread_p, XASL_NODE * xa
   int host_var_count = xasl->sub_host_var_count;
   int *host_var_index = xasl->sub_host_var_index;
 
-  QFILE_LIST_ID *list_id = NULL;	/* list-id of cached result */
+  QFILE_LIST_ID *list_id = NULL;
+  QFILE_LIST_ID *prealloc_list_id = NULL;	/* list-id of cached result */
   DB_VALUE *dbval_p = NULL;	/* db values' pointer for searching cached query */
   XASL_CACHE_ENTRY *ent = NULL;	/* xasl for cached query */
   QFILE_LIST_CACHE_ENTRY *list_cache_entry_p;
