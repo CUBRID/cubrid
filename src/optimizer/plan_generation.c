@@ -6182,7 +6182,9 @@ qo_check_subplan_join_cond_for_multi_range_opt (QO_PLAN * parent, QO_PLAN * subp
 	  continue;
 	}
 
-      is_jterm_relevant = false;
+      /* a during join term of the sub-plan drops rows of the sort plan even if it does not read the sub-plan */
+      is_jterm_relevant = (QO_TERM_CLASS (jt) == QO_TC_DURING_JOIN
+			   && QO_TERM_LOCATION (jt) == QO_NODE_LOCATION (node_of_subplan));
       for (n = bitset_iterate (&(jt->nodes), &iter_n); n != -1; n = bitset_next_member (&iter_n))
 	{
 	  jn = QO_ENV_NODE (env, n);
