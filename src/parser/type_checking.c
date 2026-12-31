@@ -14111,6 +14111,8 @@ pt_upd_domain_info (PARSER_CONTEXT * parser, PT_NODE * arg1, PT_NODE * arg2, PT_
       dt = pt_make_prim_data_type (parser, PT_TYPE_BIGINT);
       break;
 
+    case PT_DBTIMEZONE:
+    case PT_SESSIONTIMEZONE:
     case PT_TZ_OFFSET:
       assert (dt == NULL);
       dt = pt_make_prim_data_type (parser, node->type_enum);
