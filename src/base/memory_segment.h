@@ -550,6 +550,9 @@ extern UINTPTR workmem_heap_create_long_lived (void);
 extern void workmem_heap_trim_long_lived (UINTPTR heap_id);
 #endif
 extern void workmem_heap_clear (UINTPTR heap_id);
+#if !defined (NDEBUG)
+extern void workmem_heap_debug_claim (UINTPTR heap_id);
+#endif
 extern void workmem_heap_trim_idle (UINTPTR heap_id);
 extern void workmem_heap_release_all (UINTPTR heap_id);
 extern void workmem_heap_take_over (UINTPTR heap_id);

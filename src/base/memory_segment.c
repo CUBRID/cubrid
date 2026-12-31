@@ -236,6 +236,8 @@ struct alignas (64) workmem_heap
 #if !defined (NDEBUG)
   uint64_t owner_tid;		/* 0 when unclaimed/idle, self_tid when active (debug assertion only) */
   uint64_t debug_clear_count;	/* alternates unmap and warm-extent paths in workmem_heap_clear () */
+  bool debug_unmaps_at_claim;	/* the heap of a connection: workmem_heap_debug_claim () does the unmap */
+  bool debug_unmap_due;
 #endif
   memseg_segment_t *segments_head;
   uint32_t decommitted_nonempty_mask;
@@ -5120,10 +5122,17 @@ workmem_heap_clear (UINTPTR heap_id)
   uint64_t clear_count = heap->debug_clear_count++;
   if ((clear_count & (clear_count < 16ULL ? 1ULL : 15ULL)) == 0ULL)
     {
-      workmem_heap_drop_spare_caches (heap);
-      workmem_heap_clear_internal (heap, true, true, false);
-      workmem_check_pressure_fast ();
-      return;
+      if (heap->debug_unmaps_at_claim)
+	{
+	  heap->debug_unmap_due = true;
+	}
+      else
+	{
+	  workmem_heap_drop_spare_caches (heap);
+	  workmem_heap_clear_internal (heap, true, true, false);
+	  workmem_check_pressure_fast ();
+	  return;
+	}
     }
 #endif
   bool pressure = workmem_under_pressure_fast () || (heap->seen_reclaim_epoch != memseg_get_reclaim_epoch ());
@@ -5186,6 +5195,32 @@ workmem_heap_clear (UINTPTR heap_id)
   workmem_heap_clear_internal (heap, true, false, false);
   workmem_check_pressure_fast ();
 }
+
+#if !defined (NDEBUG)
+/*
+ * workmem_heap_debug_claim () - a request takes the heap of its connection: do the unmap that the last clear left
+ *   heap_id(in):
+ *
+ * Note: a pointer that an earlier request kept is still found before this request uses the heap. At the end of the
+ *	 request the client already has its reply, and a close that finds the worker busy counts an interrupt.
+ */
+void
+workmem_heap_debug_claim (UINTPTR heap_id)
+{
+  if (heap_id <= MEMSEG_SYS_MALLOC_ID || (heap_id & MEMSEG_TAG_MASK) != 0)
+    {
+      return;
+    }
+  workmem_heap_t *heap = (workmem_heap_t *) heap_id;
+  heap->debug_unmaps_at_claim = true;
+  if (heap->debug_unmap_due)
+    {
+      heap->debug_unmap_due = false;
+      workmem_heap_drop_spare_caches (heap);
+      workmem_heap_clear_internal (heap, true, true, false);
+    }
+}
+#endif
 
 void
 workmem_heap_trim_idle (UINTPTR heap_id)

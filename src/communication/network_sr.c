@@ -1068,6 +1068,9 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	  if (__builtin_expect (conn_hid > MEMSEG_EMERGENCY_SYS_HEAP_ID, 1))
 	    {
 	      assert (thread_p->private_heap_id == thread_p->own_heap_id);
+#if !defined (NDEBUG)
+	      workmem_heap_debug_claim (conn_hid);
+#endif
 	      thread_p->private_heap_id = conn_hid;
 	      thread_p->request_heap_id = conn_hid;
 	      claimed_slot = slot;
