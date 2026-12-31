@@ -8830,7 +8830,7 @@ shmem_admit_request_limited (size_t est_bytes)
     {
       return true;
     }
-  shmem_set_limit_error (ARG_FILE_LINE, est_bytes);
+  shmem_set_limit_error (ARG_FILE_LINE, want);
   return false;
 }
 
