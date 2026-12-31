@@ -64,6 +64,8 @@ namespace test_packing
 
     public:
 
+      po1 ();
+
       void pack (cubpacking::packer &serializator) const;
       void unpack (cubpacking::unpacker &deserializator);
 
