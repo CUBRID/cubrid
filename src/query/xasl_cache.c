@@ -3802,9 +3802,10 @@ xcache_remember_variant_id (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_e
 #endif /* SERVER_MODE */
     }
 
-  /* An entry deleted by now can have been cached again already, and that one's XASL_ID must stay. If it is deleted
-   * after this check, the entry that takes its place comes here later. */
-  if (base->bind_dir != NULL && (xcache_entry->xasl_id.cache_flag & XCACHE_ENTRY_MARK_DELETED) == 0)
+  /* An entry deleted or replaced by a recompile by now can have been cached again already, and that one's XASL_ID must
+   * stay. If that happens after this check, the entry that takes its place comes here later. */
+  if (base->bind_dir != NULL
+      && (xcache_entry->xasl_id.cache_flag & (XCACHE_ENTRY_MARK_DELETED | XCACHE_ENTRY_WAS_RECOMPILED)) == 0)
     {
       qfile_load_xasl_node_header (thread_p, xcache_entry->stream.buffer, &header);
       if (header.xasl_flag & (XASL_LIMIT_OPT_FLAGS | LIKE_RECOMPILE_CANDIDATE))
