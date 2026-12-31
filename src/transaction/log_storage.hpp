@@ -32,6 +32,7 @@
 #include "tde.h"
 
 #include <cstdint>
+#include <type_traits>
 
 /* Definitions for flags in LOG_HDRPAGE */
 
@@ -223,6 +224,9 @@ struct log_header
     //
   }
 };
+
+/* the header is copied as bytes to and from log pages */
+static_assert (std::is_trivially_copyable<log_header>::value, "log_header must stay trivially copyable");
 
 /* cdc_arv_num_to_keep outlives the server process so that archive removal keeps what CDC has yet to re-read.
  * It is biased by one: zero means "nothing to keep", which is what the padding field it took over already

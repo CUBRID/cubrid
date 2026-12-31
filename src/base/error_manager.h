@@ -300,12 +300,15 @@ extern "C"
   extern bool er_is_initialized (void);
   extern void er_set_print_property (int print_console);
   extern void er_final (ER_FINAL_CODE do_global_final);
+  extern void er_event_final (void);
   extern void er_clear (void);
   extern void er_set (int severity, const char *file_name, const int line_no, int err_id, int num_args, ...);
   extern void er_set_with_file (int severity, const char *file_name, const int line_no, int err_id, FILE * fp,
 				int num_args, ...);
   extern void er_set_with_oserror (int severity, const char *file_name, const int line_no, int err_id, int num_args,
 				   ...);
+  extern void er_set_with_reason (int severity, const char *file_name, const int line_no, int err_id,
+				  const char *reason, int num_args, ...);
   typedef void (*er_log_handler_t) (unsigned int);
   extern er_log_handler_t er_register_log_handler (er_log_handler_t f);
 
@@ -374,6 +377,7 @@ extern "C"
   extern void er_set_ignore_uninit (bool ignore);
 #endif
   extern void er_print_crash_callstack (int sig);
+  extern void er_exit_on_fatal_error (void);
 
 #ifdef __cplusplus
 }

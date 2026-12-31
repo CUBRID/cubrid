@@ -93,6 +93,7 @@ struct log_repl
   int length;
   LOG_REPL_FLUSH must_flush;
   bool tde_encrypted;		/* if it contains user data of tde-class */
+  bool is_in_chunk;		/* repl_data is in tdes->repl_chunks, not a block of its own */
 };
 #endif
 
@@ -111,10 +112,12 @@ extern void repl_schema_log_dump (FILE * fp, int length, void *data);
 extern void repl_log_send (void);
 extern int repl_add_update_lsa (THREAD_ENTRY * thread_p, const OID * inst_oid);
 struct or_index;
+struct or_classrep;
 extern int repl_get_key_digest (const struct or_index *index, char *digest);
+extern int repl_get_layout_digest (const struct or_classrep *rep, char *digest);
 extern int repl_log_insert (THREAD_ENTRY * thread_p, const OID * class_oid, const OID * inst_oid, LOG_RECTYPE log_type,
 			    LOG_RCVINDEX rcvindex, DB_VALUE * key_dbvalue, const struct or_index *index,
-			    REPL_INFO_TYPE repl_type);
+			    const struct or_classrep *image_rep, REPL_INFO_TYPE repl_type);
 extern int repl_log_insert_serial_write_back (THREAD_ENTRY * thread_p, const OID * serial_oidp, DB_VALUE * key_dbvalue,
 					      const struct or_index *index, DB_VALUE * prior_dbvalue);
 extern int repl_log_insert_serial_issue (THREAD_ENTRY * thread_p, const OID * serial_class_oidp,
@@ -140,6 +143,7 @@ extern void repl_start_flush_mark (THREAD_ENTRY * thread_p);
 extern void repl_end_flush_mark (THREAD_ENTRY * thread_p, bool need_undo);
 extern int repl_log_abort_after_lsa (LOG_TDES * tdes, LOG_LSA * start_lsa);
 extern int repl_get_record_count (THREAD_ENTRY * thread_p);
+extern void repl_clear_records (LOG_TDES * tdes);
 extern void repl_cancel_unfilled_update (THREAD_ENTRY * thread_p, int from);
 #if !defined (NDEBUG)
 extern void repl_assert_oos_items_follow_row (const LOG_TDES * tdes, int from, bool row_may_follow);
