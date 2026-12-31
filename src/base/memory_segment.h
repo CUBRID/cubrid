@@ -290,8 +290,9 @@ extern void *shmem_heap_alloc_aligned (shmem_id_t id, size_t alignment, size_t s
  * Bypassing shared_memory_limit is restricted to exactly two uses (still counted in held_bytes and visible in memmon):
  * (1) the message queues of connection::worker and connection::coordinator (TBB queue push OOM permanently corrupts
  *     the queue), and
- * (2) a caller that cannot fail safely: a throwing allocator while the thread holds a page, a csect or a topop, or
- *     an append of a log record (log_prior_chunk_open on LOG_PRIOR_WAIT_OR_STOP after drain).
+ * (2) a caller that cannot fail safely: a throwing allocator while the thread holds a page, a csect or a topop,
+ *     an append of a log record (log_prior_chunk_open on LOG_PRIOR_WAIT_OR_STOP after drain), or saved-space tracking
+ *     for a page that is changed already (spage_save_head_alloc, spage_add_saved_space).
  * Do not add other callers.
  */
 extern void *shmem_heap_alloc_no_limit (shmem_id_t id, size_t size);

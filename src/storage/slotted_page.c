@@ -271,6 +271,16 @@ spage_save_head::~spage_save_head ()
 }
 // *INDENT-ON*
 
+static inline void *
+spage_save_alloc (size_t size)
+{
+#if defined (SERVER_MODE)
+  return shmem_heap_alloc_no_limit (SHMEM_ID_FILE_IO, size);
+#else
+  return shmem_alloc (SHMEM_ID_FILE_IO, size);
+#endif
+}
+
 /*
  * spage_save_head_alloc () - callback for allocation of a SPAGE_SAVE_HEAD
  *                            object
@@ -281,7 +291,7 @@ spage_save_head_alloc (void)
 {
   SPAGE_SAVE_HEAD *entry_p;
 
-  entry_p = (SPAGE_SAVE_HEAD *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (SPAGE_SAVE_HEAD));
+  entry_p = (SPAGE_SAVE_HEAD *) spage_save_alloc (sizeof (SPAGE_SAVE_HEAD));
   if (entry_p != NULL)
     {
       placement_new (entry_p);
@@ -554,49 +564,25 @@ spage_add_saved_space (THREAD_ENTRY * thread_p, TRANID tranid, VPID * vpid_p, in
 {
   SPAGE_SAVE_HEAD *head_p;
   SPAGE_SAVE_ENTRY *entry_p;
-  SPAGE_SAVE_ENTRY *prealloc = NULL;
   bool found;
 
   assert (space > 0);
 
-  /* Allocate before acquiring head_p->mutex so RV reserve wait cannot cycle with spage_free_saved_spaces (). */
-  memseg_rv_reserve_enter ();
-  prealloc = (SPAGE_SAVE_ENTRY *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (*prealloc));
-  memseg_rv_reserve_leave ();
-  if (prealloc == NULL)
-    {
-      return ER_FAILED;
-    }
-
   /* retrieve a hash entry for specified VPID */
-  memseg_rv_reserve_enter ();
   (void) spage_Saving_hashmap.find_or_insert (thread_p, *vpid_p, head_p);
-  memseg_rv_reserve_leave ();
   if (head_p == NULL)
     {
-      if (prealloc != NULL)
-	{
-	  shmem_free (prealloc);
-	}
       assert (false);
       return ER_FAILED;
     }
 
   if (head_p->first == NULL)
     {
-      if (prealloc != NULL)
+      entry_p = (SPAGE_SAVE_ENTRY *) spage_save_alloc (sizeof (*entry_p));
+      if (entry_p == NULL)
 	{
-	  entry_p = prealloc;
-	  prealloc = NULL;
-	}
-      else
-	{
-	  entry_p = (SPAGE_SAVE_ENTRY *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (*entry_p));
-	  if (entry_p == NULL)
-	    {
-	      pthread_mutex_unlock (&head_p->mutex);
-	      return ER_FAILED;
-	    }
+	  pthread_mutex_unlock (&head_p->mutex);
+	  return ER_FAILED;
 	}
 
       /*
@@ -658,19 +644,11 @@ spage_add_saved_space (THREAD_ENTRY * thread_p, TRANID tranid, VPID * vpid_p, in
       /* Current transaction is not in the list */
 
       /* Need to allocate an entry */
-      if (prealloc != NULL)
+      entry_p = (SPAGE_SAVE_ENTRY *) spage_save_alloc (sizeof (*entry_p));
+      if (entry_p == NULL)
 	{
-	  entry_p = prealloc;
-	  prealloc = NULL;
-	}
-      else
-	{
-	  entry_p = (SPAGE_SAVE_ENTRY *) shmem_alloc (SHMEM_ID_FILE_IO, sizeof (*entry_p));
-	  if (entry_p == NULL)
-	    {
-	      pthread_mutex_unlock (&head_p->mutex);
-	      return ER_FAILED;
-	    }
+	  pthread_mutex_unlock (&head_p->mutex);
+	  return ER_FAILED;
 	}
 
       head_p->total_saved += space;
@@ -709,10 +687,6 @@ spage_add_saved_space (THREAD_ENTRY * thread_p, TRANID tranid, VPID * vpid_p, in
   assert (entry_p->saved >= 0);
 
   pthread_mutex_unlock (&head_p->mutex);
-  if (prealloc != NULL)
-    {
-      shmem_free (prealloc);
-    }
 
   return NO_ERROR;
 }
@@ -2376,12 +2350,9 @@ spage_delete (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID slot_id)
   /* Indicate that we are savings */
   if (page_header_p->is_saving && spage_save_space (thread_p, page_header_p, page_p, free_space) != NO_ERROR)
     {
-      pgbuf_set_dirty (thread_p, page_p, DONT_FREE);
-      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
-      if (er_errid () == NO_ERROR)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	}
+      assert (false);
+
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return NULL_SLOTID;
     }
 
@@ -2842,12 +2813,9 @@ spage_update (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID slot_id, const 
   if (page_header_p->is_saving
       && spage_save_space (thread_p, page_header_p, page_p, page_header_p->total_free - total_free_save) != NO_ERROR)
     {
-      pgbuf_set_dirty (thread_p, page_p, DONT_FREE);
-      assert (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY);
-      if (er_errid () == NO_ERROR)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	}
+      assert (false);
+
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return SP_ERROR;
     }
   SPAGE_VERIFY_HEADER (page_header_p);
