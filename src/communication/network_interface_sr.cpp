@@ -11296,11 +11296,11 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	}
     }
 
-  /* get row count */
-  xsession_get_row_count (thread_p, &row_count);
-
   if (error == NO_ERROR)
     {
+      /* get row count: without a session it would set ER_SES_SESSION_EXPIRED over the reason */
+      xsession_get_row_count (thread_p, &row_count);
+
       error = sysprm_session_init_session_parameters (&session_params, &update_parameter_values);
       if (error != NO_ERROR)
 	{

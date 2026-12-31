@@ -870,6 +870,7 @@ static void lock_deadlock_detect_daemon_destroy ();
 // *INDENT-ON*
 
 /* object lock entry */
+static void lock_set_no_entry_error (void);
 static void *lock_alloc_entry (void);
 static int lock_dealloc_entry (void *res);
 static int lock_init_entry (void *res);
@@ -992,6 +993,16 @@ lock_create_mvccid_search_key (MVCCID mvccid)
   search_key.type = LOCK_RESOURCE_TRANSACTION;
   search_key.mvccid = mvccid;
   return search_key;
+}
+
+/* lock_get_new_entry () gave no entry. A refusal by shared_memory_limit keeps its error, which names the limit. */
+static void
+lock_set_no_entry_error (void)
+{
+  if (!shmem_was_refused ())
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+    }
 }
 
 static void *
@@ -2370,7 +2381,7 @@ lock_add_non2pl_lock (THREAD_ENTRY * thread_p, LK_RES * res_ptr, int tran_index,
 	}
       else
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+	  lock_set_no_entry_error ();
 	}
     }
   return non2pl;		/* it might be NULL */
@@ -4904,7 +4915,7 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 		{
 		  assert (is_res_mutex_locked);
 		  pthread_mutex_unlock (&res_ptr->res_mutex);
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+		  lock_set_no_entry_error ();
 		  ret_val = LK_NOTGRANTED_DUE_ERROR;
 		  state = LK_S_DONE;
 		  break;
@@ -4986,7 +4997,7 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	      if (entry_ptr == NULL)
 		{
 		  pthread_mutex_unlock (&res_ptr->res_mutex);
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+		  lock_set_no_entry_error ();
 
 		  ret_val = LK_NOTGRANTED_DUE_ERROR;
 		  state = LK_S_DONE;
@@ -5040,7 +5051,7 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 		      entry_ptr = lock_get_new_entry (tran_index, t_entry_ent, &lk_Gl.obj_free_entry_list);
 		      if (entry_ptr == NULL)
 			{
-			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+			  lock_set_no_entry_error ();
 			  ret_val = LK_NOTGRANTED_DUE_ERROR;
 			  state = LK_S_DONE;
 			  break;
@@ -5098,7 +5109,7 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	    {
 	      assert (is_res_mutex_locked);
 	      pthread_mutex_unlock (&res_ptr->res_mutex);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+	      lock_set_no_entry_error ();
 	      ret_val = LK_NOTGRANTED_DUE_ERROR;
 	      state = LK_S_DONE;
 	      break;
@@ -12018,7 +12029,7 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
 	{
 	  size_t req_bytes = SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks;
 	  pthread_mutex_unlock (&tran_lock->hold_mutex);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, req_bytes);
+	  shmem_set_alloc_error (ARG_FILE_LINE, req_bytes);
 	  acqlocks->nlocks = 0;
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}

@@ -717,7 +717,7 @@ lf_freelist_alloc_block (LF_FREELIST * freelist)
       if (new_entry == NULL)
 	{
 	  /* we use a decoy size since we don't know it */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 1);
+	  shmem_set_alloc_error (ARG_FILE_LINE, (size_t) 1);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
 

@@ -6429,9 +6429,13 @@ static void shmem_uncharge (size_t bytes);
 static MEMSEG_NOINLINE_COLD bool shmem_reclaim_and_charge (size_t bytes);
 static bool shmem_count_if_never_refused (size_t bytes);
 
+/* Of the last shared allocation of this thread that needed new memory. */
+static thread_local bool tl_Shmem_refused = false;
+
 static char *
 shmem_arena_map (size_t size, void **raw_base, size_t * raw_size)
 {
+  tl_Shmem_refused = false;
   if (!shmem_try_charge (size) && !shmem_count_if_never_refused (size) && !shmem_reclaim_and_charge (size))
     {
       shmem_set_limit_error (ARG_FILE_LINE, size);
@@ -6834,7 +6838,7 @@ shmem_arena_get (shmem_arena_t * arena, size_t size, size_t align)
       p = (char *) shmem_arena_alloc_own (arena, size);
       if (p == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  shmem_set_alloc_error (ARG_FILE_LINE, size);
 	}
       return p;
     }
@@ -6864,7 +6868,7 @@ shmem_arena_get (shmem_arena_t * arena, size_t size, size_t align)
       *last = before;
       if (*link == NULL || (*link)->n_units < n)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+	  shmem_set_alloc_error (ARG_FILE_LINE, size);
 	  return NULL;
 	}
     }
@@ -8774,6 +8778,23 @@ shmem_set_limit_error (const char *file, int line, size_t bytes)
 		shmem_get_limit_bytes ());
       er_set_with_reason (ER_ERROR_SEVERITY, file, line, ER_OUT_OF_VIRTUAL_MEMORY, reason, 1, bytes);
       tl_in_shmem_limit_error = false;
+      /* after er_set, which can allocate */
+      tl_Shmem_refused = true;
+    }
+}
+
+bool
+shmem_was_refused (void)
+{
+  return tl_Shmem_refused;
+}
+
+void
+shmem_set_alloc_error (const char *file, int line, size_t bytes)
+{
+  if (!tl_Shmem_refused)
+    {
+      er_set (ER_ERROR_SEVERITY, file, line, ER_OUT_OF_VIRTUAL_MEMORY, 1, bytes);
     }
 }
 
@@ -9288,6 +9309,7 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
   bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
   bool from_err_overflow = false;
   bool may_refuse = shmem_may_refuse (limit_mode, size);
+  tl_Shmem_refused = false;
   size_t map_sz = memseg_align_up (size, MEMSEG_GRANULE_SIZE);
   bool preacc = heap->preaccounted;
   if (!preacc)
@@ -9496,6 +9518,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
   bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
   bool from_err_overflow = false;
   bool may_refuse = shmem_may_refuse (limit_mode, req_chunk);
+  tl_Shmem_refused = false;
   size_t min_ext_sz = memseg_extent_bytes_for (req_chunk, MEMSEG_MIN_EXTENT_BYTES);
   if (!preacc)
     {
@@ -9725,6 +9748,7 @@ shmem_alloc_by_ptr_ex (shmem_heap_t * heap, size_t size, bool * already_zero_out
 #if !defined (NDEBUG)
   if (__atomic_load_n (&g_memseg_use_sys_malloc, __ATOMIC_RELAXED))
     {
+      tl_Shmem_refused = false;
       return cub_sys_malloc (size, "memseg sys passthrough");
     }
 #endif

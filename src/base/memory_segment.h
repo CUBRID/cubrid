@@ -359,6 +359,10 @@ extern size_t shmem_get_rv_reserve_bytes (void);
 extern void shmem_trim_all_free (void);
 extern void shmem_trim_tier1 (void);
 extern void shmem_set_limit_error (const char *file, int line, size_t bytes);
+/* For the caller of a shared allocation that has just returned NULL. shmem_was_refused (): shared_memory_limit refused it,
+ * and the error that names the limit is set. shmem_set_alloc_error (): sets ER_OUT_OF_VIRTUAL_MEMORY unless it was. */
+extern bool shmem_was_refused (void);
+extern void shmem_set_alloc_error (const char *file, int line, size_t bytes);
 extern void shmem_heap_get_stats (shmem_stat_t * out_stats, size_t count);
 extern bool memseg_is_request_thread (void);
 #if defined (SERVER_MODE)
