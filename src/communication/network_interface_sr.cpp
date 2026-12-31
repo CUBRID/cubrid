@@ -6230,6 +6230,18 @@ sqfile_get_list_file_page (THREAD_ENTRY *thread_p, unsigned int rid, char *reque
   int error = NO_ERROR;
 
   aligned_page_buf = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, IO_MAX_PAGE_SIZE);
+  if (aligned_page_buf == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_MAX_PAGE_SIZE);
+      error = ER_OUT_OF_VIRTUAL_MEMORY;
+      (void) return_error_to_client (thread_p, rid);
+      page_size = 0;
+      ptr = or_pack_int (reply, page_size);
+      ptr = or_pack_int (ptr, error);
+      css_send_reply_and_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply),
+					 NULL, 0, nullptr);
+      return;
+    }
   // cppcheck-suppress uninitdata
   deleter = [aligned_page_buf]() noexcept
   {

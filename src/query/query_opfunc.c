@@ -7655,6 +7655,11 @@ qdata_regexp_function (THREAD_ENTRY * thread_p, FUNCTION_TYPE * function_p, VAL_
       }
 
     args = (DB_VALUE **) db_private_alloc (thread_p, sizeof (DB_VALUE *) * no_args);
+    if (args == NULL)
+      {
+	error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	goto exit;
+      }
 
     operand = function_p->operand;
     while (operand != NULL)
