@@ -12961,7 +12961,11 @@ sysprm_unpack_session_parameters (char *ptr, SESSION_PARAM ** session_parameters
   session_params = sysprm_alloc_session_parameters ();
   if (session_params == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SESSION_PARAM));
+      if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) NUM_SESSION_PRM * sizeof (SESSION_PARAM));
+	}
       goto error;
     }
 

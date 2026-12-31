@@ -36031,7 +36031,15 @@ heap_get_class_info_from_record (THREAD_ENTRY * thread_p, const OID * class_oid,
 
   if (classname != NULL)
     {
-      *classname = shmem_strdup (SHMEM_ID_HEAP_CACHE, or_class_name (&recdes));
+      const char *name = or_class_name (&recdes);
+      size_t name_len = strlen (name) + 1;
+      *classname = shmem_strdup (SHMEM_ID_HEAP_CACHE, name);
+      if (*classname == NULL)
+	{
+	  (void) heap_scancache_end (thread_p, &scan_cache);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, name_len);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
 
   error_code = heap_scancache_end (thread_p, &scan_cache);

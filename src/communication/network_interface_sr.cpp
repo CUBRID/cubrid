@@ -104,6 +104,7 @@
 #include "pl_struct_compile.hpp"
 #include "pl_compile_handler.hpp"
 #include "pl_session.hpp"
+#include "alloc_error.hpp"
 #include "pl_executor.hpp"
 #include "xa_xid.h"
 
@@ -11198,7 +11199,7 @@ void
 ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
   SESSION_ID id = DB_EMPTY_SESSION;
-  int row_count = -1, area_size;
+  int row_count = -1, area_size = 0;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   char *ptr = NULL, *area = NULL;
@@ -11207,14 +11208,37 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
   char server_session_key[SERVER_SESSION_KEY_SIZE];
   char session_secret[SESSION_SECRET_SIZE];
   SESSION_PARAM *session_params = NULL;
+  bool session_params_owned = false;
+  bool db_user_has_str = false, host_has_str = false, program_name_has_str = false;
   int error = NO_ERROR, update_parameter_values = 0;
 
   ptr = or_unpack_int (request, (int *) &id);
   ptr = or_unpack_stream (ptr, server_session_key, SERVER_SESSION_KEY_SIZE);
   ptr = sysprm_unpack_session_parameters (ptr, &session_params);
+  if (ptr == NULL)
+    {
+      if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) sizeof (SESSION_PARAM));
+	}
+      error = er_errid ();
+      (void) return_error_to_client (thread_p, rid);
+      goto send_reply;
+    }
+  session_params_owned = true;
+  db_user_has_str = (OR_GET_INT (ptr) != -1);
   ptr = or_unpack_string_alloc (ptr, &db_user);
+  host_has_str = (OR_GET_INT (ptr) != -1);
   ptr = or_unpack_string_alloc (ptr, &host);
+  program_name_has_str = (OR_GET_INT (ptr) != -1);
   ptr = or_unpack_string_alloc (ptr, &program_name);
+  if ((db_user_has_str && db_user == NULL) || (host_has_str && host == NULL)
+      || (program_name_has_str && program_name == NULL))
+    {
+      error = cubmem::ensure_out_of_memory_error ();
+      (void) return_error_to_client (thread_p, rid);
+      goto send_reply;
+    }
   ptr = or_unpack_stream (ptr, session_secret, SESSION_SECRET_SIZE);
 
   if (id == DB_EMPTY_SESSION
@@ -11241,6 +11265,11 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	{
 	  error = sysprm_set_error ((SYSPRM_ERR) error, NULL);
 	  (void) return_error_to_client (thread_p, rid);
+	}
+      else
+	{
+	  /* Both branches of sysprm_session_init_session_parameters () transfer ownership to session state. */
+	  session_params_owned = false;
 	}
     }
 
@@ -11333,6 +11362,11 @@ ssession_find_or_create_session (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	}
     }
 
+send_reply:
+  if (session_params_owned && session_params != NULL)
+    {
+      sysprm_free_session_parameters (&session_params);
+    }
   shmem_heap_free (db_user);
   db_user = NULL;
   shmem_heap_free (host);

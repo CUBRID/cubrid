@@ -73,6 +73,16 @@ namespace cubmem
     er_set (ER_ERROR_SEVERITY, file, line, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
   }
 
+  inline int
+  ensure_out_of_memory_error (size_t size = 0, const char *file = CUBMEM_CALLER_FILE, int line = CUBMEM_CALLER_LINE)
+  {
+    if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+      {
+	set_out_of_memory_error (size, file, line);
+      }
+    return ER_OUT_OF_VIRTUAL_MEMORY;
+  }
+
   /*
    * catch_alloc_error () - call f () and turn an allocation failure it throws into an error code
    *
