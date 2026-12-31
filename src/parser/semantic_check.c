@@ -17633,19 +17633,33 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 
   if (query->node_type == PT_SELECT && pt_is_single_tuple (parser, query))
     {
+      if (query->flag.do_not_replace_orderby)
+	{
+	  /* CREATE and ALTER VIEW store the query as it is written, and each query that reads the view changes it as
+	   * below. ORDER BY, ORDERBY_NUM () and LIMIT depend on each other there, so a part of the changes would store a
+	   * query that cannot be read. Check a copy, for the errors that a reader would get. */
+	  PT_NODE *copy = parser_copy_tree (parser, query);
+
+	  if (copy == NULL)
+	    {
+	      PT_ERRORm (parser, query, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      return MSGCAT_SEMANTIC_OUT_OF_MEMORY;
+	    }
+	  copy->flag.do_not_replace_orderby = 0;
+	  return pt_check_order_by (parser, copy);
+	}
+
       /*
        * This case means "select count(*) from athlete order by code"
        * we will remove order by clause to avoid error message
        * but, "select count(*) from athlete order by 2" should make out of range err
        */
-      if (query->info.query.order_by != NULL && !query->flag.do_not_replace_orderby
-	  && query->info.query.q.select.connect_by == NULL)
+      if (query->info.query.order_by != NULL && query->info.query.q.select.connect_by == NULL)
 	{
 	  /* the one row of the query is row 1 of its ORDER BY, and the BUILDVALUE XASL of the query evaluates neither
 	   * FOR ORDERBY_NUM () nor ORDERBY_NUM () in the select list (CBRD-28197): fold the number to 1 and move the
 	   * FOR condition to HAVING, which filters that row. It goes before the derived table of LIMIT below, which
-	   * moves HAVING out with the row. A CREATE or ALTER VIEW check keeps the clause as written (see
-	   * do_not_replace_orderby below); the query that reads the view gets the fold. */
+	   * moves HAVING out with the row. */
 	  if (query->info.query.orderby_for != NULL)
 	    {
 	      PT_NODE *for_pred;
@@ -17665,9 +17679,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	    }
 	}
 
-      /* a view definition that still has FOR ORDERBY_NUM () keeps its ORDER BY: the clause cannot be parsed without it */
-      if (query->info.query.order_by != NULL
-	  && !(query->flag.do_not_replace_orderby && query->info.query.orderby_for != NULL))
+      if (query->info.query.order_by != NULL)
 	{
 	  PT_NODE head;
 	  PT_NODE *last = &head;

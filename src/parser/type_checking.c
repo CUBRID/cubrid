@@ -8612,6 +8612,13 @@ pt_rewrite_select_limit (PARSER_CONTEXT * parser, PT_NODE * node)
       return;
     }
 
+  if (node->flag.do_not_replace_orderby && pt_is_single_tuple (parser, node))
+    {
+      /* a view definition keeps the LIMIT of an aggregate query that returns one row: it counts that row, which
+       * INST_NUM () does not, and the query that reads the view moves the aggregation under it (pt_check_order_by ()) */
+      return;
+    }
+
   if (node->info.query.order_by && !node->info.query.flag.order_siblings)	/* when order siblings by */
     {
       expr_pred = &node->info.query.orderby_for;
