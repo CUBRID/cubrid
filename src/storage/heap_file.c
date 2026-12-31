@@ -119,6 +119,7 @@
 #include "resource_tracker.hpp"
 #endif
 #include "memory_segment.h"
+#include "alloc_error.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -38862,14 +38863,22 @@ heap_unpack_append_pages_log_data (const LOG_RCV * recv, HFID * hfid, OID * clas
       return ER_FAILED;
     }
 
-  heap_pages_array.reserve (array_size);
-  for (size_t i = 0; i < array_size; i++)
+  try
     {
-      VPID vpid;
+      heap_pages_array.reserve (array_size);
+      for (size_t i = 0; i < array_size; i++)
+	{
+	  VPID vpid;
 
-      OR_GET_VPID (recv->data + offset, &vpid);
-      offset += DISK_VPID_ALIGNED_SIZE;
-      heap_pages_array.push_back (vpid);
+	  OR_GET_VPID (recv->data + offset, &vpid);
+	  offset += DISK_VPID_ALIGNED_SIZE;
+	  heap_pages_array.push_back (vpid);
+	}
+    }
+  catch (const std::bad_alloc &)
+    {
+      heap_pages_array.clear ();
+      return cubmem::ensure_out_of_memory_error ();
     }
 
   assert (offset == recv_length);

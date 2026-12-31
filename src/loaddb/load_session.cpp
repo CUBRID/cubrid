@@ -465,64 +465,73 @@ namespace cubload
 	// We don't need anything from the driver anymore.
 	driver->clear ();
 
-	if (m_session.is_failed () || error_code != NO_ERROR
-	    || (!is_syntax_check_only && (!parser_result || er_has_error ())))
+	try
 	  {
-	    // if a batch transaction was aborted and syntax only is not enabled then abort entire loaddb session
-	    m_session.fail ();
-
-	    xtran_server_abort (&thread_ref);
-	  }
-	else
-	  {
-	    bool is_done = true;
-
-	    // order batch commits, therefore wait until previous batch is committed
-	    if (!m_session.wait_for_previous_batch (m_batch_id))
+	    if (m_session.is_failed () || error_code != NO_ERROR
+		|| (!is_syntax_check_only && (!parser_result || er_has_error ())))
 	      {
-		/* the session failed before the turn of this batch: without the previous one it must not stay */
-		is_done = false;
-		xtran_server_abort (&thread_ref);
-	      }
-	    else if (is_syntax_check_only)
-	      {
-		/* a check-only batch stores no row, so the payload chains it wrote must not stay either */
-		xtran_server_abort (&thread_ref);
-	      }
-	    else if (xtran_server_commit (&thread_ref, false) != TRAN_UNACTIVE_COMMITTED)
-	      {
-		/* rolled back instead: the session fails, so the next batch does not commit */
-		is_done = false;
-		report_failure ("Commit");
+		// if a batch transaction was aborted and syntax only is not enabled then abort entire loaddb session
 		m_session.fail ();
+
+		xtran_server_abort (&thread_ref);
 	      }
-
-	    if (is_done)
+	    else
 	      {
-		// update load statistics after commit
-		m_session.stats_update_rows_committed (rows_number);
-		m_session.stats_update_last_committed_line (line_no + 1);
+		bool is_done = true;
 
-		MSGCAT_LOADDB_MSG msg_type;
-		if (m_session.get_args ().syntax_check)
+		// order batch commits, therefore wait until previous batch is committed
+		if (!m_session.wait_for_previous_batch (m_batch_id))
 		  {
-		    msg_type = LOADDB_MSG_INSTANCE_COUNT;
+		    /* the session failed before the turn of this batch: without the previous one it must not stay */
+		    is_done = false;
+		    xtran_server_abort (&thread_ref);
 		  }
-		else
+		else if (is_syntax_check_only)
 		  {
-		    msg_type = LOADDB_MSG_COMMITTED_INSTANCES;
+		    /* a check-only batch stores no row, so the payload chains it wrote must not stay either */
+		    xtran_server_abort (&thread_ref);
 		  }
-
-		try
+		else if (xtran_server_commit (&thread_ref, false) != TRAN_UNACTIVE_COMMITTED)
 		  {
-		    m_session.append_log_msg (msg_type, class_name.c_str (), rows_number);
-		  }
-		catch (const std::bad_alloc &)
-		  {
-		    cubmem::ensure_out_of_memory_error ();
+		    /* rolled back instead: the session fails, so the next batch does not commit */
+		    is_done = false;
+		    report_failure ("Commit");
 		    m_session.fail ();
 		  }
+
+		if (is_done)
+		  {
+		    // update load statistics after commit
+		    m_session.stats_update_rows_committed (rows_number);
+		    m_session.stats_update_last_committed_line (line_no + 1);
+
+		    MSGCAT_LOADDB_MSG msg_type;
+		    if (m_session.get_args ().syntax_check)
+		      {
+			msg_type = LOADDB_MSG_INSTANCE_COUNT;
+		      }
+		    else
+		      {
+			msg_type = LOADDB_MSG_COMMITTED_INSTANCES;
+		      }
+
+		    try
+		      {
+			m_session.append_log_msg (msg_type, class_name.c_str (), rows_number);
+		      }
+		    catch (const std::bad_alloc &)
+		      {
+			cubmem::ensure_out_of_memory_error ();
+			m_session.fail ();
+		      }
+		  }
 	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    cubmem::ensure_out_of_memory_error ();
+	    report_failure ("Commit");
+	    m_session.fail ();
 	  }
 
 	// notify session that batch is done; the clientids stay in the slot after the index is freed, and the next
