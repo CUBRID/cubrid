@@ -52,6 +52,7 @@
 #include "filter_pred_cache.h"
 #include "list_file.h"
 #include "log_impl.h"
+#include "log_manager.h"
 #include "page_buffer.h"
 #include "perf_monitor.h"
 #include "resource_tracker.hpp"
@@ -653,6 +654,13 @@ shmem_evict_execute (cubthread::entry & entry_p)
       margin = MIN (margin, (limit - min_req) / 4U);
     }
   size_t need = 0U;
+
+  if (hard && (do_a || do_b))
+    {
+      /* The records that no commit has flushed yet, those of the vacuum for example, keep up to log_buffer_size. The
+       * next round takes their chunks. */
+      log_wakeup_log_flush_daemon ();
+    }
 
   if (do_a)
     {
