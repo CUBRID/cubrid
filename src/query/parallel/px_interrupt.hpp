@@ -23,6 +23,7 @@
 #include <new>
 #include <vector>
 #include "error_context.hpp"
+#include "error_manager.h"
 #if defined (SERVER_MODE)
 #include "memory_private_allocator.hpp"
 #include "memory_segment.h"
@@ -76,6 +77,7 @@ namespace parallel_query
 	 m_error_messages (heap_id),
 	 m_first_message (nullptr)
       {
+	const int prev_err = er_errid ();
 	try
 	  {
 	    m_error_messages.reserve (1);
@@ -88,6 +90,10 @@ namespace parallel_query
 	catch (const std::bad_alloc &)
 	  {
 	    // move_top_error_message_to_this () tries again
+	  }
+	if (prev_err == NO_ERROR && er_errid () != NO_ERROR)
+	  {
+	    er_clear ();
 	  }
       }
       ~err_messages_with_lock()

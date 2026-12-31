@@ -314,26 +314,26 @@ namespace cubscan
       int error_code = NO_ERROR;
       DB_LOGICAL logical = V_FALSE;
 
-      if (sid.position == S_BEFORE)
-	{
-	  error_code = open (thread_p);
-	  if (error_code != NO_ERROR)
-	    {
-	      sc = S_ERROR;
-	      return error_code;
-	    }
-	  sid.position = S_ON;
-	  sid.status = S_STARTED;
-	}
-      else if (sid.position != S_ON)
-	{
-	  assert (false);
-	  sc = S_END;
-	  return ER_FAILED;
-	}
-
       try
 	{
+	  if (sid.position == S_BEFORE)
+	    {
+	      error_code = open (thread_p);
+	      if (error_code != NO_ERROR)
+		{
+		  sc = S_ERROR;
+		  return error_code;
+		}
+	      sid.position = S_ON;
+	      sid.status = S_STARTED;
+	    }
+	  else if (sid.position != S_ON)
+	    {
+	      assert (false);
+	      sc = S_END;
+	      return ER_FAILED;
+	    }
+
 	  while (true)
 	    {
 	      error_code = scan_next_internal (thread_p, 0, has_row);
