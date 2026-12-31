@@ -9301,6 +9301,14 @@ xsysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments)
  *       that are client/server, values should be obtained from client UNLESS
  *       it has PRM_GET_SERVER flag.
  */
+static bool
+sysprm_set_value_failed (const SYSPRM_VALUE * prm_value, const SYSPRM_PARAM * prm)
+{
+  return (prm->datatype == PRM_STRING && PRM_GET_STRING (prm->value) != NULL && prm_value->str == NULL)
+    || (prm->datatype == PRM_INTEGER_LIST && PRM_GET_INTEGER_LIST (prm->value) != NULL
+	&& prm_value->integer_list == NULL);
+}
+
 void
 xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values)
 {
@@ -9314,6 +9322,10 @@ xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values)
 	{
 	  /* set value */
 	  sysprm_set_sysprm_value_from_parameter (&prm_values->value, prm);
+	  if (sysprm_set_value_failed (&prm_values->value, prm))
+	    {
+	      return;
+	    }
 	}
     }
 }
@@ -9347,6 +9359,11 @@ xsysprm_get_force_server_parameters (void)
 	  memset (change_val, 0x00, sizeof (SYSPRM_ASSIGN_VALUE));
 	  change_val->prm_id = (PARAM_ID) i;
 	  sysprm_set_sysprm_value_from_parameter (&change_val->value, prm);
+	  if (sysprm_set_value_failed (&change_val->value, prm))
+	    {
+	      sysprm_rt_free (change_val);
+	      goto cleanup;
+	    }
 	  if (force_values != NULL)
 	    {
 	      last_assign->next = change_val;
@@ -9405,6 +9422,11 @@ xsysprm_get_pl_context_parameters (int flag)
 	  memset (change_val, 0x00, sizeof (SYSPRM_ASSIGN_VALUE));
 	  change_val->prm_id = (PARAM_ID) i;
 	  sysprm_set_sysprm_value_from_parameter (&change_val->value, prm);
+	  if (sysprm_set_value_failed (&change_val->value, prm))
+	    {
+	      sysprm_rt_free (change_val);
+	      goto cleanup;
+	    }
 	  if (pl_ctx_values != NULL)
 	    {
 	      last_assign->next = change_val;

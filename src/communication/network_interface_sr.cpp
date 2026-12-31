@@ -702,24 +702,26 @@ server_ping_with_handshake (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
       (void) return_error_to_client (thread_p, rid);
       status = CSS_UNPLANNED_SHUTDOWN;
     }
-
-  /*
-   * 1. get the result of compatibility check.
-   * 2. check if the both capabilities of client and server are compatible.
-   * 3. check if the client has a capability to make it compatible.
-   */
-  compat = rel_get_net_compatible (client_release, server_release);
-  if (check_client_capabilities (thread_p, client_capabilities, rel_compare (client_release, server_release),
-				 &compat, client_host) != client_capabilities)
+  else
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_HAND_SHAKE, 1, client_host);
-      (void) return_error_to_client (thread_p, rid);
-    }
-  if (compat == REL_NOT_COMPATIBLE)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DIFFERENT_RELEASE, 2, server_release, client_release);
-      (void) return_error_to_client (thread_p, rid);
-      status = CSS_UNPLANNED_SHUTDOWN;
+      /*
+       * 1. get the result of compatibility check.
+       * 2. check if the both capabilities of client and server are compatible.
+       * 3. check if the client has a capability to make it compatible.
+       */
+      compat = rel_get_net_compatible (client_release, server_release);
+      if (check_client_capabilities (thread_p, client_capabilities, rel_compare (client_release, server_release),
+				     &compat, client_host) != client_capabilities)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_HAND_SHAKE, 1, client_host);
+	  (void) return_error_to_client (thread_p, rid);
+	}
+      if (compat == REL_NOT_COMPATIBLE)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_DIFFERENT_RELEASE, 2, server_release, client_release);
+	  (void) return_error_to_client (thread_p, rid);
+	  status = CSS_UNPLANNED_SHUTDOWN;
+	}
     }
 
   /* update connection counters for reserved connections */
@@ -10000,15 +10002,18 @@ sprm_server_get_force_parameters (THREAD_ENTRY *thread_p, unsigned int rid, char
   if (change_values == NULL)
     {
       (void) return_error_to_client (thread_p, rid);
-    }
-
-  area_size = sysprm_packed_assign_values_length (change_values, 0);
-  area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_size);
-  if (area == NULL)
-    {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size);
-      (void) return_error_to_client (thread_p, rid);
       area_size = 0;
+    }
+  else
+    {
+      area_size = sysprm_packed_assign_values_length (change_values, 0);
+      area = (char *) shmem_heap_alloc (SHMEM_ID_COMM_BUF, area_size);
+      if (area == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size);
+	  (void) return_error_to_client (thread_p, rid);
+	  area_size = 0;
+	}
     }
   ptr = or_pack_int (reply, area_size);
   ptr = or_pack_int (ptr, er_errid ());

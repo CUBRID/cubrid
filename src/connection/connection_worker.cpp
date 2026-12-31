@@ -2615,9 +2615,10 @@ respond:
 		/* the packet must be ignored */
 		ctx->m_recv.m_receiver.release (packet.data ());
 	      }
-	    else if (status == result::ClosedConnection)
+	    else if (status == result::ClosedConnection || status == result::Error)
 	      {
-		er_log_conn (__FILE__, __LINE__, "connection::worker->handle_reception: requested to close the connection\n");
+		er_log_conn (__FILE__, __LINE__,
+			     "connection::worker->handle_reception: closing connection (status = %d)\n", status);
 		rmutex_held = false;
 		mtx = rmutex_unlock (m_entry, &ctx->m_conn->rmutex);
 		if (mtx != NO_ERROR)
@@ -2625,7 +2626,7 @@ respond:
 		    return result::Error;
 		  }
 		this->handle_connection_close (ctx);
-		return status;
+		return result::ClosedConnection;
 	      }
 	  }
 

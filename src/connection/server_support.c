@@ -2260,7 +2260,7 @@ css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_optio
       conn_ref.start_request ();
       conn_ref.end_working_task ();
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (css_server_task));
-      return;
+      throw std::bad_alloc ();
     }
 
   try
