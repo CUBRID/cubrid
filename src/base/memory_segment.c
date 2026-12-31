@@ -9891,11 +9891,11 @@ shmem_mmon_untrack (const memseg_extent_meta_t * meta, void *ptr)
 #endif /* SERVER_MODE && !WINDOWS */
 
 static void *
-shmem_realloc_by_ptr (shmem_heap_t * heap, void *ptr, size_t new_size)
+shmem_realloc_by_ptr_ex (shmem_heap_t * heap, void *ptr, size_t new_size, int limit_mode)
 {
   if (ptr == NULL)
     {
-      return shmem_alloc_by_ptr (heap, new_size);
+      return shmem_alloc_by_ptr_ex (heap, new_size, NULL, limit_mode);
     }
   if (new_size == 0)
     {
@@ -9942,7 +9942,7 @@ shmem_realloc_by_ptr (shmem_heap_t * heap, void *ptr, size_t new_size)
 	}
       heap = ((shmem_shard_t *) meta->ext_owner)->heap;
     }
-  void *np = shmem_alloc_by_ptr (heap, new_size);
+  void *np = shmem_alloc_by_ptr_ex (heap, new_size, NULL, limit_mode);
   if (np == NULL)
     {
       return NULL;
@@ -9958,11 +9958,24 @@ shmem_realloc_by_ptr (shmem_heap_t * heap, void *ptr, size_t new_size)
   return np;
 }
 
+static void *
+shmem_realloc_by_ptr (shmem_heap_t * heap, void *ptr, size_t new_size)
+{
+  return shmem_realloc_by_ptr_ex (heap, ptr, new_size, SHMEM_LIMIT_NORMAL);
+}
+
 void *
 shmem_heap_realloc (shmem_id_t id, void *ptr, size_t new_size)
 {
   assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
   return shmem_realloc_by_ptr (&g_shared_heaps[id], ptr, new_size);
+}
+
+void *
+shmem_heap_realloc_no_limit (shmem_id_t id, void *ptr, size_t new_size)
+{
+  assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
+  return shmem_realloc_by_ptr_ex (&g_shared_heaps[id], ptr, new_size, SHMEM_LIMIT_NO_LIMIT);
 }
 
 #if defined (SERVER_MODE) && !defined (WINDOWS)

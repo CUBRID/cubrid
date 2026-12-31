@@ -218,7 +218,7 @@ logtb_realloc_topops_stack (LOG_TDES * tdes, int num_elms)
   size = tdes->topops.max + num_elms;
   size = size * sizeof (*tdes->topops.stack);
 
-  newptr = (LOG_TOPOPS_ADDRESSES *) shmem_realloc (SHMEM_ID_TRAN_TABLE, tdes->topops.stack, size);
+  newptr = (LOG_TOPOPS_ADDRESSES *) shmem_realloc_no_limit (SHMEM_ID_TRAN_TABLE, tdes->topops.stack, size);
   if (newptr != NULL)
     {
       tdes->topops.stack = (LOG_TOPOPS_ADDRESSES *) newptr;
