@@ -275,6 +275,12 @@ log_bind_value (char *str, int bind_len, int lineno, FILE * outfp)
 	{
 	  *q = '\0';
 	  value_p = q + 1;
+	  if (strcmp (value_p, "NULL") == 0)
+	    {
+	      /* a NULL logged with its type, as "INT NULL". The string "NULL" has its size: "VARCHAR (4)NULL" */
+	      p = value_p;
+	      value_p = (char *) "";
+	    }
 	}
     }
 
