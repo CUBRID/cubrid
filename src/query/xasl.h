@@ -59,6 +59,9 @@ struct binary_heap;
 #endif // SERVER_MODE || SA_MODE
 
 #define UNPACK_SCALE 3		// Assumed memory ratio when unpacking stream to XASL
+/* A buffer of the unpacking is not larger, stx_alloc_struct () takes the next when it is used up: a long stream mostly
+ * holds long constants, which unpack into few structures. Below the size of a block that may be refused. */
+#define UNPACK_BUFFER_MAX ((size_t) 1000 * 1024)
 
 struct xasl_node;
 typedef struct xasl_node XASL_NODE;
@@ -287,7 +290,6 @@ struct update_assignment
 typedef struct odku_info ODKU_INFO;
 struct odku_info
 {
-  PRED_EXPR *cons_pred;		/* constraint predicate */
   int num_assigns;		/* number of assignments */
   UPDATE_ASSIGNMENT *assignments;	/* assignments */
   HEAP_CACHE_ATTRINFO *attr_info;	/* attr info */
@@ -1624,6 +1626,8 @@ struct xasl_node
   int executed_parallelism;	/* parallelism of the query */
   // *INDENT-OFF*
   parallel_query_execute::query_executor *px_executor;
+  bool is_px_job;		/* the block above handed this node to its px_executor as a job (run time). Read only when
+				 * this node has a px_executor of its own; reset when the executors are made */
   memoize::storage *memoize_storage;
   // *INDENT-ON*
   struct qexec_nl_batch *nl_batch;	/* outer rows a batched nested-loop join holds for this inner scan (run time) */

@@ -292,6 +292,10 @@ net_server_init (void)
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = slocator_upgrade_instances_domain;
 
+  req_p = &net_Requests[NET_SERVER_LC_RELOCATE_LOBS];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = slocator_relocate_lobs;
+
   req_p = &net_Requests[NET_SERVER_LC_REPL_FORCE];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | SET_DIAGNOSTICS_INFO | IN_TRANSACTION);
   req_p->processing_function = slocator_repl_force;
@@ -482,6 +486,10 @@ net_server_init (void)
   req_p = &net_Requests[NET_SERVER_QST_UPDATE_STATISTICS];
   req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
   req_p->processing_function = sqst_update_statistics;
+
+  req_p = &net_Requests[NET_SERVER_QST_UPDATE_NEW_INDEX_STATISTICS];
+  req_p->action_attribute = (CHECK_DB_MODIFICATION | IN_TRANSACTION);
+  req_p->processing_function = sqst_update_new_index_statistics;
 
   req_p = &net_Requests[NET_SERVER_QST_LOG_STATS_PROGRESS];
   req_p->action_attribute = IN_TRANSACTION;
@@ -857,8 +865,8 @@ net_server_init (void)
   req_p->processing_function = sflashback_get_loginfo;
 
   /* PL/CSQL */
-  req_p = &net_Requests[NET_SERVER_PLCSQL_TRANSFER_FILE];
-  req_p->processing_function = splcsql_transfer_file;
+  req_p = &net_Requests[NET_SERVER_PLCSQL_COMPILE];
+  req_p->processing_function = splcsql_compile;
 
   /* memmon */
   req_p = &net_Requests[NET_SERVER_MMON_GET_SERVER_INFO];
@@ -1093,6 +1101,10 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	  _er_log_debug (ARG_FILE_LINE, "net_server_request(): request %s\n", get_net_request_name (request));
 	}
 
+#if !defined (NDEBUG)
+      thread_p->work = cubthread::entry::work_info ();
+      thread_p->work.request = get_net_request_name (request);
+#endif
       thread_p->push_resource_tracks ();
 
       if (conn->invalidate_snapshot != 0)
@@ -1227,9 +1239,13 @@ net_server_active_workers (THREAD_ENTRY * thread_p, void *arg, int tran_index, i
       return active_workers;
     }
 
-  if (conn->has_pending_request () && !css_is_shutdowning_server ())
+  /* The thread count above finds workers by (tran_index, client_id) only, so it misses a request of a connection
+   * that has no transaction index (a CDC connection, counted as client id -1) and a request still queued or between
+   * states. The connection must not be freed and reused while any of its requests is queued or running, so wait on
+   * its own counts as well. */
+  if ((conn->has_pending_request () || conn->has_working_task ()) && !css_is_shutdowning_server ())
     {
-      /* need to wait for pending request */
+      /* need to wait for pending or running request */
       /* retry */
       return 1;
     }
@@ -1383,6 +1399,9 @@ net_server_start (const char *server_name)
       fflush (stderr);
       status = 2;
     }
+
+  /* it can set an error, which needs the thread entry */
+  er_event_final ();
 
   cubthread::finalize ();
 #if !defined(WINDOWS)

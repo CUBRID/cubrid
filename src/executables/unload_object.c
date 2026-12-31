@@ -151,6 +151,13 @@ static const char *prohibited_classes[] = {
   CT_SENSITIVITY_LABEL_GRADE_NAME,
   CT_SENSITIVITY_LABEL_INFO_TYPE_NAME,
   CT_SENSITIVITY_LABEL_SOURCE_NAME,
+  CT_PACKAGE_NAME,
+  CT_PACKAGE_CODE_NAME,
+  CT_PACKAGE_VAR_NAME,
+  CT_PACKAGE_EXCEPTION_NAME,
+  CT_PACKAGE_CURSOR_NAME,
+  CT_PACKAGE_RECORD_TYPE_NAME,
+
   /* catalog vclasses */
   CTV_CLASS_NAME,
   CTV_SUPER_CLASS_NAME,
@@ -1667,7 +1674,10 @@ unload_printer (LC_COPYAREA * fetch_area, DESC_OBJ * desc_obj, TEXT_OUTPUT * obj
 	    {
 	      break;
 	    }
+	  /* the object is counted and skipped; clear the error, or desc_disk_to_obj () fails the next objects */
 	  ++failed_objects_atomic;
+	  er_clear ();
+	  error = NO_ERROR;
 	}
       obj = LC_NEXT_ONEOBJ_PTR_IN_COPYAREA (obj);
 #if defined(WINDOWS)

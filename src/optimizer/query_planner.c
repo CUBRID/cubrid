@@ -387,7 +387,11 @@ static bool qo_get_term_hit_prob (QO_TERM * term, QO_INFO * head_info, QO_INFO *
 				  double *out_head_factor, double *out_tail_factor);
 static void planner_visit_node (QO_PLANNER *, QO_PARTITION *, PT_HINT_ENUM, QO_NODE *, QO_NODE *, BITSET *, BITSET *,
 				BITSET *, BITSET *, BITSET *, BITSET *, BITSET *, int);
-static double planner_nodeset_join_cost (QO_PLANNER *, BITSET *);
+static double planner_index_probe_cost (QO_PLANNER *, QO_NODE *, BITSET *, double);
+static QO_NODE *planner_next_joined_node (QO_PLANNER *, BITSET *, BITSET *, double *);
+static double planner_node_join_cost (QO_PLANNER *, QO_NODE *);
+static double planner_node_scan_join_cost (QO_PLANNER *, QO_NODE *, double);
+static double planner_nodeset_join_cost (QO_PLANNER *, QO_INFO *, BITSET *);
 static void planner_permutate (QO_PLANNER *, QO_PARTITION *, PT_HINT_ENUM, QO_NODE *, BITSET *, BITSET *, BITSET *,
 			       BITSET *, BITSET *, BITSET *, BITSET *, int, int *);
 
@@ -518,6 +522,8 @@ static bool qo_groupby_skip_runs_parallel (QO_PLAN * scan);
 static PT_NODE *qo_check_order_bound_agg (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
 static bool qo_query_reads_list_in_order (QO_ENV * env);
 static bool qo_check_orderby_skip_descending (QO_PLAN * plan);
+static PT_HINT_ENUM qo_plan_order_iss_direction (QO_PLAN * plan);
+static int qo_set_iss_hint_direction (QO_PLAN * plan, void *arg);
 static bool qo_check_skip_term (QO_ENV * env, BITSET visited_segs, QO_TERM * term, BITSET * visited_terms,
 				BITSET * cur_visited_terms);
 static bool qo_check_groupby_skip_descending (QO_PLAN * plan, PT_NODE * list);
@@ -997,8 +1003,12 @@ qo_having_column (QO_HAVING_ENV * henv, PT_NODE * agg)
   attr = pt_get_end_path_node (attr);
 
   node = lookup_node (attr, henv->env, &dummy);
-  if (node == NULL || (seg = lookup_seg (node, attr, henv->env)) == NULL || QO_SEG_PT_NODE (seg) == NULL
-      || QO_SEG_PT_NODE (seg)->info.name.histogram == NULL)
+  if (node == NULL || (seg = lookup_seg (node, attr, henv->env)) == NULL || QO_SEG_PT_NODE (seg) == NULL)
+    {
+      return NULL;
+    }
+  qo_seg_load_histogram (henv->env, seg);
+  if (QO_SEG_PT_NODE (seg)->info.name.histogram == NULL)
     {
       return NULL;
     }
@@ -1504,6 +1514,7 @@ qo_having_env_init (QO_HAVING_ENV * henv, QO_PLAN * plan, double group_size, dou
       henv->group_size = whole_group_size;
     }
 
+  qo_seg_load_histogram (henv->env, seg);
   if (QO_SEG_PT_NODE (seg)->info.name.histogram == NULL || !histogram_get_total_rows (QO_SEG_PT_NODE (seg), &rows)
       || rows <= 0.0)
     {
@@ -2305,15 +2316,15 @@ qo_unset_multi_range_optimization (QO_PLAN * plan, void *arg)
 }
 
 /*
- * qo_set_sort_limit_use_desc () - set the index scan of a SORT-LIMIT plan under a hash join descending when only its
- *				   reversed key order covers the ORDER BY
+ * qo_set_sort_limit_use_desc () - set the index scan of a SORT-LIMIT plan descending when only its reversed key order
+ *   covers the ORDER BY
+ *   return: void
+ *   plan(in): the chosen plan
  *
- * return: void
- * plan(in): the chosen plan
- *
- * note: qo_set_use_desc () decides the direction when the top plan reads its rows in the order of that scan. A hash
- *	 join keeps no order, so nothing above it decides, while the SORT-LIMIT plan below it still takes its first
- *	 rows in key order (make_sort_limit_proc ()).
+ * Reason:
+ *   - A SORT-LIMIT plan that skips its sort takes its first rows in key order wherever it stands in the plan
+ *     (add_sort_spec ()).
+ *   - qo_set_use_desc () decides the direction only when the top plan reads its rows in the order of that scan.
  */
 static void
 qo_set_sort_limit_use_desc (QO_PLAN * plan)
@@ -2321,45 +2332,39 @@ qo_set_sort_limit_use_desc (QO_PLAN * plan)
   QO_ENV *env = plan->info->env;
   QO_PLAN *subplan;
   PT_NODE *sort_list;
-  bool below_hash_join = false;
   bool is_index_w_prefix;
 
-  while (plan != NULL)
+  switch (plan->plan_type)
     {
-      switch (plan->plan_type)
+    case QO_PLANTYPE_FOLLOW:
+      qo_set_sort_limit_use_desc (plan->plan_un.follow.head);
+      break;
+
+    case QO_PLANTYPE_JOIN:
+      qo_set_sort_limit_use_desc (plan->plan_un.join.outer);
+      qo_set_sort_limit_use_desc (plan->plan_un.join.inner);
+      break;
+
+    case QO_PLANTYPE_SORT:
+      subplan = plan->plan_un.sort.subplan;
+      if (plan->plan_un.sort.sort_type != SORT_LIMIT || !(qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
+	  || (subplan->skip_orderby_opt != QO_PLAN_SKIP_ORDERBY_USE
+	      && subplan->skip_orderby_opt != QO_PLAN_SKIP_ORDERBY_CAN_USE))
 	{
-	case QO_PLANTYPE_FOLLOW:
-	  plan = plan->plan_un.follow.head;
+	  qo_set_sort_limit_use_desc (subplan);
 	  break;
-
-	case QO_PLANTYPE_JOIN:
-	  below_hash_join = below_hash_join || plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN;
-	  plan = plan->plan_un.join.outer;
-	  break;
-
-	case QO_PLANTYPE_SORT:
-	  subplan = plan->plan_un.sort.subplan;
-	  if (below_hash_join && plan->plan_un.sort.sort_type == SORT_LIMIT
-	      && (qo_is_iscan (subplan) || qo_is_iscan_from_orderby (subplan))
-	      && subplan->skip_orderby_opt == QO_PLAN_SKIP_ORDERBY_CAN_USE)
-	    {
-	      sort_list = qo_plan_compute_iscan_sort_list (subplan, NULL, &is_index_w_prefix, false);
-	      if (sort_list != NULL)
-		{
-		  if (!pt_sort_spec_cover (sort_list, QO_ENV_PT_TREE (env)->info.query.order_by))
-		    {
-		      subplan->plan_un.scan.index->head->use_descending = true;
-		    }
-		  parser_free_tree (QO_ENV_PARSER (env), sort_list);
-		}
-	      return;
-	    }
-	  plan = subplan;
-	  break;
-
-	default:
-	  return;
 	}
+
+      sort_list = qo_plan_compute_iscan_sort_list (subplan, NULL, &is_index_w_prefix, false);
+      if (sort_list != NULL && !pt_sort_spec_cover (sort_list, QO_ENV_PT_TREE (env)->info.query.order_by))
+	{
+	  subplan->plan_un.scan.index->head->use_descending = true;
+	}
+      parser_free_tree (QO_ENV_PARSER (env), sort_list);
+      break;
+
+    default:
+      break;
     }
 }
 
@@ -2400,8 +2405,11 @@ qo_unset_hint_use_desc_idx (QO_PLAN * plan, void *arg)
 	       * plan->info->env->pt_tree->info.query.q.select.hint |= PT_HINT_USE_IDX_DESC;
 	       */
 	    }
-	  else if (plan->plan_un.scan.index->head->orderby_skip || qo_is_index_mro_scan (plan))
+	  else if (plan->plan_un.scan.index->head->orderby_skip || plan->plan_un.scan.index->head->groupby_skip
+		   || qo_is_index_mro_scan (plan))
 	    {
+	      /* the plan skips a sort because the forward scan gives its order; the hint would reverse the scan and the
+	       * rows would come in the opposite order */
 	      if (plan->info->env != NULL)
 		{
 		  plan->info->env->pt_tree->info.query.q.select.hint &= ~PT_HINT_USE_IDX_DESC;
@@ -2524,7 +2532,8 @@ qo_top_plan_new (QO_PLAN * plan)
 		}
 	      else
 		{
-		  groupby_skip = pt_sort_spec_cover_groupby (parser, group_sort_list, group_by, tree);
+		  groupby_skip = (qo_plan_order_iss_direction (plan) != PT_HINT_INDEX_SS_DESC
+				  && pt_sort_spec_cover_groupby (parser, group_sort_list, group_by, tree));
 
 		  /* if index plan and can't skip group by, we search that maybe a descending scan can be used. */
 		  if (qo_is_interesting_order_scan (plan) && !groupby_skip)
@@ -2638,7 +2647,8 @@ qo_top_plan_new (QO_PLAN * plan)
 		      else if (!is_index_w_prefix && !tree->info.query.q.select.connect_by
 			       && !pt_has_analytic (parser, tree))
 			{
-			  orderby_skip = pt_sort_spec_cover (plan->iscan_sort_list, order_by);
+			  orderby_skip = (qo_plan_order_iss_direction (plan) != PT_HINT_INDEX_SS_DESC
+					  && pt_sort_spec_cover (plan->iscan_sort_list, order_by));
 
 			  /* try using a reverse scan; not under a merge join that reads an index scan in ascending order */
 			  if (!orderby_skip && !qo_plan_has_sorted_mjoin_input (plan))
@@ -3662,7 +3672,8 @@ qo_iscan_sort_segs (QO_PLAN * plan, int *seg_idxs, int max)
 
   if (!qo_index_keeps_asc_key_order (env, node, index_entryp) || qo_is_index_loose_scan (plan)
       || plan->multi_range_opt_use == PLAN_MULTI_RANGE_OPT_USE
-      || !bitset_is_empty (&(plan->plan_un.scan.multi_col_range_segs)))
+      || !bitset_is_empty (&(plan->plan_un.scan.multi_col_range_segs))
+      || qo_iss_hint_direction (plan) == PT_HINT_INDEX_SS_DESC)
     {
       return 0;
     }
@@ -7522,7 +7533,7 @@ qo_plan_is_groupby_skip_candidate (QO_PLAN * plan)
     }
 
   /* ascending only: qo_top_plan_new () tries a descending scan for a plan that is a scan itself, not for a join */
-  if (!is_index_w_prefix)
+  if (!is_index_w_prefix && qo_plan_order_iss_direction (plan) != PT_HINT_INDEX_SS_DESC)
     {
       groupby_skip = pt_sort_spec_cover_groupby (parser, group_sort_list, group_by, tree);
     }
@@ -15531,96 +15542,358 @@ wrapup:
 }
 
 /*
- * planner_nodeset_join_cost () -
- *   return:
+ * planner_index_probe_cost () - I/O cost to find the rows of a node by an index, once per row of the nodes joined
+ *   return: cost, or DBL_MAX when the nodes joined give no key of an index of the node
  *   planner(in):
- *   nodeset(in):
+ *   node(in): node that is not joined yet
+ *   joined_nodes(in):
+ *   rows(in): rows of the join of joined_nodes
+ *
+ * Note: the pages are those of the inner index scan in qo_nljoin_cost (), except that an index that covers the node is
+ *	 charged the heap pages too.
  */
 static double
-planner_nodeset_join_cost (QO_PLANNER * planner, BITSET * nodeset)
+planner_index_probe_cost (QO_PLANNER * planner, QO_NODE * node, BITSET * joined_nodes, double rows)
 {
-  int i;
-  BITSET_ITERATOR bi;
-  QO_NODE *node;
-  QO_INFO *info;
-  QO_PLAN *plan, *subplan;
-  double total_cost, objects, result_size, pages;
+  QO_NODE_INDEX *node_index = QO_NODE_INDEXES (node);
+  double min_cost = DBL_MAX;
+  BITSET other_nodes;
 
-  total_cost = 0.0;		/* init */
-
-  for (i = bitset_iterate (nodeset, &bi); i != -1; i = bitset_next_member (&bi))
+  if (node_index == NULL || (QO_NODE_IS_CLASS_HIERARCHY (node) && !QO_NODE_IS_CLASS_PARTITIONED (node)))
     {
+      return DBL_MAX;
+    }
 
-      node = QO_ENV_NODE (planner->env, i);
-      info = planner->node_info[QO_NODE_IDX (node)];
+  bitset_init (&other_nodes, planner->env);
 
-      plan = qo_find_best_plan_on_info (info, QO_UNORDERED, 1.0);
+  for (int i = 0; i < QO_NI_N (node_index); i++)
+    {
+      QO_NODE_INDEX_ENTRY *entry = QO_NI_ENTRY (node_index, i);
+      QO_INDEX_ENTRY *index = entry->head;
+      double selectivity = 1.0;
+      bool has_join_key = false;
 
-      if (plan == NULL)
-	{			/* something wrong */
-	  continue;		/* give up */
+      if (index->force < 0)
+	{
+	  continue;
 	}
 
-      objects = (plan->info)->cardinality;
-      /* TCARD-based lookahead: filtered rows x measured pages-per-row (TCARD/NCARD).
-       * Uses measured disk-page statistics instead of the estimated tuple width
-       * (projected_size), which is fragile to width-estimation errors. */
-      if (QO_NODE_NCARD (node) > 0)
+      for (int col = 0; col < index->nsegs && index->seg_idxs[col] != -1; col++)
 	{
-	  result_size = objects * (double) QO_NODE_TCARD (node) / (double) QO_NODE_NCARD (node);
-	  pages = MAX (1.0, result_size);
-	}
-      else
-	{
-	  pages = 0.0;
-	}
+	  double col_selectivity = 1.0;
+	  bool found = false;
+	  BITSET_ITERATOR bi;
 
-      /* apply join cost; add to the total cost */
-      total_cost += pages;
-
-      /* TODO: Consider the priority of hints */
-      if (QO_NODE_HINT (node) & (PT_HINT_USE_IDX | PT_HINT_USE_NL))
-	{
-	  /* join hint: force idx-join, nl-join */
-	}
-      else if (!(QO_NODE_HINT (node) & PT_HINT_NO_USE_HASH) && (QO_NODE_HINT (node) & PT_HINT_USE_HASH))
-	{
-	  /* join hint: force hash-join */
-	}
-      else if (QO_NODE_HINT (node) & PT_HINT_USE_MERGE)
-	{
-	  /* join hint: force m-join */
-	  if (plan->plan_type == QO_PLANTYPE_SORT)
+	  for (int t = bitset_iterate (&index->terms, &bi); t != -1; t = bitset_next_member (&bi))
 	    {
-	      subplan = plan->plan_un.sort.subplan;
-	    }
-	  else
-	    {
-	      subplan = plan;
-	    }
+	      QO_TERM *term = QO_ENV_TERM (planner->env, t);
+	      bool is_key = false;
 
-	  objects = (subplan->info)->cardinality;
-	  result_size = objects * (double) (subplan->info)->projected_size;
-	  pages = result_size / (double) IO_PAGESIZE;
-	  pages = MAX (1.0, pages);
+	      if (!QO_TERM_IS_FLAGED (term, QO_TERM_EQUAL_OP) || QO_TERM_CLASS (term) == QO_TC_DUMMY_JOIN)
+		{
+		  continue;
+		}
+	      for (int k = 0; k < term->can_use_index && !is_key; k++)
+		{
+		  is_key = QO_SEG_IDX (term->index_seg[k]) == index->seg_idxs[col];
+		}
+	      if (!is_key)
+		{
+		  continue;
+		}
 
-	  /* apply merge cost; add to the total cost */
-	  if (plan->plan_type == QO_PLANTYPE_SORT)
-	    {
-	      /* already apply inner cost: apply only outer cost */
-	      total_cost += pages;
+	      bitset_assign (&other_nodes, &(QO_TERM_NODES (term)));
+	      bitset_remove (&other_nodes, QO_NODE_IDX (node));
+	      if (bitset_subset (joined_nodes, &other_nodes))
+		{
+		  found = true;
+		  col_selectivity = MIN (col_selectivity, QO_TERM_SELECTIVITY (term));
+		  has_join_key = has_join_key || !bitset_is_empty (&other_nodes);
+		}
 	    }
-	  else
+	  if (!found)
 	    {
-	      /* do guessing: apply outer, inner cost */
-	      total_cost += pages * 2.0;
+	      break;
 	    }
+	  selectivity *= col_selectivity;
 	}
-      else
+
+      if (has_join_key)
 	{
-	  /* fall through */
+	  const double fetch_rows = rows * MAX (1.0, selectivity * (double) QO_NODE_NCARD (node));
+	  const double pages = (qo_mackert_lohman_pages ((double) QO_NODE_TCARD (node), fetch_rows)
+				+ qo_mackert_lohman_pages ((double) entry->cum_stats.pages, fetch_rows));
+
+	  min_cost = MIN (min_cost, pages * QO_COST_RANDOM_PAGE);
 	}
     }
+
+  bitset_delset (&other_nodes);
+
+  return min_cost;
+}
+
+/*
+ * planner_next_joined_node () - the node that a join term connects to the nodes joined and that leaves the fewest rows
+ *   return: node, or NULL when no node is connected
+ *   planner(in):
+ *   joined_nodes(in):
+ *   nodeset(in): nodes that are not joined yet
+ *   rows(in/out): rows of the join of joined_nodes; those with the node returned
+ */
+static QO_NODE *
+planner_next_joined_node (QO_PLANNER * planner, BITSET * joined_nodes, BITSET * nodeset, double *rows)
+{
+  QO_NODE *next_node = NULL;
+  double next_rows = DBL_MAX;
+  BITSET other_nodes;
+  BITSET_ITERATOR bi;
+
+  bitset_init (&other_nodes, planner->env);
+
+  for (int i = bitset_iterate (nodeset, &bi); i != -1; i = bitset_next_member (&bi))
+    {
+      QO_NODE *node = QO_ENV_NODE (planner->env, i);
+      double selectivity = 1.0, matches, node_rows;
+      bool is_connected = false;
+
+      for (int t = 0; t < (signed) planner->T; t++)
+	{
+	  QO_TERM *term = &planner->term[t];
+
+	  if (QO_TERM_CLASS (term) != QO_TC_JOIN || !BITSET_MEMBER (QO_TERM_NODES (term), i))
+	    {
+	      continue;
+	    }
+	  bitset_assign (&other_nodes, &(QO_TERM_NODES (term)));
+	  bitset_remove (&other_nodes, i);
+	  if (!bitset_is_empty (&other_nodes) && bitset_subset (joined_nodes, &other_nodes))
+	    {
+	      /* the most selective term only: the others may follow from it (a = b and b = c give a = c) */
+	      is_connected = true;
+	      selectivity = MIN (selectivity, QO_TERM_SELECTIVITY (term));
+	    }
+	}
+      if (!is_connected)
+	{
+	  continue;
+	}
+
+      /* the rows of the node that match a row joined, on average */
+      matches = planner->node_info[i]->cardinality * selectivity;
+      switch (QO_NODE_PT_JOIN_TYPE (node))
+	{
+	case PT_JOIN_SEMI:
+	  node_rows = *rows * MIN (1.0, matches);
+	  break;
+	case PT_JOIN_ANTI:
+	  node_rows = *rows * (1.0 - MIN (1.0, matches));
+	  break;
+	case PT_JOIN_LEFT_OUTER:
+	  node_rows = *rows * MAX (1.0, matches);
+	  break;
+	case PT_JOIN_RIGHT_OUTER:
+	  node_rows = MAX (*rows * matches, planner->node_info[i]->cardinality);
+	  break;
+	default:
+	  node_rows = *rows * matches;
+	  break;
+	}
+      node_rows = MAX (1.0, node_rows);
+      if (next_node == NULL || node_rows < next_rows)
+	{
+	  next_node = node;
+	  next_rows = node_rows;
+	}
+    }
+
+  if (next_node != NULL)
+    {
+      *rows = next_rows;
+    }
+
+  bitset_delset (&other_nodes);
+
+  return next_node;
+}
+
+/*
+ * planner_node_join_cost () - cost to join a node by reading it whole
+ *   return:
+ *   planner(in):
+ *   node(in):
+ */
+static double
+planner_node_join_cost (QO_PLANNER * planner, QO_NODE * node)
+{
+  QO_INFO *info = planner->node_info[QO_NODE_IDX (node)];
+  QO_PLAN *plan, *subplan;
+  double total_cost = 0.0, objects, result_size, pages;
+
+  plan = qo_find_best_plan_on_info (info, QO_UNORDERED, 1.0);
+
+  if (plan == NULL)
+    {
+      return 0.0;		/* something wrong; give up */
+    }
+
+  objects = (plan->info)->cardinality;
+  /* TCARD-based lookahead: filtered rows x measured pages-per-row (TCARD/NCARD).
+   * Uses measured disk-page statistics instead of the estimated tuple width
+   * (projected_size), which is fragile to width-estimation errors. */
+  if (QO_NODE_NCARD (node) > 0)
+    {
+      result_size = objects * (double) QO_NODE_TCARD (node) / (double) QO_NODE_NCARD (node);
+      pages = MAX (1.0, result_size);
+    }
+  else
+    {
+      pages = 0.0;
+    }
+
+  /* apply join cost; add to the total cost */
+  total_cost += pages;
+
+  /* TODO: Consider the priority of hints */
+  if (QO_NODE_HINT (node) & (PT_HINT_USE_IDX | PT_HINT_USE_NL))
+    {
+      /* join hint: force idx-join, nl-join */
+    }
+  else if (!(QO_NODE_HINT (node) & PT_HINT_NO_USE_HASH) && (QO_NODE_HINT (node) & PT_HINT_USE_HASH))
+    {
+      /* join hint: force hash-join */
+    }
+  else if (QO_NODE_HINT (node) & PT_HINT_USE_MERGE)
+    {
+      /* join hint: force m-join */
+      if (plan->plan_type == QO_PLANTYPE_SORT)
+	{
+	  subplan = plan->plan_un.sort.subplan;
+	}
+      else
+	{
+	  subplan = plan;
+	}
+
+      objects = (subplan->info)->cardinality;
+      result_size = objects * (double) (subplan->info)->projected_size;
+      pages = result_size / (double) IO_PAGESIZE;
+      pages = MAX (1.0, pages);
+
+      /* apply merge cost; add to the total cost */
+      if (plan->plan_type == QO_PLANTYPE_SORT)
+	{
+	  /* already apply inner cost: apply only outer cost */
+	  total_cost += pages;
+	}
+      else
+	{
+	  /* do guessing: apply outer, inner cost */
+	  total_cost += pages * 2.0;
+	}
+    }
+  else
+    {
+      /* fall through */
+    }
+
+  return total_cost;
+}
+
+/*
+ * planner_node_scan_join_cost () - cost to join a node that no index finds from the nodes joined
+ *   return:
+ *   planner(in):
+ *   node(in):
+ *   rows(in): rows of the join it is added to
+ *
+ * Note: it is read once and joined by hashing, or read again for each row, the cheaper. The prices are those of the
+ *	 plan of the node and of qo_hjoin_cost (), the smaller input built. What the plan does once, as making the
+ *	 list of a derived table, is charged once.
+ */
+static double
+planner_node_scan_join_cost (QO_PLANNER * planner, QO_NODE * node, double rows)
+{
+  QO_PLAN *plan = qo_find_best_plan_on_info (planner->node_info[QO_NODE_IDX (node)], QO_UNORDERED, 1.0);
+  double fixed_cost, variable_cost, node_rows, hash_cost;
+
+  if (plan == NULL)
+    {
+      return 0.0;		/* something wrong; give up */
+    }
+
+  fixed_cost = plan->fixed_cpu_cost + plan->fixed_io_cost;
+  variable_cost = plan->variable_cpu_cost + plan->variable_io_cost;
+  node_rows = (plan->info)->cardinality;
+  hash_cost = (fixed_cost + variable_cost
+	       + (MIN (rows, node_rows) * HJ_BUILD_CPU_OVERHEAD_FACTOR
+		  + MAX (rows, node_rows) * HJ_PROBE_CPU_OVERHEAD_FACTOR) * QO_CPU_WEIGHT + HJ_MEM_ALLOC_CONSTANT);
+
+  return MIN (fixed_cost + rows * variable_cost, hash_cost);
+}
+
+/*
+ * planner_nodeset_join_cost () - cost to join the nodes that the partial join search did not reach
+ *   return:
+ *   planner(in):
+ *   joined_info(in): the join they are added to
+ *   nodeset(in):
+ *
+ * Note: they are added one by one, each by reading it whole or by an index with the keys of the rows joined before it,
+ *	 the cheaper. Charging a big table for all of its pages where a few rows look it up made the search drop the join
+ *	 orders that keep it for the end. A node that no index finds is charged for the join that takes it
+ *	 (planner_node_scan_join_cost ()): its pages alone are far less than that join costs, and with the nodes that
+ *	 an index finds made cheap, the search kept such a node for the end.
+ */
+static double
+planner_nodeset_join_cost (QO_PLANNER * planner, QO_INFO * joined_info, BITSET * nodeset)
+{
+  double total_cost = 0.0;
+  double rows = MAX (1.0, joined_info->cardinality);
+  BITSET joined_nodes, rest_nodes;
+
+  bitset_init (&joined_nodes, planner->env);
+  bitset_init (&rest_nodes, planner->env);
+  bitset_assign (&joined_nodes, &joined_info->nodes);
+  bitset_assign (&rest_nodes, nodeset);
+
+  while (!bitset_is_empty (&rest_nodes))
+    {
+      const double outer_rows = rows;
+      QO_NODE *node = planner_next_joined_node (planner, &joined_nodes, &rest_nodes, &rows);
+      double cost;
+
+      if (node != NULL)
+	{
+	  cost = planner_node_join_cost (planner, node);
+	  if (!(QO_NODE_HINT (node) & (PT_HINT_USE_HASH | PT_HINT_USE_MERGE)))
+	    {
+	      const double probe_cost = planner_index_probe_cost (planner, node, &joined_nodes, outer_rows);
+
+	      if (probe_cost == DBL_MAX)
+		{
+		  cost = MAX (cost, planner_node_scan_join_cost (planner, node, outer_rows));
+		}
+	      else
+		{
+		  cost = MIN (cost, probe_cost);
+		}
+	    }
+	}
+      else
+	{
+	  /* not connected to the others */
+	  node = QO_ENV_NODE (planner->env, bitset_first_member (&rest_nodes));
+	  cost = planner_node_join_cost (planner, node);
+	}
+
+      total_cost += cost;
+      bitset_add (&joined_nodes, QO_NODE_IDX (node));
+      bitset_remove (&rest_nodes, QO_NODE_IDX (node));
+    }
+
+  bitset_delset (&joined_nodes);
+  bitset_delset (&rest_nodes);
 
   return total_cost;
 }
@@ -15762,7 +16035,7 @@ planner_permutate (QO_PLANNER * planner, QO_PARTITION * partition, PT_HINT_ENUM 
 	  /* apply rest nodes's cost */
 	  bitset_assign (&rest_nodes, remaining_nodes);
 	  bitset_difference (&rest_nodes, &(best_info->nodes));
-	  best_cost += planner_nodeset_join_cost (planner, &rest_nodes);
+	  best_cost += planner_nodeset_join_cost (planner, best_info, &rest_nodes);
 
 	  if (prev_best_cost == -1.0	/* the first time */
 	      || best_cost < prev_best_cost)
@@ -16944,6 +17217,7 @@ qo_finalize_best_plan (QO_PLANNER * planner, QO_PLAN * plan)
       qo_set_use_desc (plan);
     }
   qo_set_sort_limit_use_desc (plan);
+  (void) qo_walk_plan_tree (plan, qo_set_iss_hint_direction, NULL);
 
   tree = QO_ENV_PT_TREE (planner->env);
   assert (tree != NULL);
@@ -20943,6 +21217,68 @@ qo_order_by_skip_plans_cmp (QO_PLAN * a, QO_PLAN * b)
 }
 
 /*
+ * qo_plan_order_iss_direction () - the direction an INDEX_SS_ASC or INDEX_SS_DESC hint fixes for the scan whose key
+ *				    order the plan returns its rows in
+ *   return: PT_HINT_INDEX_SS_ASC, PT_HINT_INDEX_SS_DESC or PT_HINT_NONE
+ *   plan(in): a plan
+ *
+ * Note: follows the plan down to its scan as qo_plan_compute_iscan_sort_list () does. A skip of the ORDER BY or the
+ *	 GROUP BY must not need the other direction.
+ */
+static PT_HINT_ENUM
+qo_plan_order_iss_direction (QO_PLAN * plan)
+{
+  while (plan != NULL && plan->plan_type != QO_PLANTYPE_SCAN)
+    {
+      switch (plan->plan_type)
+	{
+	case QO_PLANTYPE_FOLLOW:
+	  plan = plan->plan_un.follow.head;
+	  break;
+
+	case QO_PLANTYPE_JOIN:
+	  plan = (plan->plan_un.join.join_method == QO_JOINMETHOD_HASH_JOIN) ? NULL : plan->plan_un.join.outer;
+	  break;
+
+	case QO_PLANTYPE_SORT:
+	  plan = plan->plan_un.sort.subplan;
+	  break;
+
+	default:
+	  plan = NULL;
+	  break;
+	}
+    }
+
+  return qo_iss_hint_direction (plan);
+}
+
+/*
+ * qo_set_iss_hint_direction () - qo_walk_plan_tree () function that turns an index skip scan the way its
+ *				  INDEX_SS_ASC or INDEX_SS_DESC hint asks
+ *   return: NO_ERROR
+ *   plan(in): a scan of the chosen plan
+ *   arg(in): not used
+ */
+static int
+qo_set_iss_hint_direction (QO_PLAN * plan, void *arg)
+{
+  PT_HINT_ENUM direction = qo_iss_hint_direction (plan);
+  QO_INDEX_ENTRY *index_entryp;
+
+  if (direction != PT_HINT_NONE)
+    {
+      /* a class hierarchy scan has an entry for each class, and every class must scan the same way */
+      for (index_entryp = plan->plan_un.scan.index->head; index_entryp != NULL; index_entryp = index_entryp->next)
+	{
+	  index_entryp->use_descending = (direction == PT_HINT_INDEX_SS_DESC);
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
  * qo_check_orderby_skip_descending - checks whether an index plan will
  *	    skip order by if its columns changes their direction.
  *   return:  true or false
@@ -20979,7 +21315,8 @@ qo_check_orderby_skip_descending (QO_PLAN * plan)
       return false;
     }
 
-  if (tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC)
+  if ((tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC)
+      || qo_plan_order_iss_direction (plan) == PT_HINT_INDEX_SS_ASC)
     {
       return false;
     }
@@ -21156,7 +21493,8 @@ qo_check_groupby_skip_descending (QO_PLAN * plan, PT_NODE * list)
       return false;
     }
 
-  if (tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC)
+  if ((tree->info.query.q.select.hint & PT_HINT_NO_IDX_DESC)
+      || qo_plan_order_iss_direction (plan) == PT_HINT_INDEX_SS_ASC)
     {
       return false;
     }
@@ -21588,6 +21926,13 @@ qo_plan_is_orderby_skip_candidate (QO_PLAN * plan)
   statement = QO_ENV_PT_TREE (env);
   order_by = statement->info.query.order_by;
 
+  /* if we have group by, we do not skip the order by (see qo_top_plan_new ()) */
+  if (statement->info.query.q.select.group_by != NULL)
+    {
+      is_orderby_skip = false;
+      goto cleanup;
+    }
+
   if (plan->iscan_sort_list == NULL)
     {
       plan->iscan_sort_list = qo_plan_compute_iscan_sort_list (plan, NULL, &is_prefix, false);
@@ -21600,7 +21945,8 @@ qo_plan_is_orderby_skip_candidate (QO_PLAN * plan)
       goto cleanup;
     }
 
-  is_orderby_skip = pt_sort_spec_cover (plan->iscan_sort_list, order_by);
+  is_orderby_skip = (qo_plan_order_iss_direction (plan) != PT_HINT_INDEX_SS_DESC
+		     && pt_sort_spec_cover (plan->iscan_sort_list, order_by));
   if (!is_orderby_skip)
     {
       /* verify descending */
@@ -21844,6 +22190,11 @@ qo_plan_scan_print_json (QO_PLAN * plan)
       if (!natural_desc_index && (QO_ENV_PT_TREE (plan->info->env)->info.query.q.select.hint & PT_HINT_USE_IDX_DESC))
 	{
 	  trace_json_object_set_new (scan, "desc_index forced", trace_json_true ());
+	}
+
+      if (qo_is_index_iss_scan (plan))
+	{
+	  trace_json_object_set_new (scan, "iss", trace_json_true ());
 	}
 
       if (qo_is_index_loose_scan (plan))
@@ -22207,6 +22558,12 @@ qo_plan_scan_print_text (FILE * fp, QO_PLAN * plan, int indent)
       if (!natural_desc_index && (QO_ENV_PT_TREE (plan->info->env)->info.query.q.select.hint & PT_HINT_USE_IDX_DESC))
 	{
 	  fprintf (fp, "%sdesc_index forced: true", first ? "" : ", ");
+	  first = false;
+	}
+
+      if (qo_is_index_iss_scan (plan))
+	{
+	  fprintf (fp, "%siss: true", first ? "" : ", ");
 	  first = false;
 	}
 

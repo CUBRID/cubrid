@@ -331,6 +331,7 @@ extern int histogram_build_multi_by_reservoir_request (OID * class_oid, int attr
 						       INT64 * out_pages_seen = NULL, INT64 * out_pages_kept = NULL,
 						       CLASS_ATTR_NDV * out_parts = NULL);
 extern int stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provided_ndv = NULL);
+extern int stats_update_new_index_statistics (OID * class_oid);
 extern int stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_start_msec);
 extern int update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip_mops, int n_skip,
 					     INT64 run_start_msec);
@@ -439,6 +440,7 @@ extern int es_posix_rename_file (const char *src_path, const char *metaname, cha
 extern off_t es_posix_get_file_size (const char *path);
 
 extern int locator_upgrade_instances_domain (OID * class_oid, int attribute_id, bool check_only);
+extern int locator_relocate_lobs (OID * class_oid);
 extern int boot_get_server_locales (LANG_COLL_COMPAT ** server_collations, LANG_LOCALE_COMPAT ** server_locales,
 				    int *server_coll_cnt, int *server_locales_cnt);
 extern int boot_get_server_timezone_checksum (char *timezone_checksum);
@@ -503,8 +505,8 @@ extern int flashback_get_loginfo (int trid, char *user, OID * classlist, int num
 				  int *invalid_class_idx);
 
 /* PL/CSQL */
-EXPORT_IMPORT extern int plcsql_transfer_file (const PLCSQL_COMPILE_REQUEST & compile_request,
-					       PLCSQL_COMPILE_RESPONSE & compile_response);
+EXPORT_IMPORT extern int plcsql_compile (const PLCSQL_COMPILE_REQUEST & compile_request,
+					 PLCSQL_COMPILE_RESPONSE & compile_response);
 EXPORT_IMPORT extern int pl_call (const cubpl::pl_signature & sig,
 				  const std::vector < std::reference_wrapper < DB_VALUE >> &args,
 				  std::vector < DB_VALUE > &out_args, DB_VALUE & result);

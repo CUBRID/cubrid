@@ -271,7 +271,6 @@ namespace cubthread
 
       // entries
       entry *m_all_entries;
-      char *m_private_heap_area;	// LEA_HEAP_BASE_SIZE bytes for each entry
       // entry pool
       entry_dispatcher *m_entry_dispatcher;
       // available entries count
