@@ -1085,7 +1085,6 @@ namespace cubconn::master
 		new_ctx->m_conn = cubmem::alloc_new<css_conn_entry> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
 		if (new_ctx->m_conn == nullptr)
 		  {
-		    css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
 		    css_shutdown_socket (new_fd);
 		    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 		    return result::RefuseConnection;
