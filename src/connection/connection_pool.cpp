@@ -83,8 +83,27 @@ namespace cubconn::connection
       }
     catch (const std::bad_alloc &)
       {
+	/* release m_mutex before joining coordinator, and send SHUTDOWN directly without css_Shutdown_timeout */
+	this->release_resource ();
+	for (auto &w : m_workers)
+	  {
+	    if (w)
+	      {
+		worker::message request;
+		request.type = worker::message_type::SHUTDOWN;
+		(void) w->enqueue_and_notify (worker::queue_type::IMMEDIATE, std::move (request));
+	      }
+	  }
 	m_workers.clear ();
-	m_coordinator.reset ();
+	if (m_coordinator)
+	  {
+	    coordinator::message request;
+	    request.type = coordinator::message_type::SHUTDOWN;
+	    m_coordinator->enqueue (std::move (request));
+	    (void) m_coordinator->notify ();
+	    m_coordinator.reset ();
+	  }
+	this->lock_resource ();
 	this->finalize_freelist ();
 	this->release_resource ();
 
