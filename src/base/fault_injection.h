@@ -110,6 +110,8 @@ typedef enum
   FI_TEST_BTREE_LOAD_ONLINE_PREPARE_BAD_ALLOC = 300068,	/* where a task sorts its batch */
   FI_TEST_BTREE_CAPACITY_TASK_ALLOC_FAIL = 300069,	/* every task of a parallel index capacity but the first */
   FI_TEST_BTREE_CAPACITY_WORKER_BAD_ALLOC = 300070,	/* in each worker, at the first child it takes */
+  FI_TEST_BTREE_LOAD_ONLINE_EXPR_BAD_ALLOC = 300071,	/* where the main thread evaluates the filter, or without one makes
+							 * the key, while workers run */
 
   /* QUERY MANAGER (start number is 400000) */
   FI_TEST_QUERY_DELETE_SUBCLASS_LOB_READ_HOLD = 400000,	/* hold a DELETE between the read of a subclass row's LOB

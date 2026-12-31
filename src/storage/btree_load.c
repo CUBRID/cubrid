@@ -56,6 +56,9 @@
 #include "stream_to_xasl.h"
 #include "thread_manager.hpp"
 #include "thread_entry_task.hpp"
+#if defined (SERVER_MODE)
+#include "thread_task_exception.hpp"
+#endif /* SERVER_MODE */
 #include "xserver_interface.h"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
@@ -7799,6 +7802,18 @@ error:
 // Refer to src/parser/csql_grammar.y:19872
 REGISTER_WORKERPOOL (online_index, []() { return 16; });
 
+/* run f (), which evaluates an expression of the index, and turn an exception that it lets out into an error code */
+template <typename F>
+static int
+online_index_eval (THREAD_ENTRY * thread_p, F && f)
+{
+#if defined (SERVER_MODE)
+  return cubthread::catch_task_exception (*thread_p, std::forward<F> (f));
+#else /* !SERVER_MODE */
+  return cubmem::catch_alloc_error (std::forward<F> (f));
+#endif /* !SERVER_MODE */
+}
+
 static int
 online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids, OID * class_oids, int n_classes,
 		      int *attrids, int n_attrs, FUNCTION_INDEX_INFO func_idx_info,
@@ -7906,7 +7921,18 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	      break;
 	    }
 
-	  eval_res = (*filter_eval_fnc) (thread_p, filter_pred->pred, NULL, &cur_oid);
+	  /* an exception of the expression must not pass the end of the pool below: the running tasks use this frame */
+	  ret = online_index_eval (thread_p, [&] {
+	      if (tasks_started > 0 && FI_TEST (thread_p, FI_TEST_BTREE_LOAD_ONLINE_EXPR_BAD_ALLOC, 0) != NO_ERROR)
+		{
+		  throw std::bad_alloc ();
+		}
+	      eval_res = (*filter_eval_fnc) (thread_p, filter_pred->pred, NULL, &cur_oid);
+	    });
+	  if (ret != NO_ERROR)
+	    {
+	      break;
+	    }
 	  if (eval_res == V_ERROR)
 	    {
 	      ret = ER_FAILED;
@@ -7919,8 +7945,20 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 	}
 
 /* Generate the key : provide key_type domain - needed for compares during sort */
-      p_dbvalue = heap_attrinfo_generate_key (thread_p, n_attrs, &attrids[attr_offset], p_prefix_length, attr_info,
-					      &cur_record, &dbvalue, aligned_midxkey_buf, p_func_idx_info, key_type, &cur_oid);
+      ret = online_index_eval (thread_p, [&] {
+	  if (filter_pred == NULL && tasks_started > 0
+	      && FI_TEST (thread_p, FI_TEST_BTREE_LOAD_ONLINE_EXPR_BAD_ALLOC, 0) != NO_ERROR)
+	    {
+	      throw std::bad_alloc ();
+	    }
+	  p_dbvalue = heap_attrinfo_generate_key (thread_p, n_attrs, &attrids[attr_offset], p_prefix_length, attr_info,
+						  &cur_record, &dbvalue, aligned_midxkey_buf, p_func_idx_info, key_type,
+						  &cur_oid);
+	});
+      if (ret != NO_ERROR)
+	{
+	  break;
+	}
       if (p_dbvalue == NULL)
 	{
 	  ret = ER_FAILED;

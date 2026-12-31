@@ -109,6 +109,7 @@ FI_TEST_ITEM fi_Test_array[] = {
   {FI_TEST_BTREE_LOAD_ONLINE_PREPARE_BAD_ALLOC, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_BTREE_CAPACITY_TASK_ALLOC_FAIL, fi_handler_fail, FI_INIT_STATE},
   {FI_TEST_BTREE_CAPACITY_WORKER_BAD_ALLOC, fi_handler_fail, FI_INIT_STATE},
+  {FI_TEST_BTREE_LOAD_ONLINE_EXPR_BAD_ALLOC, fi_handler_fail, FI_INIT_STATE},
   /* DBLINK 2PC recovery test: deterministic exit at specific protocol step */
   {FI_TEST_DBLINK_2PC_CRASH_BEFORE_1, fi_handler_exit, FI_INIT_STATE},
   {FI_TEST_DBLINK_2PC_CRASH_BETWEEN_1_2, fi_handler_exit, FI_INIT_STATE},
