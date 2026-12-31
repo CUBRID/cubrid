@@ -1858,8 +1858,7 @@ qfile_tpl_descr_col_src (QFILE_TUPLE_DESCRIPTOR * tuple_descr_p, int n)
 #if defined (SERVER_MODE)
       if (tuple_descr_p->heap_id == 0)
 	{
-	  HL_HEAPID req_hid = db_get_request_heap ();
-	  tuple_descr_p->heap_id = (req_hid != 0) ? req_hid : shmem_get_heap_id (SHMEM_ID_LIST_CACHE);
+	  tuple_descr_p->heap_id = shmem_get_heap_id (SHMEM_ID_LIST_CACHE);
 	}
       QFILE_TUPLE_COL_SRC *src = (QFILE_TUPLE_COL_SRC *) memseg_realloc (tuple_descr_p->heap_id, tuple_descr_p->col_src,
 									 n * sizeof (QFILE_TUPLE_COL_SRC));
@@ -1896,8 +1895,7 @@ qfile_tpl_descr_alloc_values (QFILE_TUPLE_DESCRIPTOR * tuple_descr_p, int n)
 #if defined (SERVER_MODE)
   if (tuple_descr_p->heap_id == 0)
     {
-      HL_HEAPID req_hid = db_get_request_heap ();
-      tuple_descr_p->heap_id = (req_hid != 0) ? req_hid : shmem_get_heap_id (SHMEM_ID_LIST_CACHE);
+      tuple_descr_p->heap_id = shmem_get_heap_id (SHMEM_ID_LIST_CACHE);
     }
   tuple_descr_p->f_valp = (DB_VALUE **) memseg_alloc (tuple_descr_p->heap_id, size);
 #else

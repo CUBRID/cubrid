@@ -76,8 +76,8 @@ struct internal_lob_reader
   DB_BIGINT total_bytes = 0;   /* physical payload bytes to expose */
   DB_BIGINT total_read = 0;
   bool opened = false;
-  cubmem::vector<char> unit_plain { cubmem::req_heap_id (SHMEM_ID_FILE_MGR) };	/* the unit being handed out, decoded */
-  cubmem::vector<char> unit_stored { cubmem::req_heap_id (SHMEM_ID_FILE_MGR) };	/* its stored bytes while they are decoded */
+  cubmem::vector<char> unit_plain { shmem_heap_id (SHMEM_ID_FILE_MGR) };	/* the unit being handed out, decoded */
+  cubmem::vector<char> unit_stored { shmem_heap_id (SHMEM_ID_FILE_MGR) };	/* its stored bytes while they are decoded */
   int unit_length = 0;
   int unit_position = 0;
 };
