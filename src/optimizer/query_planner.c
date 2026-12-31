@@ -439,6 +439,7 @@ static bool qo_terms_may_wait (QO_ENV * env, BITSET * terms);
 static int qo_iss_join_start_col (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET * indexable_terms);
 static double qo_scan_key_list_len (QO_PLAN * plan, bool * known);
 static bool qo_iss_auto_allowed (QO_PLAN * plan);
+static bool qo_iss_groups_are_large (QO_NODE * node, QO_ATTR_CUM_STATS * stats, int ncols, double list_len);
 static int qo_index_seg_terms (QO_INDEX_ENTRY * index_entry, int start_column, BITSET * seg_terms);
 static int qo_generate_loose_index_scan (QO_INFO *, QO_NODE *, QO_NODE_INDEX_ENTRY *);
 static int qo_generate_sort_limit_plan (QO_ENV *, QO_INFO *, QO_PLAN *);
@@ -4105,24 +4106,35 @@ qo_scan_key_list_len (QO_PLAN * plan, bool * known)
 static bool
 qo_iss_auto_allowed (QO_PLAN * plan)
 {
-  QO_ATTR_CUM_STATS *stats = &(plan->plan_un.scan.index->cum_stats);
-  int k = plan->plan_un.scan.iss_ncols;
-  double list_len, groups;
+  double list_len;
   bool known;
 
-  if (k < 1 || stats->pkeys == NULL || stats->pkeys_size < k || stats->pkeys[k - 1] < 1 || stats->leafs < 1
-      || QO_NODE_NCARD (plan->plan_un.scan.node) <= 0)
-    {
-      return false;
-    }
-
   list_len = qo_scan_key_list_len (plan, &known);
-  if (!known)
+
+  return known && qo_iss_groups_are_large (plan->plan_un.scan.node, &(plan->plan_un.scan.index->cum_stats),
+					   plan->plan_un.scan.iss_ncols, list_len);
+}
+
+/*
+ * qo_iss_groups_are_large () - whether the groups of the leading index columns are large enough to skip through
+ *   return: false without statistics too
+ *   node(in):
+ *   stats(in): statistics of the index
+ *   ncols(in): number of the leading columns
+ *   list_len(in): number of keys read in each group
+ */
+static bool
+qo_iss_groups_are_large (QO_NODE * node, QO_ATTR_CUM_STATS * stats, int ncols, double list_len)
+{
+  double groups;
+
+  if (ncols < 1 || stats->pkeys == NULL || stats->pkeys_size < ncols || stats->pkeys[ncols - 1] < 1 || stats->leafs < 1
+      || QO_NODE_NCARD (node) <= 0)
     {
       return false;
     }
 
-  groups = (double) stats->pkeys[k - 1] * (list_len + 1.0) / 2.0;
+  groups = (double) stats->pkeys[ncols - 1] * (list_len + 1.0) / 2.0;
 
   return groups * (double) prm_get_integer_value (PRM_ID_OPTIMIZER_AUTO_INDEX_SKIP_SCAN_LEAF_RATIO)
     <= (double) stats->leafs;
@@ -12703,7 +12715,9 @@ qo_node_idx_join_possible (QO_NODE * node)
 	  continue;
 	}
 
-      if (index_entry->iss_eligible && index_entry->nsegs > 1)
+      if (index_entry->iss_eligible && index_entry->nsegs > 1
+	  && (index_entry->iss_by_hint
+	      || qo_iss_groups_are_large (node, &(QO_NI_ENTRY (node_index, i)->cum_stats), 1, 1.0)))
 	{
 	  /* the key range of an index skip scan inner starts after the first column (qo_iss_join_start_col ()) */
 	  return true;
