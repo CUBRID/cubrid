@@ -598,6 +598,7 @@ typedef struct shmem_soft_round
   int64_t freed_bytes;		/* what it took from the caches, -1: judged already */
   int64_t cache_after;		/* what they held after it */
   int64_t useless_at;		/* the memory outside the caches at the last useless round, 0: none */
+  int64_t useless_cache;	/* what the caches held then, with all that the round took back in them */
 } shmem_soft_round_t;
 
 /*
@@ -610,8 +611,9 @@ typedef struct shmem_soft_round
  *
  * NOTE: Memory that no eviction gives back, that of released row locks for example, can keep the server over its goal for
  *	 good. A round is useless when it found little, or when half of what it took is back: those plans are in use. The
- *	 next one then waits until the memory outside the caches has changed by 1/16. The caches do not count for that, as
- *	 they grow back by themselves.
+ *	 next one then waits until the memory outside the caches has changed by 1/16, or the caches hold 1/4 more than they
+ *	 do when all that the useless round took is back. Plans in steady use end at that size, so only new ones pass it. If
+ *	 those are in use too, one more round is useless and the size to pass goes up with them.
  */
 static bool
 shmem_soft_may_evict (shmem_soft_round_t * round, int64_t held_bytes, int64_t cache_bytes)
@@ -623,10 +625,13 @@ shmem_soft_may_evict (shmem_soft_round_t * round, int64_t held_bytes, int64_t ca
       if (round->freed_bytes < (int64_t) (1024 * 1024) || cache_bytes - round->cache_after >= round->freed_bytes / 2)
 	{
 	  round->useless_at = other_bytes;
+	  round->useless_cache = MAX (cache_bytes, round->cache_after + round->freed_bytes);
 	}
       round->freed_bytes = -1;
     }
-  if (round->useless_at > 0 && llabs (other_bytes - round->useless_at) > round->useless_at / 16)
+  if (round->useless_at > 0
+      && (llabs (other_bytes - round->useless_at) > round->useless_at / 16
+	  || cache_bytes - round->useless_cache > MAX (round->useless_cache / 4, (int64_t) (4 * 1024 * 1024))))
     {
       round->useless_at = 0;
     }
@@ -636,8 +641,8 @@ shmem_soft_may_evict (shmem_soft_round_t * round, int64_t held_bytes, int64_t ca
 static void
 shmem_evict_execute (cubthread::entry & entry_p)
 {
-  static shmem_soft_round_t s_goal_round = { -1, 0, 0 };	/* over the goal: all caches */
-  static shmem_soft_round_t s_early_round = { -1, 0, 0 };	/* from 90% of it: the results only */
+  static shmem_soft_round_t s_goal_round = { -1, 0, 0, 0 };	/* over the goal: all caches */
+  static shmem_soft_round_t s_early_round = { -1, 0, 0, 0 };	/* from 90% of it: the results only */
   static bool s_goal_crossed_logged = false;
   static uint64_t s_below_goal_since_ns = 0ULL;
   static uint64_t s_soft_next_evict_ns = 0ULL;
