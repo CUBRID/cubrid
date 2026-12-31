@@ -1700,7 +1700,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
   int load_client_type = client_type;
 
   error_code = load_object_file (args, exit_status);
-  if (error_code != NO_ERROR)
+  if (error_code != NO_ERROR && !load_interrupted)
     {
       loaddb_interrupt ();
       print_er_msg ();
@@ -1716,6 +1716,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
     {
       if (load_interrupted)
 	{
+	  loaddb_interrupt ();
 	  *interrupted = true;
 	  *exit_status = 3;
 	  break;
@@ -1842,8 +1843,8 @@ register_signal_handlers ()
   /* *INDENT-OFF* */
   static SIG_HANDLER sig_handler = [] ()
   {
+    // the signal can come while a request is being sent, so the request to interrupt is sent outside the handler
     load_interrupted = true;
-    loaddb_interrupt ();
   };
   /* *INDENT-ON* */
 
@@ -1910,6 +1911,11 @@ load_object_file (load_args * args, int *exit_status)
     bool is_batch_accepted = false;
     do
       {
+	if (load_interrupted)
+	  {
+	    return ER_INTERRUPTED;
+	  }
+
 	load_status status;
 	error_code = loaddb_load_batch (batch, use_temp_batch, is_batch_accepted, status);
 	if (error_code != NO_ERROR)
