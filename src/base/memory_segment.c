@@ -9405,10 +9405,11 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
 		    {
 		      __atomic_fetch_add (&g_shmem_limit.reclaim_epoch, 1ULL, __ATOMIC_ACQ_REL);
 		    }
-		  else if (!shmem_rv_wait_and_charge (heap, NULL, 0U, map_sz, NULL))
+		  else
 		    {
+		      /* Only a request that can be refused waits: the others pass anyway, and may hold a page latch. */
 		      bypassed = !may_refuse || (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
-		      if (!bypassed)
+		      if (!bypassed && !shmem_rv_wait_and_charge (heap, NULL, 0U, map_sz, NULL))
 			{
 			  shmem_set_limit_error (ARG_FILE_LINE, map_sz);
 			  return NULL;
@@ -9631,23 +9632,20 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 		    }
 		  else
 		    {
-		      void *reused = NULL;
-		      if (!shmem_rv_wait_and_charge (heap, sh, req_chunk, ext_sz, &reused))
+		      /* Only a request that can be refused waits: the others pass anyway, and may hold a page latch. */
+		      bypassed = !may_refuse || (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
+		      if (!bypassed)
 			{
-			  bypassed = !may_refuse
-			    || (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
-			  if (!bypassed)
+			  void *reused = NULL;
+			  if (!shmem_rv_wait_and_charge (heap, sh, req_chunk, ext_sz, &reused))
 			    {
 			      shmem_set_limit_error (ARG_FILE_LINE, ext_sz);
 			      return NULL;
 			    }
-			}
-		      else if (reused != NULL)
-			{
-			  return reused;
-			}
-		      else
-			{
+			  if (reused != NULL)
+			    {
+			      return reused;
+			    }
 			  from_rv_reserve = true;
 			}
 		    }
