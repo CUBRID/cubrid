@@ -729,6 +729,21 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
 
   size = MAX (io_page_size + FILEIO_BACKUP_PAGE_OVERHEAD, FILEIO_BACKUP_FILE_HEADER_PAGE_SIZE);
 
+#if defined (SERVER_MODE)
+  {
+    /* Check all startup backup buffers together before allocating any of them. */
+    size_t est_backup_bytes = (size_t) session_p->bkup.iosize + (size_t) size + FILEIO_BACKUP_HEADER_IO_SIZE;
+    if (num_threads > 0)
+      {
+	est_backup_bytes += (size_t) num_threads * ((size_t) size + sizeof (FILEIO_NODE));
+      }
+    if (!shmem_admit_request (est_backup_bytes))
+      {
+	goto error;
+      }
+  }
+#endif /* SERVER_MODE */
+
   session_p->bkup.buffer = (char *) shmem_alloc (SHMEM_ID_FILE_IO, session_p->bkup.iosize);
   if (session_p->bkup.buffer == NULL)
     {

@@ -966,6 +966,36 @@ net_server_request_is_refused_when_prepared (THREAD_ENTRY * thread_p, int reques
   return tdes != NULL && LOG_ISTRAN_2PC_PREPARE (tdes);
 }
 
+static bool
+net_server_request_needs_admission (int request)
+{
+  switch (request)
+    {
+    case NET_SERVER_BO_REGISTER_CLIENT:
+    case NET_SERVER_SES_CREATE_PREPARED_STATEMENT:
+    case NET_SERVER_SES_SET_SESSION_VARIABLES:
+    case NET_SERVER_QM_QUERY_PREPARE:
+    case NET_SERVER_QM_QUERY_EXECUTE:
+    case NET_SERVER_QM_QUERY_PREPARE_AND_EXECUTE:
+    case NET_SERVER_PL_CALL:
+    case NET_SERVER_PLCSQL_COMPILE:
+    case NET_SERVER_LD_INIT:
+    case NET_SERVER_BTREE_ADDINDEX:
+    case NET_SERVER_BTREE_LOADINDEX:
+    case NET_SERVER_QST_UPDATE_STATISTICS:
+    case NET_SERVER_QST_HISTOGRAM_BUILD_BY_RESERVOIR:
+    case NET_SERVER_BO_BACKUP:
+    case NET_SERVER_BO_COMPACT_DB:
+    case NET_SERVER_BO_COMPACT_DB_START:
+    case NET_SERVER_CDC_START_SESSION:
+    case NET_SERVER_STREAM_INIT:
+    case NET_SERVER_STREAM_READ_OPEN:
+      return true;
+    default:
+      return false;
+    }
+}
+
 /*
  * net_server_request () - The main server request dispatch handler
  *   return: error status
@@ -1143,6 +1173,13 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
       if (prm_get_bool_value (PRM_ID_TRACK_REQUESTS))
 	{
 	  _er_log_debug (ARG_FILE_LINE, "net_server_request(): request %s\n", get_net_request_name (request));
+	}
+
+      if (net_server_request_needs_admission (request) && !shmem_admit_request (0U))
+	{
+	  return_error_to_client (thread_p, rid);
+	  css_send_abort_to_client (conn, rid);
+	  goto end;
 	}
 
 #if !defined (NDEBUG)
