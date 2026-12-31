@@ -1119,9 +1119,10 @@ static void qexec_clear_topn_tuple (THREAD_ENTRY * thread_p, TOPN_TUPLE * tuple,
 static inline DB_LOGICAL qexec_eval_rownum_pred (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd,
 						 const DB_VALUE * rownum_val, DB_BIGINT lower_bound);
 static DB_BIGINT qexec_get_rownum_lower_bound (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd,
-					       const DB_VALUE * rownum_val);
+					       const DB_VALUE * rownum_val, DB_BIGINT * upper_bound = NULL);
 static bool qexec_get_rownum_lower_bound_internal (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd,
-						   const DB_VALUE * rownum_val, DB_BIGINT * lower_bound);
+						   const DB_VALUE * rownum_val, DB_BIGINT * lower_bound,
+						   DB_BIGINT * upper_bound);
 static bool qexec_is_rownum_lower_bound_skippable (const REGU_VARIABLE * bound_regu);
 static int qexec_get_orderbynum_upper_bound (THREAD_ENTRY * tread_p, PRED_EXPR * pred, VAL_DESCR * vd,
 					     DB_VALUE * ubound, bool * unbounded);
@@ -1171,6 +1172,13 @@ qexec_eval_instnum_pred (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
   if (xasl->save_instnum_val)
     {
       xasl->save_instnum_val->data.bigint++;
+    }
+
+  if (xasl->instnum_upper_bound != DB_BIGINT_MAX && xasl->instnum_val->data.bigint > xasl->instnum_upper_bound)
+    {
+      /* no later row passes: rownum <= 3 beside a condition that can be true again */
+      xasl->instnum_flag |= XASL_INSTNUM_FLAG_SCAN_STOP;
+      return V_FALSE;
     }
 
   if (xasl->instnum_pred && !(xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC))
@@ -26895,8 +26903,17 @@ qexec_init_instnum_val (XASL_NODE * xasl, THREAD_ENTRY * thread_p, XASL_STATE * 
 
   /* Precompute the lower bound once before scanning so rows up to the bound can skip eval_pred () via a single integer
    * comparison. */
+  xasl->instnum_upper_bound = DB_BIGINT_MAX;
   xasl->instnum_lower_bound =
-    qexec_get_rownum_lower_bound (thread_p, xasl->instnum_pred, &xasl_state->vd, xasl->instnum_val);
+    qexec_get_rownum_lower_bound (thread_p, xasl->instnum_pred, &xasl_state->vd, xasl->instnum_val,
+				  &xasl->instnum_upper_bound);
+  if (!(xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_CONTINUE)
+      || (xasl->instnum_flag & XASL_INSTNUM_FLAG_SCAN_STOP_AT_ANALYTIC)
+      || XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT))
+    {
+      /* the first false after a true stops the scan, or an analytic function reads the rows after the bound too */
+      xasl->instnum_upper_bound = DB_BIGINT_MAX;
+    }
 
   xasl->instnum_flag &= ~(XASL_INSTNUM_FLAG_SCAN_CHECK | XASL_INSTNUM_FLAG_SCAN_STOP
 			  | XASL_INSTNUM_FLAG_SCAN_LAST_STOP);
@@ -43246,6 +43263,8 @@ qexec_eval_rownum_pred (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DES
  *   pred(in)      : the INST_NUM, ORDERBY_NUM or GROUPBY_NUM predicate
  *   vd(in)        : value descriptor
  *   rownum_val(in): the row number slot the predicate reads
+ *   upper_bound(in/out): lowered to the last row number that `rownum < v`, `rownum <= v` and `rownum = v` allow,
+ *			  whatever the other leaves are; NULL when not needed
  *
  * Note: No row before the bound is true, so they leave the scan flags as they are. They also skip the other leaves,
  *       which is not seen only when none of them raises an error or has a side effect, so every leaf is such a
@@ -43253,7 +43272,7 @@ qexec_eval_rownum_pred (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DES
  */
 static DB_BIGINT
 qexec_get_rownum_lower_bound (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd,
-			      const DB_VALUE * rownum_val)
+			      const DB_VALUE * rownum_val, DB_BIGINT * upper_bound)
 {
   DB_BIGINT lower_bound = DB_BIGINT_MIN;
 
@@ -43262,7 +43281,7 @@ qexec_get_rownum_lower_bound (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, V
       return DB_BIGINT_MIN;
     }
 
-  if (!qexec_get_rownum_lower_bound_internal (thread_p, pred, vd, rownum_val, &lower_bound))
+  if (!qexec_get_rownum_lower_bound_internal (thread_p, pred, vd, rownum_val, &lower_bound, upper_bound))
     {
       return DB_BIGINT_MIN;
     }
@@ -43280,10 +43299,11 @@ qexec_get_rownum_lower_bound (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, V
  *   vd(in)	        : value descriptor
  *   rownum_val(in)     : the row number slot the predicate reads
  *   lower_bound(in/out): updated with the maximum lower bound found across AND leaves
+ *   upper_bound(in/out): updated with the minimum upper bound, or NULL
  */
 static bool
 qexec_get_rownum_lower_bound_internal (THREAD_ENTRY * thread_p, const PRED_EXPR * pred, VAL_DESCR * vd,
-				       const DB_VALUE * rownum_val, DB_BIGINT * lower_bound)
+				       const DB_VALUE * rownum_val, DB_BIGINT * lower_bound, DB_BIGINT * upper_bound)
 {
   const COMP_EVAL_TERM *term;
   REGU_VARIABLE *bound_regu;
@@ -43297,11 +43317,15 @@ qexec_get_rownum_lower_bound_internal (THREAD_ENTRY * thread_p, const PRED_EXPR 
   assert (rownum_val != NULL);
   assert (lower_bound != NULL);
 
-  /* 1. Walk AND trees and stop early once any leaf disqualifies skipping. */
+  /* 1. Walk AND trees. A leaf that disqualifies skipping ends the walk, unless another may give an upper bound. */
   if (pred->type == T_PRED && pred->pe.m_pred.bool_op == B_AND)
     {
-      return (qexec_get_rownum_lower_bound_internal (thread_p, pred->pe.m_pred.lhs, vd, rownum_val, lower_bound)
-	      && qexec_get_rownum_lower_bound_internal (thread_p, pred->pe.m_pred.rhs, vd, rownum_val, lower_bound));
+      bool skippable = qexec_get_rownum_lower_bound_internal (thread_p, pred->pe.m_pred.lhs, vd, rownum_val,
+							      lower_bound, upper_bound);
+
+      return ((skippable || upper_bound != NULL)
+	      && qexec_get_rownum_lower_bound_internal (thread_p, pred->pe.m_pred.rhs, vd, rownum_val, lower_bound,
+							upper_bound) && skippable);
     }
 
   /* 2. Verify this leaf is a safe comparison of rownum_val with a constant/host-variable numeric expression.
@@ -43338,19 +43362,25 @@ qexec_get_rownum_lower_bound_internal (THREAD_ENTRY * thread_p, const PRED_EXPR 
       return false;
     }
 
-  /* 3. Extract a lower bound only from an exact `rownum > v` or `rownum >= v`. A FLOAT bound above 2^24 rounds the
-   *    row number, so keep row evaluation. */
-  if ((op == R_GT || op == R_GE) && (type != DB_TYPE_FLOAT || fabsf (db_get_float (bound_val)) <= (float) (1 << 24)))
+  /* 3. Extract a bound only from an exact comparison. A FLOAT bound above 2^24 rounds the row number, so keep row
+   *    evaluation. */
+  if ((op == R_GT || op == R_GE || (upper_bound != NULL && (op == R_LT || op == R_LE || op == R_EQ)))
+      && (type != DB_TYPE_FLOAT || fabsf (db_get_float (bound_val)) <= (float) (1 << 24)))
     {
       DB_BIGINT row_bound;
-      if (tp_value_to_row_bound (bound_val, op == R_GE, DB_TYPE_NULL, NULL, &row_bound) != DOMAIN_COMPATIBLE)
+      if (tp_value_to_row_bound (bound_val, op == R_GE || op == R_LT, DB_TYPE_NULL, NULL, &row_bound) !=
+	  DOMAIN_COMPATIBLE)
 	{
 	  /* NaN */
 	  er_clear ();
 	}
-      else if (row_bound > *lower_bound)
+      else if (op == R_GT || op == R_GE)
 	{
-	  *lower_bound = row_bound;
+	  *lower_bound = MAX (*lower_bound, row_bound);
+	}
+      else
+	{
+	  *upper_bound = MIN (*upper_bound, row_bound);
 	}
     }
 
