@@ -572,6 +572,7 @@ extern PAGE_PTR pgbuf_copy_buffer_get_page_ptr (PGBUF_COPY_BUFFER_HANDLE handle)
 /* Fail every read of a page from its volume with ER_IO_READ, as a medium error would (unit tests only). */
 extern void pgbuf_test_fail_reads_of_page (const VPID * vpid);
 extern void pgbuf_test_clear_read_failures (void);
+extern void pgbuf_test_set_copy_buffer_vpid (PGBUF_COPY_BUFFER_HANDLE handle, const VPID * vpid);
 #endif /* CUBRID_UNIT_TEST_ENABLED */
 
 #endif /* _PAGE_BUFFER_H_ */
