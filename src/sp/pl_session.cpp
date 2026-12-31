@@ -392,7 +392,14 @@ namespace cubpl
 	    m_last_conn_epoch = conn->get_epoch ();
 	  }
 
-	m_session_connections.emplace_back (std::move (conn));
+	try
+	  {
+	    m_session_connections.emplace_back (std::move (conn));
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    /* conn's deleter retires it to the pool without throwing from ~execution_stack (). */
+	  }
       }
   }
 

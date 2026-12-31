@@ -9786,11 +9786,19 @@ hjoin_p2_px_try_start (THREAD_ENTRY * thread_p, XASL_NODE * root_xasl, XASL_NODE
     }
   if (xasl_state != nullptr && xasl_state->xasl != nullptr)
     {
-      ctx->pre_exec_info.capture_cte_lists (xasl_state->xasl);
+      if (ctx->pre_exec_info.capture_cte_lists (xasl_state->xasl) != NO_ERROR)
+	{
+	  hjoin_p2_px_destroy (thread_p, ctx);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
   if (stage_xasl->scan_ptr != nullptr)
     {
-      ctx->pre_exec_info.capture_pre_execution_info (stage_xasl->scan_ptr);
+      if (ctx->pre_exec_info.capture_pre_execution_info (stage_xasl->scan_ptr) != NO_ERROR)
+	{
+	  hjoin_p2_px_destroy (thread_p, ctx);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
 
   ctx->interrupt.clear ();
@@ -12166,9 +12174,15 @@ hjoin_px_exchange_promote (THREAD_ENTRY * thread_p, hjoin_px_exchange * exch, XA
     }
   if (xasl_state != nullptr && xasl_state->xasl != nullptr)
     {
-      exch->pre_exec_info.capture_cte_lists (xasl_state->xasl);
+      if (exch->pre_exec_info.capture_cte_lists (xasl_state->xasl) != NO_ERROR)
+	{
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
     }
-  exch->pre_exec_info.capture_pre_execution_info (exch->dist_xasl);
+  if (exch->pre_exec_info.capture_pre_execution_info (exch->dist_xasl) != NO_ERROR)
+    {
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   for (XASL_NODE * xptr = exch->dist_xasl->scan_ptr; xptr != nullptr; xptr = xptr->scan_ptr)
     {
       if (xptr->spec_list != nullptr && xptr->spec_list->type == TARGET_LIST)

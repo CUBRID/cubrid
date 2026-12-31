@@ -91,7 +91,7 @@ namespace cubpl
       execution_stack *get_stack ();
 
     private:
-      execution_stack *m_stack;
+      execution_stack *m_stack = nullptr;
       const pl_signature &m_sig;	// read-only: px workers share the caller's signature
 
       pl_vec <std::reference_wrapper <DB_VALUE>> m_args { pl_heap_id () };

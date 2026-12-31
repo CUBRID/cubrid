@@ -28,7 +28,6 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include <atomic>
-#include <queue>
 #include <mutex>
 #include <memory>
 
@@ -106,8 +105,8 @@ namespace cubpl
       pl_str m_db_name { pl_heap_id () };
       int m_db_port;
 
-      // blocking queue
-      pl_queue <int> m_queue { pl_heap_id () };
+      // free slot stack, kept reserved to m_pool.size () so retire () never allocates
+      pl_vec <int> m_queue { pl_heap_id () };
       std::mutex m_mutex;
   };
 

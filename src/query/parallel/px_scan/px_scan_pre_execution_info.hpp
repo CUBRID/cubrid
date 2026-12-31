@@ -70,7 +70,7 @@ namespace parallel_scan
 	return m_heap_id;
       }
 
-      void capture_pre_execution_info (xasl_node *head);
+      int capture_pre_execution_info (xasl_node *head);
       scan_info get_scan_info (XASL_NODE_ID xasl_id)
       {
 	return m_scan_infos[xasl_id];
@@ -110,7 +110,7 @@ namespace parallel_scan
 	QFILE_LIST_ID *own_part_list_id;
       };
       QFILE_LIST_ID *find_cte_list (XASL_NODE_ID xasl_id) const;
-      void capture_cte_lists (xasl_node *root);
+      int capture_cte_lists (xasl_node *root);
       /* bind the leader's executed CTE lists into a worker's clone tree, and restore them before clone teardown */
       int bind_cte_lists (xasl_node *clone_root, px_sh_vec<borrowed_cte> &out_borrowed) const;
       static void restore_cte_lists (px_sh_vec<borrowed_cte> &borrowed);

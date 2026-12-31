@@ -99,14 +99,14 @@ namespace cubpl
     {
       if (!m_queue.empty())
 	{
-	  int index = m_queue.front();
-	  m_queue.pop();
+	  int index = m_queue.back ();
+	  m_queue.pop_back ();
 
 	  if (m_pool[index] == nullptr)
 	    {
 	      if (!create_new_connection (index))
 		{
-		  m_queue.push (index);
+		  m_queue.push_back (index);
 		  alloc_failed = true;
 		  return nullptr;
 		}
@@ -126,6 +126,8 @@ namespace cubpl
     // If no slots are available, increase the pool size
     size_t currentSize = m_pool.size();
     size_t newSize = static_cast<size_t> (std::ceil (currentSize * 1.5));
+    // Reserve free-slot storage before growing m_pool so retire () can never allocate.
+    m_queue.reserve (newSize);
     m_pool.resize (newSize, nullptr);
     er_log_debug (ARG_FILE_LINE, "pl_connection_pool extended: %llu to %llu\n", (unsigned long long) currentSize,
 		  (unsigned long long) newSize);
@@ -133,7 +135,7 @@ namespace cubpl
     // Create the new connection
     for (size_t i = currentSize; i < newSize; ++i)
       {
-	m_queue.push (i);
+	m_queue.push_back (i);
       }
 
     return get_connection_from_queue();
@@ -190,7 +192,7 @@ namespace cubpl
   {
     std::lock_guard<std::mutex> lock (m_mutex);
 
-    m_queue.push (conn->get_index ());
+    m_queue.push_back (conn->get_index ());
 
     er_log_debug (ARG_FILE_LINE, "pl_connection_pool: connection retire (%d)\n", conn->get_index ());
   }
@@ -198,10 +200,11 @@ namespace cubpl
   void
   connection_pool::initialize_pool()
   {
+    m_queue.reserve (m_pool.size ());
     for (int i = 0; i < (int) m_pool.size (); ++i)
       {
 	m_pool[i] = nullptr;
-	m_queue.push (i); // Pre-fill the queue with indices
+	m_queue.push_back (i); // Pre-fill the free slot stack with indices
       }
   }
 
@@ -220,10 +223,7 @@ namespace cubpl
       }
 
     m_pool.clear();
-    while (!m_queue.empty())
-      {
-	m_queue.pop();
-      }
+    m_queue.clear ();
   }
 
   bool

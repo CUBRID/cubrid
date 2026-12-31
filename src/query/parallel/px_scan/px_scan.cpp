@@ -2032,7 +2032,10 @@ namespace parallel_scan
 	 * its clone's never-run copies (task::bind_cte_lists ()) */
 	if (m_orig_vd->xasl_state->xasl != nullptr)
 	  {
-	    m_pre_execution_info.capture_cte_lists (m_orig_vd->xasl_state->xasl);
+	    if (m_pre_execution_info.capture_cte_lists (m_orig_vd->xasl_state->xasl) != NO_ERROR)
+	      {
+		return S_ERROR;
+	      }
 	  }
 
 	/* a worker adds one element to each of these when it starts or ends, where nothing catches a failed allocation */
@@ -2057,7 +2060,10 @@ namespace parallel_scan
 	  {
 	    if (m_xasl->scan_ptr)
 	      {
-		m_pre_execution_info.capture_pre_execution_info (m_xasl);
+		if (m_pre_execution_info.capture_pre_execution_info (m_xasl) != NO_ERROR)
+		  {
+		    return S_ERROR;
+		  }
 		for (XASL_NODE *xptr = m_xasl->scan_ptr; xptr; xptr=xptr->scan_ptr)
 		  {
 		    if (xptr->spec_list && xptr->spec_list->type == TARGET_LIST)

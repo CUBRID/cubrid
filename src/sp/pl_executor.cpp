@@ -127,7 +127,8 @@ namespace cubpl
 
 //////////////////////////////////////////////////
   executor::executor (const pl_signature &sig)
-    : m_sig (sig)
+    : m_stack (nullptr)
+    , m_sig (sig)
   {
     session *sess = get_session ();
     if (sess)
@@ -226,6 +227,10 @@ namespace cubpl
   int
   executor::fetch_args_peek (pl_vec <std::reference_wrapper <DB_VALUE>> args)
   {
+    if (m_stack == nullptr)
+      {
+	return er_errid () != NO_ERROR ? er_errid () : ER_OUT_OF_VIRTUAL_MEMORY;
+      }
     assert (m_args.empty ());
     m_args = args;
     for (const DB_VALUE &val : m_args)
