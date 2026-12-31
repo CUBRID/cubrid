@@ -847,12 +847,13 @@ cleanup:
  *   return:
  *   parser(in):
  *   node(in):
- *   arg(in):
+ *   arg(in): the statement, NULL for a spec added after its compile
  *   continue_walk(out):
  */
 PT_NODE *
 pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
+  const PT_NODE *statement = (const PT_NODE *) arg;
   PT_NODE *classes = NULL;
   PT_NODE *class_;
   MOP clsmop = NULL;
@@ -887,7 +888,8 @@ pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
 	      continue;
 	    }
 
-	  if (locator_flush_class (clsmop) != NO_ERROR)
+	  /* DROP fetched its class for update, and its execution flushes it */
+	  if ((statement == NULL || statement->node_type != PT_DROP) && locator_flush_class (clsmop) != NO_ERROR)
 	    {
 	      PT_ERRORc (parser, class_, er_msg ());
 	    }
@@ -1040,7 +1042,7 @@ pt_record_compiled_objects (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   PT_NODE *synonym;
 
-  (void) parser_walk_tree (parser, statement, pt_set_class_chn, NULL, NULL, NULL);
+  (void) parser_walk_tree (parser, statement, pt_set_class_chn, statement, NULL, NULL);
 
   /* the node may have been that of a statement freed since */
   pt_forget_synonyms (parser, statement);
