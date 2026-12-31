@@ -36,6 +36,7 @@
 #include "scan_manager.h"
 #include "slotted_page.h"
 #include "storage_common.h"
+#include "tsc_timer.h"
 
 #include <vector>
 
@@ -506,7 +507,20 @@ namespace parallel_index_scan
 	return S_ERROR;
       }
 
-    return lookup_heap_row (thread_p, oid);
+    const bool on_trace = thread_is_on_trace (thread_p);
+    TSC_TICKS start_tick;
+    if (on_trace)
+      {
+	tsc_getticks (&start_tick);
+      }
+    const SCAN_CODE scan = lookup_heap_row (thread_p, oid);
+    if (on_trace)
+      {
+	TSCTIMEVAL tv_diff;
+	tsc_end_time_usec (&tv_diff, start_tick);
+	TSC_ADD_TIMEVAL (m_scan_id->scan_stats.elapsed_lookup, tv_diff);
+      }
+    return scan;
   }
 
   SCAN_CODE
@@ -961,7 +975,21 @@ namespace parallel_index_scan
 	  }
       }
     isidp->oids_count = oids->oid_cnt;
+
+    /* a part of the lookup time, as in scan_next_index_scan (); the keys evaluated above are index time */
+    const bool on_trace = thread_is_on_trace (thread_p);
+    TSC_TICKS start_tick;
+    if (on_trace)
+      {
+	tsc_getticks (&start_tick);
+      }
     m_scan_id->scan_stats.read_ahead_pages += scan_index_read_ahead (thread_p, isidp, more);
+    if (on_trace)
+      {
+	TSCTIMEVAL tv_diff;
+	tsc_end_time_usec (&tv_diff, start_tick);
+	TSC_ADD_TIMEVAL (m_scan_id->scan_stats.elapsed_lookup, tv_diff);
+      }
   }
 
   bool

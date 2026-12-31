@@ -129,6 +129,8 @@ namespace parallel_scan
     /* the workers start the heap step of a scan through a bitmap together: the longest one is the step's time */
     struct timeval bitmap_time = {0, 0};
     struct timeval oos_longest = {};
+    /* the longest worker's too, so that it stays a part of the scan's time, which is the leader's */
+    struct timeval lookup_longest = {};
 
     for (auto &stat : m_stats)
       {
@@ -142,7 +144,10 @@ namespace parallel_scan
 	scan_stats->qualified_keys += stat.qualified_keys;
 	scan_stats->key_qualified_rows += stat.key_qualified_rows;
 	scan_stats->data_qualified_rows += stat.data_qualified_rows;
-	TSC_ADD_TIMEVAL (scan_stats->elapsed_lookup, stat.elapsed_lookup);
+	if (timercmp (&stat.elapsed_lookup, &lookup_longest, >))
+	  {
+	    lookup_longest = stat.elapsed_lookup;
+	  }
 	scan_stats->covered_index = scan_stats->covered_index || stat.covered_index;
 	scan_stats->multi_range_opt = scan_stats->multi_range_opt || stat.multi_range_opt;
 	scan_stats->bitmap_heap = MAX (scan_stats->bitmap_heap, stat.bitmap_heap);
@@ -159,6 +164,7 @@ namespace parallel_scan
       }
     TSC_ADD_TIMEVAL (scan_stats->bitmap_heap_time, bitmap_time);
     TSC_ADD_TIMEVAL (scan_stats->oos_reads.elapsed, oos_longest);
+    TSC_ADD_TIMEVAL (scan_stats->elapsed_lookup, lookup_longest);
     /* merged after the leader's last next (): its scan time is complete here */
     scan_bound_oos_read_time (&scan_stats->oos_reads, &scan_stats->elapsed_scan);
   }
@@ -241,6 +247,7 @@ namespace parallel_scan
   {
     struct timeval bitmap_time = {0, 0};
     struct timeval oos_longest = {};
+    struct timeval lookup_longest = {};
 
     // accumulative m_topnsort_used: no in-place reset; storage freed+realloc'd per top-level exec in qexec_clear_access_spec_list. worker per-reopen reset = trace_handler::clear().
     m_topnsort_used = m_topnsort_used || trace_handler.is_topnsort_used();
@@ -276,6 +283,10 @@ namespace parallel_scan
 	    if (timercmp (&trace_handler.m_stats[i].bitmap_time, &bitmap_time, >))
 	      {
 		bitmap_time = trace_handler.m_stats[i].bitmap_time;
+	      }
+	    if (timercmp (&trace_handler.m_stats[i].elapsed_lookup, &lookup_longest, >))
+	      {
+		lookup_longest = trace_handler.m_stats[i].elapsed_lookup;
 	      }
 	    m_stats_last.iss_skips += trace_handler.m_stats[i].iss_skips;
 	    m_stats_last.index_skip_scan = m_stats_last.index_skip_scan || trace_handler.m_stats[i].index_skip_scan;
@@ -348,6 +359,10 @@ namespace parallel_scan
 	      {
 		bitmap_time = trace_handler.m_stats[i].bitmap_time;
 	      }
+	    if (timercmp (&trace_handler.m_stats[i].elapsed_lookup, &lookup_longest, >))
+	      {
+		lookup_longest = trace_handler.m_stats[i].elapsed_lookup;
+	      }
 	    m_stats_last.iss_skips += trace_handler.m_stats[i].iss_skips;
 	    m_stats_last.index_skip_scan = m_stats_last.index_skip_scan || trace_handler.m_stats[i].index_skip_scan;
 	    m_stats_last.loose_index_scan = m_stats_last.loose_index_scan || trace_handler.m_stats[i].loose_index_scan;
@@ -356,6 +371,7 @@ namespace parallel_scan
       }
     TSC_ADD_TIMEVAL (m_stats_last.bitmap_time, bitmap_time);
     TSC_ADD_TIMEVAL (m_stats_last.oos_reads.elapsed, oos_longest);
+    TSC_ADD_TIMEVAL (m_stats_last.elapsed_lookup, lookup_longest);
   }
 
   void accumulative_trace_storage::set_last_partition_stats (SCAN_STATS *partition_stats)
@@ -376,6 +392,7 @@ namespace parallel_scan
 	partition_stats->qualified_keys += m_stats_last.qualified_keys;
 	partition_stats->key_qualified_rows += m_stats_last.key_qualified_rows;
 	partition_stats->data_qualified_rows += m_stats_last.data_qualified_rows;
+	TSC_ADD_TIMEVAL (partition_stats->elapsed_lookup, m_stats_last.elapsed_lookup);
 	partition_stats->covered_index = partition_stats->covered_index || m_stats_last.covered_index;
 	/* a partition read through a bitmap shows its heap step as the scan does */
 	partition_stats->bitmap_heap = MAX (partition_stats->bitmap_heap, m_stats_last.bitmap_heap);
