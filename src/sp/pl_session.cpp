@@ -632,6 +632,8 @@ namespace cubpl
 
     // store a new cursor in map
     m_cursor_map [query_id] = cursor;
+    // a cursor that a function returned and no SP received may have left the id, which names this new query now
+    m_session_cursors.erase (query_id);
 
     assert (cursor != nullptr);
 
