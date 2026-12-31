@@ -38439,18 +38439,14 @@ pt_fix_buildlist_aggregate_cume_dist_percent_rank (PARSER_CONTEXT * parser, PT_N
 }
 
 /*
- * pt_find_block_column_pre () - find a column of the block whose plan is generated
+ * pt_find_block_column_pre () - find a column of the block whose plan is generated, in a subquery too
  *   return: node
  *   parser(in):
  *   node(in):
- *   arg(out): int, XASL_INSTNUM_FLAG_READS_ROW is set when one is found
+ *   arg(out): int, XASL_INSTNUM_FLAG_READS_ROW is set for a column, XASL_INSTNUM_FLAG_BOUND_VARIES for a class attribute
  *   continue_walk(out):
  *
- * Note: LEVEL and the other values of a hierarchical query count as a column. XASL_INSTNUM_FLAG_BOUND_VARIES is set for a
- *	 class attribute, and for a number in the condition of CASE, DECODE or IF, as in
- *	 rownum <= case when rownum < 5 then 10 else 3 end: the bound changes with the number, and
- *	 qo_validate_regu_var_for_limit () does not look into the condition.
- *	 A subquery is searched too, as it can read the block. A column of an outer block is constant while the block runs.
+ * Note: a column of an outer block is constant while the block runs.
  */
 static PT_NODE *
 pt_find_block_column_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -38461,6 +38457,44 @@ pt_find_block_column_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
       && pt_find_table_info (node->info.name.spec_id, parser->symbols->table_info) != NULL)
     {
       *flag |= pt_is_attr (node) ? XASL_INSTNUM_FLAG_READS_ROW : XASL_INSTNUM_FLAG_BOUND_VARIES;
+    }
+
+  if (*flag & XASL_INSTNUM_FLAG_READS_ROW)
+    {
+      *continue_walk = PT_STOP_WALK;
+    }
+
+  return node;
+}
+
+/*
+ * pt_find_block_value_pre () - find what a condition with a number reads of the block whose plan is generated
+ *   return: node
+ *   parser(in):
+ *   node(in):
+ *   arg(out): int, see pt_find_block_column_pre ()
+ *   continue_walk(out):
+ *
+ * Note: LEVEL and the other values of a hierarchical query count as a column. XASL_INSTNUM_FLAG_BOUND_VARIES is set for a
+ *	 number in the condition of CASE, DECODE or IF, as in rownum <= case when rownum < 5 then 10 else 3 end: the bound
+ *	 changes with the number, and qo_validate_regu_var_for_limit () does not look into the condition.
+ *	 A subquery has a LEVEL and a number of its own, so only a column of the block counts there.
+ *	 pt_find_number_and_column () is the rule of the semantic check. It asks correlation_level, which pt_uncorr_post ()
+ *	 changes before the plan is generated.
+ */
+static PT_NODE *
+pt_find_block_value_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  int *flag = (int *) arg;
+
+  if (PT_IS_QUERY (node))
+    {
+      (void) parser_walk_tree (parser, node, pt_find_block_column_pre, flag, NULL, NULL);
+      *continue_walk = PT_LIST_WALK;
+    }
+  else if (node->node_type == PT_NAME)
+    {
+      (void) pt_find_block_column_pre (parser, node, flag, continue_walk);
     }
   else if (PT_IS_EXPR_NODE (node) && PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op))
     {
@@ -38509,7 +38543,7 @@ pt_to_instnum_pred (PARSER_CONTEXT * parser, XASL_NODE * xasl, PT_NODE * pred)
 	  CAST_POINTER_TO_NODE (node);
 	  save_next = node->next;
 	  node->next = NULL;
-	  (void) parser_walk_tree (parser, node, pt_find_block_column_pre, &row_flag, NULL, NULL);
+	  (void) parser_walk_tree (parser, node, pt_find_block_value_pre, &row_flag, NULL, NULL);
 	  node->next = save_next;
 	}
       if (row_flag != 0)
