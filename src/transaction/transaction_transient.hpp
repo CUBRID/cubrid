@@ -97,6 +97,7 @@ struct lob_rb_root
 };
 
 LOB_LOCATOR_STATE xtx_find_lob_locator (cubthread::entry *thread_p, const char *locator, char *real_locator);
+bool xtx_has_lob_locator (cubthread::entry *thread_p);
 int xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATOR_STATE state);
 int xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, const char *new_locator,
 				 LOB_LOCATOR_STATE state);

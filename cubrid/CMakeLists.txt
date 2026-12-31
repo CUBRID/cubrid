@@ -165,6 +165,7 @@ set (BASE_HEADERS
   ${BASE_DIR}/lockfree_transaction_table.hpp
   ${BASE_DIR}/lockfree_transaction_system.hpp
   ${BASE_DIR}/mem_block.hpp
+  ${BASE_DIR}/alloc_error.hpp
   ${BASE_DIR}/memory_cwrapper.h
   ${BASE_DIR}/memory_wrapper.hpp
   ${BASE_DIR}/memory_monitor_common.hpp
@@ -502,7 +503,6 @@ set(TRANSACTION_SOURCES
   ${TRANSACTION_DIR}/transaction_sr.c
   ${TRANSACTION_DIR}/transaction_exec_token.cpp
   ${TRANSACTION_DIR}/transaction_transient.cpp
-  ${TRANSACTION_DIR}/wait_for_graph.c
   ${TRANSACTION_DIR}/flashback.c
   )
 set(TRANSACTION_HEADERS

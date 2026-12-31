@@ -52,14 +52,13 @@
 #include "object_representation.h"
 #include "db_json.hpp"
 #include "internal_lob_marker.h"
+#include "dbtype.h"
+// XXX: SHOULD BE THE LAST INCLUDE HEADER
+#include "memory_wrapper.hpp"
 
 #if defined (SUPPRESS_STRLEN_WARNING)
 #define strlen(s1)  ((int) strlen(s1))
 #endif /* defined (SUPPRESS_STRLEN_WARNING) */
-
-#include "dbtype.h"
-// XXX: SHOULD BE THE LAST INCLUDE HEADER
-#include "memory_wrapper.hpp"
 
 #define DB_NUMBER_ZERO	    0
 
@@ -2245,6 +2244,8 @@ db_domain_raw_json_schema (const DB_DOMAIN * domain)
  * return	   : error code
  * cs(in)	   : codeset
  * collation_id(in): collation identifier
+ *
+ * Note: a NULL may have any type and has no string to label, so it is not an error.
  */
 int
 db_string_put_cs_and_collation (DB_VALUE * value, const int codeset, const int collation_id)
@@ -2258,7 +2259,7 @@ db_string_put_cs_and_collation (DB_VALUE * value, const int codeset, const int c
       value->data.ch.info.codeset = (char) codeset;
       value->domain.char_info.collation_id = collation_id;
     }
-  else
+  else if (!DB_IS_NULL (value))
     {
       error = ER_QPROC_INVALID_DATATYPE;
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_DATATYPE, 0);
@@ -2272,6 +2273,8 @@ db_string_put_cs_and_collation (DB_VALUE * value, const int codeset, const int c
  * return	   : error code
  * cs(in)	   : codeset
  * collation_id(in): collation identifier
+ *
+ * Note: a NULL may have any type and has no string to label, so it is not an error.
  */
 int
 db_enum_put_cs_and_collation (DB_VALUE * value, const int codeset, const int collation_id)
@@ -2285,7 +2288,7 @@ db_enum_put_cs_and_collation (DB_VALUE * value, const int codeset, const int col
       value->data.enumeration.str_val.info.codeset = (char) codeset;
       value->domain.char_info.collation_id = collation_id;
     }
-  else
+  else if (!DB_IS_NULL (value))
     {
       error = ER_QPROC_INVALID_DATATYPE;
       er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_QPROC_INVALID_DATATYPE, 0);

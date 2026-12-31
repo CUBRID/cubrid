@@ -46,7 +46,6 @@
 #include "arithmetic.h"
 #include "tz_support.h"
 #include "db_date.h"
-#include "mprec.h"
 #include "memory_hash.h"
 #include "porting_inline.hpp"
 #include "set_object.h"
@@ -3710,10 +3709,7 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 		}
 	    }
 
-	  if (dbuf == NULL)
-	    {
-	      domain = tp_domain_cache_copy (domain);
-	    }
+	  domain = dbuf != NULL ? dbuf : tp_domain_cache_copy (domain);
 	  break;
 
 	case DB_TYPE_BLOB:
@@ -3775,10 +3771,7 @@ tp_domain_resolve_value (const DB_VALUE * val, TP_DOMAIN * dbuf)
 	      domain->scale = DB_DEFAULT_NUMERIC_SCALE;
 	    }
 
-	  if (dbuf == NULL)
-	    {
-	      domain = tp_domain_cache_copy (domain);
-	    }
+	  domain = dbuf != NULL ? dbuf : tp_domain_cache_copy (domain);
 	  break;
 
 	case DB_TYPE_POINTER:
