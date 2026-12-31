@@ -1072,24 +1072,26 @@ boot_initialize_client (BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH
     }
 
   // create session
-  (void) db_find_or_create_session (client_credential->get_db_user (), client_credential->get_program_name ());
-
-  oid_set_root (&rootclass_oid);
-  OID_INIT_TEMPID ();
-
-  error_code = ws_init (false);
+  error_code = db_find_or_create_session (client_credential->get_db_user (), client_credential->get_program_name ());
   if (error_code == NO_ERROR)
     {
-      sm_create_root (&rootclass_oid, &rootclass_hfid);
-      error_code = install_system_metadata ();
-      if (error_code == NO_ERROR)
-	{
-	  error_code = tran_commit (false);
-	}
+      oid_set_root (&rootclass_oid);
+      OID_INIT_TEMPID ();
 
+      error_code = ws_init (false);
       if (error_code == NO_ERROR)
 	{
-	  error_code = sp_builtin_install ();
+	  sm_create_root (&rootclass_oid, &rootclass_hfid);
+	  error_code = install_system_metadata ();
+	  if (error_code == NO_ERROR)
+	    {
+	      error_code = tran_commit (false);
+	    }
+
+	  if (error_code == NO_ERROR)
+	    {
+	      error_code = sp_builtin_install ();
+	    }
 	}
     }
 
@@ -1326,7 +1328,11 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
    * They are only read here, and the parameter values (prm_Def) are not rewritten for a sub-client
    * (see csession_find_or_create_session ()).
    */
-  (void) db_find_or_create_session (client_credential->get_db_user (), client_credential->get_program_name ());
+  error_code = db_find_or_create_session (client_credential->get_db_user (), client_credential->get_program_name ());
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
 #if defined(CS_MODE)
   if (!is_sub_client)
