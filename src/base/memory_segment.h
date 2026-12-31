@@ -286,6 +286,14 @@ shmem_get_heap_id_inline (shmem_id_t id)
 #endif
 extern void *shmem_heap_alloc (shmem_id_t id, size_t size);
 extern void *shmem_heap_alloc_aligned (shmem_id_t id, size_t alignment, size_t size);
+/*
+ * Bypassing shared_memory_limit is restricted to exactly two uses (still counted in held_bytes and visible in memmon):
+ * (1) the message queues of connection::worker and connection::coordinator (TBB queue push OOM permanently corrupts
+ *     the queue), and
+ * (2) a caller that cannot fail safely: a throwing allocator while the thread holds a page, a csect or a topop, or
+ *     an append of a log record (log_prior_chunk_open on LOG_PRIOR_WAIT_OR_STOP after drain).
+ * Do not add other callers.
+ */
 extern void *shmem_heap_alloc_no_limit (shmem_id_t id, size_t size);
 extern void *shmem_heap_alloc_aligned_no_limit (shmem_id_t id, size_t alignment, size_t size);
 extern void *shmem_heap_alloc_throwing (shmem_id_t id, size_t size);
@@ -312,6 +320,8 @@ extern size_t shmem_get_evictable_upper_bytes (void);
 extern void shmem_set_evict_tid (uint64_t tid);
 extern uint64_t shmem_self_tid (void);
 extern bool shmem_try_charge_external (size_t bytes, bool allow_reclaim);
+/* Restricted to use (2) documented at shmem_heap_alloc_no_limit (). */
+extern void shmem_charge_external_no_limit (size_t bytes);
 extern void shmem_uncharge_external (size_t bytes);
 extern int64_t shmem_get_held_bytes (void);
 extern size_t shmem_get_reserve_bytes (void);
@@ -529,6 +539,7 @@ extern void workmem_heap_destroy (UINTPTR heap_id);
 /* Core allocation / reallocation / free entry points (work for all tagged heap IDs) */
 extern void *memseg_alloc (UINTPTR heap_id, size_t size);
 extern void *memseg_alloc_aligned (UINTPTR heap_id, size_t alignment, size_t size);
+/* Restricted to the two uses documented at shmem_heap_alloc_no_limit (). */
 extern void *memseg_alloc_no_limit (UINTPTR heap_id, size_t size);
 extern void *memseg_alloc_aligned_no_limit (UINTPTR heap_id, size_t alignment, size_t size);
 extern void *memseg_alloc_throwing (UINTPTR heap_id, size_t size);

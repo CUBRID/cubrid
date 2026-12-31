@@ -8896,6 +8896,16 @@ shmem_try_charge_external (size_t bytes, bool allow_reclaim)
 }
 
 void
+shmem_charge_external_no_limit (size_t bytes)
+{
+  if (bytes == 0U)
+    {
+      return;
+    }
+  __atomic_fetch_add (&g_shmem_limit.held_bytes, (int64_t) bytes, __ATOMIC_RELEASE);
+}
+
+void
 shmem_uncharge_external (size_t bytes)
 {
   shmem_uncharge (bytes);
@@ -9202,14 +9212,20 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
 		    }
 		}
 	    }
+	  else if (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ())
+	    {
+	      /* Never wait synchronously on shmem-evict: caller may hold a page latch that Tier 2b needs. */
+	      shmem_trim_tier1 ();
+	      if (!shmem_try_charge (map_sz))
+		{
+		  shmem_wake_evict_async (map_sz);
+		  bypassed = true;
+		}
+	    }
 	  else if (!shmem_reclaim_and_charge (map_sz))
 	    {
-	      bypassed = (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
-	      if (!bypassed)
-		{
-		  shmem_set_limit_error (ARG_FILE_LINE, map_sz);
-		  return NULL;
-		}
+	      shmem_set_limit_error (ARG_FILE_LINE, map_sz);
+	      return NULL;
 	    }
 	  if (bypassed)
 	    {
@@ -9425,14 +9441,21 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 			}
 		    }
 		}
+	      else if (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ())
+		{
+		  /* Never wait synchronously on shmem-evict: caller may hold a page latch that Tier 2b needs. */
+		  ext_sz = min_ext_sz;
+		  shmem_trim_tier1 ();
+		  if (!shmem_try_charge (ext_sz))
+		    {
+		      shmem_wake_evict_async (ext_sz);
+		      bypassed = true;
+		    }
+		}
 	      else if (!shmem_reclaim_and_charge (ext_sz))
 		{
-		  bypassed = (limit_mode == SHMEM_LIMIT_THROWING && shmem_caller_holds_resource ());
-		  if (!bypassed)
-		    {
-		      shmem_set_limit_error (ARG_FILE_LINE, ext_sz);
-		      return NULL;
-		    }
+		  shmem_set_limit_error (ARG_FILE_LINE, ext_sz);
+		  return NULL;
 		}
 	      if (bypassed)
 		{
