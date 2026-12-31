@@ -21240,7 +21240,8 @@ pt_mark_union_leaf_nodes (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, in
  *   continue_walk(out):
  *
  * Note: a column of an outer query and a subquery that reads only outer queries are constant while the block runs, so
- *	 they are no value of the row.
+ *	 they are no value of the row. LEVEL and the other values of a hierarchical query change with the row as a column
+ *	 does; they are looked for beside ROWNUM only.
  */
 static PT_NODE *
 pt_find_number_and_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -21263,6 +21264,10 @@ pt_find_number_and_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
   else if (info->is_orderby_for ? PT_IS_ORDERBYNUM (node) : PT_IS_INSTNUM (node))
     {
       info->has_number = true;
+    }
+  else if (!info->is_orderby_for && PT_IS_EXPR_NODE (node) && PT_REQUIRES_HIERARCHICAL_QUERY (node->info.expr.op))
+    {
+      info->has_column = true;
     }
 
   if (info->has_number && info->has_column)
@@ -21371,8 +21376,10 @@ pt_permit_number_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *c
  *
  * Note: a term of WHERE with a number is evaluated on the joined row, once the row has its number, so it may read columns
  *	 too. In a block with an analytic function it is evaluated after the last sort of the functions, where the columns
- *	 of the row are gone; a hierarchical query is left as it was. GROUPBY_NUM () is not checked, HAVING evaluates it
- *	 with the columns of its group.
+ *	 of the row are gone, also when only ORDER BY has the function: pt_check_order_by () adds it to the select list
+ *	 later, but not for a view that is created. With an aggregate too, mq_translate_select () moves WHERE into a
+ *	 derived table without the functions, so the term is evaluated there on the row. GROUPBY_NUM () is not checked,
+ *	 HAVING evaluates it with the columns of its group.
  */
 static PT_NODE *
 pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
@@ -21381,7 +21388,8 @@ pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
     {
     case PT_SELECT:
       (void) parser_walk_tree (parser, node->info.query.q.select.where, pt_permit_number_pre, NULL, NULL, NULL);
-      if (node->info.query.q.select.connect_by == NULL && pt_has_analytic (parser, node))
+      if ((pt_has_analytic (parser, node) || pt_has_analytic (parser, node->info.query.order_by))
+	  && !pt_has_aggregate (parser, node))
 	{
 	  pt_check_number_terms (parser, node->info.query.q.select.where, false);
 	}
@@ -21394,6 +21402,11 @@ pt_check_number_with_column (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 
     case PT_UPDATE:
       (void) parser_walk_tree (parser, node->info.update.search_cond, pt_permit_number_pre, NULL, NULL, NULL);
+      if (pt_has_analytic (parser, node))
+	{
+	  /* in SET or ORDER BY: both become columns of the select that finds the rows (pt_to_upd_del_query ()) */
+	  pt_check_number_terms (parser, node->info.update.search_cond, false);
+	}
       pt_check_number_terms (parser, node->info.update.orderby_for, true);
       break;
 

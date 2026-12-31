@@ -1186,11 +1186,12 @@ qexec_eval_instnum_pred (THREAD_ENTRY * thread_p, XASL_NODE * xasl, XASL_STATE *
       PRED_EXPR *pr = xasl->instnum_pred;
 
       /* this case is for: select * from table limit 3, or select * from table where rownum <= 3 and we can change
-       * operator <= to < and reevaluate last condition. (to stop scan at this time) */
+       * operator <= to < and reevaluate last condition. (to stop scan at this time)
+       * rownum is null has no rhs, so rel_op is checked first */
       if (pr->type == T_EVAL_TERM && pr->pe.m_eval_term.et_type == T_COMP_EVAL_TERM
+	  && pr->pe.m_eval_term.et.et_comp.rel_op == R_LE
 	  && (pr->pe.m_eval_term.et.et_comp.lhs->type == TYPE_CONSTANT
-	      && pr->pe.m_eval_term.et.et_comp.rhs->type == TYPE_POS_VALUE)
-	  && xasl->instnum_pred->pe.m_eval_term.et.et_comp.rel_op == R_LE)
+	      && pr->pe.m_eval_term.et.et_comp.rhs->type == TYPE_POS_VALUE))
 	{
 	  xasl->instnum_pred->pe.m_eval_term.et.et_comp.rel_op = R_LT;
 	  /* evaluate predicate */
@@ -37689,6 +37690,9 @@ qexec_analytic_eval_instnum_pred (THREAD_ENTRY * thread_p, ANALYTIC_STATE * anal
        * selected */
       return NO_ERROR;
     }
+
+  /* the values of the scanned row are gone here: pt_check_number_with_column () refuses a condition that reads one */
+  assert (!(instnum_flag & XASL_INSTNUM_FLAG_READS_ROW));
 
   for (i = 0; i < analytic_state->func_count; i++)
     {
