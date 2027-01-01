@@ -21664,6 +21664,13 @@ pt_try_remove_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
       return;
     }
 
+  if (query->flag.do_not_replace_orderby && pt_is_single_tuple (parser, query))
+    {
+      /* a view definition is stored as it is written: an ORDERBY_NUM () in an expression needs the clause, and an
+       * aggregate function can be only there (pt_check_order_by ()) */
+      return;
+    }
+
   /* if select list has orderby_num(), can not remove ORDER BY clause for example:
    * (i, j) = (select i, orderby_num() from t order by i)
    */
