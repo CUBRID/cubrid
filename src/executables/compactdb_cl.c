@@ -531,6 +531,13 @@ compactdb_start (bool verbose_flag, bool delete_old_repr_flag, char *input_filen
 	  break;
 
 	case ER_FAILED:
+	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	    {
+	      /* at a memory limit that stays full, the same request would be refused for ever */
+	      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	      db_abort_transaction ();
+	      goto error;
+	    }
 	  status = db_abort_transaction ();
 	  if (status != NO_ERROR)
 	    {
