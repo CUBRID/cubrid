@@ -2010,16 +2010,6 @@ error:
   return ER_FAILED;
 }
 
-/*
- * pgbuf_finalize () - Terminate the page buffer manager
- *   return: void
- *
- * Note: Function invalidates any resident page, destroys the hash table used
- *       for lookup of pages in the page buffer pool.
- *       It must be safe on a partially initialized pool and when called twice in a row: a failed pgbuf_initialize
- *       calls it, and its caller calls it again (logtb_undefine_trantable). Free only what is still set and clear
- *       it, as the code below does.
- */
 static PGBUF_HOLDER_SET *
 pgbuf_alloc_holder_set (bool set_error)
 {
@@ -2072,6 +2062,16 @@ pgbuf_free_holder_set_list (PGBUF_HOLDER_SET ** head_p)
     }
 }
 
+/*
+ * pgbuf_finalize () - Terminate the page buffer manager
+ *   return: void
+ *
+ * Note: Function invalidates any resident page, destroys the hash table used
+ *       for lookup of pages in the page buffer pool.
+ *       It must be safe on a partially initialized pool and when called twice in a row: a failed pgbuf_initialize
+ *       calls it, and its caller calls it again (logtb_undefine_trantable). Free only what is still set and clear
+ *       it, as the code below does.
+ */
 void
 pgbuf_finalize (void)
 {
