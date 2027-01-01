@@ -3123,6 +3123,11 @@ unpack_domain_2 (OR_BUF * buf, int *is_null, bool * no_memory)
 	    case DB_TYPE_BLOB:
 	      /* a CLOB/BLOB is packed as or_pack_domain () packs a string, e.g. as a collection element */
 	      codeset = (carrier & OR_DOMAIN_CODSET_MASK) >> OR_DOMAIN_CODSET_SHIFT;
+	      if (TP_IS_BIT_TYPE (type))
+		{
+		  /* older versions stored 0 for a function index key of a bit string expression */
+		  codeset = INTL_CODESET_RAW_BITS;
+		}
 	      precision = (carrier & OR_DOMAIN_PRECISION_MASK) >> OR_DOMAIN_PRECISION_SHIFT;
 
 	      if (precision == 0)
@@ -3743,10 +3748,12 @@ unpack_domain (OR_BUF * buf, int *is_null, bool * no_memory)
 		case DB_TYPE_VARCHAR:
 		  dom->collation_id = collation_id;
 		  dom->collation_flag = (TP_DOMAIN_COLL_ACTION) collation_flag;
-		  [[fallthrough]];
+		  dom->codeset = codeset;
+		  break;
 		case DB_TYPE_BIT:
 		case DB_TYPE_VARBIT:
-		  dom->codeset = codeset;
+		  /* older versions stored 0 for a function index key of a bit string expression */
+		  dom->codeset = INTL_CODESET_RAW_BITS;
 		  break;
 		case DB_TYPE_OBJECT:
 		  COPY_OID (&dom->class_oid, &class_oid);

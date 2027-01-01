@@ -2080,7 +2080,8 @@ pt_data_type_to_db_domain (PARSER_CONTEXT * parser, PT_NODE * dt, const char *cl
     case DB_TYPE_BIT:
     case DB_TYPE_VARBIT:
       precision = dt->info.data_type.precision;
-      codeset = dt->info.data_type.units;
+      /* not units: the type checker leaves 0 in the units of a bit string expression */
+      codeset = INTL_CODESET_RAW_BITS;
       break;
 
     case DB_TYPE_BLOB:
@@ -2315,12 +2316,17 @@ pt_node_data_type_to_db_domain (PARSER_CONTEXT * parser, PT_NODE * dt, PT_TYPE_E
 
     case DB_TYPE_VARCHAR:
     case DB_TYPE_CHAR:
-    case DB_TYPE_BIT:
-    case DB_TYPE_VARBIT:
       precision = dt->info.data_type.precision;
       codeset = dt->info.data_type.units;
       collation_id = dt->info.data_type.collation_id;
       collation_flag = dt->info.data_type.collation_flag;
+      break;
+
+    case DB_TYPE_BIT:
+    case DB_TYPE_VARBIT:
+      precision = dt->info.data_type.precision;
+      /* not units: the type checker leaves 0 in the units of a bit string expression */
+      codeset = INTL_CODESET_RAW_BITS;
       break;
 
     case DB_TYPE_BLOB:

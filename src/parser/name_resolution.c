@@ -6573,7 +6573,7 @@ pt_dblink_table_get_column_defs_by_schema_info (int conn, T_CCI_SCH_TYPE sch_typ
        * would have reported for the same column, since this path replaces it: the
        * raw-bits marker for BIT/VARBIT, and 0 for everything else.  (A remote JSON column
        * gets 0 where the prepare reports INTL_CODESET_UTF8; nothing reads it -
-       * pt_data_type_to_db_domain () takes data_type.units only for char and bit types.) */
+       * pt_data_type_to_db_domain () takes data_type.units only for character types.) */
       if (codeset >= 0)
 	{
 	  rmt_attr->charset = codeset;
