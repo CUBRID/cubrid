@@ -7960,7 +7960,7 @@ static shmem_heap_t g_shared_heaps[SHMEM_ID_COUNT] =
   { MEMSEG_EXT_SHARED, 1U,  "perfmon",         false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
   { MEMSEG_EXT_SHARED, SHMEM_HOT_SHARDS, "pl_server",       false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
   { MEMSEG_EXT_SHARED, 1U,  "boot_config",     false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
-  { MEMSEG_EXT_SHARED, 1U,  "error_mgr",       false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
+  { MEMSEG_EXT_SHARED, SHMEM_HOT_SHARDS, "error_mgr",       false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
   { MEMSEG_EXT_SHARED, SHMEM_HOT_SHARDS, "cpp_runtime",     false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
   { MEMSEG_EXT_SHARED, 1U,  "no_owner",        false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 },
   { MEMSEG_EXT_SHARED, 1U,  "loaddb",          false, -1, 0U,   PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 }
