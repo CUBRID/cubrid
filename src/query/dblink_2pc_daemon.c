@@ -341,8 +341,8 @@ global_tran_queue_expand (void)
 
   new_size = global_tran_queue_size + GLOBAL_TRAN_QUEUE_GROW_SIZE;
   new_queue =
-    (GLOBAL_TRAN_QUEUE_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_DBLINK_2PC,
-						       new_size * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
+    (GLOBAL_TRAN_QUEUE_ENTRY *) shmem_alloc_never_refused (SHMEM_ID_DBLINK_2PC,
+							   new_size * sizeof (GLOBAL_TRAN_QUEUE_ENTRY));
   if (new_queue == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
