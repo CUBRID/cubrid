@@ -157,6 +157,8 @@ extern void sqfile_get_list_file_page (THREAD_ENTRY * thread_p, unsigned int rid
 extern void sqmgr_prepare_query (THREAD_ENTRY * thrd, unsigned int rid, char *request, int reqlen);
 extern void sqmgr_execute_query (THREAD_ENTRY * thrd, unsigned int rid, char *request, int reqlen);
 extern void sqmgr_end_queries_of_refused_execute (THREAD_ENTRY * thrd, char *request, int reqlen);
+extern void net_drop_data_of_refused_request (THREAD_ENTRY * thrd, unsigned int rid, int request_code, char *request,
+					      int reqlen);
 extern void sqmgr_prepare_and_execute_query (THREAD_ENTRY * thrd, unsigned int rid, char *request, int reqlen);
 extern void sqmgr_end_query (THREAD_ENTRY * thrd, unsigned int rid, char *request, int reqlen);
 extern void sqmgr_drop_all_query_plans (THREAD_ENTRY * thread_p, unsigned int rid, char *request, int reqlen);

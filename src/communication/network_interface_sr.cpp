@@ -6657,6 +6657,91 @@ sqmgr_end_queries_of_refused_execute (THREAD_ENTRY *thread_p, char *request, int
 }
 
 /*
+ * net_drop_data_of_refused_request - take the data packet that follows a request the server does not run
+ *
+ *   thrd(in):
+ *   rid(in):
+ *   request_code(in):
+ *   request(in):
+ *   reqlen(in):
+ *
+ * NOTE: css_send_abort_to_client () drops a packet that is here already. One that comes later would stay with the
+ *       connection until the transaction ends. The error of the caller stays.
+ *       shortcut: not for the filter or function of a CREATE INDEX, which is small, until it is not.
+ */
+void
+net_drop_data_of_refused_request (THREAD_ENTRY *thread_p, unsigned int rid, int request_code, char *request,
+				  int reqlen)
+{
+  int n_packets = 0, count = 0, size = 0;
+  QUERY_FLAG query_flag;
+  char *name, *ptr, *data;
+
+  if (request == NULL || reqlen < OR_INT_SIZE)
+    {
+      return;
+    }
+
+  er_stack_push ();
+
+  switch (request_code)
+    {
+    case NET_SERVER_QM_QUERY_EXECUTE:
+      if (net_check_request_remaining (request, reqlen, request, OR_XASL_ID_SIZE + OR_INT_SIZE * 3))
+	{
+	  ptr = or_unpack_int (request + OR_XASL_ID_SIZE, &count);
+	  ptr = or_unpack_int (ptr, &size);
+	  ptr = or_unpack_int (ptr, &query_flag);
+	  n_packets = (!IS_QUERY_EXECUTED_WITHOUT_DATA_BUFFERS (query_flag) && count > 0) ? 1 : 0;
+	}
+      break;
+    case NET_SERVER_QM_QUERY_PREPARE_AND_EXECUTE:
+      if (net_check_request_remaining (request, reqlen, request, OR_INT_SIZE * 2))
+	{
+	  ptr = or_unpack_int (request, &count);
+	  ptr = or_unpack_int (ptr, &size);
+	  n_packets = (count != 0 && size != 0) ? 2 : 1;
+	}
+      break;
+    case NET_SERVER_QM_QUERY_PREPARE:
+      ptr = or_unpack_string_nocopy (request, &name);
+      ptr = or_unpack_string_nocopy (ptr, &name);
+      ptr = or_unpack_string_nocopy (ptr, &name);
+      ptr = or_unpack_int (ptr, &size);
+      n_packets = (size > 0) ? 1 : 0;
+      break;
+    case NET_SERVER_SES_CREATE_PREPARED_STATEMENT:
+      ptr = or_unpack_string_nocopy (request, &name);
+      ptr = or_unpack_string_nocopy (ptr, &name);
+      ptr = or_unpack_int (ptr, &size);
+      n_packets = (size > 0) ? 1 : 0;
+      break;
+    case NET_SERVER_SES_SET_SESSION_VARIABLES:
+      ptr = or_unpack_int (request, &count);
+      n_packets = (count > 0 && count % 2 == 0) ? 1 : 0;
+      break;
+    default:
+      break;
+    }
+
+  while (n_packets-- > 0)
+    {
+      data = NULL;
+      if (css_receive_data_from_client (thread_p->conn_entry, rid, &data, &size) != 0)
+	{
+	  /* the connection is gone */
+	  n_packets = 0;
+	}
+      if (data != NULL)
+	{
+	  thread_p->release_packet (data);
+	}
+    }
+
+  er_stack_pop ();
+}
+
+/*
  * sqmgr_execute_query - Process a SERVER_QM_EXECUTE request
  *
  * return:error or no error

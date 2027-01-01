@@ -1204,6 +1204,7 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	    {
 	      sqmgr_end_queries_of_refused_execute (thread_p, buffer, size);
 	    }
+	  net_drop_data_of_refused_request (thread_p, rid, request, buffer, size);
 	  return_error_to_client (thread_p, rid);
 	  css_send_abort_to_client (conn, rid);
 	  goto end;
