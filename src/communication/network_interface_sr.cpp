@@ -13139,14 +13139,27 @@ slocator_demote_class_lock (THREAD_ENTRY *thread_p, unsigned int rid, char *requ
 void
 sloaddb_init (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
+  /* with the error itself: loaddb prints nothing without it, and the allocator names the limit that refused */
+  auto send_reply = [thread_p, rid] (int error_code)
+  {
+    if (error_code != NO_ERROR)
+      {
+	if (er_errid () == NO_ERROR)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (load_session));
+	  }
+	(void) return_error_to_client (thread_p, rid);
+      }
+    OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+    char *reply = OR_ALIGNED_BUF_START (a_reply);
+    or_pack_int (reply, error_code);
+    css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+  };
+
   cubmem::heap_id heap_id (session_get_workmem_heap_id (thread_p));
   if (heap_id.value == 0)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (load_session));
-      OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
-      char *reply = OR_ALIGNED_BUF_START (a_reply);
-      or_pack_int (reply, ER_OUT_OF_VIRTUAL_MEMORY);
-      css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+      send_reply (ER_OUT_OF_VIRTUAL_MEMORY);
       return;
     }
 
@@ -13166,11 +13179,7 @@ sloaddb_init (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
     }
   if (session == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (load_session));
-      OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
-      char *reply = OR_ALIGNED_BUF_START (a_reply);
-      or_pack_int (reply, ER_OUT_OF_VIRTUAL_MEMORY);
-      css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+      send_reply (ER_OUT_OF_VIRTUAL_MEMORY);
       return;
     }
   session->set_client_type (thread_p->conn_entry->client_type);
@@ -13181,11 +13190,7 @@ sloaddb_init (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
       load_delete (heap_id, session);
     }
 
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
-  char *reply = OR_ALIGNED_BUF_START (a_reply);
-
-  or_pack_int (reply, error_code);
-  css_send_data_to_client (thread_p->conn_entry, rid, reply, OR_ALIGNED_BUF_SIZE (a_reply));
+  send_reply (error_code);
 }
 
 void
