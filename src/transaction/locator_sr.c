@@ -11535,11 +11535,10 @@ locator_allocate_copy_area_by_attr_info (THREAD_ENTRY * thread_p, HEAP_CACHE_ATT
 
       copyarea_length = DB_ALIGN ((int) allocated_size, DB_PAGESIZE);
       copyarea = locator_allocate_copy_area_by_length (copyarea_length);
-      if (copyarea == NULL)
+      if (copyarea != NULL)
 	{
-	  return NULL;
+	  std::memcpy (copyarea->mem, allocated_data, build_record.get_size ());
 	}
-      std::memcpy (copyarea->mem, allocated_data, build_record.get_size ());
 
 #if defined (SERVER_MODE)
       {
@@ -11551,6 +11550,13 @@ locator_allocate_copy_area_by_attr_info (THREAD_ENTRY * thread_p, HEAP_CACHE_ATT
 #else
       free (allocated_data);	// c-style allocator was used
 #endif
+      if (copyarea == NULL)
+	{
+	  /* the area of the first try is gone */
+	  new_recdes->data = NULL;
+	  new_recdes->area_size = 0;
+	  return NULL;
+	}
     }
 
   *new_recdes = build_record.get_recdes ();
