@@ -66,12 +66,14 @@ dblink_2pc_get_participants (THREAD_ENTRY * thread_p, int *partid_len, void **bl
     {
       int nth = 0;
 
-      ids = (char *) shmem_calloc_unlimited (SHMEM_ID_TRAN_2PC, num_ids, id_size);
+      /* never refused, at any size: a commit without this list would commit only here */
+      ids = (char *) shmem_alloc_never_refused (SHMEM_ID_TRAN_2PC, (size_t) num_ids * id_size);
       if (ids == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_ids * id_size);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) num_ids * id_size);
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
+      memset (ids, 0, (size_t) num_ids * id_size);
 
       dblink = dblink_conn;
       while (dblink)
