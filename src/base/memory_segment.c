@@ -6471,15 +6471,19 @@ static bool shmem_count_if_dba_emergency (size_t bytes);
 
 /* Of the last shared allocation of this thread that needed new memory. */
 static thread_local bool tl_Shmem_refused = false;
+/* Of the last shmem_arena_map () of this thread: shared_memory_limit refused it. Its error waits for
+ * shmem_arena_set_error (), as an arena can go on with fewer units than it asked for. */
+static thread_local bool tl_Arena_refused = false;
 
 static char *
 shmem_arena_map (size_t size, void **raw_base, size_t * raw_size)
 {
   tl_Shmem_refused = false;
+  tl_Arena_refused = false;
   if (!shmem_try_charge (size) && !shmem_count_if_never_refused (size) && !shmem_reclaim_and_charge (size, 0U)
       && !shmem_count_if_dba_emergency (size))
     {
-      shmem_set_limit_error (ARG_FILE_LINE, size);
+      tl_Arena_refused = true;
       return NULL;
     }
   char *base = (char *) memseg_os_mmap_aligned (size, raw_base, raw_size);
@@ -6817,6 +6821,16 @@ shmem_arena_alloc_own (shmem_arena_t * arena, size_t size)
 
 static void shmem_arena_return_unused (shmem_arena_t * arena);
 
+static void
+shmem_arena_set_error (const char *file, int line, size_t size)
+{
+  if (tl_Arena_refused)
+    {
+      shmem_set_limit_error (file, line, size);
+    }
+  shmem_set_alloc_error (file, line, size);
+}
+
 static void *
 shmem_arena_get (shmem_arena_t * arena, size_t size, size_t align)
 {
@@ -6879,7 +6893,7 @@ shmem_arena_get (shmem_arena_t * arena, size_t size, size_t align)
       p = (char *) shmem_arena_alloc_own (arena, size);
       if (p == NULL)
 	{
-	  shmem_set_alloc_error (ARG_FILE_LINE, size);
+	  shmem_arena_set_error (ARG_FILE_LINE, size);
 	}
       return p;
     }
@@ -6909,7 +6923,7 @@ shmem_arena_get (shmem_arena_t * arena, size_t size, size_t align)
       *last = before;
       if (*link == NULL || (*link)->n_units < n)
 	{
-	  shmem_set_alloc_error (ARG_FILE_LINE, size);
+	  shmem_arena_set_error (ARG_FILE_LINE, size);
 	  return NULL;
 	}
     }
