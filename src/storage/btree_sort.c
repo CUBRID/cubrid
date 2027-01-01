@@ -2350,8 +2350,6 @@ static void
 btsort_listfile_execute (cubthread::entry & thread_ref, BTSORT_PARAM * sort_param)
 {
   THREAD_ENTRY *thread_p = &thread_ref;
-  workmem_worker_guard mem_guard (thread_ref.private_heap_id,
-				  (sort_param->qctx != NULL) ? workmem_qctx_get_account (sort_param->qctx) : nullptr);
   BTSORT_PX_STATUS px_status;
   PRED_EXPR_WITH_CONTEXT *filter_pred = NULL;
   FILTER_INDEX_INFO filter_index_info = { NULL, 0 };
@@ -4512,8 +4510,6 @@ static void
 btsort_put_result_index_leaf (cubthread::entry & thread_ref, BTSORT_PARAM * sort_param)
 {
   THREAD_ENTRY *thread_p = &thread_ref;
-  workmem_worker_guard mem_guard (thread_ref.private_heap_id,
-				  (sort_param->qctx != NULL) ? workmem_qctx_get_account (sort_param->qctx) : nullptr);
   LOAD_ARGS *load_args = (LOAD_ARGS *) sort_param->put_arg;
   BTSORT_PX_MERGE_INPUT *inputs = sort_param->px_merge_inputs;
   const int n_inputs = sort_param->px_merge_n_inputs;

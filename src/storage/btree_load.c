@@ -50,12 +50,8 @@
 #include "partition_sr.h"
 #include "porting_inline.hpp"
 #include "query_executor.h"
-#include "query_manager.h"
 #include "query_opfunc.h"
 #include "server_support.h"
-#if defined (SERVER_MODE)
-#include "session.h"
-#endif
 #include "stream_to_xasl.h"
 #include "thread_manager.hpp"
 #include "thread_entry_task.hpp"
@@ -1373,12 +1369,9 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 
 #if defined (SERVER_MODE)
   {
-    SESSION_ID sid = DB_EMPTY_SESSION;
-    (void) session_get_session_id (thread_p, &sid);
-    qctx =
-      (sid != DB_EMPTY_SESSION)
-      ? workmem_qctx_create_with_session_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p), sid)
-      : workmem_qctx_create_with_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+    /* An account of the system: work_memory_limit never ends an index build (workmem_stage2_enforce ()). Its sort spills,
+     * and to end it for what others hold would only throw its work away. */
+    qctx = workmem_qctx_create_with_account (LOG_SYSTEM_TRAN_INDEX);
     if (qctx == NULL)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
@@ -1388,8 +1381,6 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
     qctx_hid = workmem_qctx_to_heap_id (qctx);
   }
   sort_args->qctx = qctx;
-  /* the interrupt checks find through it that work_memory_limit ends this statement */
-  workmem_worker_guard account_guard (thread_p->private_heap_id, workmem_qctx_get_account (qctx));
 #endif /* SERVER_MODE */
   sort_args->qctx_hid = qctx_hid;
   load_args->qctx_hid = qctx_hid;
@@ -1814,7 +1805,6 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 #if defined (SERVER_MODE)
   if (qctx != NULL)
     {
-      account_guard.release ();
       workmem_qctx_detach (qctx);
       workmem_qctx_destroy (qctx, false);
     }
@@ -1823,12 +1813,6 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   return btid;
 
 error:
-
-#if defined (SERVER_MODE)
-  /* "interrupted" when the build was told to stop for work_memory_limit */
-  qmgr_set_error_of_memory_limit (thread_p, workmem_qctx_get_account (qctx));
-  account_guard.release ();
-#endif
 
   if (er_errid () == NO_ERROR)
     {
@@ -7978,12 +7962,8 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
   assert (ib_thread_count <= 16);
 
 #if defined (SERVER_MODE)
-  SESSION_ID sid = DB_EMPTY_SESSION;
-  (void) session_get_session_id (thread_p, &sid);
-  workmem_query_ctx_t *qctx =
-    (sid != DB_EMPTY_SESSION)
-      ? workmem_qctx_create_with_session_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p), sid)
-      : workmem_qctx_create_with_account (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
+  /* as in xbtree_load_index () */
+  workmem_query_ctx_t *qctx = workmem_qctx_create_with_account (LOG_SYSTEM_TRAN_INDEX);
   if (qctx == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -7991,8 +7971,6 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
   workmem_qctx_attach (qctx);
   HL_HEAPID qctx_hid = workmem_qctx_to_heap_id (qctx);
   load_context.m_qctx = qctx;
-  /* as in xbtree_load_index () */
-  workmem_worker_guard account_guard (thread_p->private_heap_id, workmem_qctx_get_account (qctx));
 #else
   HL_HEAPID qctx_hid = 0;
 #endif
@@ -8223,12 +8201,6 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 #if defined (SERVER_MODE)
   assert (load_context.m_active_workers.load (std::memory_order_acquire) == 0);
   load_task.reset ();
-  if (ret != NO_ERROR && workmem_account_ends_statement (workmem_qctx_get_account (qctx)))
-    {
-      qmgr_set_error_of_memory_limit (thread_p, workmem_qctx_get_account (qctx));
-      ret = ER_OUT_OF_VIRTUAL_MEMORY;
-    }
-  account_guard.release ();
   workmem_qctx_detach (qctx);
   workmem_qctx_destroy (qctx, ret != NO_ERROR);
 #else

@@ -2409,6 +2409,13 @@ workmem_stage2_enforce (void)
 
   for (size_t i = 0; i < num_sess; i++)
     {
+      if (sess[i].key_kind == 2U && sess[i].tran_index == 0)
+	{
+	  /* an index build, on an account of the system: it is never ended, and no statement of another session ends for
+	   * what it holds beside its work area */
+	  excess -= sess[i].untunable;
+	  continue;
+	}
       if (sess[i].already_killed)
 	{
 	  in_flight_reclaim += sess[i].untunable + sess[i].tunable;
