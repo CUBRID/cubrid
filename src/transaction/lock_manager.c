@@ -1005,9 +1005,18 @@ lock_set_no_entry_error (void)
     }
 }
 
+/* the next call of lock_alloc_entry () ends the block that lf_freelist_alloc_block () makes */
+static thread_local bool tl_Lock_entry_block_ends = false;
+
 static void *
 lock_alloc_entry (void)
 {
+  if (tl_Lock_entry_block_ends)
+    {
+      tl_Lock_entry_block_ends = false;
+      return NULL;
+    }
+
   /* a DBA that comes to look needs a few locks. One that wants many is refused as any other user: it would keep the
    * emergency slot from the first, and the entries that it brings never leave the lock table. */
   const size_t MAX_LOCKS_OF_LOOKING_DBA = 256;
@@ -1024,7 +1033,11 @@ lock_alloc_entry (void)
       dba_may_take = n_locks < MAX_LOCKS_OF_LOOKING_DBA;
     }
 
-  return shmem_heap_alloc_limited_keep_room (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY), dba_may_take);
+  void *entry = shmem_heap_alloc_limited_keep_room (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY), dba_may_take);
+  /* One entry a time for a DBA under a limit, not a block of a thousand: when the DBA has ended, others take up the
+   * entries, and after some tens of connections the room would be gone. */
+  tl_Lock_entry_block_ends = entry != NULL && dba_may_take && shmem_is_hard_limit ();
+  return entry;
 }
 
 static int
@@ -13609,6 +13622,7 @@ lock_get_new_entry (int tran_index, LF_TRAN_ENTRY * tran_entry, LF_FREELIST * fr
     }
 
   /* Claim from shared freelist. */
+  tl_Lock_entry_block_ends = false;
   return (LK_ENTRY *) lf_freelist_claim (tran_entry, freelist);
 }
 
