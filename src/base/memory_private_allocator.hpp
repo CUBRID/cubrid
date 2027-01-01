@@ -149,6 +149,40 @@ namespace cubmem
     return a.get_heapid () != b.get_heapid ();
   }
 
+  // no_refusal - while it lives, an allocation of size bytes by this thread is not refused for work_memory_limit
+  //
+  //  For callers that cannot report a failure and would use a NULL: C++ containers, rapidjson, the heap scan area. The
+  //  statement stops at its next interrupt check instead.
+  //
+  class no_refusal
+  {
+    public:
+      explicit no_refusal (size_t size)
+	: m_is_set (size > NEVER_REFUSED)
+	, m_save_check_interrupt (m_is_set ? set_check_interrupt (false) : true)
+      {
+      }
+      ~no_refusal ()
+      {
+	if (m_is_set)
+	  {
+	    (void) set_check_interrupt (m_save_check_interrupt);
+	  }
+      }
+
+      no_refusal (const no_refusal &) = delete;
+      no_refusal &operator= (const no_refusal &) = delete;
+
+    private:
+      // on every heap a block is refused from about 1 MB up (workmem_must_refuse ()); a smaller one needs no look at the thread
+      static const size_t NEVER_REFUSED = 512 * 1024;
+
+      static bool set_check_interrupt (bool flag);
+
+      const bool m_is_set;
+      const bool m_save_check_interrupt;
+  };
+
 #if !defined (CS_MODE)
   /* heap_allocator - stateful C++17 allocator targeting any tagged HL_HEAPID (Owners 1..5). */
   template <typename T>
@@ -206,6 +240,8 @@ namespace cubmem
 	    throw std::bad_alloc ();
 	  }
 	size_t bytes = count * sizeof (T);
+	/* as private_allocator: a leader with reserved workers must not meet an exception for the limit */
+	no_refusal scope (bytes);
 	void *p = (alignof (T) > 16U) ? memseg_alloc_aligned_throwing (m_heap_id, alignof (T), bytes)
 		  : memseg_alloc_throwing (m_heap_id, bytes);
 	if (p == nullptr && bytes > 0)
@@ -1547,40 +1583,6 @@ namespace cubmem
   };
 
   extern const block_allocator PRIVATE_BLOCK_ALLOCATOR;
-
-  // no_refusal - while it lives, an allocation of size bytes by this thread is not refused for work_memory_limit
-  //
-  //  For callers that cannot report a failure and would use a NULL: C++ containers, rapidjson, the heap scan area. The
-  //  statement stops at its next interrupt check instead.
-  //
-  class no_refusal
-  {
-    public:
-      explicit no_refusal (size_t size)
-	: m_is_set (size > NEVER_REFUSED)
-	, m_save_check_interrupt (m_is_set ? set_check_interrupt (false) : true)
-      {
-      }
-      ~no_refusal ()
-      {
-	if (m_is_set)
-	  {
-	    (void) set_check_interrupt (m_save_check_interrupt);
-	  }
-      }
-
-      no_refusal (const no_refusal &) = delete;
-      no_refusal &operator= (const no_refusal &) = delete;
-
-    private:
-      // on every heap a block is refused from about 1 MB up (workmem_must_refuse ()); a smaller one needs no look at the thread
-      static const size_t NEVER_REFUSED = 512 * 1024;
-
-      static bool set_check_interrupt (bool flag);
-
-      const bool m_is_set;
-      const bool m_save_check_interrupt;
-  };
 
   // library_new_scope - while it lives, the debug server lets operator new of this thread give 1 MiB or more
   //

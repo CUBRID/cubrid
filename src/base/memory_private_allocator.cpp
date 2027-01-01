@@ -35,7 +35,11 @@ namespace cubmem
   no_refusal::set_check_interrupt (bool flag)
   {
 #if defined (SERVER_MODE)
-    return logtb_set_check_interrupt (NULL, flag);
+    if (cubthread::tl_Entry_p == NULL)
+      {
+	return true;	/* no statement: nothing is refused to it */
+      }
+    return logtb_set_check_interrupt (cubthread::tl_Entry_p, flag);
 #else // not SERVER_MODE
     (void) flag;    // not used; nothing is refused
     return true;
