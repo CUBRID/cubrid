@@ -8217,6 +8217,7 @@ public:
       m_ovf_buf (nullptr),
       m_ovf_cap (0),
       m_handlers_initialized (false),
+      m_finalized (false),
       m_stats_merged (false),
       m_local_reversed (false),
       m_local_probe_rows (0),
@@ -8263,7 +8264,6 @@ public:
 				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
 
     bool init_notified = false;
-    bool finalized = false;
     auto init_guard = make_scope_exit ([this, &init_notified] ()
 				       {
 					 if (!init_notified)
@@ -8306,14 +8306,16 @@ public:
 	    wave_loop (thread_ref);
 	  }
 
-	finalize (thread_ref);
-	finalized = true;
+	if (!m_finalized)
+	  {
+	    finalize (thread_ref);
+	  }
       }
     catch (const std::bad_alloc &)
       {
 	cubmem::ensure_out_of_memory_error ();
 	set_worker_error ();
-	if (!finalized)
+	if (!m_finalized)
 	  {
 	    finalize (thread_ref);
 	  }
@@ -9385,20 +9387,37 @@ private:
 	  my_gen = m_ctx->wave_gen;
 	}
 
-	HJOIN_TRACE_MARK mark;
-	hjoin_trace_mark (&thread_ref, &mark);
-	run_one_wave (thread_ref);
-	hjoin_trace_add (&thread_ref, &mark, &m_own, 1);
-	release_chain_pages (thread_ref);
-
-	{
-	  std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
-	  m_ctx->wave_pending--;
-	  if (m_ctx->wave_pending == 0)
-	    {
-	      m_ctx->done_cv.notify_one ();
-	    }
-	}
+	/* on every way out: the leader waits for the count without a time limit */
+	auto pending_guard = make_scope_exit ([this] ()
+					      {
+						std::lock_guard<std::mutex> lk (m_ctx->wave_mu);
+						m_ctx->wave_pending--;
+						if (m_ctx->wave_pending == 0)
+						  {
+						    m_ctx->done_cv.notify_one ();
+						  }
+					      });
+	if (m_finalized)
+	  {
+	    /* it failed in an earlier wave, and only answers until the stage ends */
+	    continue;
+	  }
+	try
+	  {
+	    HJOIN_TRACE_MARK mark;
+	    hjoin_trace_mark (&thread_ref, &mark);
+	    run_one_wave (thread_ref);
+	    hjoin_trace_add (&thread_ref, &mark, &m_own, 1);
+	    release_chain_pages (thread_ref);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    /* before the count: the error, which the leader looks for, and the pages, which a sibling may wait for */
+	    cubmem::ensure_out_of_memory_error ();
+	    set_worker_error ();
+	    finalize (thread_ref);
+	    pgbuf_unfix_all (&thread_ref);
+	  }
       }
   }
 
@@ -9544,6 +9563,8 @@ private:
 	perfmon_destroy_parallel_stats (&thread_ref);
 	pthread_mutex_unlock (&main_thread_p->m_px_stats_mutex);
       }
+
+    m_finalized = true;
   }
 
   THREAD_ENTRY *m_parent_thread_p;
@@ -9562,6 +9583,7 @@ private:
   char *m_ovf_buf;
   size_t m_ovf_cap;
   bool m_handlers_initialized;
+  bool m_finalized;
   bool m_stats_merged;
   bool m_local_reversed;
   UINT64 m_local_probe_rows;
