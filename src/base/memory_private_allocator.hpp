@@ -1510,14 +1510,15 @@ namespace cubmem
     unordered_map &operator= (unordered_map &&) = default;
   };
 
+  /* stack and queue build their deque from the allocator: a deque that is moved in allocates an empty one first */
   template <typename T>
-  struct stack : public std::stack<T, cubmem::deque<T>>
+  struct stack : public std::stack<T, std::deque<T, alloc_type<T>>>
   {
-    using base = std::stack<T, cubmem::deque<T>>;
+    using base = std::stack<T, std::deque<T, alloc_type<T>>>;
 
     stack () = delete;
     explicit stack (cubmem::heap_id heap_id)
-      : base (cubmem::deque<T> (heap_id)) {}
+      : base (alloc_of<T> (heap_id)) {}
     stack (const stack &) = default;
     stack (stack &&) = default;
     stack &operator= (const stack &) = default;
@@ -1525,13 +1526,13 @@ namespace cubmem
   };
 
   template <typename T>
-  struct queue : public std::queue<T, cubmem::deque<T>>
+  struct queue : public std::queue<T, std::deque<T, alloc_type<T>>>
   {
-    using base = std::queue<T, cubmem::deque<T>>;
+    using base = std::queue<T, std::deque<T, alloc_type<T>>>;
 
     queue () = delete;
     explicit queue (cubmem::heap_id heap_id)
-      : base (cubmem::deque<T> (heap_id)) {}
+      : base (alloc_of<T> (heap_id)) {}
     queue (const queue &) = default;
     queue (queue &&) = default;
     queue &operator= (const queue &) = default;
