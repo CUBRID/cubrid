@@ -83,6 +83,7 @@
 struct alignas (64) wm_config_line
 {
   size_t target_bytes;
+  size_t reservable_bytes;	/* of the target, what the work areas may take in all */
   int policy;
   bool initialized;
   bool shmem_initialized;
@@ -91,7 +92,9 @@ struct alignas (64) wm_config_line
   int64_t bestspace_step;	/* the limits are computed again when these bytes have moved so far */
 };
 
-static wm_config_line g_wm_cfg = { 256ULL * 1024ULL * 1024ULL, WORKMEM_POLICY_AUTO, false, false, false, 0, 0 };
+static wm_config_line g_wm_cfg = {
+  256ULL * 1024ULL * 1024ULL, 256ULL * 1024ULL * 1024ULL, WORKMEM_POLICY_AUTO, false, false, false, 0, 0
+};
 
 /* Lock-free workarea reservation counters (co-located on one 64B line since updated together) */
 struct alignas (64) wm_grant_line
@@ -295,7 +298,7 @@ workmem_get_non_workarea_untunable_bytes (void)
 static void
 workmem_maybe_recompute_bound (int64_t active, int64_t untunable, bool force)
 {
-  size_t target = __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
+  size_t target = __atomic_load_n (&g_wm_cfg.reservable_bytes, __ATOMIC_RELAXED);
   if (!force && __atomic_load_n (&g_wm_bound.marks, __ATOMIC_SEQ_CST) == 0)
     {
       int64_t prev_a = __atomic_load_n (&g_wm_bound.last_active, __ATOMIC_RELAXED);
@@ -328,7 +331,7 @@ workmem_maybe_recompute_bound (int64_t active, int64_t untunable, bool force)
     }
   for (int round = 0; round < WORKMEM_BOUND_ROUNDS; round++)
     {
-      target = __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_SEQ_CST);
+      target = __atomic_load_n (&g_wm_cfg.reservable_bytes, __ATOMIC_SEQ_CST);
       active = __atomic_load_n (&g_wm_grant.active_workareas, __ATOMIC_SEQ_CST);
       untunable = workmem_get_non_workarea_untunable_bytes ();
       size_t auto_target = (target > (size_t) untunable) ? (target - (size_t) untunable) : 0;
@@ -429,6 +432,10 @@ workmem_apply_config (void)
   workmem_set_untunable_cb (workmem_on_untunable_drift);
 
   __atomic_store_n (&g_wm_cfg.target_bytes, target, __ATOMIC_RELEASE);
+  /* A target near the limit: an area that took all of it would leave nothing for what its statement takes later, and the
+   * statement would end instead of spilling a little more. The automatic target is far enough below the automatic limit. */
+  size_t room = MIN (limit / 16U, (size_t) 16U * 1024U * 1024U);
+  __atomic_store_n (&g_wm_cfg.reservable_bytes, (limit > 0U) ? MIN (target, limit - room) : target, __ATOMIC_RELEASE);
   __atomic_store_n (&g_wm_cfg.policy,
 		    (cfg_policy == WORKMEM_POLICY_MANUAL) ? WORKMEM_POLICY_MANUAL : WORKMEM_POLICY_AUTO,
 		    __ATOMIC_RELEASE);
@@ -1041,7 +1048,7 @@ static inline size_t
 workmem_get_reservable_bytes (void)
 {
   return (workmem_get_policy () == WORKMEM_POLICY_MANUAL) ? 0U
-    : __atomic_load_n (&g_wm_cfg.target_bytes, __ATOMIC_RELAXED);
+    : __atomic_load_n (&g_wm_cfg.reservable_bytes, __ATOMIC_RELAXED);
 }
 
 /*
