@@ -301,9 +301,9 @@ namespace
     log_prior_pool_reclaim (limit);
   }
 
-  /* NULL, without an error set, when the system has no memory. */
+  /* NULL, without an error set, when the system has no memory. can_wait: for an eviction, when shared_memory_limit is full */
   log_prior_chunk *
-  log_prior_chunk_map (int size_class, bool bypass_limit = false)
+  log_prior_chunk_map (int size_class, bool bypass_limit = false, bool can_wait = true)
   {
     const size_t size = log_prior_chunk_bytes (size_class);
 #if defined (SERVER_MODE)
@@ -311,12 +311,13 @@ namespace
       {
 	shmem_charge_external_unlimited (size);
       }
-    else if (!shmem_try_charge_external_limited (size, true))
+    else if (!shmem_try_charge_external_limited (size, can_wait))
       {
 	return NULL;
       }
 #else
     (void) bypass_limit;
+    (void) can_wait;
 #endif
     void *base = mmap (NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
@@ -353,7 +354,7 @@ namespace
 
   /* A free chunk beyond n_spare, or a new one. NULL, without an error set, when the system has no memory. */
   log_prior_chunk *
-  log_prior_chunk_get (int size_class, int n_spare)
+  log_prior_chunk_get (int size_class, int n_spare, bool can_wait = true)
   {
     log_prior_chunk *chunk;
 
@@ -363,7 +364,7 @@ namespace
     }
     if (chunk == NULL)
       {
-	chunk = log_prior_chunk_map (size_class);
+	chunk = log_prior_chunk_map (size_class, false, can_wait);
       }
 #if !defined (NDEBUG)
     else if (size_class == 0)
@@ -443,7 +444,7 @@ namespace
   /* The system gave no chunk: drains the prior list, whose records hold the others, and looks again. noexcept: a caller
    * that catches std::bad_alloc must not go on with LOG_CS held and a record half copied. */
   log_prior_chunk *
-  log_prior_chunk_drain_and_get (THREAD_ENTRY *thread_p, int size_class, int n_spare) noexcept
+  log_prior_chunk_drain_and_get (THREAD_ENTRY *thread_p, int size_class, int n_spare, bool can_wait = true) noexcept
   {
     /* entered once, a flush in the drain can still let the log writers in (LOG_CS_DEMOTE) */
     const bool is_owner = LOG_CS_OWN_WRITE_MODE (thread_p);
@@ -459,13 +460,13 @@ namespace
       }
     log_prior_pool_reclaim_all ();
 
-    log_prior_chunk *chunk = log_prior_chunk_get (size_class, n_spare);
+    log_prior_chunk *chunk = log_prior_chunk_get (size_class, n_spare, can_wait);
 
     if (chunk == NULL)
       {
 	/* the free chunks of the other classes are room for this one */
 	log_prior_pool_unmap_free (true);
-	chunk = log_prior_chunk_get (size_class, n_spare);
+	chunk = log_prior_chunk_get (size_class, n_spare, can_wait);
       }
     return chunk;
   }
@@ -520,7 +521,7 @@ namespace
   log_prior_chunk *
   log_prior_chunk_get_or_wait (THREAD_ENTRY *thread_p, int size_class, bool bypass_limit = false)
   {
-    log_prior_chunk *chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+    log_prior_chunk *chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class), !bypass_limit);
 
     if (chunk == NULL && bypass_limit)
       {
@@ -569,7 +570,8 @@ namespace
 
     if (chunk == NULL)
       {
-	chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
+	/* one that is never refused does not wait for an eviction first: it can hold a page latch, or be a rollback */
+	chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class), no_memory != LOG_PRIOR_WAIT_OR_STOP);
       }
     if (chunk == NULL)
       {
@@ -591,7 +593,7 @@ namespace
 	    const int drain_spare = (size_class == 0 && !is_critical)
 				    ? log_prior_noncritical_spare_floor ()
 				    : log_prior_spare_count (size_class);
-	    chunk = log_prior_chunk_drain_and_get (thread_p, size_class, drain_spare);
+	    chunk = log_prior_chunk_drain_and_get (thread_p, size_class, drain_spare, false);
 	    /* it can be one of the spares, which go back after one record */
 	    is_spare = (chunk != NULL && drain_spare < log_prior_spare_count (size_class));
 	    if (chunk == NULL)

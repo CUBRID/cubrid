@@ -9210,11 +9210,12 @@ shmem_try_charge_external_limited (size_t bytes, bool allow_reclaim)
     {
       return true;
     }
-  if (allow_reclaim && (shmem_reclaim_and_charge (bytes, 0U) || shmem_count_if_dba_may_take (bytes)))
+  if (!allow_reclaim)
     {
-      return true;
+      shmem_wake_evict_async (bytes);
+      return false;
     }
-  return false;
+  return shmem_reclaim_and_charge (bytes, 0U) || shmem_count_if_dba_may_take (bytes);
 }
 
 void
