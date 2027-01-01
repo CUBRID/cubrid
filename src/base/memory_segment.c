@@ -7870,7 +7870,10 @@ struct shmem_tcache
   shmem_tcache_bin_t bins[SHMEM_TCACHE_SLOTS][SHMEM_TCACHE_BINS];
 };
 
+/* A request that waits for the eviction: this many rounds at once, then one after each pause, until the time is over. */
 #define SHMEM_EVICT_ROUNDS 6
+#define SHMEM_EVICT_PAUSE_USEC 1000
+#define SHMEM_EVICT_MAX_WAIT_NS 600000000ULL
 #define SHMEM_ERROR_MGR_OVERFLOW_CAP ((size_t) (512U * 1024U))
 
 struct alignas (64) shmem_limit_line
@@ -8887,6 +8890,39 @@ shmem_request_can_fit (size_t bytes, size_t limit)
   return (bytes - free_now) <= evictable;
 }
 
+/*
+ * shmem_may_wait_for_eviction () - Whether a request that still has no memory waits for one more round
+ *
+ *   return: false when its time is over
+ *   round(in): rounds that it has waited for
+ *   give_up_ns(in/out): set at round 0
+ *
+ * Note: With many sessions at the limit, others take what a round gives back. A count of rounds alone is over in some
+ *	 milliseconds then, and the request is refused although the caches still have memory to give.
+ */
+static bool
+shmem_may_wait_for_eviction (int round, uint64_t * give_up_ns)
+{
+  struct timespec ts;
+  (void) clock_gettime (CLOCK_MONOTONIC, &ts);
+  uint64_t now_ns = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+
+  if (round == 0)
+    {
+      *give_up_ns = now_ns + SHMEM_EVICT_MAX_WAIT_NS;
+    }
+  if (round < SHMEM_EVICT_ROUNDS)
+    {
+      return true;
+    }
+  if (now_ns >= *give_up_ns)
+    {
+      return false;
+    }
+  (void) usleep (SHMEM_EVICT_PAUSE_USEC);
+  return true;
+}
+
 static bool
 shmem_has_room_for (size_t est_bytes)
 {
@@ -8933,7 +8969,8 @@ shmem_admit_request_limited (size_t est_bytes)
   shmem_evict_cb_t cb = __atomic_load_n (&g_shmem_evict_cb, __ATOMIC_ACQUIRE);
   if (cb != NULL)
     {
-      for (int round = 0; round < SHMEM_EVICT_ROUNDS; round++)
+      uint64_t give_up_ns = 0ULL;
+      for (int round = 0; shmem_may_wait_for_eviction (round, &give_up_ns); round++)
 	{
 	  if (limit > 0U && !shmem_request_can_fit (want, limit))
 	    {
@@ -9001,7 +9038,8 @@ shmem_reclaim_and_charge (size_t bytes, size_t room)
       return false;
     }
   const size_t withhold = shmem_get_withheld_bytes ();
-  for (int round = 0; round < SHMEM_EVICT_ROUNDS; round++)
+  uint64_t give_up_ns = 0ULL;
+  for (int round = 0; shmem_may_wait_for_eviction (round, &give_up_ns); round++)
     {
       /* the reserves stay free: without them no round would help, and each costs the caches of others. The claim of the
        * DBA below still gets its turn. */
