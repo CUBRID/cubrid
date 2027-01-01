@@ -24,6 +24,7 @@
 
 #if defined (SERVER_MODE)
 #include "memory_alloc.h"
+#include "memory_private_allocator.hpp"
 #include "memory_segment.h"
 #include "thread_manager.hpp"
 #endif
@@ -44,6 +45,8 @@ namespace cubmem
   {
     char *ptr = NULL;
 #if defined (SERVER_MODE)
+    /* as private_allocator: the exception would meet C code, or a page or a topop that it cannot release */
+    no_refusal scope (size);
     if (memseg_is_request_thread () && db_get_request_heap () != 0)
       {
 	ptr = (char *) db_private_alloc (cubthread::tl_Entry_p, size);

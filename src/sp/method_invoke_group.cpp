@@ -34,6 +34,7 @@
 #include "pl_session.hpp"
 #include "network_callback_sr.hpp"
 #include "log_impl.h"
+#include "alloc_error.hpp"
 
 #if defined (SA_MODE)
 #include "query_method.hpp"
@@ -131,7 +132,11 @@ namespace cubmethod
     s_id =  pl_session->get_id ();
 
     // prepare args
-    error = prepare (arg_base);
+    /* as in cubpl::executor::execute (): the callers are C code, and a large argument or value can be refused */
+    error = cubmem::catch_alloc_error ([&] ()
+    {
+      return prepare (arg_base);
+    });
     if (error != NO_ERROR)
       {
 	goto exit;
@@ -165,8 +170,11 @@ namespace cubmethod
 
 	// invoke and get_return
 	cubmethod::header header (s_id, METHOD_REQUEST_INVOKE /* default */);
-	error = xs_callback_send_and_receive (m_stack->get_thread_entry (), get_method_result, header, m_id,
-					      m_sig_array->sigs[i]);
+	error = cubmem::catch_alloc_error ([&] ()
+	{
+	  return xs_callback_send_and_receive (m_stack->get_thread_entry (), get_method_result, header, m_id,
+					       m_sig_array->sigs[i]);
+	});
 	if (error != NO_ERROR)
 	  {
 	    break;

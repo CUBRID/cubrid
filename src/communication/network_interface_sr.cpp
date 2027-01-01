@@ -13626,10 +13626,13 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   cubmem::extensible_block eb;
   if (error_code == NO_ERROR)
     {
-      /* 3) pack */
-      packer.set_buffer_and_pack_all (eb, ret_value, executor.get_out_args ());
+      /* 3) pack. A large value can be refused; a CALL in a function may run inside the topop of an outer statement */
+      error_code = cubmem::catch_alloc_error ([&] ()
+      {
+	packer.set_buffer_and_pack_all (eb, ret_value, executor.get_out_args ());
+      });
     }
-  else
+  if (error_code != NO_ERROR)
     {
       cubmem::string err_msg (cubmem::req_heap_id (SHMEM_ID_COMM_BUF));
       if (executor.get_stack ())
@@ -15499,11 +15502,15 @@ splcsql_compile (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int re
   cubmem::extensible_block ext_blk;
   {
     cubpl::compile_handler compile_handler;
-    error = compile_handler.compile (compile_request, ext_blk);
-  }
-  if (error == ER_LK_UNILATERALLY_ABORTED)
+    error = cubmem::catch_alloc_error ([&] ()
     {
-      /* the deferred abort the compile failed on: done here, its stack popped, and its error sent as by any request */
+      return compile_handler.compile (compile_request, ext_blk);
+    });
+  }
+  if (error == ER_LK_UNILATERALLY_ABORTED || (error == ER_OUT_OF_VIRTUAL_MEMORY && ext_blk.get_size () == 0))
+    {
+      /* the deferred abort the compile failed on: done here, its stack popped, and its error sent as by any request.
+       * A refusal has no response that could carry its error either */
       (void) return_error_to_client (thread_p, rid);
     }
 

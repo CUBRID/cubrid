@@ -130,9 +130,13 @@ namespace cubpl
     };
 
     int code;
-    cubmem::block response_blk;
     do
       {
+	cubmem::block response_blk;
+	auto free_response = make_scope_exit ([&response_blk] ()
+	{
+	  cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (response_blk);
+	});
 	error_code = read_request (response_blk, code);
 	if (error_code == NO_ERROR)
 	  {
@@ -188,9 +192,6 @@ namespace cubpl
 	  {
 	    m_stack->get_data_queue ().pop ();
 	  }
-
-	// free reponse block
-	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (response_blk);
       }
     while (error_code == NO_ERROR && code != METHOD_REQUEST_COMPILE);
 
