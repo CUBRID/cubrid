@@ -9058,6 +9058,20 @@ shmem_get_new_work_room (void)
   return (limit > min_req) ? MIN (SHMEM_NEW_WORK_ROOM_MAX_BYTES, (limit - min_req) / 2U) : 0U;
 }
 
+/* When a wait for room gave nothing, and for how much room. A lock entry waits with the mutex of its resource held:
+ * others that want the same class stand in a line, and would wait one after the other for what the first did not
+ * get. */
+static uint64_t g_shmem_vain_room_ns = 0ULL;
+static size_t g_shmem_vain_room_bytes = 0U;
+
+static uint64_t
+shmem_now_ns (void)
+{
+  struct timespec ts;
+  (void) clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
 /* room(in): what must still be free after the charge */
 static MEMSEG_NOINLINE_COLD bool
 shmem_reclaim_and_charge (size_t bytes, size_t room)
@@ -9086,6 +9100,11 @@ shmem_reclaim_and_charge (size_t bytes, size_t room)
     {
       return false;
     }
+  if (room > 0U && room >= __atomic_load_n (&g_shmem_vain_room_bytes, __ATOMIC_RELAXED)
+      && shmem_now_ns () - __atomic_load_n (&g_shmem_vain_room_ns, __ATOMIC_RELAXED) < SHMEM_EVICT_MAX_WAIT_NS)
+    {
+      return false;
+    }
   const size_t withhold = shmem_get_withheld_bytes ();
   uint64_t start_ns = 0ULL;
   for (int round = 0; shmem_may_wait_for_eviction (round, &start_ns); round++)
@@ -9108,6 +9127,11 @@ shmem_reclaim_and_charge (size_t bytes, size_t room)
 	}
     }
   shmem_count_vain_wait (start_ns);
+  if (room > 0U && start_ns != 0ULL)
+    {
+      __atomic_store_n (&g_shmem_vain_room_bytes, room, __ATOMIC_RELAXED);
+      __atomic_store_n (&g_shmem_vain_room_ns, shmem_now_ns (), __ATOMIC_RELAXED);
+    }
   shmem_dba_claim_cb_t claim_cb = __atomic_load_n (&g_shmem_dba_claim_cb, __ATOMIC_ACQUIRE);
   /* the slot of the DBA does not help a caller that must leave more than it */
   if (room == 0U && claim_cb != NULL && claim_cb (bytes))
