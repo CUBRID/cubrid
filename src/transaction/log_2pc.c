@@ -3344,14 +3344,19 @@ log_2pc_dblink_collect_row (const DBLINK_GLOBAL_TRAN_ROW * row_data, void *arg)
     {
       int capacity = (prepared->capacity == 0) ? 4 : prepared->capacity * 2;
 
+      /* never refused, at any size: without this list the transaction ends and the participants are not told */
       participants =
-	(DBLINK_CONN_INFO *) shmem_realloc_unlimited (SHMEM_ID_TRAN_2PC, participants,
-						      capacity * sizeof (DBLINK_CONN_INFO));
+	(DBLINK_CONN_INFO *) shmem_alloc_never_refused (SHMEM_ID_TRAN_2PC, capacity * sizeof (DBLINK_CONN_INFO));
       if (participants == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, capacity * sizeof (DBLINK_CONN_INFO));
 	  prepared->error = ER_OUT_OF_VIRTUAL_MEMORY;
 	  return false;
+	}
+      if (prepared->participants != NULL)
+	{
+	  memcpy (participants, prepared->participants, prepared->count * sizeof (DBLINK_CONN_INFO));
+	  shmem_free (prepared->participants);
 	}
       prepared->participants = participants;
       prepared->capacity = capacity;
