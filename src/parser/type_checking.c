@@ -241,6 +241,7 @@ static bool pt_is_int_value_at_least (PT_NODE * node, DB_BIGINT min_value);
 static bool pt_exists_limit_is_removable (PT_NODE * node);
 static void pt_remove_exists_limit (PARSER_CONTEXT * parser, PT_NODE * node);
 static bool pt_query_has_intersect_or_difference (PT_NODE * node);
+static bool pt_query_has_single_tuple_select (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_record_host_var_bind_domain (PARSER_CONTEXT * parser, const PT_NODE * hv_node);
 static void pt_preset_hostvar_domain (PARSER_CONTEXT * parser, PT_NODE * hv_node, bool record_bind_domain);
 static int pt_coerce_auto_param_as_literal (PARSER_CONTEXT * parser, PT_NODE * hv_node, PT_TYPE_ENUM desired_type,
@@ -9850,6 +9851,30 @@ pt_remove_exists_limit (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_query_has_single_tuple_select () - whether a query is, or a set operation has as an operand, an aggregate query
+ *					 that returns one row
+ *   return:
+ *   parser(in):
+ *   node(in): a query
+ */
+static bool
+pt_query_has_single_tuple_select (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  if (!pt_is_query (node))
+    {
+      return false;
+    }
+
+  if (node->node_type == PT_SELECT)
+    {
+      return pt_is_single_tuple (parser, node);
+    }
+
+  return (pt_query_has_single_tuple_select (parser, node->info.query.q.union_.arg1)
+	  || pt_query_has_single_tuple_select (parser, node->info.query.q.union_.arg2));
+}
+
+/*
  * pt_chop_to_one_select_item () -
  *   return: none
  *   parser(in):
@@ -9871,6 +9896,13 @@ pt_chop_to_one_select_item (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  /* the analytic functions are evaluated with the select list, and ORDER BY may refer to them by position, so
 	   * the select list can not be chopped */
+	  return;
+	}
+
+      if (node->flag.do_not_replace_orderby && pt_query_has_single_tuple_select (parser, node))
+	{
+	  /* a view definition is stored as text, where an aggregate function that is removed here no longer makes the
+	   * subquery return one row. The query that reads the view does this. */
 	  return;
 	}
 

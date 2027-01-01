@@ -17637,7 +17637,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	{
 	  /* CREATE and ALTER VIEW store the query as it is written, and each query that reads the view changes it as
 	   * below. ORDER BY, ORDERBY_NUM () and LIMIT depend on each other there, so a part of the changes would store a
-	   * query that cannot be read. Check a copy, for the errors that a reader would get. */
+	   * query that cannot be read. Check a copy, for the errors of these clauses. */
 	  PT_NODE *copy = parser_copy_tree (parser, query);
 
 	  if (copy == NULL)
