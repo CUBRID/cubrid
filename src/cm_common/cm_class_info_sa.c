@@ -39,6 +39,7 @@
 #include "cm_portable.h"
 #include "cm_execute_sa.h"
 #include "dbtype.h"
+#include "error_manager.h"
 
 #define MSGFMT	"%s %s\n"
 
@@ -57,6 +58,15 @@ main (int argc, char *argv[])
 
   if (argc < 2)
     return 1;
+
+  /*
+   * An error can be set before db_restart () initializes the error module, or without db_restart () at all.
+   * Pass no file name, so that db_restart () initializes it again with the log file in the system parameters.
+   */
+  if (er_init (NULL, ER_NEVER_EXIT) != NO_ERROR)
+    {
+      return 1;
+    }
 
   opcode = atoi (argv[1]);
 
@@ -206,6 +216,7 @@ dbmt_user_login (int argc, char *argv[], int opt_begin)
   const char *outfile, *errfile, *dbname, *dbuser, *dbpasswd;
   FILE *outfp = NULL, *errfp = NULL;
   bool isdba = false;
+  bool is_db_opened = false;
 
   if (argc - opt_begin < 5)
     return -1;
@@ -238,6 +249,7 @@ dbmt_user_login (int argc, char *argv[], int opt_begin)
       fprintf (errfp, "%s", db_error_string (1));
       goto login_err;
     }
+  is_db_opened = true;
 
   if (strcasecmp (dbuser, "DBA") == 0)
     {
@@ -284,7 +296,10 @@ dbmt_user_login (int argc, char *argv[], int opt_begin)
   return 0;
 
 login_err:
-  db_shutdown ();
+  if (is_db_opened)
+    {
+      db_shutdown ();
+    }
   if (outfp != NULL)
     fclose (outfp);
   if (errfp != NULL)
