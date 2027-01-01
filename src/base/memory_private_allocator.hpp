@@ -1919,6 +1919,8 @@ namespace cubmem
 	stable_sort_insertion (first, last, comp);
 	return;
       }
+    /* without a buffer it sorts all the same: a refusal would only leave its error behind */
+    no_refusal scope (n * sizeof (T));
     T *buf = (n <= SIZE_MAX / sizeof (T)) ? static_cast<T *> (db_private_alloc (NULL, n * sizeof (T))) : NULL;
     if (buf != NULL)
       {
