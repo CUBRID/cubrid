@@ -352,9 +352,17 @@ namespace parallel_scan
       {
 	m_input_handler->initialize (&thread_ref, &hsidp->hfid, m_scan_id);
       }
+    /* finalize () ends the handlers of a start that failed, too */
+    bool started;
     if constexpr (result_type == RESULT_TYPE::BUILDVALUE_OPT)
       {
-	m_result_handler->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list, m_vd, m_xasl);
+	started = m_result_handler->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list,
+		  m_vd, m_xasl);
+	m_handlers_initialized = true;
+	if (!started)
+	  {
+	    return ER_FAILED;
+	  }
 	if constexpr (ST == SCAN_TYPE::HEAP)
 	  {
 	    /* the worker takes its pages a page at a time when the block allows it (expr_batch.h), the same
@@ -381,7 +389,12 @@ namespace parallel_scan
       }
     else
       {
-	m_result_handler->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl, m_vd);
+	started = m_result_handler->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl, m_vd);
+	m_handlers_initialized = true;
+	if (!started)
+	  {
+	    return ER_FAILED;
+	  }
 	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST && ST == SCAN_TYPE::HEAP)
 	  {
 	    /* a projecting block takes its pages a chunk at a time too, the rows the filter keeps
@@ -443,11 +456,7 @@ namespace parallel_scan
 	      }
 	  }
       }
-    /* set before the er_errid () check on purpose: an error still pending here (left by a callee whose
-     * return code is not checked) is detected only after the handlers were initialized, and finalize ()
-     * must still run their finalizers. write_initialize () moves its own errors out, so its early
-     * returns do not depend on this order. */
-    m_handlers_initialized = true;
+    /* an error still pending here was left by a callee whose return code is not checked */
     if (er_errid () != NO_ERROR)
       {
 	return er_errid ();

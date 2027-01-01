@@ -311,7 +311,7 @@ namespace parallel_scan
   }
 
   template <RESULT_TYPE result_type>
-  void result_handler<result_type>::write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list,
+  bool result_handler<result_type>::write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list,
       XASL_NODE *curr_xasl, VAL_DESCR *vd)
   {
     if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST)
@@ -329,7 +329,7 @@ namespace parallel_scan
 	      {
 		m_err_messages_p->move_top_error_message_to_this ();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		return;
+		return false;
 	      }
 	    {
 	      std::lock_guard<std::mutex> lock (m_.writer_results_mutex);
@@ -337,7 +337,7 @@ namespace parallel_scan
 	    }
 	    tl.build_worker = w;
 	    tl.write_initialized = true;
-	    return;
+	    return true;
 	  }
 	{
 	  std::lock_guard<std::mutex> lock (m_.writer_results_mutex);
@@ -357,7 +357,7 @@ namespace parallel_scan
 	    {
 	      m_err_messages_p->move_top_error_message_to_this();
 	      m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	      return;
+	      return false;
 	    }
 	  list_id = qfile_open_list (thread_p, &type_list, NULL, m_query_id,
 				     QFILE_FLAG_ALL | QFILE_FLAG_NO_MEMBUF | XASL_LIST_BACKWARD_FLAG (curr_xasl), NULL);
@@ -369,7 +369,7 @@ namespace parallel_scan
 	    {
 	      m_err_messages_p->move_top_error_message_to_this();
 	      m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	      return;
+	      return false;
 	    }
 	  m_.writer_results.push_back (list_id);
 	  tl.writer_result_p = list_id;
@@ -380,7 +380,7 @@ namespace parallel_scan
 		{
 		  m_err_messages_p->move_top_error_message_to_this();
 		  m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		  return;
+		  return false;
 		}
 	    }
 	}
@@ -388,14 +388,14 @@ namespace parallel_scan
 	  {
 	    m_err_messages_p->move_top_error_message_to_this();
 	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	    return;
+	    return false;
 	  }
 	tl.tpl_buf.tpl = (char *) db_private_alloc (thread_p, DB_PAGESIZE);
 	if (tl.tpl_buf.tpl == nullptr)
 	  {
 	    m_err_messages_p->move_top_error_message_to_this();
 	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	    return;
+	    return false;
 	  }
 	tl.tpl_buf.size = DB_PAGESIZE;
 	tl.xasl = curr_xasl;
@@ -414,7 +414,7 @@ namespace parallel_scan
 	      {
 		m_err_messages_p->move_top_error_message_to_this();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		return;
+		return false;
 	      }
 	    tl.agg_hash_state = HS_ACCEPT_ALL;
 	    qdata_link_shared_accumulators (curr_xasl->proc.buildlist.g_agg_list, vd);
@@ -427,7 +427,7 @@ namespace parallel_scan
 	      {
 		m_err_messages_p->move_top_error_message_to_this();
 		m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		return;
+		return false;
 	      }
 	  }
 	/* setup failure leaves curr_xasl->topn_items NULL; worker falls back to plain BUILDLIST and final ORDER BY+LIMIT runs on main's concat list_id via qexec_orderby_distinct_by_sorting. */
@@ -440,7 +440,7 @@ namespace parallel_scan
 		  {
 		    m_err_messages_p->move_top_error_message_to_this();
 		    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-		    return;
+		    return false;
 		  }
 		/* clear stale error so subsequent worker handling reports its own. */
 		er_clear ();
@@ -470,7 +470,7 @@ namespace parallel_scan
 	      }
 	    m_err_messages_p->move_top_error_message_to_this();
 	    m_interrupt_p->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	    return;
+	    return false;
 	  }
 	tl.tpl_buf.size = DB_PAGESIZE;
 	index = m_.list_id_header_index.fetch_add (1, std::memory_order_acq_rel);
@@ -480,6 +480,7 @@ namespace parallel_scan
       {
 	assert (false);
       }
+    return true;
   }
 
   template <RESULT_TYPE result_type>
@@ -1796,7 +1797,7 @@ namespace parallel_scan
       }
   }
 
-  void result_handler<RESULT_TYPE::BUILDVALUE_OPT>::write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list,
+  bool result_handler<RESULT_TYPE::BUILDVALUE_OPT>::write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list,
       write_dest_type *agg_p, VAL_DESCR *vd, xasl_node *xasl_p)
   {
     tl_outptr_list_p = outptr_list;
@@ -1890,10 +1891,10 @@ namespace parallel_scan
 	  }
 	if (!ok)
 	  {
-	    return;
+	    return false;
 	  }
       }
-
+    return true;
   }
 
   /* add the row's value, which is not NULL, to the worker's list */

@@ -8459,17 +8459,16 @@ private:
 
     qexec_nl_batch_arm_phase2 (&thread_ref, m_xasl, m_stage_xasl, m_xasl_state);
 
-    if (m_ctx->is_buildvalue)
-      {
-	m_ctx->bv_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list, m_vd,
-					m_xasl);
-      }
-    else
-      {
-	m_ctx->list_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl, m_vd);
-      }
+    bool started = m_ctx->is_buildvalue
+      ? m_ctx->bv_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list, m_vd,
+					m_xasl)
+      : m_ctx->list_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl, m_vd);
+    /* finalize () ends the handler of a start that failed, too */
     m_handlers_initialized = true;
-
+    if (!started)
+      {
+	return ER_FAILED;
+      }
     if (er_errid () != NO_ERROR)
       {
 	return er_errid ();
@@ -11717,17 +11716,16 @@ private:
       }
     memset (m_scan_func_ptr, 0, (size_t) (downstream_depth + 1) * sizeof (UINTPTR));
 
-    if (m_exch->is_buildvalue)
-      {
-	m_exch->bv_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list, m_vd,
-					 m_xasl);
-      }
-    else
-      {
-	m_exch->list_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl, m_vd);
-      }
+    bool started = m_exch->is_buildvalue
+      ? m_exch->bv_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list, m_vd,
+					 m_xasl)
+      : m_exch->list_rh->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl, m_vd);
+    /* finalize () ends the handler of a start that failed, too */
     m_handlers_initialized = true;
-
+    if (!started)
+      {
+	return ER_FAILED;
+      }
     if (er_errid () != NO_ERROR)
       {
 	return er_errid ();

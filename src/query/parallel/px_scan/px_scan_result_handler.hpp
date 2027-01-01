@@ -70,7 +70,8 @@ namespace parallel_scan
       void read_initialize (THREAD_ENTRY *thread_p);
       SCAN_CODE read (THREAD_ENTRY *thread_p, read_dest_type *dest);
       void read_finalize (THREAD_ENTRY *thread_p);
-      void write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list, XASL_NODE *curr_xasl, VAL_DESCR *vd);
+      /* false: it failed, its error is with the leader and the interrupt is set. er_errid () no longer shows it. */
+      bool write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list, XASL_NODE *curr_xasl, VAL_DESCR *vd);
       bool write (THREAD_ENTRY *thread_p, write_dest_type *src);
       void write_finalize (THREAD_ENTRY *thread_p);
       void set_trace_handler (trace_handler *trace_handler_p);
@@ -315,7 +316,7 @@ namespace parallel_scan
        * coordinator's own private heap (BORROW/RESTORE are no-ops; DISCARD cleans stashed
        * worker partials on early abort paths that skip read ()). */
       SCAN_CODE rehome_agg_list (THREAD_ENTRY *thread_p, agg_rehome_dir dir);
-      void write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list, write_dest_type *agg_list, VAL_DESCR *vd,
+      bool write_initialize (THREAD_ENTRY *thread_p, OUTPTR_LIST *outptr_list, write_dest_type *agg_list, VAL_DESCR *vd,
 			     xasl_node *xasl_p);
       bool write (THREAD_ENTRY *thread_p);
       void write_finalize (THREAD_ENTRY *thread_p);
