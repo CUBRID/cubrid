@@ -241,7 +241,7 @@ static bool pt_is_int_value_at_least (PT_NODE * node, DB_BIGINT min_value);
 static bool pt_exists_limit_is_removable (PT_NODE * node);
 static void pt_remove_exists_limit (PARSER_CONTEXT * parser, PT_NODE * node);
 static bool pt_query_has_intersect_or_difference (PT_NODE * node);
-static bool pt_query_has_single_tuple_select (PARSER_CONTEXT * parser, PT_NODE * node);
+static bool pt_chop_loses_aggregate (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_record_host_var_bind_domain (PARSER_CONTEXT * parser, const PT_NODE * hv_node);
 static void pt_preset_hostvar_domain (PARSER_CONTEXT * parser, PT_NODE * hv_node, bool record_bind_domain);
 static int pt_coerce_auto_param_as_literal (PARSER_CONTEXT * parser, PT_NODE * hv_node, PT_TYPE_ENUM desired_type,
@@ -9851,14 +9851,16 @@ pt_remove_exists_limit (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
- * pt_query_has_single_tuple_select () - whether a query is, or a set operation has as an operand, an aggregate query
- *					 that returns one row
+ * pt_chop_loses_aggregate () - whether an EXISTS subquery, or an operand of it, is an aggregate query that returns one
+ *				row and has no aggregate function in the select item that pt_chop_to_one_select_item () keeps
  *   return:
  *   parser(in):
  *   node(in): a query
+ *
+ * Note: a view definition is stored as it is written, since the item can have an ORDERBY_NUM () that needs the ORDER BY.
  */
 static bool
-pt_query_has_single_tuple_select (PARSER_CONTEXT * parser, PT_NODE * node)
+pt_chop_loses_aggregate (PARSER_CONTEXT * parser, PT_NODE * node)
 {
   if (!pt_is_query (node))
     {
@@ -9867,11 +9869,12 @@ pt_query_has_single_tuple_select (PARSER_CONTEXT * parser, PT_NODE * node)
 
   if (node->node_type == PT_SELECT)
     {
-      return pt_is_single_tuple (parser, node);
+      return (pt_is_single_tuple (parser, node)
+	      && (node->flag.do_not_replace_orderby || !pt_has_aggregate (parser, node->info.query.q.select.list)));
     }
 
-  return (pt_query_has_single_tuple_select (parser, node->info.query.q.union_.arg1)
-	  || pt_query_has_single_tuple_select (parser, node->info.query.q.union_.arg2));
+  return (pt_chop_loses_aggregate (parser, node->info.query.q.union_.arg1)
+	  || pt_chop_loses_aggregate (parser, node->info.query.q.union_.arg2));
 }
 
 /*
@@ -9899,7 +9902,7 @@ pt_chop_to_one_select_item (PARSER_CONTEXT * parser, PT_NODE * node)
 	  return;
 	}
 
-      if (pt_query_has_single_tuple_select (parser, node))
+      if (pt_chop_loses_aggregate (parser, node))
 	{
 	  /* An aggregate function makes the subquery return one row, whatever it reads. Without it the printed query is
 	   * the one of another subquery: a view would be stored as that one, and the two would share an XASL cache entry. */
