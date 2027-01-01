@@ -2122,6 +2122,23 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 	  (void) return_error_to_client (thread_p, rid);
 	}
 
+      send_size = locator_pack_lockset (lockset, first_call, false);
+      if (send_size == 0)
+	{
+	  /* no memory for it. With success alone the client would lose its connection, and this loop would not end */
+	  if (success == NO_ERROR)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	    }
+	  success = ER_FAILED;
+	  if (copy_area != NULL)
+	    {
+	      /* an error carries no objects: the client would take them for the part that is missing */
+	      locator_free_copy_area (copy_area);
+	      copy_area = NULL;
+	    }
+	}
+
       if (copy_area != NULL)
 	{
 	  num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
@@ -2135,17 +2152,6 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 	}
 
       /* Send sizes of databuffer and copy area (descriptor + content) */
-
-      send_size = locator_pack_lockset (lockset, first_call, false);
-      if (send_size == 0)
-	{
-	  /* no memory for it. With success alone the client would lose its connection, and this loop would not end */
-	  if (success == NO_ERROR)
-	    {
-	      (void) return_error_to_client (thread_p, rid);
-	    }
-	  success = ER_FAILED;
-	}
 
       packed = lockset->packed;
       packed_size = lockset->packed_size;
@@ -2293,6 +2299,12 @@ slocator_fetch_all_reference_lockset (THREAD_ENTRY *thread_p, unsigned int rid, 
 	{
 	  (void) return_error_to_client (thread_p, rid);
 	  success = ER_FAILED;
+	  if (copy_area != NULL)
+	    {
+	      /* an error carries no objects: the client would take them for the part that is missing */
+	      locator_free_copy_area (copy_area);
+	      copy_area = NULL;
+	    }
 	}
     }
 
@@ -8844,6 +8856,12 @@ slocator_find_lockhint_class_oids (THREAD_ENTRY *thread_p, unsigned int rid, cha
 	{
 	  (void) return_error_to_client (thread_p, rid);
 	  allfind = LC_CLASSNAME_ERROR;
+	  if (copy_area != NULL)
+	    {
+	      /* an error carries no objects: the client would take them for the part that is missing */
+	      locator_free_copy_area (copy_area);
+	      copy_area = NULL;
+	    }
 	}
     }
 
@@ -9000,6 +9018,23 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	  (void) return_error_to_client (thread_p, rid);
 	}
 
+      send_size = locator_pack_lockhint (lockhint, first_call);
+      if (send_size == 0)
+	{
+	  /* no memory for it. With success alone the client would lose its connection, and this loop would not end */
+	  if (success == NO_ERROR)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	    }
+	  success = ER_FAILED;
+	  if (copy_area != NULL)
+	    {
+	      /* an error carries no objects: the client would take them for the part that is missing */
+	      locator_free_copy_area (copy_area);
+	      copy_area = NULL;
+	    }
+	}
+
       if (copy_area != NULL)
 	{
 	  num_objs = locator_send_copy_area (copy_area, &content_ptr, &content_size, &desc_ptr, &desc_size, true);
@@ -9013,17 +9048,6 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	}
 
       /* Send sizes of databuffer and copy area (descriptor + content) */
-
-      send_size = locator_pack_lockhint (lockhint, first_call);
-      if (send_size == 0)
-	{
-	  /* no memory for it. With success alone the client would lose its connection, and this loop would not end */
-	  if (success == NO_ERROR)
-	    {
-	      (void) return_error_to_client (thread_p, rid);
-	    }
-	  success = ER_FAILED;
-	}
 
       packed = lockhint->packed;
       packed_size = lockhint->packed_size;
