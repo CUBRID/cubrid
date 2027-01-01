@@ -101,6 +101,13 @@ int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &fun
   cubmem::block buffer (0, nullptr);
 
   int error = xs_receive_data_from_client (thread_p, &buffer.ptr, (int *) &buffer.dim);
+  auto free_packet = make_scope_exit ([thread_p, &buffer] ()
+  {
+    if (buffer.ptr != NULL)
+      {
+	thread_p->release_packet (buffer.ptr);
+      }
+  });
   /* A failed receive resets the count too: either an interrupt came after the answer, or the client is gone and will
    * answer nothing. Nested routines then end one at a time, each sending METHOD_REQUEST_END after its own receive. */
   if (thread_p != NULL && thread_p->conn_entry != NULL)
@@ -119,10 +126,6 @@ int xs_callback_receive (cubthread::entry *thread_p, const xs_callback_func &fun
 	}
     }
 
-  if (buffer.ptr != NULL)
-    {
-      thread_p->release_packet (buffer.ptr);
-    }
   return error;
 }
 #else

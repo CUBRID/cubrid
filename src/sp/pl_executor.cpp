@@ -38,6 +38,8 @@
 #include "log_impl.h"
 #include "memory_private_allocator.hpp"
 #include "memory_segment.h"
+#include "alloc_error.hpp"
+#include "scope_exit.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -333,19 +335,14 @@ namespace cubpl
     assert (m_sig.auth != NULL);
     m_stack->m_client_auth = m_sig.auth;
 
-    error = request_invoke_command ();
-    if (error != NO_ERROR)
-      {
-	goto exit;
-      }
+    /* The callers are C code, whose cleanup an exception would skip. A large argument, a large value of a callback and a
+     * large return value are refused at the memory limits, and their buffers throw. */
+    error = cubmem::catch_alloc_error ([&] ()
+    {
+      int invoke_error = request_invoke_command ();
+      return (invoke_error != NO_ERROR) ? invoke_error : response_invoke_command (value);
+    });
 
-    error = response_invoke_command (value);
-    if (error != NO_ERROR)
-      {
-	goto exit;
-      }
-
-exit:
     if (m_stack != NULL)
       {
 	int cleanup_error = m_stack->reset_query_handlers ();
@@ -415,6 +412,10 @@ exit:
     do
       {
 	cubmem::block response_blk;
+	auto free_response = make_scope_exit ([&response_blk] ()
+	{
+	  cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (response_blk);
+	});
 	error_code = m_stack->read_data_from_java (response_blk);
 	if (error_code != NO_ERROR)
 	  {
@@ -459,9 +460,6 @@ exit:
 	  {
 	    m_stack->get_data_queue ().pop ();
 	  }
-
-	// free response block
-	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (response_blk);
       }
     while (error_code == NO_ERROR && start_code == SP_CODE_INTERNAL_JDBC);
 

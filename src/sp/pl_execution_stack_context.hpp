@@ -38,6 +38,7 @@
 #include "query_list.h"
 #include "query_executor.h"
 #include "mem_block.hpp"
+#include "scope_exit.hpp"
 #include "memory_alloc.h"
 #include "packer.hpp"
 
@@ -262,15 +263,14 @@ namespace cubpl
 #if defined (SERVER_MODE)
 	void *holder;
 	thread_slot_remote_wait_begin (m_thread_p, holder);
+	/* receive_buffer () throws when it gets no memory */
+	auto end_wait = make_scope_exit ([this, &holder] ()
+	{
+	  thread_slot_remote_wait_end (m_thread_p, holder);
+	});
 #endif
 
-	int error = conn->receive_buffer (b, &interrupt_func, 500);
-
-#if defined (SERVER_MODE)
-	thread_slot_remote_wait_end (m_thread_p, holder);
-#endif
-
-	return error;
+	return conn->receive_buffer (b, &interrupt_func, 500);
       }
 
       void
