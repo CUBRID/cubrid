@@ -7731,6 +7731,10 @@ numeric_db_value_print (const DB_VALUE * val, char *buf)
     }
 
   /* Skip the padded zeroes above the last digit of the integer part: most of temp for a usual number */
+  while (i + 8 < temp_size && i + 8 < temp_size - scale && memcmp (temp + i, "00000000", 8) == 0)
+    {
+      i += 8;
+    }
   while (i < temp_size - 1 && i < temp_size - scale - 1 && temp[i] == '0')
     {
       i++;
