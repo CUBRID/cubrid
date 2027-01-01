@@ -4240,20 +4240,13 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
 	       */
 	      if (stack_actual_size >= max_stack)
 		{
-		  /* Expand the stack */
-		  if (number > LOCATOR_GUESS_NUM_NESTED_REFERENCES)
-		    {
-		      max_stack += number;
-		    }
-		  else
-		    {
-		      max_stack += LOCATOR_GUESS_NUM_NESTED_REFERENCES;
-		    }
-		  new_ptr = db_private_realloc (thread_p, stack, sizeof (*stack) * max_stack);
+		  /* Expand the stack. The loop can go on after a refusal: max_stack is what the stack really has */
+		  const int new_max_stack = max_stack + MAX (number, LOCATOR_GUESS_NUM_NESTED_REFERENCES);
+		  new_ptr = db_private_realloc (thread_p, stack, sizeof (*stack) * new_max_stack);
 		  if (new_ptr == NULL)
 		    {
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			      sizeof (*stack) * max_stack);
+			      sizeof (*stack) * new_max_stack);
 		      if (quit_on_errors == false)
 			{
 			  break;
@@ -4262,19 +4255,13 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
 		      goto error;
 		    }
 		  stack = (int *) new_ptr;
+		  max_stack = new_max_stack;
 		}
 
 	      if ((lockset->num_reqobjs + 1) > max_refs)
 		{
-		  if (number > LOCATOR_GUESS_NUM_NESTED_REFERENCES)
-		    {
-		      max_refs += number;
-		    }
-		  else
-		    {
-		      max_refs += LOCATOR_GUESS_NUM_NESTED_REFERENCES;
-		    }
-		  new_ptr = locator_reallocate_lockset (lockset, max_refs);
+		  const int new_max_refs = max_refs + MAX (number, LOCATOR_GUESS_NUM_NESTED_REFERENCES);
+		  new_ptr = locator_reallocate_lockset (lockset, new_max_refs);
 		  if (new_ptr == NULL)
 		    {
 		      if (quit_on_errors == false)
@@ -4285,6 +4272,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
 		      goto error;
 		    }
 		  lockset = (LC_LOCKSET *) new_ptr;
+		  max_refs = new_max_refs;
 		  /* Find the new locations since the structure was reallocated */
 		  reqobjs = lockset->objects + lockset->num_reqobjs;
 		  reqclasses = lockset->classes + lockset->num_classes_of_reqobjs;
