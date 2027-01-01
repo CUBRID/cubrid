@@ -724,7 +724,7 @@ log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need)
 
 	  if (chunk == NULL)
 	    {
-	      /* one stays: the transaction rolls back now and writes its abort record last */
+	      /* one stays: the transaction rolls back now, and its first record takes it */
 	      log_prior_release_reserve (thread_p, true);
 	      log_prior_set_no_chunk_error (ARG_FILE_LINE, size_class);
 	      return false;
