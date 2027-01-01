@@ -369,9 +369,10 @@ exit:
     // get changed session parameters
     cubpl::session *sess = get_session ();
     std::vector<sys_param> session_params;
+    std::int64_t context_generation = 0;
     if (sess)
       {
-	session_params = sess->obtain_session_parameters (m_stack->get_connection ());
+	session_params = sess->obtain_session_parameters (m_stack->get_connection (), context_generation);
       }
     // handling 'else' is not required because send_data_to_java will handle the case when sess is not found
 
@@ -383,7 +384,8 @@ exit:
 				     : ((m_sig.type == PL_TYPE_PLCSQL) ? true : prm_get_bool_value (PRM_ID_PL_TRANSACTION_CONTROL));
     invoke_java invoke_arg (tid, &m_sig, transaction_control, m_stack->is_server_side_sql_forbidden ());
 
-    error = m_stack->send_data_to_java (session_params, prepare_arg, invoke_arg);
+    /* the PL server reads the context generation right after the header (ExecuteThread.listenCommand ()) */
+    error = m_stack->send_data_to_java (context_generation, session_params, prepare_arg, invoke_arg);
     return error;
   }
 

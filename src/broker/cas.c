@@ -1063,6 +1063,11 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 
   old_con_status = as_info->con_status;
 
+#if !defined(WINDOWS)
+  /* while an upload is open its statement is still running, so a cancel must reach the server */
+  cas_Is_waiting_request = ux_stream_is_open ()? 0 : 1;
+#endif /* !WINDOWS */
+
   if (cas_shard_flag == ON)
     {
       /* set req_info->client_version in net_read_process */
@@ -1102,6 +1107,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 	      cas_log_msg = "COMMUNICATION ERROR net_read_header()";
 	    }
 	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
+	  cas_Is_waiting_request = 0;
 	  return fn_ret;
 	}
       else
@@ -1120,6 +1126,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 		  clear_db_connection_info ();
 		  net_write_error (sock_fd, req_info->client_version, req_info->driver_info, cas_msg_header.info_ptr,
 				   cas_info_size, err_info.err_indicator, err_info.err_number, err_info.err_string);
+		  cas_Is_waiting_request = 0;
 		  return FN_CLOSE_CONN;
 		}
 
@@ -1195,6 +1202,7 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
 		}
 	    }
 	  cas_log_write_and_end (0, true, "%s", cas_log_msg);
+	  cas_Is_waiting_request = 0;
 	  return fn_ret;
 	}
     }
@@ -1207,6 +1215,9 @@ process_request (SOCKET sock_fd, T_NET_BUF * net_buf, T_REQ_INFO * req_info, SOC
     {
       db_set_interrupt (0);
     }
+
+  /* cleared only after the reset above so that a cancel arriving in between is not sent and then reset */
+  cas_Is_waiting_request = 0;
 #endif /* !WINDOWS */
 
   if (cas_shard_flag == ON)

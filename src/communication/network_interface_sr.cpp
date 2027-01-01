@@ -55,6 +55,7 @@
 #include "network_interface_sr.h"
 #include "qfile_tuple_layout.h"
 #include "page_buffer.h"
+#include "fault_injection.h"
 #include "file_manager.h"
 #include "boot_sr.h"
 #include "arithmetic.h"
@@ -2902,6 +2903,15 @@ slogtb_set_interrupt (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   int set;
 
   (void) or_unpack_int (request, &set);
+
+#if !defined (NDEBUG)
+  /* a worker slow to apply the request it took: the interrupts and the next requests of the client must stay in order */
+  if (FI_INSERTED (set ? FI_TEST_LOG_SET_INTERRUPT_SET_DELAY : FI_TEST_LOG_SET_INTERRUPT_CLEAR_DELAY))
+    {
+      thread_sleep (300);
+    }
+#endif /* !NDEBUG */
+
   xlogtb_set_interrupt (thread_p, set);
 
   /*

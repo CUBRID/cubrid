@@ -336,7 +336,13 @@ public class ExecuteThread extends Thread {
 
         /* read header */
         Header header = new Header(unpacker);
-        ctx = ContextManager.getContext(header.sessionId);
+        if (header.code == RequestCode.INVOKE_SP || header.code == RequestCode.COMPILE) {
+            // the server sends the generation of the session's context first in these requests
+            long generation = unpacker.unpackBigint();
+            ctx = ContextManager.getContext(header.sessionId, generation);
+        } else {
+            ctx = ContextManager.getContext(header.sessionId);
+        }
 
         int startOffset = unpacker.getCurrentPosition();
         int payloadSize = unpacker.getCurrentLimit() - startOffset;

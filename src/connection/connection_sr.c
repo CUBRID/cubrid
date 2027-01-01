@@ -84,6 +84,7 @@
 #include "connection_sr.h"
 #include "intl_support.h"
 #include "server_support.h"
+#include "network.h"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -121,6 +122,9 @@ static const int CSS_MAX_CLIENT_ID = INT_MAX - 1;
 static int css_Client_id = 0;
 static pthread_mutex_t css_Client_id_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t css_Conn_rule_lock = PTHREAD_MUTEX_INITIALIZER;
+/* wait for an interrupt being applied (css_wait_interrupt_applied ()); rarely used, so one for all connections */
+static pthread_mutex_t css_Interrupt_applied_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t css_Interrupt_applied_cond = PTHREAD_COND_INITIALIZER;
 static CSS_CONN_ENTRY *css_Free_conn_anchor = NULL;
 static int css_Num_free_conn = 0;
 static int css_Num_current_client = 0;	/* default max_clients + 1 for conn with master */
@@ -267,6 +271,7 @@ css_initialize_conn (CSS_CONN_ENTRY * conn, SOCKET fd)
   conn->init_method_callback ();
   conn->invalidate_snapshot = 1;
   conn->in_method = false;
+  conn->interrupt_applying = false;
   err = css_get_next_client_id ();
   if (err < 0)
     {
@@ -2480,8 +2485,13 @@ css_return_queued_request (CSS_CONN_ENTRY * conn, unsigned short *rid, int *requ
 
   if (conn->status == CONN_OPEN)
     {
-      p = (CSS_QUEUE_ENTRY *) css_remove_list_from_head (&conn->request_queue);
-      if (p != NULL)
+      /* The requests are taken in order, but run by workers in parallel. What the client sent after an interrupt
+       * must not run, nor clear the interrupt, before the interrupt has taken effect. */
+      if (conn->interrupt_applying && conn->request_queue.front != NULL)
+	{
+	  rc = REQUEST_DEFERRED;
+	}
+      else if ((p = (CSS_QUEUE_ENTRY *) css_remove_list_from_head (&conn->request_queue)) != NULL)
 	{
 	  *rid = p->key;
 
@@ -2494,6 +2504,12 @@ css_return_queued_request (CSS_CONN_ENTRY * conn, unsigned short *rid, int *requ
 	  conn->invalidate_snapshot = p->invalidate_snapshot;
 	  conn->in_method = p->in_method;
 	  conn->db_error = p->db_error;
+
+	  if (*request == NET_SERVER_LOG_SET_INTERRUPT)
+	    {
+	      /* the caller ends it with css_end_applying_interrupt () */
+	      conn->interrupt_applying = true;
+	    }
 
 	  css_free_queue_entry (conn, p);
 	  rc = NO_ERRORS;
@@ -2511,6 +2527,51 @@ css_return_queued_request (CSS_CONN_ENTRY * conn, unsigned short *rid, int *requ
   r = rmutex_unlock (NULL, &conn->rmutex);
   assert (r == NO_ERROR);
   return rc;
+}
+
+/*
+ * css_wait_interrupt_applied () - wait until the interrupt taken from the connection has taken effect
+ *   return: void
+ *   conn(in): connection entry
+ *
+ * Note: the caller holds neither rmutex nor its tran_index_lock: the worker applying the interrupt takes the
+ *       tran_index_lock of every worker of the session (logtb_set_tran_index_interrupt ()).
+ */
+void
+css_wait_interrupt_applied (CSS_CONN_ENTRY * conn)
+{
+  struct timespec wakeup_time;
+
+  pthread_mutex_lock (&css_Interrupt_applied_lock);
+  while (conn->interrupt_applying && conn->status == CONN_OPEN)
+    {
+      /* a close of the connection is not signaled: look at it again now and then */
+      clock_gettime (CLOCK_REALTIME, &wakeup_time);
+      wakeup_time.tv_nsec += 100 * 1000 * 1000;
+      if (wakeup_time.tv_nsec >= 1000 * 1000 * 1000)
+	{
+	  wakeup_time.tv_sec++;
+	  wakeup_time.tv_nsec -= 1000 * 1000 * 1000;
+	}
+      (void) pthread_cond_timedwait (&css_Interrupt_applied_cond, &css_Interrupt_applied_lock, &wakeup_time);
+    }
+  pthread_mutex_unlock (&css_Interrupt_applied_lock);
+}
+
+/*
+ * css_end_applying_interrupt () - let the requests after the interrupt taken from the connection be taken
+ *   return: void
+ *   conn(in): connection entry
+ *
+ * Note: call it on every path once css_return_queued_request () returned NET_SERVER_LOG_SET_INTERRUPT.
+ */
+void
+css_end_applying_interrupt (CSS_CONN_ENTRY * conn)
+{
+  pthread_mutex_lock (&css_Interrupt_applied_lock);
+  conn->interrupt_applying = false;
+  pthread_cond_broadcast (&css_Interrupt_applied_cond);
+  pthread_mutex_unlock (&css_Interrupt_applied_lock);
 }
 
 /*

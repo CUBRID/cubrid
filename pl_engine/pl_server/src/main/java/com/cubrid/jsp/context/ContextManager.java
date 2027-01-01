@@ -54,6 +54,38 @@ public class ContextManager {
                 });
     }
 
+    // The server raises the generation of a session when it interrupts a call of the session. A
+    // context of an older generation is replaced here, atomically, so that the requests of one
+    // generation that arrive together on several connections get one new context. A request of an
+    // older generation uses the current context.
+    public static Context getContext(long id, long generation) {
+        Context cur = contextMap.get(id);
+        if (cur != null && cur.getGeneration() >= generation) {
+            return cur;
+        }
+
+        Context[] replaced = new Context[1];
+        Context ctx =
+                contextMap.compute(
+                        id,
+                        (k, old) -> {
+                            if (old == null) {
+                                return new Context(k, generation);
+                            }
+                            if (old.getGeneration() < generation) {
+                                replaced[0] = old;
+                                return new Context(k, generation);
+                            }
+                            return old;
+                        });
+
+        // an interrupted call may still be using it: the new context shares nothing with it
+        if (replaced[0] != null) {
+            replaced[0].destroy();
+        }
+        return ctx;
+    }
+
     public static void destroyContext(long id) {
         Context ctx = contextMap.remove(id);
         if (ctx != null) {

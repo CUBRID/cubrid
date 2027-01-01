@@ -557,6 +557,16 @@ css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_r
   local_tran_index = thread_ref.tran_index;
 
   rc = css_receive_request (&conn_ref, &rid, &request, &size);
+  while (rc == REQUEST_DEFERRED)
+    {
+      /* the worker applying the interrupt takes the tran_index_lock of the workers of the session */
+      pthread_mutex_unlock (&thread_ref.tran_index_lock);
+      css_wait_interrupt_applied (&conn_ref);
+      pthread_mutex_lock (&thread_ref.tran_index_lock);
+
+      rc = css_receive_request (&conn_ref, &rid, &request, &size);
+    }
+
   if (rc == NO_ERRORS)
     {
       /* 1. change thread's transaction id to this connection's */
@@ -569,6 +579,10 @@ css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_r
 	  rc = css_receive_data (&conn_ref, rid, &buffer, &size, -1);
 	  if (rc != NO_ERRORS)
 	    {
+	      if (request == NET_SERVER_LOG_SET_INTERRUPT)
+		{
+		  css_end_applying_interrupt (&conn_ref);
+		}
 	      return status;
 	    }
 	}
@@ -581,6 +595,10 @@ css_internal_request_handler (THREAD_ENTRY & thread_ref, CSS_CONN_ENTRY & conn_r
 
       /* 3. Call server_request() function */
       status = css_Server_request_handler (&thread_ref, eid, request, size, buffer);
+      if (request == NET_SERVER_LOG_SET_INTERRUPT)
+	{
+	  css_end_applying_interrupt (&conn_ref);
+	}
 
       lock_deferred_wake_on_request_end (&thread_ref);
 

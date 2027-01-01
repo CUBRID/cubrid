@@ -199,6 +199,9 @@ static bool csql_Database_connected = false;
 
 static bool csql_Is_interactive = false;
 static bool csql_Is_sigint_caught = false;
+/* nonzero while waiting for the user's input line: nothing runs on the server then, and an interrupt sent
+ * there is applied after the next statement has started and cancels it */
+static volatile sig_atomic_t csql_Is_waiting_input = 0;
 static bool csql_Is_echo_on = false;
 enum
 { HISTO_OFF, HISTO_ON };
@@ -842,11 +845,15 @@ start_csql (CSQL_ARGUMENT * csql_arg)
 		}
 	    }
 
+	  csql_Is_waiting_input = 1;
 #if defined(WINDOWS)
 	  fputs (prompt, csql_Output_fp);	/* display prompt */
 	  line_read = fgets ((char *) line_buf, LINE_BUFFER_SIZE, csql_Input_fp);
+	  csql_Is_waiting_input = 0;
 #else
-	  if ((line_read = readline (prompt)) != NULL)
+	  line_read = readline (prompt);
+	  csql_Is_waiting_input = 0;
+	  if (line_read != NULL)
 	    {
 	      if (line_read_alloced != NULL)
 		{
@@ -3004,7 +3011,7 @@ static void
 #endif				/* WINDOWS */
 signal_intr (int sig_no)
 {
-  if (csql_Is_interactive)
+  if (csql_Is_interactive && !csql_Is_waiting_input)
     {
       db_set_interrupt (1);
     }

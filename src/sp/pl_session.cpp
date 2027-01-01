@@ -79,6 +79,8 @@ namespace cubpl
     , m_param_info {nullptr}
     , m_all_session_params_required {true}
     , m_last_conn_epoch (CONN_EPOCH_NEVER)
+    , m_context_generation {0}
+    , m_params_generation {0}
     , m_stack_idx {-1}
     , m_interrupt_id (NO_ERROR)
     , m_call_deadline {0}
@@ -375,21 +377,11 @@ namespace cubpl
   void
   session::destroy_pl_context_jvm ()
   {
+    /* no m_mutex_connection: a call waiting for the PL server in claim_connection () holds it */
+    m_context_generation++;
     if (m_last_conn_epoch != CONN_EPOCH_NEVER)
       {
-
-	cubmethod::header header (m_id, SP_CODE_DESTROY);
 	m_last_conn_epoch = CONN_EPOCH_NONE;
-
-	connection_view cv = claim_connection ();
-	if (cv)
-	  {
-	    if (cv->is_valid ())
-	      {
-		cv->send_buffer_args (header);
-	      }
-	    release_connection (cv);
-	  }
       }
   }
 
@@ -739,7 +731,7 @@ namespace cubpl
   }
 
   const std::vector <sys_param>
-  session::obtain_session_parameters (const connection_view &conn)
+  session::obtain_session_parameters (const connection_view &conn, std::int64_t &context_generation)
   {
     std::vector<sys_param> changed_sys_params;
 
@@ -750,9 +742,13 @@ namespace cubpl
      * them, so serializing here opens no stale window. */
     std::lock_guard<std::mutex> lock (m_mutex_session_param);
 
-    if (check_reloading_pl_context_required (conn))
+    /* A call that was interrupted may release its connection after the interrupt and make the connection epoch look
+     * current again, while the context of the new generation starts with no parameters. */
+    context_generation = m_context_generation.load ();
+    if (check_reloading_pl_context_required (conn) || context_generation != m_params_generation)
       {
 	set_session_params_all_required_unlocked (true);
+	m_params_generation = context_generation;
       }
 
     if (m_session_param_changed_ids.size () == 0 && !m_all_session_params_required)

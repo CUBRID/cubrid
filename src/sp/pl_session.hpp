@@ -172,7 +172,9 @@ namespace cubpl
 
       // handling DB and PL session parameters
       bool check_reloading_pl_context_required (const connection_view &cv);
-      const std::vector <sys_param> obtain_session_parameters (const connection_view &conn);
+      /* context_generation(out): the generation of the PL server context that the request is for */
+      const std::vector <sys_param> obtain_session_parameters (const connection_view &conn,
+	  std::int64_t &context_generation);
       void mark_session_param_changed (int prm_id);
       void set_session_params_all_required (bool is_required);
       void set_session_param (const sys_param &param);
@@ -222,6 +224,12 @@ namespace cubpl
       std::unordered_set<int> m_session_param_changed_ids;
       bool m_all_session_params_required;
       int m_last_conn_epoch;
+
+      /* An interrupt raises the generation, and the PL server replaces the context of the session when a request
+       * comes with a newer one: a one-way DESTROY may reach it after the next call sent on another connection. */
+      std::atomic <std::int64_t> m_context_generation;
+      /* the generation whose context was last sent all the session parameters, guarded by m_mutex_session_param */
+      std::int64_t m_params_generation;
       int m_stack_idx;
 
       // interrupt

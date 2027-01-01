@@ -241,7 +241,8 @@ enum css_error_code
   CANT_ALLOC_BUFFER = 15,
   OS_ERROR = 16,
   TIMEDOUT_ON_QUEUE = 17,
-  INTERNAL_CSS_ERROR = 18
+  INTERNAL_CSS_ERROR = 18,
+  REQUEST_DEFERRED = 19		/* server: an interrupt of the connection must take effect before its next request */
 };
 
 /*
@@ -495,6 +496,11 @@ struct css_conn_entry
   int idx;			/* connection index */
   BOOT_CLIENT_TYPE client_type;
   SYNC_RMUTEX rmutex;		/* connection mutex */
+  /* A worker took NET_SERVER_LOG_SET_INTERRUPT and has not applied it yet. Set under rmutex, cleared by
+   * css_end_applying_interrupt (). */
+  // *INDENT-OFF*
+  std::atomic<bool> interrupt_applying;
+  // *INDENT-ON*
 
   bool stop_talk;		/* block and stop this connection */
   bool ignore_repl_delay;	/* don't do reset_on_commit by the delay of replication */
