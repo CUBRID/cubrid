@@ -29734,6 +29734,11 @@ exit_on_error:
       /* destroy analytic evaluation values */
       qexec_clear_a_eval_values (thread_p, xasl->proc.buildlist.a_eval_list);
     }
+  else if (xasl->type == BUILDVALUE_PROC)
+    {
+      /* the start may have failed after it had opened the lists of some aggregates: a cached plan would keep them */
+      qexec_clear_mainblock_iterations (thread_p, xasl);
+    }
 
 #if defined (ENABLE_COMPOSITE_LOCK)
   /* free alloced memory for composite locking */
@@ -29790,6 +29795,12 @@ qexec_clear_a_eval_values (THREAD_ENTRY * thread_p, ANALYTIC_EVAL_TYPE * a_eval_
 	      qfile_close_list (thread_p, a_func_list->order_list_id);
 	      qfile_destroy_list (thread_p, a_func_list->order_list_id);
 	      QFILE_FREE_AND_INIT_LIST_ID (a_func_list->order_list_id);
+	    }
+	  if (a_func_list->option == Q_DISTINCT && a_func_list->list_id != NULL)
+	    {
+	      /* still open when the scan that fills it, or the start of a function after it, failed */
+	      qfile_close_list (thread_p, a_func_list->list_id);
+	      qfile_destroy_list (thread_p, a_func_list->list_id);
 	    }
 	}
     }
