@@ -45,21 +45,9 @@ uca_rt_malloc (size_t sz)
 }
 
 static inline void *
-uca_rt_calloc (size_t n, size_t sz)
-{
-  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
-}
-
-static inline void *
 uca_rt_realloc (void *p, size_t sz)
 {
   return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
-}
-
-static inline char *
-uca_rt_strdup (const char *s)
-{
-  return shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, s);
 }
 
 static inline void

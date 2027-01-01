@@ -68,18 +68,6 @@ msgcat_rt_malloc (size_t sz)
   return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
 }
 
-static inline void *
-msgcat_rt_calloc (size_t n, size_t sz)
-{
-  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
-}
-
-static inline void *
-msgcat_rt_realloc (void *p, size_t sz)
-{
-  return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
-}
-
 static inline char *
 msgcat_rt_strdup (const char *s)
 {

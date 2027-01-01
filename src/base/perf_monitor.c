@@ -110,12 +110,6 @@ pmon_rt_realloc (void *p, size_t sz)
   return shmem_realloc_unlimited (SHMEM_ID_PERFMON, p, sz);
 }
 
-static inline char *
-pmon_rt_strdup (const char *s)
-{
-  return shmem_strdup_unlimited (SHMEM_ID_PERFMON, s);
-}
-
 static inline void
 pmon_rt_free (void *p)
 {
