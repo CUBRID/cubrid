@@ -5872,6 +5872,9 @@ flashback (UTIL_FUNCTION_ARG * arg)
 	  free_and_init (invalid_class);
 
 	  break;
+	case ER_OUT_OF_VIRTUAL_MEMORY:
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  break;
 	case ER_FLASHBACK_EXCEED_MAX_NUM_TRAN_TO_SUMMARY:
 	  PRINT_AND_LOG_ERR_MSG (msgcat_message
 				 (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_FLASHBACK, FLASHBACK_MSG_TOO_MANY_TRANSACTION));
@@ -5970,6 +5973,9 @@ flashback (UTIL_FUNCTION_ARG * arg)
 	      PRINT_AND_LOG_ERR_MSG (msgcat_message
 				     (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_FLASHBACK,
 				      FLASHBACK_MSG_LOG_VOLUME_NOT_EXIST));
+	      break;
+	    case ER_OUT_OF_VIRTUAL_MEMORY:
+	      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
 	      break;
 	    default:
 	      break;
@@ -6148,6 +6154,9 @@ memmon (UTIL_FUNCTION_ARG * arg)
 	  break;
 	case ER_INTERFACE_HANDLE_TIMEOUT:
 	  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MEMMON, MEMMON_MSG_BUSY));
+	  break;
+	case ER_OUT_OF_VIRTUAL_MEMORY:
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
 	  break;
 	default:
 	  break;

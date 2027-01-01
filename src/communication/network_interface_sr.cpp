@@ -15024,6 +15024,17 @@ flashback_check_requester (THREAD_ENTRY *thread_p, unsigned int rid)
   return false;
 }
 
+/* The functions below flashback make -1 of a refused block of 1 MiB or more, and the reply has no text. */
+static void
+flashback_report_refusal (THREAD_ENTRY *thread_p, unsigned int rid, int *error_code)
+{
+  if (*error_code == ER_FAILED && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      (void) return_error_to_client (thread_p, rid);
+    }
+}
+
 void
 sflashback_get_summary (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
@@ -15211,6 +15222,7 @@ sflashback_get_summary (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   return;
 error:
 
+  flashback_report_refusal (thread_p, rid, &error_code);
   if (error_code == ER_FLASHBACK_INVALID_CLASS)
     {
       char *mem_classname = alloc_reply_data (thread_p, rid, strlen (classname) + 1);
@@ -15474,6 +15486,7 @@ sflashback_get_loginfo (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   return;
 error:
 
+  flashback_report_refusal (thread_p, rid, &error_code);
   if (error_code == ER_FLASHBACK_SCHEMA_CHANGED)
     {
       area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, OR_OID_SIZE);
