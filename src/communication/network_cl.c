@@ -2048,6 +2048,11 @@ net_client_request_method_callback (int request, char *argbuf, int argsize, char
 		*replydata_ptr = replydata;
 		*replydatasize_ptr = replydata_size;
 	      }
+	    else if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+		/* the server has sent the reason why it has no data */
+		return ER_OUT_OF_VIRTUAL_MEMORY;
+	      }
 	    else
 	      {
 		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_NET_SERVER_DATA_RECEIVE, 0);
