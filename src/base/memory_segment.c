@@ -6027,6 +6027,12 @@ workmem_qctx_adopt_detached_shards (workmem_query_ctx_t * qctx)
 	    {
 	      workmem_heap_splice_empty_segments (cur_heap, &cur->segments_head, &cur->freeable_bytes, false);
 	    }
+	  if (cur->freeable_bytes > WORKMEM_RETAIN_CAP)
+	    {
+	      /* what others freed here after the last owner left, as in workmem_qctx_detach () */
+	      memseg_trim_after_free (&cur->segments_head, &cur->freeable_bytes, WORKMEM_RETAIN_CAP,
+				      workmem_heap_stripe (cur_heap), cur_heap);
+	    }
 	  if (cur_heap != NULL && cur_heap->last_qctx != qctx)
 	    {
 	      cur_heap->last_qctx = qctx;
