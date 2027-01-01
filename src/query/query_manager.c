@@ -345,7 +345,9 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
 	}
       else
 	{
-	  query_p = (QMGR_QUERY_ENTRY *) shmem_alloc_limited (SHMEM_ID_QUERY_MGR, sizeof (QMGR_QUERY_ENTRY));
+	  /* not among the pages of the temporary files in SHMEM_ID_QUERY_MGR: it stays until the server ends, and would keep
+	   * their memory from going back */
+	  query_p = (QMGR_QUERY_ENTRY *) shmem_alloc_limited (SHMEM_ID_TRAN_TABLE, sizeof (QMGR_QUERY_ENTRY));
 	  if (query_p == NULL)
 	    {
 	      shmem_set_alloc_error (ARG_FILE_LINE, sizeof (QMGR_QUERY_ENTRY));
