@@ -15060,7 +15060,8 @@ cdc_read_log_data (cdc_log_cursor & cursor, int length, cubmem::string & out)
 {
   const bool is_zip = ZIP_CHECK (length);
   const int stored_length = is_zip ? (int) GET_ZIP_LEN (length) : length;
-  cubmem::string stored (cubmem::req_heap_id (SHMEM_ID_CDC));
+  /* on the heap of out: the swap below hands the buffer over together with its heap */
+  cubmem::string stored (out.get_heap_id ());
 
   stored.resize (stored_length);
   int error_code = cursor.read_data (stored.data (), stored_length);
