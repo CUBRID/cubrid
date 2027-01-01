@@ -8638,7 +8638,8 @@ qfile_update_list_cache_entry (THREAD_ENTRY * thread_p, const DB_VALUE_ARRAY * p
   /* copy the QFILE_LIST_ID */
   if (qfile_copy_list_id (&lent->list_id, list_id, false, QFILE_PROHIBIT_DEPENDENT) != NO_ERROR)
     {
-      qfile_delete_list_cache_entry (thread_p, lent);
+      /* not qfile_delete_list_cache_entry (): it is not in the cache and not counted yet */
+      (void) qfile_free_list_cache_entry (thread_p, lent, NULL);
       lent = NULL;
       goto end;
     }
