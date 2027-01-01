@@ -11404,7 +11404,7 @@ int
 heap_estimate (THREAD_ENTRY * thread_p, const HFID * hfid, int *npages, INT64 * nobjs, int *avg_length)
 {
   // *INDENT-OFF*
-  cubstorage::bestspace *bestspace;
+  cubstorage::bestspace_registry::pinned pin;
   // *INDENT-ON*
   VPID vpid;			/* Page-volume identifier */
   PAGE_PTR hdr_pgptr = NULL;	/* Page pointer */
@@ -11413,10 +11413,11 @@ heap_estimate (THREAD_ENTRY * thread_p, const HFID * hfid, int *npages, INT64 * 
   std::uint64_t recs_num, recs_sumlen;
   int num_pages;
 
-  bestspace = heap_find_bestspace (thread_p, NULL, (HFID *) hfid, NULL);
-  if (bestspace)
+  /* a caller may hold no lock on the class: without the pin a DROP or TRUNCATE frees the bestspace while it is read */
+  if (cubstorage::bestspaces.pin (hfid, pin))
     {
-      bestspace->get_estimates (num_pages, recs_num, recs_sumlen);
+      pin.entry->get_estimates (num_pages, recs_num, recs_sumlen);
+      cubstorage::bestspaces.unpin (pin);
       *npages = num_pages;
       *nobjs = (INT64) recs_num;
     }
