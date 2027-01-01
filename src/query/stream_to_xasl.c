@@ -33,6 +33,7 @@
 
 #include "stream_to_xasl.h"
 
+#include "alloc_error.hpp"
 #include "dbtype.h"
 #include "domain_rules.h"
 #include "error_manager.h"
@@ -3560,7 +3561,14 @@ stx_build_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_ARRAY_T
 
   ptr = or_unpack_int (ptr, (int *) &size);
   packing_unpacker unpacker (ptr, size);
-  unpacker.unpack_all (*sig_array);
+  /* the array of a statement with thousands of method calls can be refused, and the callers are C code */
+  /* *INDENT-OFF* */
+  if (cubmem::catch_alloc_error ([&] () { unpacker.unpack_all (*sig_array); }) != NO_ERROR)
+  /* *INDENT-ON* */
+    {
+      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+      return NULL;
+    }
 
   return (char *) unpacker.get_curr_ptr ();
 }

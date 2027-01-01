@@ -15541,13 +15541,13 @@ splcsql_compile (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int re
   PLCSQL_COMPILE_REQUEST compile_request;
 
   packing_unpacker unpacker (request, (size_t) reqlen);
-  unpacker.unpack_all (compile_request);
 
   cubmem::extensible_block ext_blk;
   {
     cubpl::compile_handler compile_handler;
     error = cubmem::catch_alloc_error ([&] ()
     {
+      unpacker.unpack_all (compile_request);
       return compile_handler.compile (compile_request, ext_blk);
     });
   }
