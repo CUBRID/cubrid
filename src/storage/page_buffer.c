@@ -7695,8 +7695,16 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
       holder = pgbuf_allocate_thrd_holder_entry (thread_p);
       if (holder == NULL)
 	{
-	  PGBUF_BCB_LOCK (bufptr);
-	  (void) pgbuf_unlatch_bcb_upon_unfix (thread_p, bufptr, NO_ERROR);
+	  if (buf_lock_acquired)
+	    {
+	      /* nobody else knows the BCB yet, and the caller puts it into the invalid list: not into an LRU list, too */
+	      set_latch_and_fcnt (&bufptr->atomic_latch, PGBUF_NO_LATCH, 0);
+	    }
+	  else
+	    {
+	      PGBUF_BCB_LOCK (bufptr);
+	      (void) pgbuf_unlatch_bcb_upon_unfix (thread_p, bufptr, NO_ERROR);
+	    }
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
 
