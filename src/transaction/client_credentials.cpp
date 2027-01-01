@@ -21,14 +21,31 @@
 #include "porting.h"
 
 #include <algorithm>
+#include <utility>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+// Other transactions read the names of a client without a lock (lock timeout, deadlock, tranlist, lockdb). The first
+// name of a field takes the room for each later one, so that none of them frees the block under a reader. The room is
+// zeroed and its last byte stays 0: a reader finds an end also while a name is written, but can see parts of two names.
+// shortcut: a program name over NAME_ROOM_MAX takes a block of its own, as killtran compares the whole name.
+static const size_t NAME_ROOM_MAX = 256;
 
 static void
 string_ncopy (cubmem::string &dest, const char *src, size_t max_size)
 {
   const char *copyupto = std::find (src, src + max_size, 0);  // find terminator
-  dest.assign (src, static_cast<size_t> (copyupto - src));
+  const size_t length = static_cast<size_t> (copyupto - src);
+  const size_t room = std::min (max_size, NAME_ROOM_MAX);
+
+  if (length > 0 && length <= room && dest.capacity () < room)
+    {
+      cubmem::string first_name (dest.get_heap_id (), room, '\0');
+      first_name.assign (src, length);
+      dest = std::move (first_name);
+      return;
+    }
+  dest.assign (src, length);
 }
 
 const char *
@@ -172,7 +189,7 @@ void
 clientids::set_system_internal_with_user (const char *db_user_arg)
 {
   set_system_internal ();
-  db_user = db_user_arg;
+  set_user (db_user_arg);
 }
 
 void
