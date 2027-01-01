@@ -13727,7 +13727,10 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 
   if (reply_data_size > 0)
     {
-      mem_reply = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, reply_data_size);
+      /* without the block of an error the client sets one of its own, and the text of the procedure's error is lost */
+      mem_reply = (char *) (error_code == NO_ERROR
+			    ? shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, reply_data_size)
+			    : shmem_heap_alloc_never_refused (SHMEM_ID_COMM_BUF, reply_data_size));
       if (mem_reply == NULL)
 	{
 	  size_t alloc_size = (size_t) reply_data_size;
