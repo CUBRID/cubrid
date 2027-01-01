@@ -4597,6 +4597,11 @@ jsp_check_trigger_block (const char *check_sql, MOP owner, const char *owner_nam
 
   if (err != NO_ERROR || compile_response.err_code != NO_ERROR)
     {
+      if (compile_response.err_msg.empty () && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the server refused the request: no compiler has a text for it */
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_COMPILE_ERROR, 1, compile_response.err_msg.c_str ());
       return ER_SP_COMPILE_ERROR;
     }
@@ -4795,6 +4800,12 @@ jsp_create_stored_procedure_internal (PARSER_CONTEXT *parser, PT_NODE *statement
 	{
 	  /* kept, so the statement fails as aborted and the client ends the transaction too */
 	  err = ER_LK_UNILATERALLY_ABORTED;
+	  goto error_exit;
+	}
+      else if (pl_sp_compile_response.err_msg.empty () && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* the server refused the request: no compiler has a text for it */
+	  err = ER_OUT_OF_VIRTUAL_MEMORY;
 	  goto error_exit;
 	}
       else
@@ -5888,6 +5899,12 @@ alter_stored_procedure_code (PARSER_CONTEXT *parser, MOP sp_mop, const char *nam
     {
       /* as in jsp_create_stored_procedure_internal () */
       err = ER_LK_UNILATERALLY_ABORTED;
+      goto error;
+    }
+  else if (pl_sp_compile_response.err_msg.empty () && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      /* as in jsp_create_stored_procedure_internal () */
+      err = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error;
     }
   else
