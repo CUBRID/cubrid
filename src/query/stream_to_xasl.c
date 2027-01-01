@@ -1990,6 +1990,8 @@ stx_restore_access_spec_type (THREAD_ENTRY * thread_p, char **ptr, void *arg)
       if (access_spec_type == NULL)
 	{
 	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  /* the callers look at this: they would read the specs as what follows them */
+	  *ptr = NULL;
 	  return NULL;
 	}
     }
