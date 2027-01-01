@@ -3614,9 +3614,9 @@ bt_load_assert_ledger_has_unique_vpids (BT_LOAD_PROVIDER * provider)
 
   assert (count >= 0 && (UINT64) count <= SIZE_MAX / sizeof (*vpids));
   vpids = (VPID *) bt_load_alloc (provider->qctx_hid, (size_t) count * sizeof (*vpids));
-  assert (vpids != NULL);
   if (vpids == NULL)
     {
+      /* no check then: work_memory_limit can refuse it */
       return;
     }
   for (BT_LOAD_ALLOCATION_LEDGER * entry = provider->ledger; entry != NULL; entry = entry->next)
