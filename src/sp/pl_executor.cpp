@@ -666,8 +666,7 @@ namespace cubpl
 
     if (blk.is_valid ())
       {
-	m_stack->send_data_to_java (blk);
-	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
+	m_stack->send_block_to_java (std::move (blk));
       }
 
     return error;
@@ -792,9 +791,7 @@ namespace cubpl
       {
 	cubmem::block b = pack_data_block (METHOD_RESPONSE_ERROR, ER_SP_INVALID_CURSOR,
 					   pl_str (pl_heap_id (), "cursor closed"), ARG_FILE_LINE);
-	error = m_stack->send_data_to_java (b);
-	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (b);
-	return error;
+	return m_stack->send_block_to_java (std::move (b));
       }
 
     if (cursor->get_is_opened () == false)
@@ -861,9 +858,7 @@ namespace cubpl
 			       pl_str (pl_heap_id (), "cursor closed"), ARG_FILE_LINE);
       }
 
-    error = m_stack->send_data_to_java (blk);
-    cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
-    return error;
+    return m_stack->send_block_to_java (std::move (blk));
   }
 
   int
@@ -1043,6 +1038,10 @@ namespace cubpl
 
     DB_VALUE res;
     db_make_null (&res);
+    auto free_res = make_scope_exit ([&res] ()
+    {
+      db_value_clear (&res);
+    });
     unpacker.unpack_all (attr_name);
 
     const OID *code_oid = &m_sig.ext.sp.code_oid;
@@ -1057,7 +1056,6 @@ namespace cubpl
 	if (error == ER_OUT_OF_VIRTUAL_MEMORY)
 	  {
 	    /* the PL server could catch it */
-	    db_value_clear (&res);
 	    return error;
 	  }
       }
@@ -1077,10 +1075,7 @@ namespace cubpl
 
     db_value_clear (&res);
 
-    error = m_stack->send_data_to_java (blk);
-    cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
-
-    return error;
+    return m_stack->send_block_to_java (std::move (blk));
   }
 
   int
@@ -1156,8 +1151,7 @@ namespace cubpl
     cubmem::block blk = pack_data_block (error);
     if (blk.is_valid ())
       {
-	error = m_stack->send_data_to_java (blk);
-	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
+	error = m_stack->send_block_to_java (std::move (blk));
       }
     return error;
   }
@@ -1193,8 +1187,7 @@ namespace cubpl
     cubmem::block blk = pack_data_block (METHOD_RESPONSE_SUCCESS);
     if (blk.is_valid ())
       {
-	m_stack->send_data_to_java (blk);
-	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
+	m_stack->send_block_to_java (std::move (blk));
       }
 
     return error;

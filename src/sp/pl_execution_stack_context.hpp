@@ -241,6 +241,18 @@ namespace cubpl
 	return conn->send_buffer_args (m_java_header, std::forward<Args> (args)...);
       }
 
+      /* Sends a block of pack_data_block () and frees it, also when it is refused: with the header it is packed once more,
+       * which takes as much memory again and throws without it. */
+      int
+      send_block_to_java (cubmem::block &&blk)
+      {
+	auto free_blk = make_scope_exit ([&blk] ()
+	{
+	  cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
+	});
+	return send_data_to_java (blk);
+      }
+
       int
       read_data_from_java (cubmem::block &b)
       {

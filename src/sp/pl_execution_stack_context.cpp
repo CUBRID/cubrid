@@ -76,10 +76,7 @@ namespace cubpl
 					 pl_str (m_heap_id, "cannot execute SQL on the server-side connection: the stored procedure is"
 					     " declared PARALLEL_ENABLE or is running in a parallel query worker"),
 					 ARG_FILE_LINE);
-    int error = send_data_to_java (blk);
-    cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (blk);
-
-    return error;
+    return send_block_to_java (std::move (blk));
   }
 
   execution_stack::~execution_stack ()
