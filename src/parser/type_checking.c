@@ -9899,10 +9899,10 @@ pt_chop_to_one_select_item (PARSER_CONTEXT * parser, PT_NODE * node)
 	  return;
 	}
 
-      if (node->flag.do_not_replace_orderby && pt_query_has_single_tuple_select (parser, node))
+      if (pt_query_has_single_tuple_select (parser, node))
 	{
-	  /* a view definition is stored as text, where an aggregate function that is removed here no longer makes the
-	   * subquery return one row. The query that reads the view does this. */
+	  /* An aggregate function makes the subquery return one row, whatever it reads. Without it the printed query is
+	   * the one of another subquery: a view would be stored as that one, and the two would share an XASL cache entry. */
 	  return;
 	}
 
