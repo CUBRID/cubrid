@@ -14086,7 +14086,9 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
    * do_execute_update() */
   statement->xasl_id = stream.xasl_id;
 
-  return NO_ERROR;
+  /* Without a plan do_execute_insert () inserts into a local table with do_insert (), so the error is dropped. For a remote
+   * table it has no other way: the statement would end well and insert nothing. */
+  return (statement->info.insert.spec->info.spec.remote_server_name != NULL) ? error : NO_ERROR;
 }
 
 /*
