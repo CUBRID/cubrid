@@ -1964,6 +1964,11 @@ er_log (int err_id)
 
       if (!er_Isa_null_device)
 	{
+	  if (log_fh == &er_Msglog_fh)
+	    {
+	      /* the number of the closed file can go to another file at once */
+	      er_update_msglog_fd (NULL);
+	    }
 	  *log_fh = er_file_backup (*log_fh, log_file_name);
 
 	  if (*log_fh == NULL)
@@ -1977,6 +1982,10 @@ er_log (int err_id)
 	      er_file_create_link_to_current_log_file (log_file_name, log_file_suffix);
 	    }
 #endif /* !WINDOWS && SERVER_MODE */
+	  if (log_fh == &er_Msglog_fh)
+	    {
+	      er_update_msglog_fd (er_Msglog_fh);
+	    }
 	}
       else
 	{
@@ -2068,6 +2077,10 @@ er_log (int err_id)
   if ((access (log_file_name, F_OK) == -1) && *log_fh != stderr && *log_fh != stdout)
 #endif /* !WINDOWS */
     {
+      if (log_fh == &er_Msglog_fh)
+	{
+	  er_update_msglog_fd (NULL);
+	}
       (void) fclose (*log_fh);
       *log_fh = er_file_open (log_file_name);
 
