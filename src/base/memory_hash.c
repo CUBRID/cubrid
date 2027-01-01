@@ -1472,6 +1472,8 @@ mht_rehash (MHT_TABLE * ht)
     }
   if (new_hvector == NULL)
     {
+      /* not again at each of the next puts */
+      ht->rehash_at = ht->nentries * 2;
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
