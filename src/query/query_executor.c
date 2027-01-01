@@ -2497,6 +2497,12 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 		  parallel_scan::accumulative_trace_storage::destroy (p->s_id.s.phsid.trace_storage);
 		}
 	    }
+	  else if (p->s_id.type == S_HEAP_SCAN && is_final && !for_parallel_aptr)
+	    {
+	      /* a partitioned class goes back to the serial type after its last partition; the dump of the trace frees
+	       * the storage, unless it had no memory */
+	      parallel_scan::accumulative_trace_storage::destroy (p->s_id.s.phsid.trace_storage);
+	    }
 #endif
 	  break;
 	case S_HEAP_PAGE_SCAN:
@@ -2517,6 +2523,11 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 	  if (p->s_id.s.isid.parallel_pending != NULL)
 	    {
 	      scan_clear_parallel_index_pending (thread_p, &p->s_id);
+	    }
+	  if (is_final && !for_parallel_aptr)
+	    {
+	      /* as for S_HEAP_SCAN above */
+	      parallel_scan::accumulative_trace_storage::destroy (p->s_id.s.pisid.trace_storage);
 	    }
 #endif /* SERVER_MODE && !WINDOWS */
 	  pg_cnt +=
