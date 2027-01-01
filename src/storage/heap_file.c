@@ -20611,6 +20611,7 @@ heap_get_indexinfo_of_btid (THREAD_ENTRY * thread_p, const OID * class_oid, cons
       *btnamepp = shmem_strdup_unlimited (SHMEM_ID_HEAP_CACHE, indexp->btname);
       if (*btnamepp == NULL)
 	{
+	  shmem_set_alloc_error (ARG_FILE_LINE, strlen (indexp->btname) + 1);
 	  goto exit_on_error;
 	}
     }
