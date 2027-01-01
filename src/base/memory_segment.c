@@ -990,6 +990,8 @@ enum
 
 #define SHMEM_LARGE_REFUSE_THRESHOLD ((size_t) (1U * 1024U * 1024U))
 #define SHMEM_NEW_WORK_ROOM_MAX_BYTES ((size_t) (16U * 1024U * 1024U))
+/* a realloc to less than half of a block moves it when at least this much comes back */
+#define SHMEM_SHRINK_MIN_BYTES ((size_t) 256U)
 
 #if !defined (CS_MODE)
 /* ==========================================================================
@@ -10150,7 +10152,7 @@ shmem_realloc_by_ptr_ex (shmem_heap_t * heap, void *ptr, size_t new_size, int li
 	{
 	  old_payload = (size_t) (hdr->size_and_flags & MEMSEG_SIZE_MASK) - sizeof (memseg_chunk_hdr_t);
 	}
-      if (new_size <= old_payload)
+      if (new_size <= old_payload && (new_size >= old_payload / 2U || old_payload - new_size < SHMEM_SHRINK_MIN_BYTES))
 	{
 	  return ptr;
 	}
@@ -10159,7 +10161,8 @@ shmem_realloc_by_ptr_ex (shmem_heap_t * heap, void *ptr, size_t new_size, int li
   void *np = shmem_alloc_by_ptr_ex (heap, new_size, NULL, limit_mode);
   if (np == NULL)
     {
-      return NULL;
+      /* a block that gets smaller can stay where it is */
+      return (new_size <= old_payload) ? ptr : NULL;
     }
   memcpy (np, ptr, (old_payload < new_size) ? old_payload : new_size);
 #if defined (SERVER_MODE) && !defined (WINDOWS)
