@@ -985,7 +985,8 @@ enum
   SHMEM_LIMIT_UNLIMITED = 0,
   SHMEM_LIMIT_THROWING = 1,
   SHMEM_LIMIT_LIMITED = 2,
-  SHMEM_LIMIT_NEVER_REFUSED = 3
+  SHMEM_LIMIT_NEVER_REFUSED = 3,
+  SHMEM_LIMIT_KEEP_ROOM = 4	/* as LIMITED, but leaves the room for new work */
 };
 
 #define SHMEM_LARGE_REFUSE_THRESHOLD ((size_t) (1U * 1024U * 1024U))
@@ -8432,7 +8433,7 @@ shmem_caller_is_never_refused (void)
 static inline bool
 shmem_may_refuse (int limit_mode, size_t size)
 {
-  return (limit_mode == SHMEM_LIMIT_LIMITED
+  return (limit_mode == SHMEM_LIMIT_LIMITED || limit_mode == SHMEM_LIMIT_KEEP_ROOM
 	  || (size >= SHMEM_LARGE_REFUSE_THRESHOLD && limit_mode != SHMEM_LIMIT_NEVER_REFUSED));
 }
 
@@ -9737,13 +9738,18 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
   bool may_refuse = shmem_may_refuse (limit_mode, req_chunk);
   tl_Shmem_refused = false;
   size_t min_ext_sz = memseg_extent_bytes_for (req_chunk, MEMSEG_MIN_EXTENT_BYTES);
+  /* The lock table does not give its extents back: one larger than needed never comes out of the room for new work, and
+   * for an entry of a row lock (SHMEM_LIMIT_KEEP_ROOM) the smallest one does not either. */
+  const size_t keep = ((heap - g_shared_heaps) == SHMEM_ID_LOCK_TABLE) ? shmem_get_new_work_room () : 0U;
+  const size_t room = (limit_mode == SHMEM_LIMIT_KEEP_ROOM && !shmem_caller_is_never_refused ()
+		       && !memseg_in_rv_critical_path ())? keep : 0U;
   if (!preacc)
     {
-      bool charged = shmem_try_charge (ext_sz);
+      bool charged = shmem_try_charge_ex (ext_sz, false, (min_ext_sz < ext_sz) ? keep : room);
       if (!charged && min_ext_sz < ext_sz)
 	{
 	  ext_sz = min_ext_sz;
-	  charged = shmem_try_charge (ext_sz);
+	  charged = shmem_try_charge_ex (ext_sz, false, room);
 	}
       if (!charged)
 	{
@@ -9825,7 +9831,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 		  bypassed = true;
 		}
 	    }
-	  else if (!shmem_reclaim_and_charge (ext_sz, 0U) && !shmem_count_if_dba_may_take (ext_sz))
+	  else if (!shmem_reclaim_and_charge (ext_sz, room) && !shmem_count_if_dba_may_take (ext_sz))
 	    {
 	      shmem_set_limit_error (ARG_FILE_LINE, ext_sz);
 	      return NULL;
@@ -10341,35 +10347,44 @@ void *
 shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size, bool dba_may_take)
 {
   size_t room = shmem_get_new_work_room ();
+  int limit_mode = SHMEM_LIMIT_KEEP_ROOM;
+  /* the locks of others stop where no extent fits any more, and a DBA has to take the way below there */
+  const size_t need = dba_may_take ? MEMSEG_MIN_EXTENT_BYTES : size;
 
-  /* Asked for each block, not for each extent: other blocks of the heap, which are not refused, bring extents too. */
-  if (room > 0U && !shmem_has_room_for (size + room) && !shmem_caller_is_never_refused ()
+  /* Asked for each block, and for its extent in shmem_alloc_slow (): the lock resources, which are not refused, bring
+   * extents too, and entries that live off these would fill the room. */
+  if (room > 0U && !shmem_has_room_for (need + room) && !shmem_caller_is_never_refused ()
       && !memseg_in_rv_critical_path ())
     {
       /* Half of the room at most: what the DBA brings stays with the owner, and others take it up when the DBA has ended.
        * After many times the room would be gone, and with it all new work until a restart. */
-      if (dba_may_take && !shmem_has_room_for (size + room / 2U))
+      if (dba_may_take && !shmem_has_room_for (need + room / 2U))
 	{
 	  /* the plans of others can fill the room too, but they give it back */
-	  dba_may_take = shmem_reclaim_and_charge (size, room / 2U);
+	  dba_may_take = shmem_reclaim_and_charge (need, room / 2U);
 	  if (dba_may_take)
 	    {
-	      shmem_uncharge (size);
+	      shmem_uncharge (need);
 	    }
 	}
       /* the DBA in the slot does not wait for an eviction at each lock */
       bool taken = dba_may_take && shmem_caller_is_dba_emergency () && shmem_dba_may_take (size);
-      if (!taken && shmem_reclaim_and_charge (size, room))
+      if (!taken && shmem_reclaim_and_charge (need, room))
 	{
-	  shmem_uncharge (size);
+	  shmem_uncharge (need);
 	}
       else if (!taken && !(dba_may_take && shmem_dba_may_take (size)))
 	{
 	  shmem_set_limit_error (ARG_FILE_LINE, size);
 	  return NULL;
 	}
+      else
+	{
+	  limit_mode = SHMEM_LIMIT_LIMITED;	/* the DBA takes of the room */
+	}
     }
-  return shmem_heap_alloc_limited (id, size);
+  assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
+  return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, limit_mode);
 }
 
 void *
