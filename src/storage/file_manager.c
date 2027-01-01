@@ -376,9 +376,14 @@ typedef enum
 {
   FILE_OWNER_CLASS_EXISTS,	/* the class exists, or this transaction is creating it */
   FILE_OWNER_CLASS_ABSENT,	/* the class record is gone and no transaction is dropping the class */
+  FILE_OWNER_CLASS_NOT_USING,	/* the class exists, but its heap does not use the file (the class OID was reused) */
   FILE_OWNER_CLASS_UNKNOWN,	/* the class record could not be read; an error is set */
-  FILE_OWNER_CLASS_SKIP		/* the class is locked by another transaction, usually one that is dropping it */
+  FILE_OWNER_CLASS_SKIP		/* the class is locked by another transaction, usually one that is dropping it, or the
+				 * header of its heap is busy */
 } FILE_OWNER_CLASS_STATE;
+
+/* the files that a heap names in its header and that store values out of row */
+#define FILE_TYPE_IS_OOS(type) ((type) == FILE_OOS || (type) == FILE_INTERNAL_LOB)
 
 #define FILE_RV_DEALLOC_COMPENSATE true
 #define FILE_RV_DEALLOC_RUN_POSTPONE false
@@ -812,9 +817,12 @@ static int file_tracker_item_dump_capacity (THREAD_ENTRY * thread_p, PAGE_PTR pa
 static int file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item,
 						   FILE_EXTENSIBLE_DATA * extdata, int index_item, bool * stop,
 						   void *args);
-static FILE_OWNER_CLASS_STATE file_check_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid_p);
+static void file_log_skipped_file (const VFID * vfid, const OID * class_oid_p);
+static FILE_OWNER_CLASS_STATE file_check_owner_class (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE file_type,
+						      const OID * class_oid_p);
 static FILE_OWNER_CLASS_STATE file_check_owner_class_locked (THREAD_ENTRY * thread_p, const VFID * vfid,
-							     const OID * class_oid_p, bool keep_lock);
+							     FILE_TYPE file_type, const OID * class_oid_p,
+							     bool keep_lock);
 #if !defined (NDEBUG)
 static int file_tracker_item_delete_target_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item,
 						 FILE_EXTENSIBLE_DATA * extdata, int index_item, bool * stop,
@@ -1477,7 +1485,23 @@ file_header_dump_descriptor (THREAD_ENTRY * thread_p, const FILE_HEADER * fhead,
     {
     case FILE_OOS:
     case FILE_INTERNAL_LOB:
-      file_print_name_of_class (thread_p, fp, &fhead->descriptor.heap_oos.class_oid);
+      {
+	const OID *class_oid_p = &fhead->descriptor.heap_oos.class_oid;
+
+	if (file_check_owner_class_locked (thread_p, &fhead->self, fhead->type, class_oid_p, false)
+	    == FILE_OWNER_CLASS_NOT_USING)
+	  {
+	    /* the class that has the class OID now is not the owner; do not name it */
+	    fprintf (fp, "CLASS_OID: %5d|%10d|%5d (%s)", OID_AS_ARGS (class_oid_p), "*UNKNOWN-CLASS*");
+	  }
+	else
+	  {
+	    /* the class uses the file, or this could not be checked now: a class in use by another transaction is named
+	     * even when the file is not its own */
+	    er_clear ();
+	    file_print_name_of_class (thread_p, fp, class_oid_p);
+	  }
+      }
       fprintf (fp, ", OOS for HFID: %10d|%5d|%10d\n", HFID_AS_ARGS (&fhead->descriptor.heap_oos.hfid));
       break;
 
@@ -11755,18 +11779,49 @@ file_tracker_dump_all_capacities (THREAD_ENTRY * thread_p, FILE * fp)
 }
 
 /*
- * file_check_owner_class () - check whether the class that owns a file still exists
+ * file_log_skipped_file () - log a file that is skipped because its owner class cannot be checked now
  *
- * return           : FILE_OWNER_CLASS_EXISTS, FILE_OWNER_CLASS_ABSENT, or FILE_OWNER_CLASS_UNKNOWN with an error set
+ * return           : void
+ * vfid (in)        : file identifier
+ * class_oid_p (in) : class OID in the file descriptor
+ *
+ * note: the message names the lock on the class. It is also used when another thread has the heap header latched.
+ */
+static void
+file_log_skipped_file (const VFID * vfid, const OID * class_oid_p)
+{
+  er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CANNOT_CHECK_FILE, 5, vfid->volid, vfid->fileid,
+	  OID_AS_ARGS (class_oid_p));
+  if (er_errid () == ER_CANNOT_CHECK_FILE)
+    {
+      /* it is logged; do not leave it as the error of the request */
+      er_clear ();
+    }
+}
+
+/*
+ * file_check_owner_class () - check whether the class that owns a file still exists and, for an OOS or internal LOB
+ *                             file, whether its heap uses the file
+ *
+ * return           : FILE_OWNER_CLASS_EXISTS, FILE_OWNER_CLASS_ABSENT, FILE_OWNER_CLASS_NOT_USING,
+ *                    FILE_OWNER_CLASS_SKIP, or FILE_OWNER_CLASS_UNKNOWN with an error set
  * thread_p (in)    : thread entry
+ * vfid (in)        : file identifier
+ * file_type (in)   : file type
  * class_oid_p (in) : class OID in the file descriptor
  *
  * note: only a class record that is known to be gone makes the class ABSENT. A failure to read the class record
  *       (I/O error, latch timeout, interrupt, out of memory, corruption) makes it UNKNOWN, never ABSENT.
+ *       The OID of a class whose creation was rolled back can go to a new class, so the class OID alone does not prove
+ *       that the class owns an OOS file. The header of the heap of the class does. Without a lock on the class,
+ *       NOT_USING can also be a file that an uncommitted TRUNCATE is going to destroy.
  */
 static FILE_OWNER_CLASS_STATE
-file_check_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid_p)
+file_check_owner_class (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE file_type, const OID * class_oid_p)
 {
+  const bool is_oos = FILE_TYPE_IS_OOS (file_type);
+  HFID hfid = HFID_INITIALIZER;
+  VFID oos_vfid, lob_vfid;
   RECDES recdes;
   HEAP_SCANCACHE scan_cache;
   SCAN_CODE scan;
@@ -11778,6 +11833,10 @@ file_check_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid_p)
 
   (void) heap_scancache_quick_start_root_hfid (thread_p, &scan_cache);
   scan = heap_get_class_record (thread_p, class_oid_p, &recdes, &scan_cache, PEEK);
+  if (scan == S_SUCCESS && is_oos && !OID_IS_ROOTOID (class_oid_p))
+    {
+      or_class_hfid (&recdes, &hfid);
+    }
   heap_scancache_end (thread_p, &scan_cache);
 
   if (scan == S_SUCCESS && FI_TEST (thread_p, FI_TEST_FILE_MANAGER_OWNER_CLASS_READ_FAIL, FI_INIT_STATE) != NO_ERROR)
@@ -11789,7 +11848,28 @@ file_check_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid_p)
   switch (scan)
     {
     case S_SUCCESS:
-      return FILE_OWNER_CLASS_EXISTS;
+      if (!is_oos || OID_IS_ROOTOID (class_oid_p))
+	{
+	  return FILE_OWNER_CLASS_EXISTS;
+	}
+      if (HFID_IS_NULL (&hfid))
+	{
+	  /* a view, for example */
+	  return FILE_OWNER_CLASS_NOT_USING;
+	}
+      er_clear ();
+      /* do not wait for the heap header: who creates the first OOS file holds it and waits for the file tracker */
+      if (!heap_oos_find_both_vfids_nowait (thread_p, &hfid, &oos_vfid, &lob_vfid))
+	{
+	  if (er_errid () == NO_ERROR || er_errid () == ER_LK_PAGE_TIMEOUT)
+	    {
+	      file_log_skipped_file (vfid, class_oid_p);
+	      return FILE_OWNER_CLASS_SKIP;
+	    }
+	  return FILE_OWNER_CLASS_UNKNOWN;
+	}
+      return VFID_EQ (vfid, file_type == FILE_OOS ? &oos_vfid : &lob_vfid) ? FILE_OWNER_CLASS_EXISTS
+	: FILE_OWNER_CLASS_NOT_USING;
 
     case S_DOESNT_EXIST:
       if (er_errid () == ER_HEAP_UNKNOWN_OBJECT)
@@ -11818,15 +11898,16 @@ file_check_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid_p)
 }
 
 /*
- * file_check_owner_class_locked () - check whether the class that owns a file still exists, and protect an absent
- *                                    class from a transaction that is dropping it
+ * file_check_owner_class_locked () - check the class that owns a file as file_check_owner_class () does, and protect an
+ *                                    absent class, or a class that does not use the file, from other transactions
  *
- * return           : FILE_OWNER_CLASS_EXISTS, FILE_OWNER_CLASS_ABSENT, FILE_OWNER_CLASS_UNKNOWN with an error set, or
- *                    FILE_OWNER_CLASS_SKIP
+ * return           : FILE_OWNER_CLASS_EXISTS, FILE_OWNER_CLASS_ABSENT, FILE_OWNER_CLASS_NOT_USING,
+ *                    FILE_OWNER_CLASS_UNKNOWN with an error set, or FILE_OWNER_CLASS_SKIP
  * thread_p (in)    : thread entry
  * vfid (in)        : file identifier, for the message of a skipped class
+ * file_type (in)   : file type
  * class_oid_p (in) : class OID in the file descriptor
- * keep_lock (in)   : true to keep the lock on an absent class until the end of the transaction
+ * keep_lock (in)   : true to keep the lock of an ABSENT or NOT_USING class until the end of the transaction
  *
  * note: DROP deletes the class record at once but destroys the files of the class at commit, and it holds SCH_M_LOCK
  *       on the class until then. An absent class is therefore checked again under a conditional SCH_M_LOCK. If the
@@ -11834,21 +11915,24 @@ file_check_owner_class (THREAD_ENTRY * thread_p, const OID * class_oid_p)
  *       brings the class back, so the class is skipped (FILE_OWNER_CLASS_SKIP).
  *       A class that another transaction is creating cannot be read either (ER_HEAP_UNKNOWN_OBJECT); that transaction
  *       holds a lock on the class OID from the address assignment, so the class is skipped the same way.
- *       Only an absent class keeps the lock, and only when keep_lock is true.
+ *       TRUNCATE gives the class a new heap at once and destroys the files of the old heap at commit, so a class that
+ *       does not use the file is checked again the same way.
+ *       Only an ABSENT or NOT_USING class keeps the lock, and only when keep_lock is true.
  */
 static FILE_OWNER_CLASS_STATE
-file_check_owner_class_locked (THREAD_ENTRY * thread_p, const VFID * vfid, const OID * class_oid_p, bool keep_lock)
+file_check_owner_class_locked (THREAD_ENTRY * thread_p, const VFID * vfid, FILE_TYPE file_type,
+			       const OID * class_oid_p, bool keep_lock)
 {
   FILE_OWNER_CLASS_STATE state;
   int lock_result;
 
-  state = file_check_owner_class (thread_p, class_oid_p);
+  state = file_check_owner_class (thread_p, vfid, file_type, class_oid_p);
   if (state == FILE_OWNER_CLASS_UNKNOWN && er_errid () == ER_HEAP_UNKNOWN_OBJECT)
     {
       /* maybe another transaction is creating the class. check it under the lock as an absent class. */
       er_clear ();
     }
-  else if (state != FILE_OWNER_CLASS_ABSENT)
+  else if (state != FILE_OWNER_CLASS_ABSENT && state != FILE_OWNER_CLASS_NOT_USING)
     {
       return state;
     }
@@ -11865,19 +11949,13 @@ file_check_owner_class_locked (THREAD_ENTRY * thread_p, const VFID * vfid, const
     }
   if (lock_result != LK_GRANTED)
     {
-      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_CANNOT_CHECK_FILE, 5, vfid->volid, vfid->fileid,
-	      OID_AS_ARGS (class_oid_p));
-      if (er_errid () == ER_CANNOT_CHECK_FILE)
-	{
-	  /* it is logged; do not leave it as the error of the request */
-	  er_clear ();
-	}
+      file_log_skipped_file (vfid, class_oid_p);
       return FILE_OWNER_CLASS_SKIP;
     }
 
   /* the transaction that was dropping or creating the class, if any, has ended. check again. */
-  state = file_check_owner_class (thread_p, class_oid_p);
-  if (state != FILE_OWNER_CLASS_ABSENT || !keep_lock)
+  state = file_check_owner_class (thread_p, vfid, file_type, class_oid_p);
+  if ((state != FILE_OWNER_CLASS_ABSENT && state != FILE_OWNER_CLASS_NOT_USING) || !keep_lock)
     {
       lock_unlock_object (thread_p, class_oid_p, oid_Root_class_oid, SCH_M_LOCK, true);
     }
@@ -12000,7 +12078,7 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
       if (class_oid_p != NULL)
 	{
 	  auto it = valid_oids->find (*class_oid_p);
-	  if (it != valid_oids->end ())
+	  if (it != valid_oids->end () && !FILE_TYPE_IS_OOS (fhead->type))
 	    {
 	      need_dump = false;
 	    }
@@ -12013,10 +12091,12 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
 		  VFID vfid = { item->fileid, item->volid };
 
 		  /* a listing does not delete, so it does not keep the lock */
-		  switch (file_check_owner_class_locked (thread_p, &vfid, &class_oid, false))
+		  switch (file_check_owner_class_locked (thread_p, &vfid, fhead->type, &class_oid, false))
 		    {
 		    case FILE_OWNER_CLASS_ABSENT:
 		      error_code = file_tracker_item_add_oid (thread_p, invalid_oids, &class_oid);
+		      break;
+		    case FILE_OWNER_CLASS_NOT_USING:
 		      break;
 		    case FILE_OWNER_CLASS_UNKNOWN:
 		      error_code = er_errid ();
@@ -12221,15 +12301,19 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
     {
       is_found = true;
     }
-  else if (valid_oids->find (class_oid) == valid_oids->end ())
+  else if (FILE_TYPE_IS_OOS (file_type) || valid_oids->find (class_oid) == valid_oids->end ())
     {
       /* an absent class keeps its lock until the end of the transaction, so that it cannot come back before its files
-       * are deleted */
-      switch (file_check_owner_class_locked (thread_p, &vfid, &class_oid, true))
+       * are deleted. so does a class that does not use the file, so that what was checked stays true. */
+      switch (file_check_owner_class_locked (thread_p, &vfid, file_type, &class_oid, true))
 	{
 	case FILE_OWNER_CLASS_ABSENT:
 	  is_found = true;
 	  error_code = file_tracker_item_add_oid (thread_p, invalid_oids, &class_oid);
+	  break;
+	case FILE_OWNER_CLASS_NOT_USING:
+	  /* only this file is invalid; the class exists and uses its other files */
+	  is_found = true;
 	  break;
 	case FILE_OWNER_CLASS_UNKNOWN:
 	  /* do not delete any file if the class of one file cannot be checked */
