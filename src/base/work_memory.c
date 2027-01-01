@@ -649,7 +649,8 @@ shmem_evict_execute (cubthread::entry & entry_p)
 
   shmem_set_evict_tid (shmem_self_tid ());
   bool do_a = __atomic_exchange_n (&g_shmem_evict_req_a, false, __ATOMIC_ACQ_REL);
-  bool do_b = __atomic_exchange_n (&g_shmem_evict_req_b, false, __ATOMIC_ACQ_REL) || shmem_consume_proactive_evict ();
+  bool is_proactive = shmem_consume_proactive_evict ();
+  bool do_b = __atomic_exchange_n (&g_shmem_evict_req_b, false, __ATOMIC_ACQ_REL) || is_proactive;
   size_t wanted = __atomic_exchange_n (&g_shmem_evict_wanted_bytes, 0U, __ATOMIC_ACQ_REL);
   bool hard = shmem_is_hard_limit ();
   size_t limit = shmem_get_limit_bytes ();
@@ -911,8 +912,18 @@ shmem_evict_start (void)
     {
       return;
     }
-  cubthread::looper looper = cubthread::looper (std::chrono::seconds (1));
 // *INDENT-OFF*
+  /* a wakeup is dropped while the daemon works, so it looks at the requests again before it sleeps */
+  cubthread::looper looper ([] (bool &is_timed_wait, cubthread::delta_time &period)
+  {
+    is_timed_wait = true;
+    period = std::chrono::seconds (1);
+  },
+  [] ()
+  {
+    return __atomic_load_n (&g_shmem_evict_req_a, __ATOMIC_ACQUIRE)
+	   || __atomic_load_n (&g_shmem_evict_req_b, __ATOMIC_ACQUIRE);
+  });
   cubthread::entry_callable_task *task =
     cubmem::alloc_new<cubthread::entry_callable_task> (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG),
 						       [] (cubthread::entry &entry_p)
