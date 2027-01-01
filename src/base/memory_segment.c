@@ -9370,13 +9370,18 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
     {
       *already_zero_out = false;
     }
+  tl_Shmem_refused = false;
+  if (size > MEMSEG_MAX_ALLOC_SIZE)
+    {
+      /* as the work heaps */
+      return NULL;
+    }
   bool allow_rv_reserve = false;
   bool skip_reclaim = false;
   (void) shmem_rv_policy (heap, &allow_rv_reserve, &skip_reclaim);
   bool is_error_mgr = ((heap - g_shared_heaps) == SHMEM_ID_ERROR_MGR);
   bool from_err_overflow = false;
   bool may_refuse = shmem_may_refuse (limit_mode, size);
-  tl_Shmem_refused = false;
   size_t map_sz = memseg_align_up (size, MEMSEG_GRANULE_SIZE);
   bool preacc = heap->preaccounted;
   if (!preacc)
