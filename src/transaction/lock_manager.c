@@ -1015,7 +1015,9 @@ lock_alloc_entry (void)
   int tran_index = (thread_p != NULL) ? thread_p->tran_index : NULL_TRAN_INDEX;
   bool dba_may_take = false;
 
-  if (tran_index > LOG_SYSTEM_TRAN_INDEX && tran_index < lk_Gl.num_tran_indices)
+  /* only for a DBA: for the others, a try that cannot help would push out plans */
+  if (tran_index > LOG_SYSTEM_TRAN_INDEX && tran_index < lk_Gl.num_tran_indices && thread_p->conn_entry != NULL
+      && __atomic_load_n (&thread_p->conn_entry->is_dba_admin, __ATOMIC_ACQUIRE))
     {
       const LK_TRAN_LOCK *tran_lock = &lk_Gl.tran_lock_table[tran_index];
       size_t n_locks = (size_t) (tran_lock->inst_hold_count + tran_lock->class_hold_count);
