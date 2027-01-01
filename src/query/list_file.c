@@ -7118,13 +7118,14 @@ qfile_open_list_scan (QFILE_LIST_ID * list_id_p, QFILE_LIST_SCAN_ID * scan_id_p)
   scan_id_p->curr_vpid.pageid = NULL_PAGEID;
   scan_id_p->curr_vpid.volid = NULL_VOLID;
   QFILE_CLEAR_LIST_ID (&scan_id_p->list_id);
+  /* before anything can fail: qfile_close_scan () frees it, and the scan can be on the stack of the caller */
+  scan_id_p->tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
 
   if (qfile_copy_list_id (&scan_id_p->list_id, list_id_p, true, QFILE_SKIP_DEPENDENT) != NO_ERROR)
     {
       return ER_FAILED;
     }
 
-  scan_id_p->tplrec = QFILE_TUPLE_RECORD_INITIALIZER;
   qfile_slot_set_layout (&scan_id_p->tplrec, &scan_id_p->list_id.type_list);
   assert (qfile_type_list_check (&scan_id_p->list_id.type_list));	/* catch a domp mutation without finalize */
 
