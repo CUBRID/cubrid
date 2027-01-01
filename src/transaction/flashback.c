@@ -501,6 +501,7 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 	      {
 		/* er_set */
 		error = ER_FAILED;
+		shmem_free_and_init (supp_recdes.data);
 		goto exit;
 	      }
 
@@ -1291,6 +1292,9 @@ error:
     {
       db_private_free_and_init (thread_p, supplement_data);
     }
+
+  /* cdc_get_undo_record () leaves it also when it fails */
+  shmem_free_and_init (supp_recdes.data);
 
   if (undo_recdes.data != NULL)
     {
