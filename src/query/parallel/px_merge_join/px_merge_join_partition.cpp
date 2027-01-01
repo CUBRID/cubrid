@@ -32,6 +32,7 @@
 #include "object_representation.h"
 #include "qfile_tuple_layout.h"
 #include "query_manager.h"
+#include "scope_exit.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -272,6 +273,11 @@ namespace parallel_query
 	    er_clear ();		/* the page walk does not need the sector layout */
 	    return false;
 	  }
+	/* also when the directory below finds no memory */
+	auto free_sinfo = make_scope_exit ([&] ()
+	{
+	  qfile_free_list_sector_info (thread_p, &sinfo);
+	});
 
 	dir.m_membuf_tfile = sinfo.membuf_tfile;
 	if (sinfo.membuf_tfile != NULL)
@@ -293,7 +299,6 @@ namespace parallel_query
 		dir.m_vpids.push_back (vpid);
 	      }
 	  }
-	qfile_free_list_sector_info (thread_p, &sinfo);
 
 	/* every page the list allocated must be accounted for, or these sectors are not only its own */
 	if ((int) dir.m_vpids.size () != list_id->page_cnt || dir.m_vpids.size () < MIN_PAGES_FOR_SECTOR)

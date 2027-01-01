@@ -26,6 +26,7 @@
 #include "px_parallel.hpp"
 #include "px_worker_manager.hpp"
 
+#include "alloc_error.hpp"
 #include "error_manager.h"
 #include "list_file.h"
 #include "memory_alloc.h"
@@ -152,8 +153,12 @@ namespace parallel_query
       merge_partitions parts (cubmem::qctx_heap_id ((vd != nullptr && vd->xasl_state != nullptr)
 			      ? vd->xasl_state->qctx : nullptr, SHMEM_ID_QUERY_MGR));
       bool can_partition = false;
-      error = compute_partitions (thread_p, outer_list_id, inner_list_id, *merge_infop, (int) degree, parts,
-				  can_partition);
+      /* not an exception: the workers are reserved, and nobody further up gives them back */
+      error = cubmem::catch_alloc_error ([&]
+      {
+	return compute_partitions (thread_p, outer_list_id, inner_list_id, *merge_infop, (int) degree, parts,
+				   can_partition);
+      });
       if (error != NO_ERROR || !can_partition || degree < 2)
 	{
 	  px_worker_manager->release_workers ();
@@ -191,7 +196,16 @@ namespace parallel_query
 			       : inner_list_id->type_list.domp[merge_infop->ls_pos_list[k]]);
 	}
 
-      manager.m_outputs.assign (range_cnt, NULL);
+      error = cubmem::catch_alloc_error ([&]
+      {
+	manager.m_outputs.assign (range_cnt, NULL);
+      });
+      if (error != NO_ERROR)
+	{
+	  db_private_free_and_init (thread_p, type_list.domp);
+	  px_worker_manager->release_workers ();
+	  return error;
+	}
       for (int i = 0; i < range_cnt; i++)
 	{
 	  /* every range is an identical file-backed list so any of them can become the result: qfile_connect_list

@@ -71,6 +71,7 @@
 #include "px_callable_task.hpp"
 #include "xasl.h"
 #include "xasl_unpack_info.hpp"
+#include "alloc_error.hpp"
 #include "ftab_set.hpp"
 #include <functional>
 #include "perf_monitor.h"
@@ -2114,7 +2115,6 @@ btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param,
   SORT_ARGS *sort_args_p = (SORT_ARGS *) sort_param->get_arg, *px_sort_args_p;
   cubmem::heap_id hid (bt_load_effective_hid (sort_param->qctx_hid));
   ftab_set::ftab_vector ftab_sets (hid);
-  ftab_set temp (hid);
   FILE_FTAB_COLLECTOR collector;
 
   /* copy sort_param for parallel sort */
@@ -2160,9 +2160,15 @@ btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param,
 	{
 	  return error;
 	}
-      temp.convert (&collector);
+      /* not an exception: the workers are reserved, and nobody further up gives them back */
+      // *INDENT-OFF*
+      error = cubmem::catch_alloc_error ([&] { ftab_sets = ftab_set::split (&collector, parallel_num, hid); });
+      // *INDENT-ON*
       db_private_free_and_init (thread_p, collector.partsect_ftab);
-      ftab_sets = temp.split (parallel_num, hid);
+      if (error != NO_ERROR)
+	{
+	  return error;
+	}
       for (int j = 0; j < parallel_num; j++)
 	{
 	  px_sort_args_p = (SORT_ARGS *) px_sort_param[j].get_arg;
@@ -2179,7 +2185,13 @@ btsort_start_parallelism (THREAD_ENTRY * thread_p, BTSORT_PARAM * px_sort_param,
 	    }
 	  /* Always push (even if empty) to keep ftab_sets index aligned with cur_class.
 	   * An empty ftab_set causes get_next_vpid() to return S_END immediately. */
-	  px_sort_args_p->ftab_sets->push_back (ftab_sets[j]);
+	  // *INDENT-OFF*
+	  error = cubmem::catch_alloc_error ([&] { px_sort_args_p->ftab_sets->push_back (std::move (ftab_sets[j])); });
+	  // *INDENT-ON*
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
 	}
     }
 

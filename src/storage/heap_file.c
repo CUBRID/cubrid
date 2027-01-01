@@ -11960,9 +11960,6 @@ heap_get_capacity_parallel (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAP
     }
 
   {
-    ftab_set fs;
-    fs.convert (&collector);
-
     /* The page serial leaves out of avg_freespace_nolast is the last one it walks to, so take the
      * tail from the heap header: the largest VPID is not the tail, because removing the tail moves
      * last_vpid back and file_alloc may reuse a lower page. It must also be one of the pages the
@@ -11990,11 +11987,19 @@ heap_get_capacity_parallel (THREAD_ENTRY * thread_p, const HFID * hfid, HEAP_CAP
       }
 
 // *INDENT-OFF*
-    ftab_set::ftab_vector slices = fs.split (n_workers);
-    fs.clear ();
-
-    cubmem::vector<HEAP_CAPACITY_ACCUM> accums (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE), (size_t) n_workers);	/* value-initialized to 0 */
-    cubmem::vector<HEAP_CAPACITY_WORKER_ARG> args (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE), (size_t) n_workers);
+    ftab_set::ftab_vector slices (ftab_set::default_heap_id ());
+    cubmem::vector<HEAP_CAPACITY_ACCUM> accums (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
+    cubmem::vector<HEAP_CAPACITY_WORKER_ARG> args (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
+    error_code = cubmem::catch_alloc_error ([&]
+    {
+      slices = ftab_set::split (&collector, n_workers);
+      accums.resize ((size_t) n_workers);	/* value-initialized to 0 */
+      args.resize ((size_t) n_workers);
+    });
+    if (error_code != NO_ERROR)
+      {
+	goto exit;
+      }
 // *INDENT-ON*
 
     /* 4. launch one worker per slice */

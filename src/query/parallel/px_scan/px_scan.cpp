@@ -2283,8 +2283,11 @@ namespace parallel_scan
 	assert (m_page_list != nullptr);
       }
 
-    /* Open and initialize */
-    err_code = open ();
+    /* Open and initialize; an exception would pass the release of the workers below */
+    err_code = cubmem::catch_alloc_error ([this]
+    {
+      return open ();
+    });
     if (err_code != NO_ERROR)
       {
 	if (m_worker_manager != nullptr)
