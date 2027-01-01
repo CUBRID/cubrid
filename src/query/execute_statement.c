@@ -13354,7 +13354,7 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	    }
 	}
 
-      if (statement->info.delete_.del_stmt_list != NULL)
+      if (err == NO_ERROR && statement->info.delete_.del_stmt_list != NULL)
 	{
 	  err = do_prepare_delete (parser, statement->info.delete_.del_stmt_list, statement);
 	  if (err != NO_ERROR)
