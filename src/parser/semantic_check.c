@@ -14211,6 +14211,11 @@ pt_dblink_dml_translate_subq (PARSER_CONTEXT * parser, PT_NODE * stmt, PT_NODE *
       return NULL;
     }
 
+  if (subq != NULL)
+    {
+      /* the source SELECT of an INSERT or MERGE is not marked, and its rows are not the result of the statement */
+      subq->info.query.is_subquery = PT_IS_SUBQUERY;
+    }
   subq = mq_translate (parser, subq);
   if (subq == NULL && !pt_has_error (parser))
     {
@@ -14310,6 +14315,7 @@ pt_dblink_odku_carry_values_and_translate (PARSER_CONTEXT * parser, PT_NODE * no
 	  copy->flag.is_dblink_odku_value = 1;
 	  value->flag.is_dblink_odku_value = 1;
 	  subq->info.query.q.select.list = parser_append_node (copy, subq->info.query.q.select.list);
+	  PT_SELECT_INFO_SET_FLAG (subq, PT_SELECT_INFO_READ_BY_ODKU);
 	  num_copies++;
 	}
       len_before = pt_length_of_select_list (subq->info.query.q.select.list, INCLUDE_HIDDEN_COLUMNS);
@@ -17659,7 +17665,9 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	    }
 	}
 
-      if (query->info.query.order_by != NULL)
+      /* a view definition that still has FOR ORDERBY_NUM () keeps its ORDER BY: the clause cannot be parsed without it */
+      if (query->info.query.order_by != NULL
+	  && !(query->flag.do_not_replace_orderby && query->info.query.orderby_for != NULL))
 	{
 	  PT_NODE head;
 	  PT_NODE *last = &head;
@@ -17708,6 +17716,33 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	      return ER_FAILED;
 	    }
 
+	  /* The query reads the one row of the derived table now, and the aggregate functions of its ORDER BY are
+	   * columns of that table. ORDER BY sorts nothing, so its items are removed. A position stays: its range is
+	   * checked below against the select list of this query, which select_list is set to after the names are
+	   * resolved again. */
+	  {
+	    PT_NODE *sort_spec, *sort_next, *kept = NULL;
+
+	    for (sort_spec = query->info.query.order_by; sort_spec != NULL; sort_spec = sort_next)
+	      {
+		sort_next = sort_spec->next;
+		sort_spec->next = NULL;
+
+		if (sort_spec->info.sort_spec.expr != NULL
+		    && (sort_spec->info.sort_spec.expr->node_type == PT_VALUE
+			|| sort_spec->info.sort_spec.expr->node_type == PT_HOST_VAR))
+		  {
+		    kept = parser_append_node (sort_spec, kept);
+		  }
+		else
+		  {
+		    parser_free_tree (parser, sort_spec);
+		  }
+	      }
+
+	    query->info.query.order_by = kept;
+	  }
+
 	  /* clear spec_ids of names referring derived table and re-run name resolving; their types are not resolved
 	   * and, since we're on the post stage of the tree walk, this will not happen naturally; */
 	  query->info.query.q.select.list =
@@ -17723,6 +17758,9 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	    }
 
 	  query->info.query.limit = limit;
+
+	  /* the select list is the one of the query that reads the derived table now, not the list that moved */
+	  select_list = query->info.query.q.select.list;
 	}
     }
 
