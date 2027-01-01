@@ -482,7 +482,7 @@ test_registration (void)
   test_check (statsp[0] == 0);
   test_check (statsp[1] == 0);
 
-  delete [] statsp;
+  shmem_delete_array (SHMEM_ID_PERFMON, statsp);
   cubthread::clear_thread_local_entry ();
 }
 
