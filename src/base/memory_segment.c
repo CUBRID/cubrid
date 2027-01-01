@@ -2892,7 +2892,11 @@ workmem_must_refuse (workmem_query_account_t * acc)
     {
       return false;
     }
-  __atomic_fetch_or (&acc->flags, WORKMEM_ACC_FLAG_MUST_FAIL, __ATOMIC_RELEASE);
+  if ((__atomic_load_n (&acc->flags, __ATOMIC_ACQUIRE) & WORKMEM_ACC_FLAG_SESSION) == 0U)
+    {
+      /* a session goes on after the refusal, and nothing would take the mark back */
+      __atomic_fetch_or (&acc->flags, WORKMEM_ACC_FLAG_MUST_FAIL, __ATOMIC_RELEASE);
+    }
   session_set_workmem_limit_hit (thread_p);
 #if !defined (NDEBUG)
   thread_p->work.memory_limit = "refused memory";
