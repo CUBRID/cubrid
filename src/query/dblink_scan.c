@@ -1582,7 +1582,7 @@ dblink_plan_columns (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
       return NO_ERROR;
     }
 
-  /* malloc, not the private heap: the plan lives as long as the statement, which the XASL clear may close */
+  /* a shared heap, not the private one: the plan lives as long as the statement, which the XASL clear may close */
   scan_info->col_plan =
     (DBLINK_COLUMN_PLAN *) shmem_alloc_unlimited (SHMEM_ID_DBLINK_2PC,
 						  sizeof (DBLINK_COLUMN_PLAN) * scan_info->col_cnt);

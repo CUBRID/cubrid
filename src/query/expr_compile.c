@@ -7623,13 +7623,10 @@ expr_prog_alloc (int n_steps, int n_cells, int n_slots, int n_roots, struct shme
 
   /* A slot is exactly one cache line wide (asserted below) and every row writes both its
    * head (the domain word) and its tail (the need_clear byte), so a slot that straddles a
-   * line boundary costs two lines per write.  malloc only guarantees 16-byte alignment, which leaves
+   * line boundary costs two lines per write.  A heap only guarantees 16-byte alignment, which leaves
    * three of every four placements straddling; align the array so each slot occupies one
    * line.  This also keeps a small slot array from sharing a line with another worker's
-   * (each px worker compiles its own program).  cub_aligned_alloc () is the wrapper's aligned
-   * allocation: like the malloc () calls around it, it carries the memory monitor's file/line
-   * metadata in SERVER_MODE, so the slots show up in "cubrid memmon" with everything else the
-   * program owns.  free () accepts the result, so the teardown path is unchanged. */
+   * (each px worker compiles its own program). */
   static_assert (sizeof (DB_VALUE) == EXPR_CACHE_LINE, "slot alignment assumes one DB_VALUE per cache line");
   if (arena == NULL)
     {

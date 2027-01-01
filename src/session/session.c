@@ -2634,10 +2634,8 @@ session_set_session_parameters (THREAD_ENTRY * thread_p, SESSION_PARAM * session
  * info (in)		: serialized prepared statement info
  * info_len (in)	: serialized buffer length
  *
- * Note: This function assumes that the memory for its arguments was
- * dynamically allocated and does not copy the values received. It's important
- * that the caller never frees this memory. If an error occurs, this function
- * will free the memory allocated for its arguments.
+ * Note: In the server the values are copied to the heap of the session, and the caller keeps its arguments. In
+ * SA mode the statement keeps the arguments themselves, which must be dynamically allocated.
  */
 int
 session_create_prepared_statement (THREAD_ENTRY * thread_p, char *name, char *alias_print, SHA1Hash * sha1, char *info,

@@ -535,8 +535,8 @@ partition_free_cache_entry_kv (const void *key, void *data, void *args)
  *
  * Note: Since cache entries are not allocated in the private heaps used
  *  by threads, this function changes the private heap of the calling thread
- *  to the '0' heap (to use malloc/free) before actually freeing the memory
- *  and sets it back after it finishes
+ *  to the shared heap of the partition cache before actually freeing the
+ *  memory and sets it back after it finishes
  */
 static int
 partition_free_cache_entry (PARTITION_CACHE_ENTRY * entry)
@@ -1139,7 +1139,7 @@ pruningset_to_spec_list (PRUNING_CONTEXT * pinfo, const PRUNING_BITSET * pruned)
 cleanup:
   if (btree_name != NULL)
     {
-      /* heap_get_indexinfo_of_btid calls strdup on the index name so we have to free it with free_and_init */
+      /* heap_get_indexinfo_of_btid copies the index name to a shared heap, so we have to free it with shmem_free */
       shmem_free_and_init (btree_name);
     }
 
@@ -2032,7 +2032,7 @@ partition_list_lookup_order (PRUNING_CONTEXT * pinfo, const TP_DOMAIN * domain, 
  *		     must be freed (partition_lookup_free) before them
  * count (in)	   : its count
  *
- * Note: It is allocated with malloc, since a partition cache entry keeps it.
+ * Note: It is allocated on the shared heap of the partition cache, since an entry of the cache keeps it.
  */
 static PARTITION_LOOKUP *
 partition_lookup_build (PRUNING_CONTEXT * pinfo, const OR_PARTITION * partitions, int count)
@@ -5082,7 +5082,7 @@ partition_prune_spec_for_row (THREAD_ENTRY * thread_p, val_descr * vd, xasl_node
 
   if (pinfo == NULL)
     {
-      /* malloc as spec->parts: a parallel clone is cleared on another thread */
+      /* on the shared heap as spec->parts: a parallel clone is cleared on another thread */
       pinfo = (PRUNING_CONTEXT *) shmem_alloc_unlimited (SHMEM_ID_PARTITION_CACHE, sizeof (PRUNING_CONTEXT));
       if (pinfo == NULL)
 	{
@@ -6496,7 +6496,7 @@ partition_find_inherited_btid (THREAD_ENTRY * thread_p, OID * src_class, OID * d
 cleanup:
   if (btree_name != NULL)
     {
-      /* heap_get_indexinfo_of_btid calls strdup on the index name so we have to free it with free_and_init */
+      /* heap_get_indexinfo_of_btid copies the index name to a shared heap, so we have to free it with shmem_free */
       shmem_free_and_init (btree_name);
     }
   return error;
