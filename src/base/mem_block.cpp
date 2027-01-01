@@ -37,8 +37,8 @@
 
 namespace cubmem
 {
-  /* In the server, operator new is the no-throw one of memory_wrapper.hpp and returns NULL when it fails; elsewhere it
-   * throws. Either way the caller gets the size, and a block never records a size it does not have. */
+  /* In the server the block is from the heap of the request or a shared one, NULL when there is no memory; elsewhere
+   * operator new throws. Either way the caller gets the size, and a block never records a size it does not have. */
   static char *
   new_chars (size_t size)
   {

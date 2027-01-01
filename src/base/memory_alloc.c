@@ -267,7 +267,7 @@ db_align_to (int n, int alignment)
 /*
  * db_heap_alloc () - allocate from a given heap
  *   return: allocated memory pointer, or NULL with the error set
- *   parent_heap_id(in): 0 for malloc
+ *   parent_heap_id(in): 0 for malloc, which the server does not use
  *   size(in):
  */
 void *
@@ -347,7 +347,7 @@ db_heap_free (HL_HEAPID parent_heap_id, void *ptr)
 /*
  * ostk_create () - create an obstack heap on a heap
  *   return: memory heap identifier, or 0 with the error set
- *   parent_heap_id(in): 0 for malloc
+ *   parent_heap_id(in): 0 for malloc, which the server does not use
  *   chunk_size(in): of the first chunk
  *   max_chunk_size(in): the chunks grow up to it
  */
@@ -368,8 +368,8 @@ ostk_create (HL_HEAPID parent_heap_id, int chunk_size, int max_chunk_size)
 
 /*
  * db_get_request_heap () - the private heap of the caller, for db_heap_alloc ()
- *   return: memory heap identifier; 0, which is malloc, when it has none and under a query context or an arena, whose
- *           lifetime the caller does not follow
+ *   return: memory heap identifier; 0 when it has none and under a query context or an arena, whose lifetime the caller
+ *           does not follow. In the server the caller takes a shared heap then; elsewhere 0 is malloc.
  *
  * Note: Only the calling thread may use what it gives, and not after the heap is cleared at the end of the request.
  */
@@ -418,7 +418,7 @@ db_create_ostk_heap (int chunk_size)
 /*
  * db_create_child_ostk_heap () - create an obstack heap on a given heap, with chunks that grow
  *   return: memory heap identifier
- *   parent_heap_id(in): 0 for malloc
+ *   parent_heap_id(in): 0 for malloc, which the server does not use
  *   chunk_size(in): of the first chunk
  *   max_chunk_size(in):
  *
