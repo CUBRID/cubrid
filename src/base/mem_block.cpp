@@ -53,7 +53,7 @@ namespace cubmem
       }
     else
       {
-	ptr = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_CPP_RUNTIME, size);
+	ptr = (char *) shmem_heap_alloc_unlimited_throwing (SHMEM_ID_CPP_RUNTIME, size);
       }
 #else
     try
