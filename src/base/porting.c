@@ -2091,11 +2091,17 @@ shmem_memstream_reserve (SHMEM_MEMSTREAM_COOKIE * c, size_t need)
 	}
       new_cap *= 2;
     }
-  char *new_buf = (char *) shmem_heap_realloc_unlimited (SHMEM_ID_COMM_BUF, c->buf, new_cap);
+  /* nobody looks at the result of fprintf (): with a refusal the text would end in the middle, without an error */
+  char *new_buf = (char *) shmem_heap_alloc_never_refused (SHMEM_ID_COMM_BUF, new_cap);
   if (new_buf == NULL)
     {
       errno = ENOMEM;
       return -1;
+    }
+  if (c->buf != NULL)
+    {
+      memcpy (new_buf, c->buf, c->cap);
+      shmem_heap_free (c->buf);
     }
   c->buf = new_buf;
   c->cap = new_cap;

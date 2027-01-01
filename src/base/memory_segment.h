@@ -291,11 +291,12 @@ extern void *shmem_heap_alloc_aligned_unlimited (shmem_id_t id, size_t alignment
  *   *_limited   : may refuse at the limit; the caller must handle NULL or error.
  *   *_unlimited : counted in held_bytes, wakes eviction, never refused below SHMEM_LARGE_REFUSE_THRESHOLD (1 MiB);
  *                 a single block >= 1 MiB is refused. Run `grep '_unlimited'` to find every open site.
- * One exception by name: shmem_heap_alloc_never_refused () takes a block of any size. Three callers use it:
+ * One exception by name: shmem_heap_alloc_never_refused () takes a block of any size. Four callers use it:
  *   - the request of a client that has a transaction: refused there, the client would lose the connection and the
  *     transaction. The request itself is refused after it, in net_server_request ().
  *   - the replication records of serials and of statements: what they describe is done and is not rolled back.
  *   - what is left of a reply when the socket is full: refused there, the connection would be lost, too.
+ *   - the text of a trace or a plan (port_open_memstream ()), which would be cut without an error.
  * Two callers are never refused, in either family and at any size (css_caller_is_never_refused ()): a thread that
  * serves no client, as nobody could take the error, and the log copier and the log applier, as a refused row would be
  * missing on the slave.
