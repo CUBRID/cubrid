@@ -305,7 +305,7 @@ qmgr_mark_query_as_completed (QMGR_QUERY_ENTRY * query_p)
 
 /*
  * qmgr_allocate_query_entry () -
- *   return: QMGR_QUERY_ENTRY * or NULL
+ *   return: QMGR_QUERY_ENTRY * or NULL, with the error set
  *
  * Note: Allocate a query_entry structure from the free
  * list of query_entry structures if any, or by malloc to allocate a new
@@ -340,6 +340,7 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
       pthread_mutex_unlock (&tran_entry_p->mutex);
       if (max_query_entry <= tran_entry_p->num_query_entries)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QM_QENTRY_RUNOUT, 1, prm_max_entry);
 	  return NULL;
 	}
       else
@@ -421,6 +422,7 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   if (usable == false)
     {
       qmgr_free_query_entry (thread_p, tran_entry_p, query_p);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QM_QENTRY_RUNOUT, 1, prm_max_entry);
       return NULL;
     }
 #endif /* NDEBUG */
@@ -1725,8 +1727,6 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
   bool do_not_cache = false;
   bool skip_pre_execution = false;
 
-  static int qmgr_max_query_entry_per_tran = prm_get_integer_value (PRM_ID_QMGR_MAX_QUERY_PER_TRAN);
-
   cached_result = false;
   query_p = NULL;
   *query_id_p = -1;
@@ -1954,7 +1954,6 @@ qmgr_execute_query_internal (THREAD_ENTRY * thread_p, const XASL_ID * xasl_id_p,
 
   if (query_p == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QM_QENTRY_RUNOUT, 1, qmgr_max_query_entry_per_tran);
       goto exit_on_error;
     }
 
@@ -2435,8 +2434,6 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   bool saved_is_stats_on;
   bool xasl_trace;
 
-  static int qmgr_max_query_entry_per_tran = prm_get_integer_value (PRM_ID_QMGR_MAX_QUERY_PER_TRAN);
-
   query_p = NULL;
   *query_id_p = -1;
   list_id_p = NULL;
@@ -2547,7 +2544,6 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   query_p = qmgr_allocate_query_entry (thread_p, tran_entry_p);
   if (query_p == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QM_QENTRY_RUNOUT, 1, qmgr_max_query_entry_per_tran);
       goto exit_on_error;
     }
 #else
@@ -2557,7 +2553,6 @@ xqmgr_prepare_and_execute_query (THREAD_ENTRY * thread_p, char *xasl_stream, int
   query_p = qmgr_allocate_query_entry (thread_p, tran_entry_p);
   if (query_p == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QM_QENTRY_RUNOUT, 1, qmgr_max_query_entry_per_tran);
       goto exit_on_error;
     }
 #endif
