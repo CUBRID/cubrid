@@ -312,7 +312,10 @@ session_state::~session_state ()
   pthread_mutex_destroy (&mutex);
   pthread_mutex_destroy (&stream_mutex);
   pthread_cond_destroy (&stream_cond);
-  assert (stream_handles_p == NULL);
+  if (stream_handles_p != NULL)
+    {
+      shmem_delete (SHMEM_ID_SESSION_TABLE, stream_handles_p);
+    }
 }
 // *INDENT-ON*
 
@@ -407,7 +410,10 @@ session_state_init (void *st)
   session_p->workmem_max_bytes = 0;
   session_p->workmem_limit_hit = false;
   session_p->force_destroy = false;
-  assert (session_p->stream_handles_p == NULL);
+  if (session_p->stream_handles_p != NULL)
+    {
+      session_p->stream_handles_p->reopen ();
+    }
   memset (session_p->secret, 0, SESSION_SECRET_SIZE);
 
   return NO_ERROR;
@@ -438,16 +444,6 @@ session_state_uninit (void *st)
 #endif /* SESSION_DEBUG */
 
   session_stop_attached_threads (thread_p, session);
-
-  stream_handle_table *handles = NULL;
-  pthread_mutex_lock (&session->stream_mutex);
-  handles = session->stream_handles_p;
-  session->stream_handles_p = NULL;
-  pthread_mutex_unlock (&session->stream_mutex);
-  if (handles != NULL)
-    {
-      cubmem::alloc_delete (handles->get_heap_id (), handles);
-    }
 
   if (session->internal_lob_upload_store_p != NULL)
     {
@@ -4866,51 +4862,22 @@ session_get_stream_handles (THREAD_ENTRY * thread_p, bool create, stream_handle_
       return er_errid () != NO_ERROR ? er_errid () : ER_FAILED;
     }
 
-  if (!create)
+  pthread_mutex_lock (&state_p->stream_mutex);
+  if (state_p->stream_handles_p == NULL && create)
     {
-      *handles = session_stream_handles_of (state_p);
-      return NO_ERROR;
-    }
-
-  if (__atomic_load_n (&state_p->stream_handles_p, __ATOMIC_ACQUIRE) == NULL)
-    {
-      cubmem::heap_id heap_id = session_obj_heap_id (state_p, thread_p, cubmem::heap_id (0));
-#if defined (SERVER_MODE)
-      if (heap_id.value == 0)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (stream_handle_table));
-	  return ER_OUT_OF_VIRTUAL_MEMORY;
-	}
-#endif
-      pthread_mutex_lock (&state_p->stream_mutex);
+      /* on a shared heap, not on that of the session: the table stays with the entry */
+      state_p->stream_handles_p =
+	shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, stream_handle_table,
+			     shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE));
       if (state_p->stream_handles_p == NULL)
 	{
-	  /* NULL on failure: the server's operator new does not throw (memory_wrapper.hpp) */
-	  stream_handle_table *fresh = NULL;
-	  try
-	  {
-	    fresh = cubmem::alloc_new < stream_handle_table > (heap_id, heap_id);
-	  }
-	  catch (const std::bad_alloc &)
-	  {
-	    fresh = NULL;
-	  }
-	  if (fresh == NULL)
-	    {
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (stream_handle_table));
-	      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
-	    }
-	  else
-	    {
-	      __atomic_store_n (&state_p->stream_handles_p, fresh, __ATOMIC_RELEASE);
-	    }
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (stream_handle_table));
+	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
 	}
-      *handles = state_p->stream_handles_p;
-      pthread_mutex_unlock (&state_p->stream_mutex);
-      return error_code;
     }
+  *handles = state_p->stream_handles_p;
+  pthread_mutex_unlock (&state_p->stream_mutex);
 
-  *handles = session_stream_handles_of (state_p);
   return error_code;
 }
 
