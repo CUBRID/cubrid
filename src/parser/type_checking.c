@@ -242,6 +242,7 @@ static bool pt_exists_limit_is_removable (PT_NODE * node);
 static void pt_remove_exists_limit (PARSER_CONTEXT * parser, PT_NODE * node);
 static bool pt_query_has_intersect_or_difference (PT_NODE * node);
 static bool pt_chop_loses_aggregate (PARSER_CONTEXT * parser, PT_NODE * node);
+static bool pt_move_aggregate_item_first (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_record_host_var_bind_domain (PARSER_CONTEXT * parser, const PT_NODE * hv_node);
 static void pt_preset_hostvar_domain (PARSER_CONTEXT * parser, PT_NODE * hv_node, bool record_bind_domain);
 static int pt_coerce_auto_param_as_literal (PARSER_CONTEXT * parser, PT_NODE * hv_node, PT_TYPE_ENUM desired_type,
@@ -9878,6 +9879,40 @@ pt_chop_loses_aggregate (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_move_aggregate_item_first () - move the first select item that has an aggregate function to the front of the list,
+ *				     so that pt_chop_to_one_select_item () keeps it
+ *   return: false if the select list must be kept as it is
+ *   parser(in):
+ *   node(in/out): an EXISTS subquery that has no aggregate function in its first item (pt_chop_loses_aggregate ())
+ *
+ * Note: the operands of a set operation must keep items of the same type, a view definition is stored as it is written,
+ *	 and a hierarchical query keeps its ORDER BY, which can refer to an item by position.
+ */
+static bool
+pt_move_aggregate_item_first (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *prev, *item;
+
+  if (node->node_type != PT_SELECT || node->flag.do_not_replace_orderby || node->info.query.q.select.connect_by != NULL)
+    {
+      return false;
+    }
+
+  for (prev = node->info.query.q.select.list; (item = prev->next) != NULL; prev = item)
+    {
+      if (!item->flag.is_hidden_column && pt_has_aggregate (parser, item))
+	{
+	  prev->next = item->next;
+	  item->next = node->info.query.q.select.list;
+	  node->info.query.q.select.list = item;
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * pt_chop_to_one_select_item () -
  *   return: none
  *   parser(in):
@@ -9902,17 +9937,17 @@ pt_chop_to_one_select_item (PARSER_CONTEXT * parser, PT_NODE * node)
 	  return;
 	}
 
-      if (pt_chop_loses_aggregate (parser, node))
-	{
-	  /* An aggregate function makes the subquery return one row, whatever it reads. Without it the printed query is
-	   * the one of another subquery: a view would be stored as that one, and the two would share an XASL cache entry. */
-	  return;
-	}
-
       if (!pt_exists_limit_is_removable (node))
 	{
 	  /* LIMIT (FOR ORDERBY_NUM()) decides whether a row is returned, so ORDER BY can not be removed. Also the
 	   * select list must be kept since ORDER BY may refer to its items by position. */
+	  return;
+	}
+
+      /* An aggregate function makes the subquery return one row, whatever it reads. Without it the printed query is the
+       * one of another subquery: a view would be stored as that one, and the two would share an XASL cache entry. */
+      if (pt_chop_loses_aggregate (parser, node) && !pt_move_aggregate_item_first (parser, node))
+	{
 	  return;
 	}
 

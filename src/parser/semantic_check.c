@@ -17646,7 +17646,18 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	      return MSGCAT_SEMANTIC_OUT_OF_MEMORY;
 	    }
 	  copy->flag.do_not_replace_orderby = 0;
-	  return pt_check_order_by (parser, copy);
+	  error = pt_check_order_by (parser, copy);
+	  if (error == NO_ERROR && query->info.query.limit != NULL && query->info.query.q.select.having != NULL)
+	    {
+	      /* HAVING that moves out with the aggregation for LIMIT can fail the type check, and then no query can read the
+	       * view. Report it here, before CREATE OR REPLACE VIEW replaces a view that can be read. */
+	      (void) pt_semantic_type (parser, copy, NULL);
+	      if (pt_has_error (parser))
+		{
+		  return ER_FAILED;
+		}
+	    }
+	  return error;
 	}
 
       /*
