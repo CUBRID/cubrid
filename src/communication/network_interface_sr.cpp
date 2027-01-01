@@ -13455,6 +13455,23 @@ sloaddb_interrupt (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int 
     }
 }
 
+/* The data of a reply that carries its error as a code only. When there is no memory, the error goes to the client before
+ * the reply: with the code alone the utility would end without a text. */
+static char *
+alloc_reply_data (THREAD_ENTRY *thread_p, unsigned int rid, UINT64 size)
+{
+  char *data = (size <= INT_MAX) ? (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, (size_t) size) : NULL;
+  if (data == NULL)
+    {
+      if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
+	}
+      (void) return_error_to_client (thread_p, rid);
+    }
+  return data;
+}
+
 void
 sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
 {
@@ -13510,10 +13527,9 @@ sloaddb_update_stats (THREAD_ENTRY *thread_p, unsigned int rid, char *request, i
   /* start packing result */
   /* buffer_size is (int:number of OIDs) + size of packed OIDs */
   buffer_size = OR_INT_SIZE + (oid_cnt * sizeof (OID));
-  buffer = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, buffer_size);
+  buffer = alloc_reply_data (thread_p, rid, buffer_size);
   if (buffer == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, buffer_size);
       buffer_size = 0;
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       goto end;
@@ -15120,17 +15136,13 @@ sflashback_get_summary (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   area_size64 = OR_OID_SIZE * (UINT64) context.num_class + OR_INT64_SIZE + OR_INT64_SIZE + OR_INT_SIZE
 		+ ((UINT64) OR_SUMMARY_ENTRY_SIZE_WITHOUT_CLASS + (UINT64) OR_OID_SIZE * context.num_class) * context.num_summary;
 
-  if (area_size64 <= INT_MAX)
-    {
-      area_size = (int) area_size64;
-      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_size);
-    }
+  area = alloc_reply_data (thread_p, rid, area_size64);
   if (area == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size64);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error;
     }
+  area_size = (int) area_size64;
 
   /* reply packing : error_code | area size */
   ptr = or_pack_int (reply, area_size);
@@ -15183,7 +15195,7 @@ error:
 
   if (error_code == ER_FLASHBACK_INVALID_CLASS)
     {
-      char *mem_classname = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, strlen (classname) + 1);
+      char *mem_classname = alloc_reply_data (thread_p, rid, strlen (classname) + 1);
       if (mem_classname == NULL)
 	{
 	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -15384,19 +15396,15 @@ sflashback_get_loginfo (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
   area_size64 = 2 * (UINT64) OR_LOG_LSA_ALIGNED_SIZE + OR_INT_SIZE
 		+ (UINT64) context.queue_size + (UINT64) context.num_loginfo * MAX_ALIGNMENT;
 
-  if (area_size64 <= INT_MAX)
-    {
-      area_size = (int) area_size64;
-      area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, area_size);
-    }
+  area = alloc_reply_data (thread_p, rid, area_size64);
   if (area == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size64);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       /* nothing has been packed yet, so the generated entries are still only in the queue */
       flashback_free_loginfo_queue (thread_p, &context);
       goto error;
     }
+  area_size = (int) area_size64;
 
   /* reply packing :  area size | error_code */
   ptr = or_pack_int (reply, area_size);
@@ -15669,10 +15677,9 @@ smmon_get_server_info (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
       size += OR_INT64_SIZE;
     }
 
-  buffer_a = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, size + MAX_ALIGNMENT);
+  buffer_a = alloc_reply_data (thread_p, rid, size + MAX_ALIGNMENT);
   if (buffer_a == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
       error = ER_OUT_OF_VIRTUAL_MEMORY;
     }
   else
