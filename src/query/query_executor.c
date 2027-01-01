@@ -29798,7 +29798,7 @@ qexec_clear_a_eval_values (THREAD_ENTRY * thread_p, ANALYTIC_EVAL_TYPE * a_eval_
 	    }
 	  if (a_func_list->option == Q_DISTINCT && a_func_list->list_id != NULL)
 	    {
-	      /* still open when the scan that fills it, or the start of a function after it, failed */
+	      /* still open when the scan that fills it, or a list of this function or of one after it, failed */
 	      qfile_close_list (thread_p, a_func_list->list_id);
 	      qfile_destroy_list (thread_p, a_func_list->list_id);
 	    }
