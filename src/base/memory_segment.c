@@ -10343,6 +10343,11 @@ shmem_heap_alloc_limited (shmem_id_t id, size_t size)
   return shmem_alloc_by_ptr_ex (&g_shared_heaps[id], size, NULL, SHMEM_LIMIT_LIMITED);
 }
 
+/* What DBAs took for row locks while others had used half of the room, since it was free the last time. Of all DBA
+ * sessions together: their entries stay with the lock table, and others take them up when a DBA has ended. */
+static size_t g_shmem_dba_past_half_bytes = 0U;
+#define SHMEM_DBA_PAST_HALF_MAX_BYTES ((size_t) (256U * 1024U))
+
 void *
 shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size, bool dba_may_take)
 {
@@ -10366,6 +10371,17 @@ shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size, bool dba_may_tak
 	    {
 	      shmem_uncharge (need);
 	    }
+	  else if (__atomic_load_n (&g_shmem_dba_past_half_bytes, __ATOMIC_RELAXED) < SHMEM_DBA_PAST_HALF_MAX_BYTES
+		   && shmem_dba_may_take (size))
+	    {
+	      /* the DBA in the emergency slot: what does not fit comes out of the DBA reserve */
+	      __atomic_add_fetch (&g_shmem_dba_past_half_bytes, size, __ATOMIC_RELAXED);
+	      return shmem_heap_alloc_limited (id, size);
+	    }
+	}
+      if (dba_may_take && __atomic_load_n (&g_shmem_dba_past_half_bytes, __ATOMIC_RELAXED) != 0U)
+	{
+	  __atomic_store_n (&g_shmem_dba_past_half_bytes, 0U, __ATOMIC_RELAXED);
 	}
       /* the DBA in the slot does not wait for an eviction at each lock */
       bool taken = dba_may_take && shmem_caller_is_dba_emergency () && shmem_dba_may_take (size);
