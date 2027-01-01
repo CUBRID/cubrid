@@ -214,7 +214,17 @@ namespace cuberr
 
     char *new_area = NULL;
 #if defined (SERVER_MODE)
+    /* a refusal sets its own error on this level, and the caller reports the first one */
+    const int first_err_id = err_id;
+    const int first_severity = severity;
+    const char *first_file_name = file_name;
+    const int first_line_no = line_no;
+
     new_area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_ERROR_MGR, new_size);
+    err_id = first_err_id;
+    severity = first_severity;
+    file_name = first_file_name;
+    line_no = first_line_no;
 #else
     try
       {

@@ -1742,8 +1742,6 @@ er_set_internal (int severity, const char *file_name, const int line_no, int err
   crt_error.reserve_message_area (new_size + 1);
   if (crt_error.msg_area_size < new_size + 1)
     {
-      /* a refusal of shared_memory_limit sets its own error on this level: the caller reports the first one */
-      crt_error.set_error (err_id, severity, file_name, line_no);
       /* as in er_vsprintf () */
       snprintf (crt_error.msg_area, crt_error.msg_area_size, "%s", er_fmt->fmt);
       ret_val = ER_FAILED;
