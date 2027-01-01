@@ -855,11 +855,7 @@ namespace
 	    (void) memseg_free (heap_id, block.first);
 #endif
 	  }
-#if defined (WINDOWS)
 	(void) heap_id;
-#else
-	(void) heap_id;
-#endif
 	blocks.clear ();
       }
 
