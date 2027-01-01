@@ -29,6 +29,7 @@
 #include "binaryheap.h"
 #include "compile_context.h"
 #include "config.h"
+#include "critical_section.h"
 #include "system_parameter.h"
 #include "evict_oldest_heap.hpp"
 #include "list_file.h"
@@ -3172,8 +3173,22 @@ xcache_evict_no_list_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
 	  xcache_Hashmap.end_tran (thread_p);
 	  continue;
 	}
-      if (xcache_entry->list_ht_no >= 0 || xcache_is_about_to_execute (xcache_entry, now_msec)
-	  || !XCACHE_ATOMIC_CAS_CACHE_FLAG (&xcache_entry->xasl_id, 0, deleted_flag))
+      /* list_ht_no is set in this critical section, by a user that has the entry fixed: without it, one could fix the
+       * entry, set list_ht_no and unfix the entry between the check and the CAS, and its results would lose their plan */
+      const bool has_list_cache = !QFILE_IS_LIST_CACHE_DISABLED;
+      if (has_list_cache && csect_enter (thread_p, CSECT_QPROC_LIST_CACHE, NOT_WAIT) != NO_ERROR)
+	{
+	  (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+	  xcache_Hashmap.end_tran (thread_p);
+	  continue;
+	}
+      const bool is_taken = xcache_entry->list_ht_no < 0 && !xcache_is_about_to_execute (xcache_entry, now_msec)
+	&& XCACHE_ATOMIC_CAS_CACHE_FLAG (&xcache_entry->xasl_id, 0, deleted_flag);
+      if (has_list_cache)
+	{
+	  csect_exit (thread_p, CSECT_QPROC_LIST_CACHE);
+	}
+      if (!is_taken)
 	{
 	  (void) pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
 	  xcache_Hashmap.end_tran (thread_p);
