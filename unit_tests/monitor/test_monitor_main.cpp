@@ -411,11 +411,12 @@ test_registration (void)
   test_trancol tran_acc;
 
   // register statistics
-  std::vector<std::string> names;
-  names.emplace_back ("regular statistic");
+  const cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_PERFMON);
+  perf_string_vec names (heap_id);
+  names.emplace_back (heap_id, "regular statistic");
   my_monitor.register_statistics (acc, names);
   names.clear ();
-  names.emplace_back ("transaction statistic");
+  names.emplace_back (heap_id, "transaction statistic");
   my_monitor.register_statistics (tran_acc, names);
 
   // allocate a value buffer
@@ -570,13 +571,14 @@ test_boot_mockup (void)
   //
   // we have 168 amount or time accumulators; we'll break it into two groups of 84 statistics
   //
+  const cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_PERFMON);
   const std::size_t AMOUNT_ACCUMULATOR_COUNT = 84;
   transaction_statistic<amount_accumulator_atomic_statistic> *amnt_acc_stats =
 	  new transaction_statistic<amount_accumulator_atomic_statistic>[AMOUNT_ACCUMULATOR_COUNT];
   for (std::size_t i = 0; i < AMOUNT_ACCUMULATOR_COUNT; i++)
     {
-      std::string stat_name ("amount accumulator statistic");
-      std::vector<std::string> names = { stat_name };
+      perf_string stat_name (heap_id, "amount accumulator statistic");
+      perf_string_vec names (heap_id, { stat_name });
       global_monitor.register_statistics (amnt_acc_stats[i], names);
     }
 
@@ -586,8 +588,8 @@ test_boot_mockup (void)
   timer_type *time_acc_stats = new timer_type[TIME_ACCUMULATOR_COUNT];
   for (std::size_t i = 0; i < TIME_ACCUMULATOR_COUNT; i++)
     {
-      std::string stat_name ("time accumulator statistic");
-      std::vector<std::string> names = { stat_name };
+      perf_string stat_name (heap_id, "time accumulator statistic");
+      perf_string_vec names (heap_id, { stat_name });
       global_monitor.register_statistics (time_acc_stats[i], names);
     }
 
@@ -598,8 +600,8 @@ test_boot_mockup (void)
   int *peek_values = new int[PEEK_STAT_COUNT];
   for (std::size_t i = 0; i < PEEK_STAT_COUNT; i++)
     {
-      std::string stat_name ("peek statistic");
-      std::vector<std::string> names = { stat_name };
+      perf_string stat_name (heap_id, "peek statistic");
+      perf_string_vec names (heap_id, { stat_name });
       global_monitor.register_statistics (1, peek_to_fetch_func (peek_values[i]), names);
     }
 
@@ -666,7 +668,7 @@ test_boot_mockup (void)
   std::size_t memsize = 0;
   for (std::size_t i = 0; i < global_monitor.get_statistics_count (); i++)
     {
-      const std::string &str = global_monitor.get_statistic_name (i);
+      const perf_string &str = global_monitor.get_statistic_name (i);
       memsize += sizeof (str) + str.size ();
     }
   std::cout << "  Statistic names: ";
