@@ -7874,6 +7874,9 @@ struct shmem_tcache
 #define SHMEM_EVICT_ROUNDS 6
 #define SHMEM_EVICT_PAUSE_USEC 1000
 #define SHMEM_EVICT_MAX_WAIT_NS 600000000ULL
+/* What the current request or task has waited for evictions that did not help. The time above is for all of them: a loop
+ * that goes on after a refusal would wait again at each block, and hold its locks and the stop of the server for minutes. */
+static thread_local uint64_t tl_Evict_vain_wait_ns = 0ULL;
 #define SHMEM_ERROR_MGR_OVERFLOW_CAP ((size_t) (512U * 1024U))
 
 struct alignas (64) shmem_limit_line
@@ -8902,32 +8905,56 @@ shmem_request_can_fit (size_t bytes, size_t limit)
  *
  *   return: false when its time is over
  *   round(in): rounds that it has waited for
- *   give_up_ns(in/out): set at round 0
+ *   start_ns(in/out): set at round 0
  *
  * Note: With many sessions at the limit, others take what a round gives back. A count of rounds alone is over in some
  *	 milliseconds then, and the request is refused although the caches still have memory to give.
  */
 static bool
-shmem_may_wait_for_eviction (int round, uint64_t * give_up_ns)
+shmem_may_wait_for_eviction (int round, uint64_t * start_ns)
 {
+  if (tl_Evict_vain_wait_ns >= SHMEM_EVICT_MAX_WAIT_NS)
+    {
+      return false;
+    }
   struct timespec ts;
   (void) clock_gettime (CLOCK_MONOTONIC, &ts);
   uint64_t now_ns = (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 
   if (round == 0)
     {
-      *give_up_ns = now_ns + SHMEM_EVICT_MAX_WAIT_NS;
+      *start_ns = now_ns;
     }
   if (round < SHMEM_EVICT_ROUNDS)
     {
       return true;
     }
-  if (now_ns >= *give_up_ns)
+  if (now_ns - *start_ns + tl_Evict_vain_wait_ns >= SHMEM_EVICT_MAX_WAIT_NS)
     {
       return false;
     }
   (void) usleep (SHMEM_EVICT_PAUSE_USEC);
   return true;
+}
+
+/* The wait that began at start_ns (0: there was none) gave no memory. One that helped is not counted: a long request at the
+ * limit can have many. */
+static void
+shmem_count_vain_wait (uint64_t start_ns)
+{
+  if (start_ns != 0ULL)
+    {
+      struct timespec ts;
+      (void) clock_gettime (CLOCK_MONOTONIC, &ts);
+      tl_Evict_vain_wait_ns += (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec - start_ns;
+    }
+}
+
+/* The next request or task of this thread has its whole time to wait. */
+void
+shmem_reset_vain_wait (void)
+{
+  tl_Evict_vain_wait_ns = 0ULL;
 }
 
 static bool
@@ -8982,8 +9009,8 @@ shmem_admit_request_limited (size_t est_bytes)
   shmem_evict_cb_t cb = __atomic_load_n (&g_shmem_evict_cb, __ATOMIC_ACQUIRE);
   if (cb != NULL)
     {
-      uint64_t give_up_ns = 0ULL;
-      for (int round = 0; shmem_may_wait_for_eviction (round, &give_up_ns); round++)
+      uint64_t start_ns = 0ULL;
+      for (int round = 0; shmem_may_wait_for_eviction (round, &start_ns); round++)
 	{
 	  if (limit > 0U && !shmem_request_can_fit (want, limit))
 	    {
@@ -9000,6 +9027,7 @@ shmem_admit_request_limited (size_t est_bytes)
 	      return true;
 	    }
 	}
+      shmem_count_vain_wait (start_ns);
     }
   /* One DBA connection gets in at any amount: it must see what holds the memory. What it takes is counted. */
   shmem_dba_claim_cb_t claim_cb = __atomic_load_n (&g_shmem_dba_claim_cb, __ATOMIC_ACQUIRE);
@@ -9051,8 +9079,8 @@ shmem_reclaim_and_charge (size_t bytes, size_t room)
       return false;
     }
   const size_t withhold = shmem_get_withheld_bytes ();
-  uint64_t give_up_ns = 0ULL;
-  for (int round = 0; shmem_may_wait_for_eviction (round, &give_up_ns); round++)
+  uint64_t start_ns = 0ULL;
+  for (int round = 0; shmem_may_wait_for_eviction (round, &start_ns); round++)
     {
       /* the reserves stay free: without them no round would help, and each costs the caches of others. The claim of the
        * DBA below still gets its turn. */
@@ -9071,6 +9099,7 @@ shmem_reclaim_and_charge (size_t bytes, size_t room)
 	  return true;
 	}
     }
+  shmem_count_vain_wait (start_ns);
   shmem_dba_claim_cb_t claim_cb = __atomic_load_n (&g_shmem_dba_claim_cb, __ATOMIC_ACQUIRE);
   /* the slot of the DBA does not help a caller that must leave more than it */
   if (room == 0U && claim_cb != NULL && claim_cb (bytes))

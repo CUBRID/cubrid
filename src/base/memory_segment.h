@@ -353,6 +353,7 @@ extern uint64_t shmem_finish_evict_round_a (void);
 extern bool shmem_consume_proactive_evict (void);
 extern void shmem_record_evict_wait (uint64_t wait_usecs);
 extern void shmem_get_evict_wait_stats (uint64_t * wait_count, uint64_t * wait_usecs);
+extern void shmem_reset_vain_wait (void);
 #define SHMEM_DBA_RESERVE_BYTES ((size_t) (512U * 1024U))
 #define SHMEM_RV_RESERVE_BYTES  ((size_t) (2U * 1024U * 1024U))
 typedef bool (*shmem_dba_cb_t) (void);

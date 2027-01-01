@@ -120,6 +120,7 @@ namespace cubthread
       }
     workmem_heap_clear (context.private_heap_id);
     workmem_heap_bind_account (context.private_heap_id, NULL);
+    shmem_reset_vain_wait ();
     context.resume_status = THREAD_RESUME_NONE;
     context.shutdown = false;
     context.m_px_orig_thread_entry = NULL;
