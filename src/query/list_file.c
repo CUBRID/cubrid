@@ -7825,7 +7825,8 @@ qfile_print_list_cache_entry (THREAD_ENTRY * thread_p, FILE * fp, const void *ke
   fprintf (fp, "  last_ta_idx = %lld\n", (long long) ent->last_ta_idx);
 #endif /* SERVER_MODE */
 
-  fprintf (fp, "  query_string = %s\n", ent->query_string);
+  /* a plan that left the cache has freed its text; it marked its results in use before (qfile_clear_list_cache ()) */
+  fprintf (fp, "  query_string = %s\n", ent->deletion_marker ? "(not in the plan cache)" : ent->query_string);
 
   tmp_time = ent->time_created.tv_sec;
   c_time_struct = localtime_r (&tmp_time, &tm_val);
