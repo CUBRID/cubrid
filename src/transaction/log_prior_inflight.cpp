@@ -592,6 +592,8 @@ namespace
 				    ? log_prior_noncritical_spare_floor ()
 				    : log_prior_spare_count (size_class);
 	    chunk = log_prior_chunk_drain_and_get (thread_p, size_class, drain_spare);
+	    /* it can be one of the spares, which go back after one record */
+	    is_spare = (chunk != NULL && drain_spare < log_prior_spare_count (size_class));
 	    if (chunk == NULL)
 	      {
 		chunk = log_prior_chunk_map (size_class, true);
