@@ -7904,6 +7904,7 @@ static shmem_evict_cb_t g_shmem_evict_cb = NULL;
 static shmem_evictable_cb_t g_shmem_evictable_cb = NULL;
 static shmem_dba_cb_t g_shmem_dba_cb = NULL;
 static shmem_dba_claim_cb_t g_shmem_dba_claim_cb = NULL;
+static shmem_dba_take_cb_t g_shmem_dba_take_cb = NULL;
 static shmem_holds_resource_cb_t g_shmem_holds_resource_cb = NULL;
 static shmem_never_refused_cb_t g_shmem_never_refused_cb = NULL;
 static uint64_t g_shmem_evict_tid = 0ULL;
@@ -8390,6 +8391,12 @@ void
 shmem_set_dba_emergency_claim_cb (shmem_dba_claim_cb_t cb)
 {
   __atomic_store_n (&g_shmem_dba_claim_cb, cb, __ATOMIC_RELEASE);
+}
+
+void
+shmem_set_dba_emergency_take_cb (shmem_dba_take_cb_t cb)
+{
+  __atomic_store_n (&g_shmem_dba_take_cb, cb, __ATOMIC_RELEASE);
 }
 
 void
@@ -8966,6 +8973,12 @@ shmem_admit_request_limited (size_t est_bytes)
     }
   size_t limit = __atomic_load_n (&g_shmem_limit.limit_bytes, __ATOMIC_ACQUIRE);
   size_t want = (est_bytes > 0U) ? est_bytes : MEMSEG_MIN_EXTENT_BYTES;
+  if (want <= shmem_get_dba_reserve_bytes () && shmem_caller_is_dba_emergency ())
+    {
+      /* it gets in below at any amount: waiting first would only make each of its requests late */
+      shmem_wake_evict_async (want);
+      return true;
+    }
   shmem_evict_cb_t cb = __atomic_load_n (&g_shmem_evict_cb, __ATOMIC_ACQUIRE);
   if (cb != NULL)
     {
@@ -9170,6 +9183,26 @@ shmem_count_if_dba_emergency (size_t bytes)
   return true;
 }
 
+/* Asked when everything else has refused the bytes, or before it by a caller that has the slot. */
+static bool
+shmem_dba_may_take (size_t bytes)
+{
+  shmem_dba_take_cb_t cb = __atomic_load_n (&g_shmem_dba_take_cb, __ATOMIC_ACQUIRE);
+  return (cb != NULL && cb (bytes));
+}
+
+/* The same DBA connection gets its session and its locks past the limit, in small pieces that are bounded in all. */
+static bool
+shmem_count_if_dba_may_take (size_t bytes)
+{
+  if (!shmem_dba_may_take (bytes))
+    {
+      return false;
+    }
+  __atomic_fetch_add (&g_shmem_limit.held_bytes, (int64_t) bytes, __ATOMIC_RELEASE);
+  return true;
+}
+
 bool
 shmem_try_charge_external_limited (size_t bytes, bool allow_reclaim)
 {
@@ -9177,7 +9210,7 @@ shmem_try_charge_external_limited (size_t bytes, bool allow_reclaim)
     {
       return true;
     }
-  if (allow_reclaim && shmem_reclaim_and_charge (bytes, 0U))
+  if (allow_reclaim && (shmem_reclaim_and_charge (bytes, 0U) || shmem_count_if_dba_may_take (bytes)))
     {
       return true;
     }
@@ -9519,7 +9552,7 @@ shmem_alloc_large (shmem_heap_t * heap, size_t size, bool * already_zero_out, in
 		  bypassed = true;
 		}
 	    }
-	  else if (!shmem_reclaim_and_charge (map_sz, 0U))
+	  else if (!shmem_reclaim_and_charge (map_sz, 0U) && !shmem_count_if_dba_may_take (map_sz))
 	    {
 	      shmem_set_limit_error (ARG_FILE_LINE, map_sz);
 	      return NULL;
@@ -9755,7 +9788,7 @@ shmem_alloc_slow (shmem_heap_t * heap, size_t req_chunk, int limit_mode)
 		  bypassed = true;
 		}
 	    }
-	  else if (!shmem_reclaim_and_charge (ext_sz, 0U))
+	  else if (!shmem_reclaim_and_charge (ext_sz, 0U) && !shmem_count_if_dba_may_take (ext_sz))
 	    {
 	      shmem_set_limit_error (ARG_FILE_LINE, ext_sz);
 	      return NULL;
@@ -10268,7 +10301,7 @@ shmem_heap_alloc_limited (shmem_id_t id, size_t size)
 }
 
 void *
-shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size)
+shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size, bool dba_may_take)
 {
   size_t room = shmem_get_new_work_room ();
 
@@ -10276,12 +10309,17 @@ shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size)
   if (room > 0U && !shmem_has_room_for (size + room) && !shmem_caller_is_never_refused ()
       && !memseg_in_rv_critical_path ())
     {
-      if (!shmem_reclaim_and_charge (size, room))
+      /* the DBA in the slot does not wait for an eviction at each lock */
+      bool taken = dba_may_take && shmem_caller_is_dba_emergency () && shmem_dba_may_take (size);
+      if (!taken && shmem_reclaim_and_charge (size, room))
+	{
+	  shmem_uncharge (size);
+	}
+      else if (!taken && !(dba_may_take && shmem_dba_may_take (size)))
 	{
 	  shmem_set_limit_error (ARG_FILE_LINE, size);
 	  return NULL;
 	}
-      shmem_uncharge (size);
     }
   return shmem_heap_alloc_limited (id, size);
 }

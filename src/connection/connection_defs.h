@@ -535,6 +535,7 @@ struct css_conn_entry
   bool is_dba_admin;
   INT64 emergency_auth_deadline_ms;
   size_t emergency_alloc_bytes;
+  size_t emergency_taken_bytes;	/* css_take_emergency_dba_bytes () */
 #else
   FILE *file;
   CSS_QUEUE_ENTRY *request_queue;	/* the header for unseen requests */

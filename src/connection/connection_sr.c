@@ -329,6 +329,7 @@ css_release_emergency_dba_slot (CSS_CONN_ENTRY * conn)
   __atomic_store_n (&conn->is_emergency_dba_slot, false, __ATOMIC_RELEASE);
   __atomic_store_n (&conn->emergency_auth_deadline_ms, 0, __ATOMIC_RELEASE);
   __atomic_store_n (&conn->emergency_alloc_bytes, 0, __ATOMIC_RELEASE);
+  __atomic_store_n (&conn->emergency_taken_bytes, 0, __ATOMIC_RELEASE);
   CSS_CONN_ENTRY *expected = conn;
   (void) __atomic_compare_exchange_n (&g_css_emergency_dba_conn, &expected, (CSS_CONN_ENTRY *) NULL, false,
 				      __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
@@ -364,6 +365,34 @@ css_try_claim_emergency_dba_for_caller (size_t bytes)
       return false;
     }
   __atomic_store_n (&conn->emergency_alloc_bytes, bytes, __ATOMIC_RELEASE);
+  return true;
+}
+
+/*
+ * css_take_emergency_dba_bytes () - Whether the caller gets memory that shared_memory_limit refuses to the others
+ *
+ *   return: true when it has the slot, or gets it now, and has not had the DBA reserve in all
+ *   bytes(in):
+ *
+ * Note: Only a login that is known to be a DBA. An unchecked connection can hold the slot for some seconds
+ *	 (css_try_claim_emergency_dba_for_caller ()), but it gets nothing here.
+ */
+static bool
+css_take_emergency_dba_bytes (size_t bytes)
+{
+  THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
+  CSS_CONN_ENTRY *conn = (thread_p != NULL) ? thread_p->conn_entry : NULL;
+
+  if (conn == NULL || !__atomic_load_n (&conn->is_dba_admin, __ATOMIC_ACQUIRE)
+      || !css_try_claim_emergency_dba_slot (conn, 0))
+    {
+      return false;
+    }
+  if (__atomic_add_fetch (&conn->emergency_taken_bytes, bytes, __ATOMIC_ACQ_REL) > shmem_get_dba_reserve_bytes ())
+    {
+      __atomic_sub_fetch (&conn->emergency_taken_bytes, bytes, __ATOMIC_ACQ_REL);
+      return false;
+    }
   return true;
 }
 
@@ -476,6 +505,7 @@ css_initialize_conn (CSS_CONN_ENTRY * conn, SOCKET fd)
   conn->is_dba_admin = false;
   conn->emergency_auth_deadline_ms = 0;
   conn->emergency_alloc_bytes = 0;
+  conn->emergency_taken_bytes = 0;
   conn->worker = nullptr;
   conn->context = nullptr;
   conn->session_p = NULL;
@@ -706,6 +736,7 @@ css_init_conn_list (void)
   css_Num_free_conn = css_Num_max_conn;
   shmem_set_dba_emergency_cb (css_caller_is_emergency_dba);
   shmem_set_dba_emergency_claim_cb (css_try_claim_emergency_dba_for_caller);
+  shmem_set_dba_emergency_take_cb (css_take_emergency_dba_bytes);
   shmem_set_holds_resource_cb (cubthread::thread_holds_unrecoverable_resource);
   shmem_set_never_refused_cb (css_caller_is_never_refused);
 
@@ -736,6 +767,7 @@ css_final_conn_list (void)
 
   shmem_set_dba_emergency_cb (NULL);
   shmem_set_dba_emergency_claim_cb (NULL);
+  shmem_set_dba_emergency_take_cb (NULL);
   shmem_set_holds_resource_cb (NULL);
   shmem_set_never_refused_cb (NULL);
   if (css_Active_conn_anchor != NULL)

@@ -1008,7 +1008,20 @@ lock_set_no_entry_error (void)
 static void *
 lock_alloc_entry (void)
 {
-  return shmem_heap_alloc_limited_keep_room (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY));
+  /* a DBA that comes to look needs a few locks. One whose own locks fill the memory is refused as any other user: it
+   * would keep the emergency slot from the first. */
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  int tran_index = (thread_p != NULL) ? thread_p->tran_index : NULL_TRAN_INDEX;
+  bool dba_may_take = false;
+
+  if (tran_index > LOG_SYSTEM_TRAN_INDEX && tran_index < lk_Gl.num_tran_indices)
+    {
+      const LK_TRAN_LOCK *tran_lock = &lk_Gl.tran_lock_table[tran_index];
+      size_t n_locks = (size_t) (tran_lock->inst_hold_count + tran_lock->class_hold_count);
+      dba_may_take = n_locks < SHMEM_DBA_RESERVE_BYTES / sizeof (LK_ENTRY);
+    }
+
+  return shmem_heap_alloc_limited_keep_room (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY), dba_may_take);
 }
 
 static int

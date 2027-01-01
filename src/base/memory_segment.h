@@ -307,8 +307,9 @@ extern void *shmem_heap_alloc_aligned_unlimited (shmem_id_t id, size_t alignment
 extern void *shmem_heap_alloc_limited (shmem_id_t id, size_t size);
 /* For memory that its owner keeps until the server ends, such as the entries of the row locks. It is refused earlier than
  * the others: half of what the limit has above the startup minimum, 16 MiB at most, stays free. Without it the server
- * would refuse all new work for good, although no transaction is left. */
-extern void *shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size);
+ * would refuse all new work for good, although no transaction is left. With dba_may_take, the DBA connection of the
+ * emergency slot gets it nevertheless: the locks of others must not keep the DBA out. */
+extern void *shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size, bool dba_may_take);
 extern void *shmem_heap_calloc_limited (shmem_id_t id, size_t num, size_t size);
 extern void *shmem_heap_realloc_limited (shmem_id_t id, void *ptr, size_t new_size);
 extern char *shmem_heap_strdup_limited (shmem_id_t id, const char *str);
@@ -354,8 +355,11 @@ extern void shmem_get_evict_wait_stats (uint64_t * wait_count, uint64_t * wait_u
 #define SHMEM_RV_RESERVE_BYTES  ((size_t) (2U * 1024U * 1024U))
 typedef bool (*shmem_dba_cb_t) (void);
 typedef bool (*shmem_dba_claim_cb_t) (size_t bytes);
+/* Whether the caller is the DBA that gets memory refused to the others (css_take_emergency_dba_bytes ()). */
+typedef bool (*shmem_dba_take_cb_t) (size_t bytes);
 extern void shmem_set_dba_emergency_cb (shmem_dba_cb_t cb);
 extern void shmem_set_dba_emergency_claim_cb (shmem_dba_claim_cb_t cb);
+extern void shmem_set_dba_emergency_take_cb (shmem_dba_take_cb_t cb);
 typedef bool (*shmem_holds_resource_cb_t) (void);
 extern void shmem_set_holds_resource_cb (shmem_holds_resource_cb_t cb);
 typedef bool (*shmem_never_refused_cb_t) (void);
