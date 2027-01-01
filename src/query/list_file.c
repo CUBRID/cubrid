@@ -549,7 +549,7 @@ qfile_list_cache_entry_shared_bytes (const QFILE_LIST_CACHE_ENTRY * ent)
 		int sz = db_get_string_size (val);
 		if (sz > 0)
 		  {
-		    bytes += (size_t) ((sz + 7) / 8);
+		    bytes += (size_t) sz;	/* in bytes already */
 		  }
 	      }
 	      break;
@@ -589,7 +589,7 @@ qfile_evict_list_cache_trylock (THREAD_ENTRY * thread_p, size_t target_bytes)
       for (unsigned int n = 0; n < qfile_List_cache.n_hts; n++)
 	{
 	  MHT_TABLE *ht = qfile_List_cache.list_hts[n];
-	  if (ht == NULL || ht->table == NULL)
+	  if (ht == NULL || ht->table == NULL || ht->nentries == 0)
 	    {
 	      continue;
 	    }
