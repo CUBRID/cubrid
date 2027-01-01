@@ -79,6 +79,7 @@
 
 #include <array>
 #include "memory_segment.h"
+#include "work_memory.h"
 #include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -1619,13 +1620,17 @@ static LK_CONFIG
 lock_make_default_config (void)
 {
   static const int DEFAULT_TRAN_LOCAL_POOL_MAX_SIZE = 10;
+  /* At a full shared_memory_limit a user gets no new entry. A login with a small statement takes 8 to 10, a look of the
+   * DBA at the catalog 13, at four views 32: they must not depend on what a transaction with many locks leaves. */
+  static const int TRAN_LOCAL_POOL_MAX_SIZE_AT_LIMIT = 32;
   LK_CONFIG config
   {
   };
 
   /* Transaction lock table sizing. */
   config.num_trans = MAX_NTRANS;
-  config.tran_local_pool_max_size = DEFAULT_TRAN_LOCAL_POOL_MAX_SIZE;
+  config.tran_local_pool_max_size =
+    workmem_has_shared_limit () ? TRAN_LOCAL_POOL_MAX_SIZE_AT_LIMIT : DEFAULT_TRAN_LOCAL_POOL_MAX_SIZE;
 
   /* Object lock hash table/freelist sizing. */
   config.initial_object_locks = 10000;

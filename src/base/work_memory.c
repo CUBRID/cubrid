@@ -207,7 +207,7 @@ workmem_measure_boot_shared_bytes (void)
 }
 
 /* Only an explicit positive shared_memory_limit is a limit. */
-static bool
+bool
 workmem_has_shared_limit (void)
 {
   UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
