@@ -1005,7 +1005,7 @@ typedef struct alignas (64) memseg_stat_stripe
   int64_t qctx;			/* part of untunable: extents of query contexts */
   int64_t session_live;		/* part of untunable: live bytes of session heaps */
   int64_t workbuf;		/* extents and mappings of work buffers */
-  int64_t external;		/* part of untunable: memory counted here that others allocated with malloc */
+  int64_t external;		/* part of untunable: counted by others; below 0: taken out */
 } memseg_stat_stripe_t;
 
 static_assert (sizeof (memseg_stat_stripe_t) == 64, "memseg_stat_stripe_t must fit in one cache line");

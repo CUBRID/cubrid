@@ -1552,6 +1552,7 @@ vacuum_initialize (THREAD_ENTRY * thread_p, int vacuum_log_block_npages, VFID * 
   vacuum_Master.prefetch_last_pageid = NULL_PAGEID;
   vacuum_Master.allocated_resources = false;
   vacuum_Master.scratch_heap_id = 0;
+  vacuum_Master.uncounted_bytes = 0;
   vacuum_Master.idx = -1;
 #if defined (SERVER_MODE)
   g_ovfp_threshold_mgr.init ();
@@ -1573,6 +1574,7 @@ vacuum_initialize (THREAD_ENTRY * thread_p, int vacuum_log_block_npages, VFID * 
       vacuum_Workers[i].prefetch_last_pageid = NULL_PAGEID;
       vacuum_Workers[i].allocated_resources = false;
       vacuum_Workers[i].scratch_heap_id = 0;
+      vacuum_Workers[i].uncounted_bytes = 0;
       vacuum_Workers[i].idx = i;
     }
 
@@ -4757,6 +4759,13 @@ vacuum_worker_allocate_resources (THREAD_ENTRY * thread_p, VACUUM_WORKER * worke
   worker->heap_objects_capacity = VACUUM_DEFAULT_HEAP_OBJECT_BUFFER_SIZE;
   worker->undo_data_buffer_capacity = IO_PAGESIZE;
   worker->allocated_resources = true;
+#if defined (SERVER_MODE)
+  /* No statement uses these buffers: no statement ends, waits or spills earlier for them. What grows later is counted. */
+  uint64_t used = 0, freeable = 0;
+  workmem_heap_get_stats (worker->scratch_heap_id, &used, &freeable);
+  worker->uncounted_bytes = (INT64) used;
+  workmem_account_add_external_untunable (NULL, -worker->uncounted_bytes);
+#endif
 
   return NO_ERROR;
 }
@@ -4790,6 +4799,8 @@ vacuum_finalize_worker (THREAD_ENTRY * thread_p, VACUUM_WORKER * worker_info)
 #if !defined (NDEBUG)
       assert (heap_id != 0 && workmem_thread_heap_owned_by_self (heap_id));
 #endif
+      workmem_account_add_external_untunable (NULL, worker_info->uncounted_bytes);
+      worker_info->uncounted_bytes = 0;
       if (worker_info->log_zip_p != NULL)
 	{
 	  log_zip_free (worker_info->log_zip_p);

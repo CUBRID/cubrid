@@ -503,6 +503,8 @@ extern void workmem_heap_get_stats (UINTPTR heap_id, uint64_t * untunable_out, u
 extern int64_t workmem_get_untunable_bytes (void);
 extern int64_t workmem_get_tunable_bytes (void);
 extern void workmem_account_tunable_delta (int64_t delta_bytes);
+/* Counts memory that no work heap has, or, below 0, takes bytes of a heap out of what work_memory_limit counts: the first
+ * buffers of a vacuum worker. The caller adds them again before it frees them. */
 extern void workmem_account_add_external_untunable (workmem_query_account_t * acc, int64_t delta_bytes);
 
 /* Query and session account lifecycle (owned here to keep dependency work_memory -> memory_segment one-way) */
