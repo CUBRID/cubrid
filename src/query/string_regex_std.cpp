@@ -25,6 +25,8 @@
 #include "locale_helper.hpp"
 #include "memory_segment.h"
 #include "memory_private_allocator.hpp"
+
+#include <string_view>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -100,7 +102,7 @@ namespace cubregex
     int error_status = NO_ERROR;
 
     std::wstring pattern_wstring;
-    std::string pattern_std (cr->pattern.data (), cr->pattern.size ());
+    std::string_view pattern_std (cr->pattern.data (), cr->pattern.size ());
     if (cublocale::convert_utf8_to_wstring (pattern_wstring, pattern_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
@@ -153,7 +155,7 @@ namespace cubregex
     bool is_matched = false;
 
     std::wstring src_wstring;
-    std::string src_std (src.data (), src.size ());
+    std::string_view src_std (src.data (), src.size ());
     if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
@@ -205,7 +207,7 @@ namespace cubregex
     int error_status = NO_ERROR;
 
     std::wstring src_wstring;
-    std::string src_std (src.data (), src.size ());
+    std::string_view src_std (src.data (), src.size ());
     if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
@@ -273,7 +275,7 @@ namespace cubregex
     int error_status = NO_ERROR;
 
     std::wstring src_wstring;
-    std::string src_std (src.data (), src.size ());
+    std::string_view src_std (src.data (), src.size ());
     if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
@@ -374,7 +376,7 @@ namespace cubregex
     int error_status = NO_ERROR;
 
     std::wstring src_wstring;
-    std::string src_std (src.data (), src.size ());
+    std::string_view src_std (src.data (), src.size ());
     if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
@@ -382,7 +384,7 @@ namespace cubregex
       }
 
     std::wstring repl_wstring;
-    std::string repl_std (repl.data (), repl.size ());
+    std::string_view repl_std (repl.data (), repl.size ());
     if (cublocale::convert_utf8_to_wstring (repl_wstring, repl_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
@@ -498,7 +500,7 @@ namespace cubregex
     int error_status = NO_ERROR;
 
     std::wstring src_wstring;
-    std::string src_std (src.data (), src.size ());
+    std::string_view src_std (src.data (), src.size ());
     if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
@@ -506,7 +508,7 @@ namespace cubregex
       }
 
     std::wstring repl_wstring;
-    std::string repl_std (repl.data (), repl.size ());
+    std::string_view repl_std (repl.data (), repl.size ());
     if (cublocale::convert_utf8_to_wstring (repl_wstring, repl_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
@@ -616,7 +618,7 @@ namespace cubregex
     is_matched = false;
 
     std::wstring src_wstring;
-    std::string src_std (src.data (), src.size ());
+    std::string_view src_std (src.data (), src.size ());
     if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
