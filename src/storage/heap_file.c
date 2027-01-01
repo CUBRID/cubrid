@@ -21226,11 +21226,12 @@ heap_check_all_pages_internal (THREAD_ENTRY * thread_p, HFID * hfid, HEAP_CHKOOS
     {
       /* the OOS values of every record were checked only if the walk ran the record checks to the last page */
       chk_oos->refs_complete = (chk_objs != NULL && valid_pg == DISK_VALID);
-      if (chk_oos->failed)
+      if (chk_oos->failed || (valid_pg == DISK_ERROR && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY))
 	{
-	  /* An operational failure (I/O, interrupt) in the check of an OOS chain stopped the walk, so the pages after it
-	   * were not seen: neither the relocations nor the page count can be checked. The failure is the result, and its
-	   * error stays the current one (heap_chkreloc_end () may still report the records found not vacuumed). */
+	  /* No memory, or an operational failure (I/O, interrupt) in the check of an OOS chain, stopped the walk, so the
+	   * pages after it were not seen: neither the relocations nor the page count can be checked. The failure is the
+	   * result, and its error stays the current one (heap_chkreloc_end () may still report the records found not
+	   * vacuumed). */
 	  assert (valid_pg == DISK_ERROR);
 	  if (chk_objs != NULL)
 	    {
