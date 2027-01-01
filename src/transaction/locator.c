@@ -64,6 +64,8 @@ static int rv;
 
 #define LOCATOR_CACHED_COPYAREA_SIZE_LIMIT \
   (IO_MAX_PAGE_SIZE * 2 + sizeof (LC_COPYAREA))
+/* a larger packed area, lock set or lock hint is not kept: nothing pushes it out at shared_memory_limit */
+#define LOCATOR_KEPT_AREA_SIZE_LIMIT (IO_MAX_PAGE_SIZE * 2)
 
 typedef struct locator_global LOCATOR_GLOBAL;
 struct locator_global
@@ -354,7 +356,7 @@ locator_free_packed (char *packed_area, int packed_size)
 
   rv = pthread_mutex_lock (&locator_Keep.packed_areas.lock);
 
-  if (locator_Keep.packed_areas.number < LOCATOR_NKEEP_LIMIT)
+  if (locator_Keep.packed_areas.number < LOCATOR_NKEEP_LIMIT && packed_size <= LOCATOR_KEPT_AREA_SIZE_LIMIT)
     {
       tail = locator_Keep.packed_areas.number;
 
@@ -1184,7 +1186,7 @@ locator_free_lockset (LC_LOCKSET * lockset)
 
   rv = pthread_mutex_lock (&locator_Keep.lockset_areas.lock);
 
-  if (locator_Keep.lockset_areas.number < LOCATOR_NKEEP_LIMIT)
+  if (locator_Keep.lockset_areas.number < LOCATOR_NKEEP_LIMIT && lockset->length <= LOCATOR_KEPT_AREA_SIZE_LIMIT)
     {
       /*
        * Scramble the memory, so that the developer detects invalid references
@@ -1809,7 +1811,7 @@ locator_free_lockhint (LC_LOCKHINT * lockhint)
 
   rv = pthread_mutex_lock (&locator_Keep.lockhint_areas.lock);
 
-  if (locator_Keep.lockhint_areas.number < LOCATOR_NKEEP_LIMIT)
+  if (locator_Keep.lockhint_areas.number < LOCATOR_NKEEP_LIMIT && lockhint->length <= LOCATOR_KEPT_AREA_SIZE_LIMIT)
     {
       /*
        * Scramble the memory, so that the developer detects invalid references
