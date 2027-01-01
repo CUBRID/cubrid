@@ -179,7 +179,10 @@ namespace cubpl
 	return nullptr;
       }
 
-    execution_stack *stack = cubmem::alloc_new<execution_stack> (m_heap_id, thread_p, this);
+    // the heap of the request: a session heap costs its mutex at each allocation, and the frame that opens the stack
+    // closes it on the same thread
+    const cubmem::heap_id heap_id = cubmem::req_heap_id (SHMEM_ID_PL_SERVER);
+    execution_stack *stack = cubmem::alloc_new<execution_stack> (heap_id, heap_id, thread_p, this);
     if (stack == nullptr)
       {
 	lock.unlock ();
@@ -206,7 +209,7 @@ namespace cubpl
     catch (const std::bad_alloc &)
       {
 	m_stack_map.erase (stack_id);
-	cubmem::alloc_delete (m_heap_id, stack);
+	cubmem::alloc_delete (heap_id, stack);
 	cubmem::ensure_out_of_memory_error (sizeof (execution_stack));
 	lock.unlock ();
 	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
@@ -256,7 +259,9 @@ namespace cubpl
 	return nullptr;
       }
 
-    execution_stack *stack = cubmem::alloc_new<execution_stack> (m_heap_id, thread_p, this);
+    // the heap of the request, as in create_and_push_stack ()
+    const cubmem::heap_id heap_id = cubmem::req_heap_id (SHMEM_ID_PL_SERVER);
+    execution_stack *stack = cubmem::alloc_new<execution_stack> (heap_id, heap_id, thread_p, this);
     if (stack == nullptr)
       {
 	lock.unlock ();
@@ -270,7 +275,7 @@ namespace cubpl
       }
     catch (const std::bad_alloc &)
       {
-	cubmem::alloc_delete (m_heap_id, stack);
+	cubmem::alloc_delete (heap_id, stack);
 	cubmem::ensure_out_of_memory_error (sizeof (execution_stack));
 	lock.unlock ();
 	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);

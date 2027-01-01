@@ -32,8 +32,8 @@
 #include "memory_wrapper.hpp"
 namespace cubpl
 {
-  execution_stack::execution_stack (cubthread::entry *thread_p, session *sess)
-    : m_heap_id (sess->get_heap_id ())
+  execution_stack::execution_stack (cubmem::heap_id heap_id, cubthread::entry *thread_p, session *sess)
+    : m_heap_id (heap_id)
     , m_id ((std::uint64_t) this)
     , m_thread_p (thread_p)
     , m_connection {nullptr}
