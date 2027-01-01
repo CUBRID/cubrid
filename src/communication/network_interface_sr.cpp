@@ -4355,6 +4355,8 @@ stran_server_get_global_tran_info (THREAD_ENTRY *thread_p, unsigned int rid, cha
   buffer = shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, size);
   if (buffer == NULL)
     {
+      shmem_set_alloc_error (ARG_FILE_LINE, size);
+      (void) return_error_to_client (thread_p, rid);
       css_send_abort_to_client (thread_p->conn_entry, rid);
       return;
     }
@@ -11072,6 +11074,8 @@ ses_posix_read_file (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   buf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, count);
   if (buf == NULL)
     {
+      shmem_set_alloc_error (ARG_FILE_LINE, count);
+      (void) return_error_to_client (thread_p, rid);
       css_send_abort_to_client (thread_p->conn_entry, rid);
     }
   else
