@@ -12892,10 +12892,11 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 		  continue;
 		}
 
+	      /* before produce (): from there on the consumer frees it, and its page can go back to the system */
+	      cdc_Gl.producer.produced_queue_size += piece->length;
               /* *INDENT-OFF* */
 	      cdc_Gl.loginfo_queue->produce (piece);
               /* *INDENT-ON* */
-	      cdc_Gl.producer.produced_queue_size += piece->length;
 	      continue;
 	    }
 	}
@@ -13053,10 +13054,11 @@ cdc_loginfo_producer_execute (cubthread::entry & thread_ref)
 	  tmp->lob_open = cdc_lob_out_is_armed ();
 	  tmp->lob_failed = false;
 
+	  /* before produce (), as above */
+	  cdc_Gl.producer.produced_queue_size += tmp->length;
           /* *INDENT-OFF* */
 	  cdc_Gl.loginfo_queue->produce (tmp);
           /* *INDENT-ON* */
-	  cdc_Gl.producer.produced_queue_size += tmp->length;
 
 	  LSA_COPY (&cdc_Gl.last_loginfo_queue_lsa, &cur_log_rec_lsa);
 
