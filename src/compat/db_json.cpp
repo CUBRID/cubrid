@@ -3233,9 +3233,23 @@ JSON_CATCH (return db_json_out_of_memory ())
 
 // for the JSON module: it throws std::bad_alloc
 db_json_string
-db_json_json_string_as_utf8 (db_json_string raw_json_string)
+db_json_json_string_as_utf8 (const db_json_string &raw_json_string)
 {
   assert (raw_json_string.length () >= 2 && raw_json_string[0] == '"');
+
+  // a path asks for each key and row: without an escape or a control character no document is necessary
+  const std::size_t length = raw_json_string.length ();
+  std::size_t end = 1;
+  while (end < length && raw_json_string[end] != '"' && raw_json_string[end] != '\\'
+	 && static_cast<unsigned char> (raw_json_string[end]) >= 0x20)
+    {
+      ++end;
+    }
+  if (end < length && raw_json_string[end] == '"'
+      && raw_json_string.find_first_not_of (' ', end + 1) == db_json_string::npos)
+    {
+      return db_json_string (db_json_container_heap_id (), raw_json_string.c_str () + 1, end - 1);
+    }
 
   JSON_DOC doc;
   if (db_json_get_json_from_str (raw_json_string.c_str (), doc, raw_json_string.length ()) != NO_ERROR)
