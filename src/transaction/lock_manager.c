@@ -1008,8 +1008,9 @@ lock_set_no_entry_error (void)
 static void *
 lock_alloc_entry (void)
 {
-  /* a DBA that comes to look needs a few locks. One whose own locks fill the memory is refused as any other user: it
-   * would keep the emergency slot from the first. */
+  /* a DBA that comes to look needs a few locks. One that wants many is refused as any other user: it would keep the
+   * emergency slot from the first, and the entries that it brings never leave the lock table. */
+  const size_t MAX_LOCKS_OF_LOOKING_DBA = 256;
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
   int tran_index = (thread_p != NULL) ? thread_p->tran_index : NULL_TRAN_INDEX;
   bool dba_may_take = false;
@@ -1018,7 +1019,7 @@ lock_alloc_entry (void)
     {
       const LK_TRAN_LOCK *tran_lock = &lk_Gl.tran_lock_table[tran_index];
       size_t n_locks = (size_t) (tran_lock->inst_hold_count + tran_lock->class_hold_count);
-      dba_may_take = n_locks < SHMEM_DBA_RESERVE_BYTES / sizeof (LK_ENTRY);
+      dba_may_take = n_locks < MAX_LOCKS_OF_LOOKING_DBA;
     }
 
   return shmem_heap_alloc_limited_keep_room (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY), dba_may_take);

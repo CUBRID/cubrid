@@ -10339,6 +10339,9 @@ shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size, bool dba_may_tak
   if (room > 0U && !shmem_has_room_for (size + room) && !shmem_caller_is_never_refused ()
       && !memseg_in_rv_critical_path ())
     {
+      /* Half of the room at most: what the DBA brings stays with the owner, and others take it up when the DBA has ended.
+       * After many times the room would be gone, and with it all new work until a restart. */
+      dba_may_take = dba_may_take && shmem_has_room_for (size + room / 2U);
       /* the DBA in the slot does not wait for an eviction at each lock */
       bool taken = dba_may_take && shmem_caller_is_dba_emergency () && shmem_dba_may_take (size);
       if (!taken && shmem_reclaim_and_charge (size, room))

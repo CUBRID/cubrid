@@ -309,7 +309,7 @@ extern void *shmem_heap_alloc_limited (shmem_id_t id, size_t size);
 /* For memory that its owner keeps until the server ends, such as the entries of the row locks. It is refused earlier than
  * the others: half of what the limit has above the startup minimum, 16 MiB at most, stays free. Without it the server
  * would refuse all new work for good, although no transaction is left. With dba_may_take, the DBA connection of the
- * emergency slot gets it nevertheless: the locks of others must not keep the DBA out. */
+ * emergency slot gets it nevertheless, from the first half of that room: the locks of others must not keep the DBA out. */
 extern void *shmem_heap_alloc_limited_keep_room (shmem_id_t id, size_t size, bool dba_may_take);
 extern void *shmem_heap_calloc_limited (shmem_id_t id, size_t num, size_t size);
 extern void *shmem_heap_realloc_limited (shmem_id_t id, void *ptr, size_t new_size);
