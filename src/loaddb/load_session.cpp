@@ -178,10 +178,7 @@ namespace cubload
       }
     catch (const std::bad_alloc &)
       {
-	if (er_errid () == NO_ERROR)
-	  {
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
-	  }
+	(void) cubmem::ensure_out_of_memory_error ();
 	parser_result = -1;
       }
 
@@ -442,6 +439,12 @@ namespace cubload
 		  lob_slot_unreg_guard slot_guard { m_session, tran_index };
 		  parser_result = invoke_parser (driver, *m_batch);
 		}
+		if (!parser_result && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		  {
+		    /* the rest of the batch was not read, so a check-only run cannot pass it either */
+		    error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+		    report_failure ("Batch");
+		  }
 
 		// We need this to update the stats.
 		line_no = driver->get_scanner ().lineno ();
