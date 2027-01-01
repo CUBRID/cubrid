@@ -8865,6 +8865,15 @@ shmem_set_alloc_error (const char *file, int line, size_t bytes)
     }
 }
 
+/* what shmem_try_charge () keeps free of the limit for others than the caller */
+static size_t
+shmem_get_withheld_bytes (void)
+{
+  size_t dba_res = __atomic_load_n (&g_shmem_limit.dba_reserve_bytes, __ATOMIC_ACQUIRE);
+  size_t rv_res = __atomic_load_n (&g_shmem_limit.rv_reserve_bytes, __ATOMIC_ACQUIRE);
+  return rv_res + ((dba_res > 0U && !shmem_caller_is_dba_emergency ())? dba_res : 0U);
+}
+
 static bool
 shmem_request_can_fit (size_t bytes, size_t limit)
 {
@@ -8886,9 +8895,7 @@ shmem_has_room_for (size_t est_bytes)
     {
       return true;
     }
-  size_t dba_res = __atomic_load_n (&g_shmem_limit.dba_reserve_bytes, __ATOMIC_ACQUIRE);
-  size_t rv_res = __atomic_load_n (&g_shmem_limit.rv_reserve_bytes, __ATOMIC_ACQUIRE);
-  size_t withhold = rv_res + ((dba_res > 0U && !shmem_caller_is_dba_emergency ())? dba_res : 0U);
+  size_t withhold = shmem_get_withheld_bytes ();
   size_t eff_limit = (withhold > 0U && limit > withhold) ? (limit - withhold) : limit;
   size_t check_bytes = (est_bytes > 0U) ? est_bytes : 1U;
   int64_t held = __atomic_load_n (&g_shmem_limit.held_bytes, __ATOMIC_ACQUIRE);
@@ -8993,9 +9000,12 @@ shmem_reclaim_and_charge (size_t bytes, size_t room)
     {
       return false;
     }
+  const size_t withhold = shmem_get_withheld_bytes ();
   for (int round = 0; round < SHMEM_EVICT_ROUNDS; round++)
     {
-      if (limit > 0U && !shmem_request_can_fit (bytes + room, limit))
+      /* the reserves stay free: without them no round would help, and each costs the caches of others. The claim of the
+       * DBA below still gets its turn. */
+      if (limit > 0U && !shmem_request_can_fit (bytes + room, (limit > withhold) ? (limit - withhold) : limit))
 	{
 	  break;
 	}
