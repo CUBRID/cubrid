@@ -59,7 +59,9 @@
  * refused and left where they are, since there is nothing to release.
  *
  * The callers are C code, so no std::bad_alloc may leave an entry point. Without
- * memory it fails like at the node limit, and the trace comes out short.
+ * memory it fails like at the node limit, and the trace comes out short. That is
+ * only when the system has none: as for the text of a trace, nothing here is
+ * refused at shared_memory_limit (json_never_refused_scope).
  */
 
 namespace
@@ -149,7 +151,8 @@ namespace
   struct json_arena
   {
     pool_type pool;
-    cubmem::vector<node_impl *> nodes { shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR) };
+    /* in small blocks: one of 1 MiB can be refused at shared_memory_limit */
+    cubmem::deque<node_impl *> nodes { shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR) };
     long owned = 0;
 
     ~json_arena ()
@@ -186,6 +189,7 @@ namespace
   arena_get ()
   {
     /* one pool per thread, released when the thread ends */
+    json_never_refused_scope scope;
     thread_local json_arena arena;
     return &arena;
   }
@@ -215,8 +219,10 @@ namespace
     node_impl *n = NULL;
     try
       {
-	a->nodes.reserve (a->nodes.size () < a->nodes.capacity () ? 0 : 2 * a->nodes.size () + 16);
+	/* its place first; a NULL that stays there is harmless */
+	a->nodes.push_back (NULL);
 	n = shmem_new_unlimited (SHMEM_ID_QUERY_MGR, node_impl);
+	a->nodes.back () = n;
       }
     catch (const std::bad_alloc &)
       {
@@ -235,7 +241,6 @@ namespace
     n->arena = a;
     n->is_owned_by_caller = true;
     n->index = NULL;
-    a->nodes.push_back (n);
     a->owned++;
     return n;
   }
@@ -530,6 +535,7 @@ trace_json_string (const char *value)
     }
   try
     {
+      json_never_refused_scope scope;
       n->own.SetString (value, (rapidjson::SizeType) strlen (value), n->arena->pool);
     }
   catch (const std::bad_alloc &)
@@ -642,6 +648,7 @@ trace_json_object_set_new (trace_json_t *object, const char *key, trace_json_t *
   pool_type &pool = o->arena->pool;
   try
     {
+      json_never_refused_scope scope;
       rapidjson::Value k (key, (rapidjson::SizeType) len, pool);
       container->AddMember (k, *v->value (), pool);
     }
@@ -721,6 +728,7 @@ trace_json_array_append_new (trace_json_t *array, trace_json_t *value)
 
   try
     {
+      json_never_refused_scope scope;
       container->PushBack (*v->value (), a->arena->pool);
     }
   catch (const std::bad_alloc &)
@@ -770,6 +778,7 @@ trace_json_dumps (const trace_json_t *node)
 
   try
     {
+      json_never_refused_scope scope;
       rapidjson::StringBuffer sb;
       // *INDENT-OFF*
       rapidjson::PrettyWriter<rapidjson::StringBuffer> writer (sb);
@@ -782,7 +791,14 @@ trace_json_dumps (const trace_json_t *node)
 	  return NULL;
 	}
 
-      return shmem_strdup_unlimited (SHMEM_ID_PERFMON, sb.GetString ());
+      const char *text = sb.GetString ();
+      const size_t size = sb.GetSize () + 1;
+      char *str = (char *) shmem_alloc_never_refused (SHMEM_ID_PERFMON, size);
+      if (str != NULL)
+	{
+	  memcpy (str, text, size);
+	}
+      return str;
     }
   catch (const std::bad_alloc &)
     {
@@ -809,6 +825,7 @@ trace_json_loads (const char *text)
       return NULL;
     }
 
+  json_never_refused_scope scope;
   bool is_depth_ok = false;
   try
     {

@@ -3915,6 +3915,7 @@ session_get_trace_stats (THREAD_ENTRY * thread_p, DB_VALUE * result)
   FILE *fp;
   trace_json_t *plan, *xasl, *stats;
   DB_VALUE temp_result;
+  int error = NO_ERROR;
 
   state_p = session_get_session_state (thread_p);
   if (state_p == NULL)
@@ -4032,7 +4033,7 @@ session_get_trace_stats (THREAD_ENTRY * thread_p, DB_VALUE * result)
     {
       db_make_string (&temp_result, trace_str);
       cubmem::no_refusal scope (strlen (trace_str) + 1);
-      pr_clone_value (&temp_result, result);
+      error = pr_clone_value (&temp_result, result);
       if (state_p->trace_format == QUERY_TRACE_JSON)
 	{
 	  trace_json_free_string (trace_str);
@@ -4046,7 +4047,14 @@ session_get_trace_stats (THREAD_ENTRY * thread_p, DB_VALUE * result)
     }
   else
     {
+      /* there is a trace, but no memory for its text */
+      error = cubmem::ensure_out_of_memory_error ();
+    }
+
+  if (error != NO_ERROR)
+    {
       db_make_null (result);
+      return error;
     }
 
   thread_set_clear_trace (thread_p, true);

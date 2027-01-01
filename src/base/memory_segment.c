@@ -10360,6 +10360,13 @@ shmem_heap_realloc_limited (shmem_id_t id, void *ptr, size_t new_size)
   return shmem_realloc_by_ptr_ex (&g_shared_heaps[id], ptr, new_size, SHMEM_LIMIT_LIMITED);
 }
 
+void *
+shmem_heap_realloc_never_refused (shmem_id_t id, void *ptr, size_t new_size)
+{
+  assert ((unsigned) id < (unsigned) SHMEM_ID_COUNT);
+  return shmem_realloc_by_ptr_ex (&g_shared_heaps[id], ptr, new_size, SHMEM_LIMIT_NEVER_REFUSED);
+}
+
 char *
 shmem_heap_strdup_limited (shmem_id_t id, const char *str)
 {

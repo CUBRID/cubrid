@@ -73,6 +73,21 @@ class json_request_scope
     bool m_save;
 };
 
+// While it lives, shared_memory_limit does not refuse what this thread takes from CrtAllocator. The blocks are shared ones as
+// without it: they can be freed or grown at any time. For a trace, which would come out short without an error.
+class json_never_refused_scope
+{
+  public:
+    json_never_refused_scope ();
+    ~json_never_refused_scope ();
+
+    json_never_refused_scope (const json_never_refused_scope &) = delete;
+    json_never_refused_scope &operator= (const json_never_refused_scope &) = delete;
+
+  private:
+    bool m_save;
+};
+
 // rapidjson creates the allocator objects of a document with new. Those of a type that takes private memory
 // (db_json_allocator.hpp) are private too.
 template <typename T>
@@ -119,6 +134,12 @@ class json_request_scope
 {
   public:
     json_request_scope () {}
+};
+
+class json_never_refused_scope
+{
+  public:
+    json_never_refused_scope () {}
 };
 
 #define RAPIDJSON_MALLOC(size) json_check_memory (malloc (size), size)
