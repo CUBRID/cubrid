@@ -565,8 +565,8 @@ namespace
   log_prior_chunk_open (THREAD_ENTRY *thread_p, int size_class, log_prior_no_memory no_memory, bool is_critical,
 			bool &is_spare)
   {
-    /* a large chunk was set aside for this very record */
-    log_prior_chunk *chunk = (size_class > 0) ? log_prior_chunk_take_reserved (thread_p, size_class) : NULL;
+    /* What was set aside comes first: a commit has all its chunks, and each new one can wait for an eviction. */
+    log_prior_chunk *chunk = log_prior_chunk_take_reserved (thread_p, size_class);
 
     if (chunk == NULL)
       {
@@ -575,15 +575,11 @@ namespace
       }
     if (chunk == NULL)
       {
-	if (size_class == 0)
-	  {
-	    chunk = log_prior_chunk_take_reserved (thread_p, size_class);
-	  }
-	if (chunk == NULL && no_memory == LOG_PRIOR_WAIT_OR_FAIL)
+	if (no_memory == LOG_PRIOR_WAIT_OR_FAIL)
 	  {
 	    chunk = log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_FAIL, NULL, is_critical);
 	  }
-	else if (chunk == NULL && no_memory == LOG_PRIOR_WAIT_OR_STOP)
+	else if (no_memory == LOG_PRIOR_WAIT_OR_STOP)
 	  {
 #if !defined (NDEBUG)
 	    log_prior_check_can_drain (thread_p);
