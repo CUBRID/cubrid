@@ -38,6 +38,7 @@
 
 #include "dbi.h"
 #include "cm_execute_sa.h"
+#include "error_manager.h"
 
 #define MSGFMT	"%s:%s\n"
 
@@ -74,6 +75,15 @@ main (int argc, char *argv[])
   passwd = argv[3];
   outfile = argv[4];
   errfile = argv[5];
+
+  /*
+   * An error can be set before db_restart () initializes the error module.
+   * Pass no file name, so that db_restart () initializes it again with the log file in the system parameters.
+   */
+  if (er_init (NULL, ER_NEVER_EXIT) != NO_ERROR)
+    {
+      return 1;
+    }
 
   db_login (uid, passwd);
   if (db_restart (argv[0], 0, dbname) < 0)
