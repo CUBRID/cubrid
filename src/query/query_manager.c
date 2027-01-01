@@ -1546,7 +1546,7 @@ qmgr_make_values_null (DB_VALUE * values, int count)
  *   value (workmem_set_no_memory ()), has its error, whatever error came after it: a statement told to stop is "interrupted"
  *   then, and the NULL of a refused value may fail in a NOT NULL column
  */
-static void
+void
 qmgr_set_error_of_memory_limit (THREAD_ENTRY * thread_p, const workmem_query_account_t * acc)
 {
   if (!workmem_account_ends_statement (acc))

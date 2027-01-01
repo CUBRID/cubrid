@@ -50,6 +50,7 @@
 #include "partition_sr.h"
 #include "porting_inline.hpp"
 #include "query_executor.h"
+#include "query_manager.h"
 #include "query_opfunc.h"
 #include "server_support.h"
 #if defined (SERVER_MODE)
@@ -1387,6 +1388,8 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
     qctx_hid = workmem_qctx_to_heap_id (qctx);
   }
   sort_args->qctx = qctx;
+  /* the interrupt checks find through it that work_memory_limit ends this statement */
+  workmem_worker_guard account_guard (thread_p->private_heap_id, workmem_qctx_get_account (qctx));
 #endif /* SERVER_MODE */
   sort_args->qctx_hid = qctx_hid;
   load_args->qctx_hid = qctx_hid;
@@ -1811,6 +1814,7 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
 #if defined (SERVER_MODE)
   if (qctx != NULL)
     {
+      account_guard.release ();
       workmem_qctx_detach (qctx);
       workmem_qctx_destroy (qctx, false);
     }
@@ -1819,6 +1823,12 @@ xbtree_load_index (THREAD_ENTRY * thread_p, BTID * btid, const char *bt_name, TP
   return btid;
 
 error:
+
+#if defined (SERVER_MODE)
+  /* "interrupted" when the build was told to stop for work_memory_limit */
+  qmgr_set_error_of_memory_limit (thread_p, workmem_qctx_get_account (qctx));
+  account_guard.release ();
+#endif
 
   if (er_errid () == NO_ERROR)
     {
@@ -7981,6 +7991,8 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
   workmem_qctx_attach (qctx);
   HL_HEAPID qctx_hid = workmem_qctx_to_heap_id (qctx);
   load_context.m_qctx = qctx;
+  /* as in xbtree_load_index () */
+  workmem_worker_guard account_guard (thread_p->private_heap_id, workmem_qctx_get_account (qctx));
 #else
   HL_HEAPID qctx_hid = 0;
 #endif
@@ -8211,6 +8223,12 @@ online_index_builder (THREAD_ENTRY * thread_p, BTID_INT * btid_int, HFID * hfids
 #if defined (SERVER_MODE)
   assert (load_context.m_active_workers.load (std::memory_order_acquire) == 0);
   load_task.reset ();
+  if (ret != NO_ERROR && workmem_account_ends_statement (workmem_qctx_get_account (qctx)))
+    {
+      qmgr_set_error_of_memory_limit (thread_p, workmem_qctx_get_account (qctx));
+      ret = ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  account_guard.release ();
   workmem_qctx_detach (qctx);
   workmem_qctx_destroy (qctx, ret != NO_ERROR);
 #else

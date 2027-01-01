@@ -11682,6 +11682,8 @@ struct heap_capacity_worker_arg
 static void
 heap_capacity_parallel_worker (cubthread::entry & thread_ref, HEAP_CAPACITY_WORKER_ARG * arg)
 {
+  workmem_worker_guard mem_guard (thread_ref.private_heap_id,
+				  workmem_heap_get_account (arg->main_thread_p->private_heap_id));
   FILE_PARTIAL_SECTOR ps;
   int error_code;
 

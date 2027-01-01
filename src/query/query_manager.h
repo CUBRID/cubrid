@@ -190,6 +190,7 @@ extern bool qmgr_is_query_interrupted (THREAD_ENTRY * thread_p, QUERY_ID query_i
 #endif /* SERVER_MODE */
 
 extern void qmgr_set_query_error (THREAD_ENTRY * thread_p, QUERY_ID query_id);
+extern void qmgr_set_error_of_memory_limit (THREAD_ENTRY * thread_p, const workmem_query_account_t * acc);
 extern void qmgr_setup_empty_list_file (char *page_buf);
 extern int qmgr_get_key_buffer_pages (void);
 extern int qmgr_get_sql_id (THREAD_ENTRY * thread_p, char **sql_id_buf, char *query, size_t sql_len);
