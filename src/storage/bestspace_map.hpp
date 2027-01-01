@@ -38,6 +38,11 @@
 
 namespace cubstorage
 {
+  // the bytes of all bestspaces of the server, with their shards and maps. No statement holds them: like the plan cache
+  // they are set aside from the memory of the statements (work_memory.c)
+  void bestspace_count_bytes (std::int64_t delta);
+  std::int64_t bestspace_get_total_bytes ();
+
   // the persisted image of one sector (40 bytes in a map page or in the heap header)
   struct bestspace_map_entry
   {

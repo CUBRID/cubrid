@@ -1512,6 +1512,18 @@ namespace cubstorage
     return get_shard (0) != nullptr;
   }
 
+  std::size_t
+  bestspace::get_memory_size () const
+  {
+    std::size_t size = sizeof (bestspace);
+
+    for (std::size_t i = 0; i < m_num_shards; i++)
+      {
+	size += get_shard (i) != nullptr ? sizeof (shard) : 0;
+      }
+    return size;
+  }
+
   bestspace::shard *
   bestspace::create_shard ()
   {
@@ -1564,6 +1576,7 @@ namespace cubstorage
 	destroy_shard (made);
 	return expected;
       }
+    bestspace_count_bytes (sizeof (shard));
     return made;
   }
 
@@ -2174,6 +2187,7 @@ namespace cubstorage
 	shmem_free_and_init (node);
 	return nullptr;
       }
+    bestspace_count_bytes (static_cast<std::int64_t> (node->entry->get_memory_size ()));
 
     std::lock_guard<std::mutex> lock (m_mutex);
     if (m_cache_count == 0)
@@ -2669,6 +2683,7 @@ namespace cubstorage
   void
   bestspace_registry::destroy_entry (registry_entry *entry)
   {
+    bestspace_count_bytes (-static_cast<std::int64_t> (entry->entry->get_memory_size ()));
     entry->entry->~bestspace ();
     shmem_free_and_init (entry->entry);
     shmem_free_and_init (entry);

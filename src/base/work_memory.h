@@ -70,6 +70,7 @@ extern void shmem_evict_start (void);
 extern void shmem_evict_stop (void);
 #endif
 extern void workmem_refresh_config (void);
+extern void workmem_check_bestspaces (void);
 extern workmem_policy_t workmem_get_policy (void);
 extern size_t workmem_get_target_bytes (void);
 

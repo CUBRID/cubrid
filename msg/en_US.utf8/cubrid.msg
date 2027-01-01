@@ -1612,7 +1612,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1455 The stored DEFAULT expression of "%1$s" cannot be restored.
 
-1456 The limit of the memory that statements use (work_memory_limit) is %1$zu bytes. The page buffer (data_buffer_size), the log buffer (log_buffer_size), the double write buffer (double_write_buffer_size), and the shared memory budget (shared_memory_limit) leave %2$zu of %3$zu bytes of memory for them. A statement that exceeds a small limit ends with an error, and a limit above what is left can exhaust the memory: lower those parameters, or set work_memory_limit.
+1456 The limit of the memory that statements use (work_memory_limit) is %1$zu bytes. The page buffer (data_buffer_size), the log buffer (log_buffer_size), and the shared memory (shared_memory_limit and double_write_buffer_size, or the plan cache, max_plan_cache_entries, when shared_memory_limit is not set) leave %2$zu of %3$zu bytes of memory for them. A statement that exceeds a small limit ends with an error, and a limit above what is left can exhaust the memory: lower those parameters, or set work_memory_limit.
 
 1457 Package "%1$s" already exists.
 1458 Package Body "%1$s" already exists.

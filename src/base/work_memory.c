@@ -37,6 +37,7 @@
 #include "cgroup.hpp"
 #include "system_parameter.h"
 #include "storage_common.h"
+#include "bestspace_map.hpp"
 #include "error_manager.h"
 #include "xasl_cache.h"
 #if defined (SERVER_MODE) || defined (SA_MODE)
@@ -74,6 +75,7 @@
 /* A buffer that fills is counted up to so far ahead at each end. shortcut: when the system gives a huge page for a first write,
  * it takes up to 2 MB there before they are counted; make this 2 MB, on 2 MB addresses, if that ever matters. */
 #define WORKMEM_BUF_STEP	((size_t) 512U * 1024U)
+#define WORKMEM_BESTSPACE_STEPS	64	/* a change of the bestspaces below 1/64 of the memory there is moves no limit */
 #define WORKMEM_BOUND_ROUNDS	8	/* of one maker of the bound */
 #define WORKMEM_BOUND_UNTUN_DRIFT   ((int64_t) 1U * 1024U * 1024U)	/* recompute bound on 1 MiB untunable drift */
 
@@ -85,9 +87,11 @@ struct alignas (64) wm_config_line
   bool initialized;
   bool shmem_initialized;
   bool did_crash_recovery;
+  int64_t bestspace_bytes;	/* what the limits have set aside for the bestspaces */
+  int64_t bestspace_step;	/* the limits are computed again when these bytes have moved so far */
 };
 
-static wm_config_line g_wm_cfg = { 256ULL * 1024ULL * 1024ULL, WORKMEM_POLICY_AUTO, false, false, false };
+static wm_config_line g_wm_cfg = { 256ULL * 1024ULL * 1024ULL, WORKMEM_POLICY_AUTO, false, false, false, 0, 0 };
 
 /* Lock-free workarea reservation counters (co-located on one 64B line since updated together) */
 struct alignas (64) wm_grant_line
@@ -190,6 +194,16 @@ workmem_measure_boot_shared_bytes (void)
   return (total > 0) ? (size_t) total : 0U;
 }
 
+/* Only an explicit positive shared_memory_limit is a limit. */
+static bool
+workmem_has_shared_limit (void)
+{
+  UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
+
+  return !prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
+    && cfg_shared_limit > 0ULL && cfg_shared_limit != PRM_SHARED_MEMORY_LIMIT_UNLIMITED;
+}
+
 /*
  * workmem_compute_shared_budget () - fixed two-space split between shared_memory_limit and work memory
  */
@@ -197,9 +211,7 @@ static size_t
 workmem_compute_shared_budget (uint64_t non_buf_ram, size_t min_required, size_t * shared_limit_out, bool * hard_out)
 {
   UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
-  /* Only an explicit positive value enforces a hard limit; -1, 0, and default all use the computed soft goal. */
-  bool is_hard = !prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
-    && cfg_shared_limit > 0ULL && cfg_shared_limit != PRM_SHARED_MEMORY_LIMIT_UNLIMITED;
+  bool is_hard = workmem_has_shared_limit ();	/* -1, 0, and default all use the computed soft goal */
   uint64_t plan_cap = MIN ((uint64_t) xcache_get_max_memory_size (), non_buf_ram / 2U);
   uint64_t free_room = MAX (WORKMEM_SHARED_MIN_FREE_ROOM, non_buf_ram / 20U);
 
@@ -225,14 +237,42 @@ workmem_compute_shared_budget (uint64_t non_buf_ram, size_t min_required, size_t
 }
 
 /*
- * workmem_detect_available_ram () - work space derived solely from R minus the fixed shared budget
+ * workmem_detect_available_ram () - the memory for statements: what the buffers and the shared memory leave
  *   return: at least WORKMEM_MIN_AVAIL_RAM
+ *   total(out): the RAM, or the limit of the container
+ *   left(out): what is left indeed, 0 when the others take it all
+ *   is_reduced(out): whether less is left than the floor, or the plan cache may take more than half of it
+ *
+ * Note: With shared_memory_limit, the shared memory has that much. Without it nothing holds the shared memory to an
+ *	 amount, and only what is known to grow is set aside: the bestspaces as they are now, and the plan cache up to
+ *	 its limit.
  */
 static size_t
 workmem_detect_available_ram (size_t * total, size_t * left, bool * is_reduced)
 {
   uint64_t eff_bytes = 0ULL;
   uint64_t non_buf_ram = workmem_detect_non_buffer_ram (&eff_bytes);
+
+  if (!workmem_has_shared_limit ())
+    {
+      int data_buf_pages = prm_get_integer_value (PRM_ID_PAGE_BUFFER_SIZE);
+      int log_buf_pages = prm_get_integer_value (PRM_ID_LOG_BUFFER_SIZE);
+      int64_t bestspace_bytes = MAX (cubstorage::bestspace_get_total_bytes (), 0);
+      uint64_t set_aside = (uint64_t) MAX (data_buf_pages, 0) * IO_PAGESIZE
+	+ (uint64_t) MAX (log_buf_pages, 0) * LOG_PAGESIZE + (uint64_t) bestspace_bytes;
+      uint64_t avail = (eff_bytes > set_aside + WORKMEM_MIN_AVAIL_RAM)
+	? (eff_bytes - set_aside) : WORKMEM_MIN_AVAIL_RAM;
+      /* At most half for the plan cache: its limit assumes entries far larger than most plans, and a large
+       * max_plan_cache_entries must not leave the statements without memory. */
+      uint64_t plan_cache_bytes = (uint64_t) xcache_get_max_memory_size ();
+
+      __atomic_store_n (&g_wm_cfg.bestspace_bytes, bestspace_bytes, __ATOMIC_RELAXED);
+      *total = (size_t) eff_bytes;
+      *left = (eff_bytes > set_aside + plan_cache_bytes) ? (size_t) (eff_bytes - set_aside - plan_cache_bytes) : 0U;
+      *is_reduced = *left < WORKMEM_MIN_AVAIL_RAM || plan_cache_bytes > avail / 2U;
+      return (size_t) MAX (avail - MIN (plan_cache_bytes, avail / 2U), WORKMEM_MIN_AVAIL_RAM);
+    }
+
   size_t min_required = shmem_get_min_required_bytes ();
   size_t shared_limit = 0U;
   size_t shared_budget = workmem_compute_shared_budget (non_buf_ram, min_required, &shared_limit, NULL);
@@ -334,6 +374,7 @@ workmem_apply_config (void)
   size_t total, left;
   bool is_reduced;
   size_t avail = workmem_detect_available_ram (&total, &left, &is_reduced);
+  __atomic_store_n (&g_wm_cfg.bestspace_step, (int64_t) (avail / WORKMEM_BESTSPACE_STEPS), __ATOMIC_RELAXED);
   UINT64 cfg_target = prm_get_bigint_value (PRM_ID_WORK_MEMORY_TARGET);
   UINT64 cfg_limit = prm_get_bigint_value (PRM_ID_WORK_MEMORY_LIMIT);
   int cfg_policy = prm_get_integer_value (PRM_ID_WORK_MEMORY_POLICY);
@@ -407,6 +448,23 @@ workmem_refresh_config (void)
   pthread_mutex_unlock (&g_wm_config_mutex);
 }
 
+/*
+ * workmem_check_bestspaces () - compute the limits again when the bestspaces have grown or shrunk by a step
+ *
+ * Note: Once a second by the daemon. Who loads a table or adds pages to it only counts: it may hold a latch or a mutex.
+ *	 With shared_memory_limit the bestspaces are in the share of the shared memory and move nothing.
+ */
+void
+workmem_check_bestspaces (void)
+{
+  int64_t moved =
+    cubstorage::bestspace_get_total_bytes () - __atomic_load_n (&g_wm_cfg.bestspace_bytes, __ATOMIC_RELAXED);
+  if (llabs (moved) > __atomic_load_n (&g_wm_cfg.bestspace_step, __ATOMIC_RELAXED) && !workmem_has_shared_limit ())
+    {
+      workmem_refresh_config ();
+    }
+}
+
 /* Record that this boot ran crash recovery so shmem_initialize() never refuses startup over the limit. */
 void
 workmem_note_crash_recovery (void)
@@ -437,8 +495,7 @@ shmem_initialize (void)
       size_t reserve = base_reserve + dba_reserve + rv_reserve;
       size_t fixed = (min_required > reserve) ? (min_required - reserve) : 0U;
       UINT64 cfg_shared_limit = prm_get_bigint_value (PRM_ID_SHARED_MEMORY_LIMIT);
-      bool is_hard = !prm_is_default_val_used (PRM_ID_SHARED_MEMORY_LIMIT)
-	&& cfg_shared_limit > 0ULL && cfg_shared_limit != PRM_SHARED_MEMORY_LIMIT_UNLIMITED;
+      bool is_hard = workmem_has_shared_limit ();
       UINT64 effective_limit = cfg_shared_limit;
       size_t shared_limit = 0U;
 

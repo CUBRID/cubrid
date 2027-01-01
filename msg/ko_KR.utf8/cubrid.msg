@@ -1610,7 +1610,7 @@ $ LOADDB
 
 1455 "%1$s"의 저장된 DEFAULT 식을 복원할 수 없습니다.
 
-1456 질의가 쓰는 메모리의 한도(work_memory_limit)는 %1$zu 바이트입니다. 페이지 버퍼(data_buffer_size), 로그 버퍼(log_buffer_size), 이중 쓰기 버퍼(double_write_buffer_size), 공유 메모리 한도(shared_memory_limit)를 빼면 전체 %3$zu 바이트 중 %2$zu 바이트가 남습니다. 한도가 작으면 한도를 넘은 질의가 오류로 끝나고, 한도가 남은 메모리보다 크면 메모리가 부족해질 수 있으므로 위 파라미터를 줄이거나 work_memory_limit을 설정하십시오.
+1456 질의가 쓰는 메모리의 한도(work_memory_limit)는 %1$zu 바이트입니다. 페이지 버퍼(data_buffer_size), 로그 버퍼(log_buffer_size), 공유 메모리(shared_memory_limit과 double_write_buffer_size. shared_memory_limit을 설정하지 않으면 플랜 캐시 max_plan_cache_entries)를 빼면 전체 %3$zu 바이트 중 %2$zu 바이트가 남습니다. 한도가 작으면 한도를 넘은 질의가 오류로 끝나고, 한도가 남은 메모리보다 크면 메모리가 부족해질 수 있으므로 위 파라미터를 줄이거나 work_memory_limit을 설정하십시오.
 
 1457 패키지 '%1$s' 가 이미 존재합니다.
 1458 패키지 바디 '%1$s' 가 이미 존재합니다.

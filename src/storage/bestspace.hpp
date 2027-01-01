@@ -339,6 +339,8 @@ namespace cubstorage
       ~bestspace ();
       // false: no memory for the first shard, the bestspace cannot be used
       bool has_first_shard () const;
+      // the bytes of this object and its shards; the map counts itself
+      std::size_t get_memory_size () const;
 
       int find (cubthread::entry &thread_ref, OID *class_oid, HFID *hfid, std::uint16_t size, bool is_newrec,
 		PGBUF_WATCHER &page_watcher);

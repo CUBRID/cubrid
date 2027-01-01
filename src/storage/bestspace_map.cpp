@@ -39,6 +39,9 @@ namespace cubstorage
 {
   namespace
   {
+    // written when a table is loaded or its map grows, read once a second; on a line of its own
+    alignas (64) std::atomic<std::int64_t> bestspace_total_bytes (0);
+
     constexpr std::uint64_t ALL_NOT_DATA = 0xEEEEEEEEEEEEEEEEULL;
     constexpr std::uint64_t ALL_UNVERIFIED = 0xFFFFFFFFFFFFFFFFULL;
 
@@ -137,6 +140,18 @@ namespace cubstorage
   // bestspace_map
   //////////////////////////////////////////////////////////////////////////
 
+  void
+  bestspace_count_bytes (std::int64_t delta)
+  {
+    bestspace_total_bytes.fetch_add (delta, std::memory_order_relaxed);
+  }
+
+  std::int64_t
+  bestspace_get_total_bytes ()
+  {
+    return bestspace_total_bytes.load (std::memory_order_relaxed);
+  }
+
   bestspace_map::bestspace_map ()
     : m_inline_persist_dirty (0)
     , m_root (nullptr)
@@ -178,10 +193,12 @@ namespace cubstorage
       }
     m_claim_floor.store (0);
     m_claim_floor_epoch.store (0);
+    bestspace_count_bytes (sizeof (bestspace_map));
   }
 
   bestspace_map::~bestspace_map ()
   {
+    bestspace_count_bytes (-static_cast<std::int64_t> (m_bytes.load (std::memory_order_relaxed)));
     free_tree (m_root.load ());
     free_radix (m_radix.load (), 0);
     bsmap_free (m_spare.mid);
@@ -1951,6 +1968,7 @@ namespace cubstorage
   bestspace_map::count_bytes (std::size_t bytes)
   {
     m_bytes.fetch_add (bytes, std::memory_order_relaxed);
+    bestspace_count_bytes (static_cast<std::int64_t> (bytes));
   }
 
   void

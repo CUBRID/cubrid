@@ -889,6 +889,7 @@ session_control_daemon_execute (cubthread::entry & thread_ref)
     }
 
   session_drain_workmem_kills (&thread_ref);
+  workmem_check_bestspaces ();
   workmem_periodic_check ();
   if (++log_chunk_ticks >= LOG_CHUNK_TRIM_TICKS || workmem_is_under_pressure ())
     {
