@@ -4187,6 +4187,12 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
       number =
 	heap_get_referenced_by (thread_p, &class_oid, &lockset->objects[ref_num].oid, &peek_recdes, &oid_list_size,
 				&oid_list);
+      if (number < 0 && quit_on_errors && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* a large list can be refused at shared_memory_limit: without it the client would miss objects unseen */
+	  (void) heap_scancache_end (thread_p, &scan_cache);
+	  goto error;
+	}
       if (number <= 0)
 	{
 	  continue;
