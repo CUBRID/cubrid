@@ -291,7 +291,8 @@ namespace cubpl
 	m_error_message = error_msg;
       }
 
-      pl_str get_error_message ()
+      /* no copy: a large message could be refused, and the callers are C code (see cubpl::executor::execute ()) */
+      const pl_str &get_error_message ()
       {
 	if (m_error_message.empty () && er_errid () != NO_ERROR)
 	  {

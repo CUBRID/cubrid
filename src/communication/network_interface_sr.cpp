@@ -13637,7 +13637,7 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
       cubmem::string err_msg (cubmem::req_heap_id (SHMEM_ID_COMM_BUF));
       if (executor.get_stack ())
 	{
-	  const cubpl::pl_str stack_err = executor.get_stack ()->get_error_message ();
+	  const cubpl::pl_str &stack_err = executor.get_stack ()->get_error_message ();
 	  err_msg.assign (stack_err.data (), stack_err.size ());
 	}
       if (err_msg.empty () && error_code != ER_SP_EXECUTE_ERROR)
