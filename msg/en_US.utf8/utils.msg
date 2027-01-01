@@ -1416,6 +1416,8 @@ valid option:\n\
     -n, --top=N               number of top sessions and queries to display (default: 50)\n\
     -b, --bytes               display memory sizes in raw bytes instead of MB/KB\n\
 \n\
+The options -n and -b have no effect while enable_memory_monitoring is on.\n\
+\n\
 Use the Tran column with 'cubrid tranlist' (Tran index) to find the running statement.\n
 
 $set 60 MSGCAT_UTIL_SET_CLEANFILEDB

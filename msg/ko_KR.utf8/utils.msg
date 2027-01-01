@@ -1401,6 +1401,8 @@ memmon: 데이터베이스 서버의 메모리 사용량 정보를 제공합니�
     -n, --top=N               표시할 상위 세션 및 쿼리 수(기본값: 50)\n\
     -b, --bytes               메모리 크기를 MB/KB 대신 바이트 단위로 표시합니다.\n\
 \n\
+enable_memory_monitoring이 켜져 있으면 -n과 -b 옵션은 효과가 없습니다.\n\
+\n\
 실행 중인 구문은 Tran 컬럼으로 'cubrid tranlist'(Tran index)에서 찾을 수 있습니다.\n
 
 $set 60 MSGCAT_UTIL_SET_CLEANFILEDB

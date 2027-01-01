@@ -418,9 +418,10 @@ retry:
     uint64_t tracked_shared = get_shmem_usage ();
     if (shared_live_sum > tracked_shared)
       {
-	uint64_t boot_untracked = shared_live_sum - tracked_shared;
-	server_info.stat_info.emplace_back ("shared/boot_untracked", boot_untracked);
-	server_info.total_mem_usage += boot_untracked;
+	/* taken before the monitor started, or by the allocations it does not count for a file, as the row locks */
+	uint64_t untracked = shared_live_sum - tracked_shared;
+	server_info.stat_info.emplace_back ("shared/untracked", untracked);
+	server_info.total_mem_usage += untracked;
 	server_info.num_stat++;
       }
 #endif
