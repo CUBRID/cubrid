@@ -335,6 +335,22 @@ namespace
     return chunk;
   }
 
+  /* No chunk came: name shared_memory_limit when that is the reason. */
+  void
+  log_prior_set_no_chunk_error (const char *file, int line, int size_class)
+  {
+    const size_t size = log_prior_chunk_bytes (size_class);
+
+#if defined (SERVER_MODE)
+    if (shmem_is_hard_limit () && shmem_get_held_bytes () + (int64_t) size > (int64_t) shmem_get_limit_bytes ())
+      {
+	shmem_set_limit_error (file, line, size);
+	return;
+      }
+#endif
+    er_set (ER_ERROR_SEVERITY, file, line, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
+  }
+
   /* A free chunk beyond n_spare, or a new one. NULL, without an error set, when the system has no memory. */
   log_prior_chunk *
   log_prior_chunk_get (int size_class, int n_spare)
@@ -499,12 +515,17 @@ namespace
     return NULL;
   }
 
-  /* A free chunk, a new one, or one that comes back after a short wait. NULL, without an error set, when there is none. */
+  /* A free chunk, a new one, or one that comes back after a short wait. NULL, without an error set, when there is none.
+   * bypass_limit: shared_memory_limit does not refuse it, only the system can. */
   log_prior_chunk *
-  log_prior_chunk_get_or_wait (THREAD_ENTRY *thread_p, int size_class)
+  log_prior_chunk_get_or_wait (THREAD_ENTRY *thread_p, int size_class, bool bypass_limit = false)
   {
     log_prior_chunk *chunk = log_prior_chunk_get (size_class, log_prior_spare_count (size_class));
 
+    if (chunk == NULL && bypass_limit)
+      {
+	chunk = log_prior_chunk_map (size_class, true);
+      }
     return (chunk != NULL) ? chunk : log_prior_chunk_wait (thread_p, size_class, LOG_PRIOR_DRAINS_TO_FAIL, NULL, false);
   }
 
@@ -589,7 +610,7 @@ namespace
 	  }
 	if (chunk == NULL)
 	  {
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
+	    log_prior_set_no_chunk_error (ARG_FILE_LINE, size_class);
 	    return NULL;
 	  }
       }
@@ -705,7 +726,7 @@ log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need)
 	    {
 	      /* one stays: the transaction rolls back now and writes its abort record last */
 	      log_prior_release_reserve (thread_p, true);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
+	      log_prior_set_no_chunk_error (ARG_FILE_LINE, size_class);
 	      return false;
 	    }
 	  chunk->next = thread_p->log_chunk_reserve;
@@ -721,11 +742,12 @@ log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need)
  * return: error code
  *
  *   length(in): of the undo; the redo of such a record is a part of a page
+ *   bypass_limit(in): shared_memory_limit does not refuse it
  *
  * NOTE: Called before the page is changed. A record of the common size needs no such call: the server keeps chunks for it.
  */
 int
-log_prior_reserve_record (THREAD_ENTRY *thread_p, int length)
+log_prior_reserve_record (THREAD_ENTRY *thread_p, int length, bool bypass_limit)
 {
   const int size_class = log_prior_size_class (log_prior_node_size (sizeof (LOG_REC_SYSOP_END), length,
 			 IO_MAX_PAGE_SIZE));
@@ -743,11 +765,11 @@ log_prior_reserve_record (THREAD_ENTRY *thread_p, int length)
 
   if (chunk == NULL)
     {
-      chunk = log_prior_chunk_get_or_wait (thread_p, size_class);
+      chunk = log_prior_chunk_get_or_wait (thread_p, size_class, bypass_limit);
     }
   if (chunk == NULL)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, log_prior_chunk_bytes (size_class));
+      log_prior_set_no_chunk_error (ARG_FILE_LINE, size_class);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   chunk->next = thread_p->log_chunk_reserve;
@@ -780,17 +802,18 @@ log_prior_release_reserve (THREAD_ENTRY *thread_p, bool keep_one)
 }
 
 char *
-log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size)
+log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size, bool bypass_limit)
 {
   size = DB_ALIGN (size, MAX_ALIGNMENT);
 
   if (list == NULL || (size_t) (list->end - list->pos) < size)
     {
       const int size_class = log_prior_size_class (size);
-      log_prior_chunk *chunk = log_prior_chunk_get_or_wait (thread_get_thread_entry_info (), size_class);
+      log_prior_chunk *chunk = log_prior_chunk_get_or_wait (thread_get_thread_entry_info (), size_class, bypass_limit);
 
       if (chunk == NULL)
 	{
+	  log_prior_set_no_chunk_error (ARG_FILE_LINE, size_class);
 	  return NULL;
 	}
       chunk->pos = (char *) chunk + LOG_PRIOR_CHUNK_HEAD;

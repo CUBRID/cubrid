@@ -291,9 +291,10 @@ extern void *shmem_heap_alloc_aligned_unlimited (shmem_id_t id, size_t alignment
  *   *_limited   : may refuse at the limit; the caller must handle NULL or error.
  *   *_unlimited : counted in held_bytes, wakes eviction, never refused below SHMEM_LARGE_REFUSE_THRESHOLD (1 MiB);
  *                 a single block >= 1 MiB is refused. Run `grep '_unlimited'` to find every open site.
- * One exception by name: shmem_heap_alloc_never_refused () takes a block of any size. It holds the request of a client
- * that has a transaction: refused there, the client would lose the connection and the transaction. The request itself is
- * refused after it, in net_server_request ().
+ * One exception by name: shmem_heap_alloc_never_refused () takes a block of any size. Two callers use it:
+ *   - the request of a client that has a transaction: refused there, the client would lose the connection and the
+ *     transaction. The request itself is refused after it, in net_server_request ().
+ *   - the replication records of serials and of statements: what they describe is done and is not rolled back.
  * Two callers are never refused, in either family and at any size (css_caller_is_never_refused ()): a thread that
  * serves no client, as nobody could take the error, and the log copier and the log applier, as a refused row would be
  * missing on the slave.
@@ -718,6 +719,7 @@ extern void *memseg_alloc_mmon (UINTPTR heap_id, size_t size, const char *file, 
 #define shmem_realloc_unlimited(id, p, sz) shmem_heap_realloc_unlimited ((id), (p), (sz))
 #define shmem_strdup_unlimited(id, s)      shmem_heap_strdup_unlimited ((id), (s))
 #endif /* WINDOWS */
+#define shmem_alloc_never_refused(id, size) shmem_heap_alloc_never_refused ((id), (size))
 #define shmem_alloc_limited(id, size)   shmem_heap_alloc_limited ((id), (size))
 #define shmem_calloc_limited(id, n, sz) shmem_heap_calloc_limited ((id), (n), (sz))
 #define shmem_realloc_limited(id, p, sz) shmem_heap_realloc_limited ((id), (p), (sz))
@@ -737,6 +739,7 @@ extern void *memseg_alloc_mmon (UINTPTR heap_id, size_t size, const char *file, 
 #define shmem_alloc_unlimited(id, size)    malloc (size)
 #define shmem_calloc_unlimited(id, n, sz)  calloc ((n), (sz))
 #define shmem_realloc_unlimited(id, p, sz) realloc ((p), (sz))
+#define shmem_alloc_never_refused(id, size) malloc (size)
 #define shmem_alloc_limited(id, size)   malloc (size)
 #define shmem_calloc_limited(id, n, sz) calloc ((n), (sz))
 #define shmem_realloc_limited(id, p, sz) realloc ((p), (sz))

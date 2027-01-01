@@ -146,7 +146,7 @@ bool log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need);
 void log_prior_release_reserve (THREAD_ENTRY *thread_p, bool keep_one);
 
 /* Memory of one owner in chunks of the same pool, given back as a whole. NULL with an error set without memory. */
-char *log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size);
+char *log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size, bool bypass_limit = false);
 void log_prior_chunk_list_free (log_prior_chunk *&list);
 
 /* The thread cuts no more nodes from its open chunk, if it has one. */

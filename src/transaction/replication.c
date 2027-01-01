@@ -59,8 +59,8 @@
 static const int REPL_LOG_INFO_ALLOC_SIZE = 100;
 
 #if defined(SERVER_MODE) || defined(SA_MODE)
-static int repl_log_info_alloc (LOG_TDES * tdes);
-static char *repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec);
+static int repl_log_info_alloc (LOG_TDES * tdes, bool never_refused);
+static char *repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec, bool never_refused);
 static void repl_free_data (LOG_REPL_RECORD * repl_rec);
 static bool repl_is_oos_item (LOG_RCVINDEX rcvindex);
 static void repl_oos_items_follow_row (LOG_TDES * tdes, int row_idx);
@@ -184,25 +184,31 @@ repl_schema_log_dump (FILE * fp, int length, void *data)
  * return: Error Code
  *
  *   tdes(in): transaction descriptor
+ *   never_refused(in): see repl_alloc_data ()
  *
  * NOTE: Called when the transaction logs its first change and whenever the array is full. It grows by half, so that a
  *	 long transaction does not copy it for every hundred rows.
  */
 static int
-repl_log_info_alloc (LOG_TDES * tdes)
+repl_log_info_alloc (LOG_TDES * tdes, bool never_refused)
 {
   int size = tdes->num_repl_records + MAX (REPL_LOG_INFO_ALLOC_SIZE, tdes->num_repl_records / 2);
+  size_t bytes = (size_t) size * DB_SIZEOF (LOG_REPL_RECORD);
   LOG_REPL_RECORD *records;
 
-  records =
-    (LOG_REPL_RECORD *) shmem_realloc_unlimited (SHMEM_ID_TRAN_TABLE, tdes->repl_records,
-						 size * DB_SIZEOF (LOG_REPL_RECORD));
+  records = (LOG_REPL_RECORD *) (never_refused ? shmem_alloc_never_refused (SHMEM_ID_TRAN_TABLE, bytes)
+				 : shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, bytes));
   if (records == NULL)
     {
-      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
-      return ER_REPL_ERROR;
+      shmem_set_alloc_error (ARG_FILE_LINE, bytes);
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
+  if (tdes->num_repl_records > 0)
+    {
+      memcpy (records, tdes->repl_records, tdes->num_repl_records * sizeof (LOG_REPL_RECORD));
+      shmem_free_and_init (tdes->repl_records);
+    }
   for (int i = tdes->num_repl_records; i < size; i++)
     {
       records[i].repl_data = NULL;
@@ -219,24 +225,36 @@ repl_log_info_alloc (LOG_TDES * tdes)
  *
  * return: NULL with an error set when there is none
  *
+ *   never_refused(in): shared_memory_limit does not refuse it. For the record of a serial, whose new value is logged
+ *		      redo-only and goes out whatever the caller does, and of a statement, which has run: without the
+ *		      record the change would be missing on the slave. The record of a row is refused: its statement
+ *		      fails and is rolled back.
+ *
  * NOTE: The first records of a transaction have blocks of their own. A transaction with more cuts them from chunks,
  *	 which leave no holes behind: tens of MB would stay with the server after a large one.
  */
 static char *
-repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec)
+repl_alloc_data (LOG_TDES * tdes, LOG_REPL_RECORD * repl_rec, bool never_refused)
 {
   repl_rec->is_in_chunk = tdes->cur_repl_record >= REPL_LOG_INFO_ALLOC_SIZE;
-  repl_rec->repl_data = (repl_rec->is_in_chunk ? log_prior_chunk_list_alloc (tdes->repl_chunks, repl_rec->length)
-			 : (char *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, repl_rec->length));
+  if (repl_rec->is_in_chunk)
+    {
+      repl_rec->repl_data = log_prior_chunk_list_alloc (tdes->repl_chunks, repl_rec->length, never_refused);
+    }
+  else
+    {
+      repl_rec->repl_data = (char *) (never_refused ? shmem_alloc_never_refused (SHMEM_ID_TRAN_TABLE, repl_rec->length)
+				      : shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, repl_rec->length));
+      if (repl_rec->repl_data == NULL)
+	{
+	  shmem_set_alloc_error (ARG_FILE_LINE, repl_rec->length);
+	}
+    }
   /* in a flush mark the log record is written at the end of the system operation, where nothing can fail */
   if (repl_rec->repl_data != NULL && tdes->fl_mark_repl_recidx != -1
-      && log_prior_reserve_record (NULL, repl_rec->length) != NO_ERROR)
+      && log_prior_reserve_record (NULL, repl_rec->length, never_refused) != NO_ERROR)
     {
       repl_free_data (repl_rec);
-    }
-  if (repl_rec->repl_data == NULL)
-    {
-      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_REPL_ERROR, 1, "can't allocate memory");
     }
   return repl_rec->repl_data;
 }
@@ -553,6 +571,7 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
   char *ptr;
   int error = NO_ERROR, strlen;
   bool is_oos_repl = REPL_IS_OOS_RCVINDEX (rcvindex);
+  bool is_serial = serial_issue || prior_dbvalue != NULL;
 
   assert (!is_oos_repl || oos_attrid != NULL_ATTRID);
   assert (!is_oos_repl || (prior_dbvalue == NULL && !serial_issue));
@@ -581,7 +600,7 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 
   /* check the replication log array status, if we need to alloc? */
   if ((REPL_LOG_IS_NOT_EXISTS (tran_index) || REPL_LOG_IS_FULL (tran_index))
-      && (error = repl_log_info_alloc (tdes)) != NO_ERROR)
+      && (error = repl_log_info_alloc (tdes, is_serial)) != NO_ERROR)
     {
       return error;
     }
@@ -678,11 +697,11 @@ repl_log_insert_internal (THREAD_ENTRY * thread_p, const OID * class_oid, const 
 	  repl_rec->length += 2 * OR_INT_SIZE;	/* metadata magic and target attrid */
 	}
 
-      ptr = repl_alloc_data (tdes, repl_rec);
+      ptr = repl_alloc_data (tdes, repl_rec, is_serial);
       if (ptr == NULL)
 	{
 	  shmem_free_and_init (class_name);
-	  return ER_REPL_ERROR;
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
 
       /* the alignment slack is read by an applier looking for the marker after a _db_serial key */
@@ -987,7 +1006,7 @@ repl_log_insert_statement (THREAD_ENTRY * thread_p, REPL_INFO_SBR * repl_info)
 
   /* check the replication log array status, if we need to alloc? */
   if ((REPL_LOG_IS_NOT_EXISTS (tran_index) || REPL_LOG_IS_FULL (tran_index))
-      && (error = repl_log_info_alloc (tdes)) != NO_ERROR)
+      && (error = repl_log_info_alloc (tdes, true)) != NO_ERROR)
     {
       return error;
     }
@@ -1007,10 +1026,10 @@ repl_log_insert_statement (THREAD_ENTRY * thread_p, REPL_INFO_SBR * repl_info)
 		      + or_packed_string_length (repl_info->db_user, &strlen3)
 		      + or_packed_string_length (repl_info->sys_prm_context, &strlen4));
 
-  ptr = repl_alloc_data (tdes, repl_rec);
+  ptr = repl_alloc_data (tdes, repl_rec, true);
   if (ptr == NULL)
     {
-      return ER_REPL_ERROR;
+      return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   ptr = or_pack_int (ptr, repl_info->statement_type);
   ptr = or_pack_string_with_length (ptr, repl_info->name, strlen1);
