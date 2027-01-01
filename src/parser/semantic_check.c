@@ -153,7 +153,7 @@ static bool pt_combine_compatible_info (PARSER_CONTEXT * parser, SEMAN_COMPATIBL
 					SEMAN_COMPATIBLE_INFO * cinfo2, PT_NODE * att1, PT_NODE * att2, int index);
 static bool pt_update_compatible_info (PARSER_CONTEXT * parser, SEMAN_COMPATIBLE_INFO * cinfo, PT_TYPE_ENUM common_type,
 				       SEMAN_COMPATIBLE_INFO * att1_info, SEMAN_COMPATIBLE_INFO * att2_info);
-static bool pt_fold_union_needs_derived (PT_NODE * union_node, PT_NODE * active);
+static bool pt_fold_union_needs_derived (PARSER_CONTEXT * parser, PT_NODE * union_node, PT_NODE * active);
 static bool pt_folds_without_distinct (PT_NODE * query);
 static PT_NODE *pt_set_operation_select_list (PARSER_CONTEXT * parser, PT_NODE * union_node, PT_NODE * first);
 static bool pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * order_by, PT_NODE * select_list,
@@ -21664,7 +21664,7 @@ pt_try_remove_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
       return;
     }
 
-  if (query->flag.do_not_replace_orderby && pt_is_single_tuple (parser, query))
+  if (query->node_type == PT_SELECT && query->flag.do_not_replace_orderby && pt_is_single_tuple (parser, query))
     {
       /* a view definition is stored as it is written: an ORDERBY_NUM () in an expression needs the clause, and an
        * aggregate function can be only there (pt_check_order_by ()) */
@@ -21961,7 +21961,7 @@ pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node)
        * outside them is left to the set operation, which reports it as when its empty operand is not constant
        * (pt_check_order_by ()). Beside the WITH clause of the set operation, an active node with INTO or FOR UPDATE
        * is not folded either, as before. */
-      if (PT_IS_QUERY_NODE_TYPE (active->node_type) && pt_fold_union_needs_derived (union_node, active))
+      if (PT_IS_QUERY_NODE_TYPE (active->node_type) && pt_fold_union_needs_derived (parser, union_node, active))
 	{
 	  select_list = pt_set_operation_select_list (parser, union_node, arg1);
 	  if (select_list == NULL)
@@ -21996,14 +21996,22 @@ pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node)
  * pt_fold_union_needs_derived - whether the operand a set operation folds to keeps clauses that those of the set
  *				  operation cannot join in its block
  *
- *  return : true when both have a WITH clause, or the operand has LIMIT and the set operation ORDER BY or LIMIT
+ *  return : true when both have a WITH clause, or the operand has LIMIT and the set operation ORDER BY or LIMIT, or both
+ *	     have an ORDER BY and that of the operand is stored in a view definition (pt_check_order_by ())
+ *  parser (in) :
  *  union_node (in) : the set operation
  *  active (in) : the operand it folds to
  */
 static bool
-pt_fold_union_needs_derived (PT_NODE * union_node, PT_NODE * active)
+pt_fold_union_needs_derived (PARSER_CONTEXT * parser, PT_NODE * union_node, PT_NODE * active)
 {
   if (active->info.query.with != NULL && union_node->info.query.with != NULL)
+    {
+      return true;
+    }
+
+  if (active->node_type == PT_SELECT && active->flag.do_not_replace_orderby && active->info.query.order_by != NULL
+      && union_node->info.query.order_by != NULL && pt_is_single_tuple (parser, active))
     {
       return true;
     }
@@ -22709,7 +22717,7 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 		       && pt_orderby_matches_select_list (parser, union_node->info.query.order_by, select_list, false)
 		       && pt_fold_union_collation (parser, active, empty_list, false, &cinfo, &cinfo_cnt));
       as_derived = (PT_IS_QUERY_NODE_TYPE (active->node_type)
-		    && (keep_distinct || pt_fold_union_needs_derived (union_node, active)));
+		    && (keep_distinct || pt_fold_union_needs_derived (parser, union_node, active)));
 
       if (cinfo != NULL)
 	{
