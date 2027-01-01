@@ -206,6 +206,17 @@ namespace cubscan
     }
 
     void
+    scanner::free_init ()
+    {
+      if (m_scan_cursor != NULL)
+	{
+	  m_specp->m_root_node->clear_iterators (true);
+	  shmem_delete_array (SHMEM_ID_XCACHE_META, m_scan_cursor);
+	  m_scan_cursor = NULL;
+	}
+    }
+
+    void
     scanner::clear (xasl_node *xasl_p, bool is_final, bool is_final_clear)
     {
       // columns should be released every time

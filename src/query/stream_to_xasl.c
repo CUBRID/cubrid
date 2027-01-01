@@ -1462,6 +1462,12 @@ stx_free_pl_sig_array (void *sig_array)
   shmem_delete (SHMEM_ID_PL_SERVER, (PL_SIGNATURE_ARRAY_TYPE *) sig_array);
 }
 
+static void
+stx_free_json_table_scan (void *scanner)
+{
+  ((JSON_TABLE_SCAN_ID *) scanner)->free_init ();
+}
+
 static PL_SIGNATURE_TYPE *
 stx_restore_pl_sig (THREAD_ENTRY * thread_p, char *ptr)
 {
@@ -6579,6 +6585,10 @@ stx_build_access_spec_type (THREAD_ENTRY * thread_p, char *ptr, ACCESS_SPEC_TYPE
       if (access_spec->s_id.s.jtid.init (access_spec->s.json_table_node) != NO_ERROR)
 	{
 	  stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+	  return NULL;
+	}
+      if (stx_own_part (thread_p, &access_spec->s_id.s.jtid, stx_free_json_table_scan) != NO_ERROR)
+	{
 	  return NULL;
 	}
     }
