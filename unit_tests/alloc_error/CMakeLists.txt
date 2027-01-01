@@ -16,8 +16,8 @@
 
 project (test_alloc_error)
 
-# alloc_error.hpp is header-only. The test defines its own er_set () to record what the helpers report, so it does
-# not link an engine library.
+# alloc_error.hpp is header-only. The test defines its own er_set () and er_errid () to record what the helpers
+# report, so it does not link an engine library.
 set (TEST_ALLOC_ERROR_SRC
   test_main.cpp
   test_alloc_error.cpp

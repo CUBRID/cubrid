@@ -44,6 +44,7 @@
 #include "storage_common.h"
 #include "log_manager.h"
 #include "scope_exit.hpp"
+#include "alloc_error.hpp"
 #include "thread_entry.hpp"
 
 #if defined(CUBRID_UNIT_TEST_ENABLED)
@@ -518,8 +519,8 @@ heap_oos_finalize_record (THREAD_ENTRY *thread_p, const OID *destination, RECDES
     }
   catch (const std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      (std::size_t) repr->n_variable * (sizeof (pending_value) + sizeof (oos_insert_request)));
+      (void) cubmem::ensure_out_of_memory_error ((std::size_t) repr->n_variable
+	  * (sizeof (pending_value) + sizeof (oos_insert_request)));
       error = ER_OUT_OF_VIRTUAL_MEMORY;
     }
   heap_classrepr_free_and_init (repr, &cache_index);
@@ -1207,7 +1208,7 @@ heap_oos_expand_record_with (const RECDES *src, const heap_oos_value_fetch &fetc
     }
   catch (const std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) src->length);
+      (void) cubmem::ensure_out_of_memory_error ((size_t) src->length);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
@@ -1302,7 +1303,7 @@ heap_record_replace_oos_oids (THREAD_ENTRY *thread_p, HEAP_GET_CONTEXT *context)
     }
   catch (std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) rec->length);
+      (void) cubmem::ensure_out_of_memory_error ((size_t) rec->length);
       return S_ERROR;
     }
 }
@@ -1617,8 +1618,7 @@ struct heap_oos_grouped_decoder
       }
     catch (std::bad_alloc &)
       {
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		(size_t) attr_info->num_values * sizeof (decoded_oos_attr));
+	(void) cubmem::ensure_out_of_memory_error ((size_t) attr_info->num_values * sizeof (decoded_oos_attr));
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
   }
@@ -1901,8 +1901,7 @@ heap_oos_collect_dropped_refs (HEAP_OPERATION_CONTEXT *context, const RECDES *ol
     }
   catch (std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-	      old_oos_refs.size () * sizeof (oos_chain_ref));
+      (void) cubmem::ensure_out_of_memory_error (old_oos_refs.size () * sizeof (oos_chain_ref));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   return NO_ERROR;
@@ -2076,7 +2075,7 @@ heap_oos_capture_supplemental_old_refs (THREAD_ENTRY *thread_p, const OID *owner
   catch (const std::bad_alloc &)
     {
       heap_oos_reset_supplemental_old_refs (thread_p);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, refs.size () * sizeof (oos_chain_ref));
+      (void) cubmem::ensure_out_of_memory_error (refs.size () * sizeof (oos_chain_ref));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   thread_p->supp_oos_old_owner = *owner_oid;
@@ -2152,7 +2151,7 @@ heap_oos_append_supplemental_lob_copy (THREAD_ENTRY *thread_p, const heap_oos_su
     }
   catch (const std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) header_size + DB_PAGESIZE);
+      (void) cubmem::ensure_out_of_memory_error ((size_t) header_size + DB_PAGESIZE);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
@@ -2220,7 +2219,7 @@ heap_oos_append_supplemental_copy (THREAD_ENTRY *thread_p, const heap_oos_supple
     }
   catch (const std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
+      (void) cubmem::ensure_out_of_memory_error ((size_t) length);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
@@ -2342,7 +2341,7 @@ heap_oos_append_supplemental_values (THREAD_ENTRY *thread_p, const OID *class_oi
     }
   catch (const std::bad_alloc &)
     {
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, ref_payload.size () + ref_entry_size);
+      (void) cubmem::ensure_out_of_memory_error (ref_payload.size () + ref_entry_size);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 

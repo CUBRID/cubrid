@@ -73,6 +73,7 @@ namespace cubmem
     er_set (ER_ERROR_SEVERITY, file, line, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
   }
 
+  /* keeps an ER_OUT_OF_VIRTUAL_MEMORY that the allocator set, as it may name the limit that was the reason */
   inline int
   ensure_out_of_memory_error (size_t size = 0, const char *file = CUBMEM_CALLER_FILE, int line = CUBMEM_CALLER_LINE)
   {
@@ -114,11 +115,11 @@ namespace cubmem
       }
     catch (const bad_block_alloc &e)
       {
-	set_out_of_memory_error (e.requested (), file, line);
+	(void) ensure_out_of_memory_error (e.requested (), file, line);
       }
     catch (const std::bad_alloc &)
       {
-	set_out_of_memory_error (size, file, line);
+	(void) ensure_out_of_memory_error (size, file, line);
       }
     catch (const std::length_error &)
       {

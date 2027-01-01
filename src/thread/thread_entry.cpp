@@ -37,6 +37,7 @@
 #include "page_buffer.h"
 #include "resource_tracker.hpp"
 #if defined (SERVER_MODE)
+#include "alloc_error.hpp"
 #include "concurrency_slot.hpp"
 #include "memory_private_allocator.hpp"
 #include "server_support.h"
@@ -519,7 +520,7 @@ namespace cubthread
   void
   on_bad_alloc_in_worker (entry *thread_p, const char *where) noexcept
   {
-    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+    (void) cubmem::ensure_out_of_memory_error ();
     int pg_holds = 0;
     int cs_holds = 0;
     int topop_last = -1;

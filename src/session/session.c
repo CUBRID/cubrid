@@ -70,6 +70,7 @@
 #include "internal_lob_stream_kind.h"
 #include "internal_lob_dml_session.hpp"
 #include "internal_lob_upload.hpp"
+#include "alloc_error.hpp"
 
 #include <openssl/crypto.h>
 
@@ -2683,7 +2684,7 @@ session_create_prepared_statement (THREAD_ENTRY * thread_p, char *name, char *al
       stmt_p->name = (char *) workmem_session_alloc (sheap, nlen);
       if (stmt_p->name == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, nlen);
+	  (void) cubmem::ensure_out_of_memory_error (nlen);
 	  err = ER_FAILED;
 	  goto error;
 	}
@@ -2695,7 +2696,7 @@ session_create_prepared_statement (THREAD_ENTRY * thread_p, char *name, char *al
       stmt_p->alias_print = (char *) workmem_session_alloc (sheap, alen);
       if (stmt_p->alias_print == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, alen);
+	  (void) cubmem::ensure_out_of_memory_error (alen);
 	  err = ER_FAILED;
 	  goto error;
 	}
@@ -2706,7 +2707,7 @@ session_create_prepared_statement (THREAD_ENTRY * thread_p, char *name, char *al
       stmt_p->info = (char *) workmem_session_alloc (sheap, (size_t) info_len);
       if (stmt_p->info == NULL)
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) info_len);
+	  (void) cubmem::ensure_out_of_memory_error ((size_t) info_len);
 	  err = ER_FAILED;
 	  goto error;
 	}
