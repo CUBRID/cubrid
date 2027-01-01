@@ -2137,6 +2137,15 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
       /* Send sizes of databuffer and copy area (descriptor + content) */
 
       send_size = locator_pack_lockset (lockset, first_call, false);
+      if (send_size == 0)
+	{
+	  /* no memory for it. With success alone the client would lose its connection, and this loop would not end */
+	  if (success == NO_ERROR)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	    }
+	  success = ER_FAILED;
+	}
 
       packed = lockset->packed;
       packed_size = lockset->packed_size;
@@ -2208,7 +2217,7 @@ slocator_fetch_lockset (THREAD_ENTRY *thread_p, unsigned int rid, char *request,
 	}
       first_call = false;
     }
-  while (copy_area && lockset
+  while (send_size > 0 && copy_area && lockset
 	 && ((lockset->num_classes_of_reqobjs > lockset->num_classes_of_reqobjs_processed)
 	     || (lockset->num_reqobjs > lockset->num_reqobjs_processed)));
   if (lockset)
@@ -9006,6 +9015,15 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
       /* Send sizes of databuffer and copy area (descriptor + content) */
 
       send_size = locator_pack_lockhint (lockhint, first_call);
+      if (send_size == 0)
+	{
+	  /* no memory for it. With success alone the client would lose its connection, and this loop would not end */
+	  if (success == NO_ERROR)
+	    {
+	      (void) return_error_to_client (thread_p, rid);
+	    }
+	  success = ER_FAILED;
+	}
 
       packed = lockhint->packed;
       packed_size = lockhint->packed_size;
@@ -9054,7 +9072,7 @@ slocator_fetch_lockhint_classes (THREAD_ENTRY *thread_p, unsigned int rid, char 
 	}
       first_call = false;
     }
-  while (copy_area && lockhint && ((lockhint->num_classes > lockhint->num_classes_processed)));
+  while (send_size > 0 && copy_area && lockhint && ((lockhint->num_classes > lockhint->num_classes_processed)));
 
   if (lockhint)
     {
