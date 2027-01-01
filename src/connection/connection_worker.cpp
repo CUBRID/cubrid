@@ -408,7 +408,7 @@ namespace cubconn::connection
 
 	  {
 	    scoped_conn_entry bind_conn (conn);
-	    copy = static_cast<std::byte *> (shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, available));
+	    copy = static_cast<std::byte *> (shmem_heap_alloc_never_refused (SHMEM_ID_COMM_BUF, available));
 	  }
 	  if (copy == nullptr)
 	    {
@@ -473,7 +473,7 @@ namespace cubconn::connection
 
 	{
 	  scoped_conn_entry bind_conn (conn);
-	  coalesced = static_cast<std::byte *> (shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, pending_size));
+	  coalesced = static_cast<std::byte *> (shmem_heap_alloc_never_refused (SHMEM_ID_COMM_BUF, pending_size));
 	}
 	if (coalesced == nullptr)
 	  {
