@@ -711,7 +711,11 @@ lf_freelist_alloc_block (LF_FREELIST * freelist)
   edesc = freelist->entry_desc;
 
   /* the error of a refusal goes when a part of the block is there */
-  er_stack_push ();
+  const bool has_er_ctx = er_has_error_context ();
+  if (has_er_ctx)
+    {
+      er_stack_push ();
+    }
 
   /* allocate a block */
   for (i = 0; i < freelist->block_size; i++)
@@ -726,7 +730,10 @@ lf_freelist_alloc_block (LF_FREELIST * freelist)
 	    }
 	  /* we use a decoy size since we don't know it */
 	  shmem_set_alloc_error (ARG_FILE_LINE, (size_t) 1);
-	  er_stack_pop_and_keep_error ();
+	  if (has_er_ctx)
+	    {
+	      er_stack_pop_and_keep_error ();
+	    }
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
 
@@ -741,7 +748,10 @@ lf_freelist_alloc_block (LF_FREELIST * freelist)
 	}
     }
 
-  er_stack_pop ();
+  if (has_er_ctx)
+    {
+      er_stack_pop ();
+    }
 
   /* append block to freelist */
   do
