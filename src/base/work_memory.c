@@ -73,7 +73,8 @@
 /* What shared_memory_limit must have above the memory of the started server. The lock table keeps what a large UPDATE
  * took, but leaves half of this: a new piece of the plan pool, an extent of its own and small growth must fit there. */
 #define WORKMEM_NEW_WORK_ROOM_BYTES ((size_t) (8U * 1024U * 1024U))
-#define WORKMEM_START_DRIFT_BYTES ((size_t) (1024U * 1024U))	/* the measured memory differs from start to start */
+#define WORKMEM_LOG_SPARE_BYTES ((size_t) (512U * 1024U))	/* LOG_PRIOR_SPARE_CHUNKS of the smallest size */
+#define WORKMEM_START_DRIFT_BYTES ((size_t) (4U * 1024U * 1024U))	/* the measured memory differs from start to start */
 #define WORKMEM_SET_USED_BATCH      ((int64_t) 4096)	/* flush delta to global/account atomics per 4 KiB */
 #define WORKMEM_MIN_RESERVE_STEP	((size_t) 256U * 1024U)
 /* A buffer that fills is counted up to so far ahead at each end. shortcut: when the system gives a huge page for a first write,
@@ -184,11 +185,15 @@ workmem_measure_boot_shared_bytes (void)
   total += (int64_t) shmem_get_fpcache_pool_bytes (&fp_free);
 #endif
 #if defined (SERVER_MODE) || defined (SA_MODE)
+  /* Of the chunks of log records only the spare ones that the pool always keeps. When vacuum has old work at the start,
+   * its records take some MB, which stay as free chunks for a while after the log flush. */
   size_t log_prior_free = 0;
-  total += (int64_t) log_prior_pool_get_bytes (log_prior_free) + (int64_t) log_prior_free;
+  int64_t log_prior_bytes = (int64_t) log_prior_pool_get_bytes (log_prior_free) + (int64_t) log_prior_free;
+  int64_t log_prior_kept = MIN (log_prior_bytes, (int64_t) WORKMEM_LOG_SPARE_BYTES);
+  total += log_prior_kept;
 #endif
 #if defined (SERVER_MODE)
-  int64_t held_total = shmem_get_held_bytes ();
+  int64_t held_total = shmem_get_held_bytes () - log_prior_bytes + log_prior_kept;
   if (held_total > total)
     {
       total = held_total;
