@@ -8690,8 +8690,8 @@ locator_update_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid, OID
 		      if ((scan == S_DOESNT_EXIST || scan == S_SNAPSHOT_NOT_SATISFIED)
 			  && er_errid () != ER_HEAP_UNKNOWN_OBJECT)
 			{
-			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, oid->volid, oid->pageid,
-				  oid->slotid);
+			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HEAP_UNKNOWN_OBJECT, 3, oid->volid,
+				  oid->pageid, oid->slotid);
 			}
 		      error_code = er_errid ();
 		      if (error_code == ER_HEAP_UNKNOWN_OBJECT)

@@ -13103,7 +13103,7 @@ flashback_get_and_show_summary (dynamic_array * class_list, const char *user, ti
 	  if (*invalid_class == NULL)
 	    {
 	      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, area_size);
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) area_size);
 	    }
 
 	  memcpy (*invalid_class, area, area_size);
@@ -13224,7 +13224,8 @@ flashback_get_loginfo (int trid, char *user, OID * classlist, int num_class, LOG
 	  if (*info_list == NULL)
 	    {
 	      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, area_size - (ptr - area));
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		      (size_t) (area_size - (ptr - area)));
 	    }
 
 	  memcpy (*info_list, ptr, area_size - (ptr - area));
