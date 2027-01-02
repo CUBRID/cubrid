@@ -16542,10 +16542,13 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
   int i, t, n, normal_index_plan_n = 0;
   QO_PLAN *planp;
   BITSET range_terms;
+  BITSET seg_equal_terms;
   BITSET seg_other_terms;
   int start_column = 0;
+  bool prefix_has_last;
 
   bitset_init (&range_terms, infop->env);
+  bitset_init (&seg_equal_terms, infop->env);
   bitset_init (&seg_other_terms, infop->env);
 
   /* pointer to QO_INDEX_ENTRY structure */
@@ -16583,8 +16586,22 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
 	}
     }
 
+  /* A multiple column term of the preceding columns may give the values of the last column too. Its keys are single
+   * values already, and the other terms of the last column are their filter.
+   */
+  bitset_assign (&seg_equal_terms, &(index_entryp->seg_equal_terms[nsegs - 1]));
+  prefix_has_last = bitset_intersects (&range_terms, &seg_equal_terms);
+  if (prefix_has_last)
+    {
+      bitset_intersect (&seg_equal_terms, &range_terms);
+    }
+  else
+    {
+      bitset_assign (&seg_other_terms, &(index_entryp->seg_other_terms[nsegs - 1]));
+    }
+
   /* for each terms associated with the last segment */
-  t = bitset_iterate (&(index_entryp->seg_equal_terms[nsegs - 1]), &iter);
+  t = bitset_iterate (&seg_equal_terms, &iter);
   for (; t != -1; t = bitset_next_member (&iter))
     {
       bitset_add (&range_terms, t);
@@ -16606,14 +16623,16 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
       qo_generate_limit_drive_scan (infop, nodep, ni_entryp, &range_terms);
 
       /* is it safe to ignore the result of qo_check_plan_on_info()? */
-      bitset_remove (&range_terms, t);
+      if (!prefix_has_last)
+	{
+	  bitset_remove (&range_terms, t);
+	}
       if (QO_TERM_IS_FLAGED (QO_ENV_TERM (infop->env, t), QO_TERM_MULTI_COLL_PRED))
 	{
 	  bitset_remove (&(index_entryp->multi_col_range_segs), index_entryp->seg_idxs[nsegs - 1]);
 	}
     }
 
-  bitset_assign (&seg_other_terms, &(index_entryp->seg_other_terms[nsegs - 1]));
   for (t = bitset_iterate (&seg_other_terms, &iter); t != -1; t = bitset_next_member (&iter))
     {
       bitset_add (&range_terms, t);
@@ -16635,6 +16654,7 @@ qo_generate_index_scan (QO_INFO * infop, QO_NODE * nodep, QO_NODE_INDEX_ENTRY * 
 
   BITSET_CLEAR (index_entryp->multi_col_range_segs);
   bitset_delset (&seg_other_terms);
+  bitset_delset (&seg_equal_terms);
   bitset_delset (&range_terms);
 
   return normal_index_plan_n;
