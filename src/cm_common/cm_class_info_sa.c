@@ -59,15 +59,6 @@ main (int argc, char *argv[])
   if (argc < 2)
     return 1;
 
-  /*
-   * An error can be set before db_restart () initializes the error module, or without db_restart () at all.
-   * Pass no file name, so that db_restart () initializes it again with the log file in the system parameters.
-   */
-  if (er_init (NULL, ER_NEVER_EXIT) != NO_ERROR)
-    {
-      return 1;
-    }
-
   opcode = atoi (argv[1]);
 
   switch (opcode)
@@ -124,6 +115,15 @@ class_info (int argc, char *argv[], int opt_begin)
 
   ver_str = argv[opt_begin++];
   ver_str = (ver_str) ? ver_str : "";
+
+  /*
+   * db_restart () refuses an empty name before it initializes the error module.
+   * Without a file name, er_init () would write the error to the log file of the server, cub_server.err.
+   */
+  if (dbname[0] == '\0')
+    {
+      (void) er_init (NULL_DEVICE, ER_NEVER_EXIT);
+    }
 
   db_login (uid, passwd);
   if (db_restart (argv[0], 0, dbname) < 0)
@@ -241,6 +241,15 @@ dbmt_user_login (int argc, char *argv[], int opt_begin)
   if (outfp == NULL || errfp == NULL)
     {
       goto login_err;
+    }
+
+  /*
+   * db_restart () refuses an empty name before it initializes the error module.
+   * Without a file name, er_init () would write the error to the log file of the server, cub_server.err.
+   */
+  if (dbname[0] == '\0')
+    {
+      (void) er_init (NULL_DEVICE, ER_NEVER_EXIT);
     }
 
   db_login (dbuser, dbpasswd);

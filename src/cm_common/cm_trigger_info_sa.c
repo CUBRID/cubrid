@@ -77,12 +77,12 @@ main (int argc, char *argv[])
   errfile = argv[5];
 
   /*
-   * An error can be set before db_restart () initializes the error module.
-   * Pass no file name, so that db_restart () initializes it again with the log file in the system parameters.
+   * db_restart () refuses an empty name before it initializes the error module.
+   * Without a file name, er_init () would write the error to the log file of the server, cub_server.err.
    */
-  if (er_init (NULL, ER_NEVER_EXIT) != NO_ERROR)
+  if (dbname[0] == '\0')
     {
-      return 1;
+      (void) er_init (NULL_DEVICE, ER_NEVER_EXIT);
     }
 
   db_login (uid, passwd);
