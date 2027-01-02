@@ -432,7 +432,7 @@ error:
  *	 and by its name, so that two columns of the same domain swapped between the nodes still differ; a column id
  *	 is left out, as the image itself is never read by id and ids may differ per node after a DDL failed on one
  *	 node. The OOS items before a row do name their column by id: where the ids differ, such a row passes this
- *	 check, and it is up to locator_fixup_oos_oids_in_recdes () to find that its OOS items name no column. An OBJECT
+ *	 check, and it is up to locator_fixup_oos_oids_in_recdes () to find a column without an OOS item. An OBJECT
  *	 column is described by its type alone, as its class OID differs per node.
  */
 int
