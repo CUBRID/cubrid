@@ -106,6 +106,7 @@
 #include "ftab_set.hpp"
 #include "bit.h"		/* bit64_is_set */
 #include "fault_injection.h"
+#include "alloc_error.hpp"
 
 #include <algorithm>
 #if defined(CUBRID_UNIT_TEST_ENABLED)
@@ -11344,9 +11345,9 @@ heap_get_num_objects (THREAD_ENTRY * thread_p, const HFID * hfid, int *npages, I
   bestspace = heap_find_bestspace (thread_p, &heap_hdr->class_oid, (HFID *) hfid, &hdr_pg_watcher);
   if (!bestspace)
     {
+      /* the build may be out of memory */
+      ASSERT_ERROR ();
       pgbuf_ordered_unfix (thread_p, &hdr_pg_watcher);
-
-      assert_release (false);
       return ER_FAILED;
     }
 
@@ -27036,10 +27037,11 @@ REGISTER_DAEMON (heap_bestspace_daemon);
 
 /*
  * heap_bestspace_daemon_init () - start the bestspace maintenance daemon (SERVER_MODE; nothing in SA_MODE)
+ *   return: NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY
  *
  * Note: called after restart recovery. In SA_MODE the leftovers wait for the server's daemon, orphans for checkdb.
  */
-void
+int
 heap_bestspace_daemon_init (void)
 {
 #if defined (SERVER_MODE)
@@ -27049,10 +27051,31 @@ heap_bestspace_daemon_init (void)
   // *INDENT-ON*
 
   assert (heap_Bestspace_daemon == NULL);
-  heap_Bestspace_daemon_context_manager = new heap_bestspace_daemon_context_manager ();
-  task = new heap_bestspace_daemon_task ();
-  heap_Bestspace_daemon = cubthread::get_manager ()->create_daemon (looper, task, "heap-bestspace",
-								    heap_Bestspace_daemon_context_manager);
+  /* *INDENT-OFF* */
+  heap_Bestspace_daemon_context_manager = cubmem::new_nothrow<heap_bestspace_daemon_context_manager> (ARG_FILE_LINE);
+  task = cubmem::new_nothrow<heap_bestspace_daemon_task> (ARG_FILE_LINE);
+  /* *INDENT-ON* */
+  if (heap_Bestspace_daemon_context_manager == NULL || task == NULL)
+    {
+      delete task;
+      delete heap_Bestspace_daemon_context_manager;
+      heap_Bestspace_daemon_context_manager = NULL;
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  /* *INDENT-OFF* */
+  int error_code = cubmem::catch_alloc_error ([&]
+    {
+      heap_Bestspace_daemon = cubthread::get_manager ()->create_daemon (looper, task, "heap-bestspace",
+                                                                        heap_Bestspace_daemon_context_manager);
+    }, sizeof (cubthread::daemon));
+  /* *INDENT-ON* */
+  if (error_code != NO_ERROR)
+    {
+      delete task;
+      delete heap_Bestspace_daemon_context_manager;
+      heap_Bestspace_daemon_context_manager = NULL;
+      return error_code;
+    }
   if (heap_Bestspace_daemon == NULL)
     {
       /* no thread entry left: the maps work without the daemon */
@@ -27062,6 +27085,7 @@ heap_bestspace_daemon_init (void)
       heap_Bestspace_daemon_context_manager = NULL;
     }
 #endif /* SERVER_MODE */
+  return NO_ERROR;
 }
 
 /*

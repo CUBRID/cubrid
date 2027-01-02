@@ -25,6 +25,7 @@
 #include "slotted_page.h"
 #include "error_manager.h"
 #include "system_parameter.h"
+#include "fault_injection.h"
 
 #include <algorithm>
 #include <mutex>
@@ -2104,7 +2105,7 @@ namespace cubstorage
     while (head)
       {
 	next = head->next;
-	delete head;
+	free_and_init (head);
 	head = next;
       }
   }
@@ -2144,7 +2145,12 @@ namespace cubstorage
     // take std::nothrow: malloc and construct in place (destroy_entry () undoes both)
     static_assert (alignof (bestspace) <= alignof (std::max_align_t), "malloc must align a bestspace");
     registry_entry *node = (registry_entry *) malloc (sizeof (registry_entry));
-    void *area = malloc (sizeof (bestspace));
+    void *area = nullptr;
+
+    if (FI_TEST (NULL, FI_TEST_HEAP_BESTSPACE_CREATE_ALLOC_FAIL, 0) == NO_ERROR)
+      {
+	area = malloc (sizeof (bestspace));
+      }
 
     if (node == nullptr || area == nullptr)
       {
@@ -2549,7 +2555,7 @@ namespace cubstorage
   bestspace *
   bestspace_registry::find_from_global (HFID *hfid)
   {
-    registry_entry *cache;
+    registry_entry *cache = nullptr;
     bestspace *entry;
     std::size_t cache_count;
 
@@ -2571,10 +2577,14 @@ namespace cubstorage
     // the size reaches the count the list cannot be empty, hence get_tail_from_list () cannot return null here.
     if (TLS_cache.size < cache_count)
       {
-	cache = new registry_entry;	// does not throw, see memory_wrapper.hpp
+	if (FI_TEST (NULL, FI_TEST_HEAP_BESTSPACE_CACHE_ALLOC_FAIL, 0) == NO_ERROR)
+	  {
+	    cache = (registry_entry *) malloc (sizeof (registry_entry));
+	  }
 	if (cache == nullptr)
 	  {
-	    // the next call looks in the global list again
+	    // the cache only saves the next lookup in the global list. callers hold page latches or a system operation:
+	    // give them the bestspace they asked for, and set no error
 	    return entry;
 	  }
 	TLS_cache.size++;
@@ -2598,7 +2608,7 @@ namespace cubstorage
     head = entry;
   }
 
-  // an entry of the global list, made by create (). The entries of TLS_cache are separate nodes (new/delete)
+  // an entry of the global list, made by create (). The entries of TLS_cache are separate nodes (find_from_global ())
   void
   bestspace_registry::destroy_entry (registry_entry *entry)
   {

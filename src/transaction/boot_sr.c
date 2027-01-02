@@ -2516,7 +2516,12 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
     }
 
   /* the bestspace maintenance daemon: its rounds start once the server is up (SERVER_MODE only) */
-  heap_bestspace_daemon_init ();
+  error_code = heap_bestspace_daemon_init ();
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      goto error;
+    }
 
   log_run_deferred_restart_checkpoint (thread_p);
 
