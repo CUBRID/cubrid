@@ -1165,7 +1165,10 @@ net_server_wakeup_workers (THREAD_ENTRY * thread_p, int tran_index, int client_i
 
 	      thread_lock_entry (suspended_p);
 
-	      if (suspended_p->check_interrupt)
+	      /* The transaction was checked without this lock. Check again that the thread still works for it and
+	       * has not started a rollback, which must not be woken. */
+	      if (suspended_p->tran_index == tran_index && suspended_p->check_interrupt
+		  && logtb_is_current_active (suspended_p))
 		{
 		  switch (suspended_p->resume_status)
 		    {
