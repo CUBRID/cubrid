@@ -312,6 +312,10 @@ locator_allocate_packed (int packed_size)
   if (packed_area == NULL)
     {
       packed_area = (char *) malloc (packed_size);
+      if (packed_area == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) packed_size);
+	}
     }
 
   return packed_area;
@@ -330,7 +334,14 @@ locator_allocate_packed (int packed_size)
 static char *
 locator_reallocate_packed (char *packed, int packed_size)
 {
-  return (char *) realloc (packed, packed_size);
+  char *new_packed = (char *) realloc (packed, packed_size);
+
+  if (new_packed == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) packed_size);
+    }
+
+  return new_packed;
 }
 
 /*
@@ -682,6 +693,10 @@ locator_send_copy_area (LC_COPYAREA * copyarea, char **contents_ptr, int *conten
   char *end;
 
   *contents_ptr = copyarea->mem;
+  if (contents_length != NULL)
+    {
+      *contents_length = 0;
+    }
 
   mobjs = LC_MANYOBJS_PTR_IN_COPYAREA (copyarea);
   *desc_length = DB_ALIGN (LC_AREA_ONEOBJ_PACKED_SIZE, MAX_ALIGNMENT) * mobjs->num_objs;
@@ -690,6 +705,7 @@ locator_send_copy_area (LC_COPYAREA * copyarea, char **contents_ptr, int *conten
       *desc_ptr = (char *) malloc (*desc_length);
       if (*desc_ptr == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) * desc_length);
 	  *desc_length = 0;
 	  return 0;
 	}
@@ -699,7 +715,6 @@ locator_send_copy_area (LC_COPYAREA * copyarea, char **contents_ptr, int *conten
 
   if (contents_length != NULL)
     {
-      *contents_length = 0;
       if (mobjs->num_objs > 0)
 	{
 	  obj = &mobjs->objs;
@@ -1027,6 +1042,7 @@ locator_allocate_lockset (int max_reqobjs, LOCK reqobj_inst_lock, LOCK reqobj_cl
     }
   if (lockset == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
       return NULL;
     }
 
@@ -1132,6 +1148,7 @@ locator_reallocate_lockset (LC_LOCKSET * lockset, int max_reqobjs)
       lockset = (LC_LOCKSET *) realloc (lockset, length);
       if (lockset == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
 	  return NULL;
 	}
     }
@@ -1700,6 +1717,7 @@ locator_allocate_lockhint (int max_classes, bool quit_on_errors)
     }
   if (lockhint == NULL)
     {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
       return NULL;
     }
 
@@ -1770,6 +1788,7 @@ locator_reallocate_lockhint (LC_LOCKHINT * lockhint, int max_classes)
       lockhint = (LC_LOCKHINT *) realloc (lockhint, length);
       if (lockhint == NULL)
 	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) length);
 	  return NULL;
 	}
 
