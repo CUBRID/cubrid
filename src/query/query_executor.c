@@ -2452,6 +2452,10 @@ qexec_clear_access_spec_list (THREAD_ENTRY * thread_p, XASL_NODE * xasl_p, ACCES
 
       pg_cnt += qexec_clear_pred (thread_p, xasl_p, p->where_pred, is_final, for_parallel_aptr);
       pg_cnt += qexec_clear_pred (thread_p, xasl_p, p->where_key, is_final, for_parallel_aptr);
+      if (p->access == ACCESS_METHOD_INDEX && p->indexptr != NULL)
+	{
+	  pg_cnt += qexec_clear_pred (thread_p, xasl_p, p->indexptr->iss_seq_filter, is_final, for_parallel_aptr);
+	}
       pg_cnt += qexec_clear_pred (thread_p, xasl_p, p->where_range, is_final, for_parallel_aptr);
       pr_clear_value (p->s_id.join_dbval);
       switch (p->s_id.type)
@@ -17726,6 +17730,10 @@ qexec_init_next_partition (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, XAS
   qexec_reset_regu_variable_list (spec->s.cls_node.cls_regu_list_key);
   qexec_reset_pred_expr (spec->where_pred);
   qexec_reset_pred_expr (spec->where_key);
+  if (spec->access == ACCESS_METHOD_INDEX && spec->indexptr != NULL)
+    {
+      qexec_reset_pred_expr (spec->indexptr->iss_seq_filter);
+    }
   /* the range filter a locking scan evaluates again (MVCC reevaluation) reads the range attribute cache */
   qexec_reset_regu_variable_list (spec->s.cls_node.cls_regu_list_range);
   qexec_reset_pred_expr (spec->where_range);

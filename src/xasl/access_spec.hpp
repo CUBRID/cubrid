@@ -30,6 +30,12 @@
 // forward definitions
 class regu_variable_node;
 struct tp_domain;
+// *INDENT-OFF*
+namespace cubxasl
+{
+  struct pred_expr;
+}
+// *INDENT-ON*
 struct DOMAIN_KEY_BOUND;
 struct DOMAIN_KEY_RANGES;
 
@@ -141,6 +147,9 @@ struct indx_info
 				 * read in that order (scan_get_index_oidset) */
   int func_idx_col_id;		/* function expression column position, if the index is a function index */
   KEY_RANGE iss_range;		/* placeholder range used for ISS; must be created on the broker */
+  cubxasl::pred_expr
+  *iss_seq_filter;	/* ISS: the key range terms and the key filter, which a skip scan that turns to reading
+				 * the rest of the index in key order evaluates as its key filter; NULL if it may not */
   int num_key_attrs;		/* number of attributes of the index key */
   int key_prefix_length;	/* prefix length of a single column prefix index, 0 if none */
   int *key_attr_ids;		/* their ids */
