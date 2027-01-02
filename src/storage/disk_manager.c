@@ -5403,6 +5403,7 @@ error:
       || error_code == ER_BO_MAXTEMP_SPACE_HAS_BEEN_EXCEEDED	/* temp_file_max_size_in_pages reached */
       || PGBUF_IS_LATCH_REFUSED_ERROR (error_code)	/* a page fix was refused, or its wait timed out */
       || error_code == ER_BO_FULL_DATABASE_NAME_IS_TOO_LONG	/* a new volume name does not fit in a volume header */
+      || error_code == ER_BO_VOLUME_EXISTS	/* another file has the name of the new volume */
       || error_code == ER_IO_MOUNT_FAIL || error_code == ER_IO_FORMAT_OUT_OF_SPACE || error_code == ER_IO_WRITE
       || error_code == ER_IO_WRITE_OUT_OF_SPACE || error_code == ER_IO_SYNC
       || error_code == ER_BO_CANNOT_CREATE_VOL /* IO errors */ )

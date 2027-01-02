@@ -9145,19 +9145,8 @@ file_temp_alloc (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, FILE_ALLOC_TYPE a
 	disk_reserve_sectors (thread_p, DB_TEMPORARY_DATA_PURPOSE, fhead->volid_last_expand, 1, &partsect_new.vsid);
       if (error_code != NO_ERROR)
 	{
-	  error_code = er_errid ();
-	  if (error_code == NO_ERROR)
-	    {
-	      /* the reservation failed without setting an error - do not let NO_ERROR report success below */
-	      assert (false);
-	      error_code = ER_FAILED;
-	    }
-	  else if (error_code != ER_INTERRUPTED && error_code != ER_BO_MAXTEMP_SPACE_HAS_BEEN_EXCEEDED
-		   && !PGBUF_IS_LATCH_REFUSED_ERROR (error_code))
-	    {
-	      assert_release (false);
-	    }
-
+	  /* disk_reserve_sectors asserts on the errors that are not expected */
+	  ASSERT_ERROR ();
 	  goto exit;
 	}
 
