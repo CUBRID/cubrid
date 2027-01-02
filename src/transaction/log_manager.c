@@ -14516,6 +14516,205 @@ cdc_check_if_schema_changed (RECDES * recdes, HEAP_CACHE_ATTRINFO * attr_info)
   return or_rep_id (recdes) != attr_info->last_classrepr->id;
 }
 
+/*
+ * cdc_escape_json () - Append a JSON text with every character outside ASCII as \uXXXX
+ *
+ *   json(in): a JSON text, in UTF-8 or, as the literal json '...' stores it, in the character set of the database
+ *   text(in/out): a text in the character set of the database
+ *
+ * NOTE: Such a character occurs only inside a JSON string, where the escape is the same character. The text can also be
+ *       the SQL literal json '...'.
+ */
+static void
+cdc_escape_json (const char *json, string_buffer & text)
+{
+  const unsigned char *ptr = (const unsigned char *) json;
+  const unsigned char *const end = ptr + strlen (json);
+
+  if (intl_check_utf8 (ptr, CAST_BUFLEN (end - ptr), NULL) != INTL_UTF8_VALID)
+    {
+      text ("%s", json);
+      return;
+    }
+
+  while (ptr < end)
+    {
+      unsigned char *next;
+      unsigned int code_point = intl_utf8_to_cp (ptr, CAST_BUFLEN (end - ptr), &next);
+
+      if (code_point < 0x80)
+	{
+	  text += (char) code_point;
+	}
+      else if (code_point <= 0xFFFF)
+	{
+	  text ("\\u%04x", code_point);
+	}
+      else
+	{
+	  /* a surrogate pair */
+	  code_point -= 0x10000;
+	  text ("\\u%04x\\u%04x", 0xD800 + ((code_point >> 10) & 0x3FF), 0xDC00 + (code_point & 0x3FF));
+	}
+      ptr = next;
+    }
+}
+
+/*
+ * cdc_print_collection () - Append a collection as the SQL literal {e1, e2, ...} with all its elements
+ *
+ * return: error code
+ *
+ *   collection(in): a SET, MULTISET or LIST
+ *   text(in/out): a text in the character set of the database
+ */
+static int
+cdc_print_collection (DB_COLLECTION * collection, string_buffer & text)
+{
+  db_value_printer printer (text, false, true);
+  const int size = set_size (collection);
+  int error_code = NO_ERROR;
+
+  if (size < 0)
+    {
+      /* there was no memory to read the elements */
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  text += '{';
+  for (int i = 0; i < size; i++)
+    {
+      DB_VALUE element;
+
+      db_make_null (&element);
+      error_code = set_get_element (collection, i, &element);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+
+      if (i > 0)
+	{
+	  text (", ");
+	}
+
+      const DB_TYPE type = DB_VALUE_TYPE (&element);
+      const bool is_json = type == DB_TYPE_JSON;
+
+      if (is_json)
+	{
+	  /* without memory for its text, a JSON value is printed as json '': only the error tells it */
+	  er_clear ();
+	}
+
+      if (is_json && LANG_SYS_CODESET != INTL_CODESET_UTF8)
+	{
+	  string_buffer json (cubmem::PRIVATE_BLOCK_ALLOCATOR);
+	  db_value_printer json_printer (json, false, true);
+
+	  json_printer.describe_value (&element);
+	  if (json.get_buffer () != NULL)
+	    {
+	      cdc_escape_json (json.get_buffer (), text);
+	    }
+	}
+      else if ((type == DB_TYPE_BIT || type == DB_TYPE_VARBIT) && db_get_string_length (&element) % 4 != 0)
+	{
+	  /* the printer gives a hexadecimal literal, which holds a multiple of 4 bits */
+	  const unsigned char *bits = (const unsigned char *) db_get_string (&element);
+	  const int bit_length = db_get_string_length (&element);
+
+	  text ("B'");
+	  for (int bit = 0; bit < bit_length; bit++)
+	    {
+	      text += (bits[bit / 8] & (0x80 >> (bit % 8))) ? '1' : '0';
+	    }
+	  text += '\'';
+	}
+      else
+	{
+	  printer.describe_value (&element);
+	}
+      pr_clear_value (&element);
+
+      if (is_json && er_errid () != NO_ERROR)
+	{
+	  return er_errid ();
+	}
+    }
+  text += '}';
+
+  return NO_ERROR;
+}
+
+/*
+ * cdc_convert_value_to_text () - Replace a collection, JSON or object value with its text, as an item gives it
+ *
+ * return: error code
+ *
+ *   value(in/out): a column value; a value of another type is left as it is
+ *
+ * NOTE: A collection becomes the SQL literal {e1, e2, ...} with all its elements, a JSON value its JSON text, and an
+ *       object, which the server reads as an OID, volid|pageid|slotid.
+ *       The old and the new value are compared as these texts: a collection with a NULL element does not compare as
+ *       equal even with itself, so an UPDATE of another column would give it as changed.
+ */
+static int
+cdc_convert_value_to_text (DB_VALUE * value)
+{
+  const DB_TYPE type = DB_VALUE_TYPE (value);
+  int error_code = NO_ERROR;
+
+  if (DB_IS_NULL (value) || (type != DB_TYPE_JSON && type != DB_TYPE_OID && !TP_IS_SET_TYPE (type)))
+    {
+      return NO_ERROR;
+    }
+
+  string_buffer text (cubmem::PRIVATE_BLOCK_ALLOCATOR);
+
+  if (TP_IS_SET_TYPE (type))
+    {
+      error_code = cdc_print_collection (db_get_set (value), text);
+      if (error_code != NO_ERROR)
+	{
+	  return error_code;
+	}
+    }
+  else if (type == DB_TYPE_JSON && LANG_SYS_CODESET != INTL_CODESET_UTF8)
+    {
+      char *json = db_get_json_raw_body (value);
+
+      if (json != NULL)
+	{
+	  cdc_escape_json (json, text);
+	  db_private_free_and_init (NULL, json);
+	}
+    }
+  else
+    {
+      db_value_printer printer (text, false, true);
+
+      printer.describe_data (value);
+    }
+
+  if (text.get_buffer () == NULL)
+    {
+      /* none of these values has an empty text: there was no memory */
+      ASSERT_ERROR_AND_SET (error_code);
+      return error_code;
+    }
+
+  const int length = CAST_BUFLEN (text.len ());
+
+  pr_clear_value (value);
+  db_make_varchar (value, DB_MAX_VARCHAR_PRECISION, text.release_ptr (), length, LANG_SYS_CODESET,
+		   LANG_GET_BINARY_COLLATION (LANG_SYS_CODESET));
+  value->need_clear = true;
+
+  return NO_ERROR;
+}
+
 static int
 cdc_get_attribute_size (DB_VALUE * value)
 {
@@ -14629,12 +14828,7 @@ cdc_get_attribute_size (DB_VALUE * value)
     case DB_TYPE_VARIABLE:
     case DB_TYPE_SUB:
     case DB_TYPE_DB_VALUE:
-    case DB_TYPE_OBJECT:
-    case DB_TYPE_SET:
-    case DB_TYPE_MULTISET:
-    case DB_TYPE_SEQUENCE:
     case DB_TYPE_ELO:
-    case DB_TYPE_JSON:
     case DB_TYPE_POINTER:
     case DB_TYPE_ERROR:
       /* Not supported */
@@ -16420,6 +16614,12 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
 
 	  oldval_deforder = heap_value->read_attrepr->def_order;
 
+	  error_code = cdc_convert_value_to_text (&heap_value->dbvalue);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto exit;
+	    }
+
 	  /* reading redo_recdes below reuses attr_info and clears each dbvalue, which frees any buffer
 	   * the dbvalue owns (e.g. the decompressed buffer of a compressed string).
 	   * So the old value must be deep-copied here, not shallow-copied. */
@@ -16466,6 +16666,12 @@ cdc_make_dml_loginfo (THREAD_ENTRY * thread_p, int trid, char *user, CDC_DML_TYP
 	  assert (heap_value->read_attrepr != NULL);
 
 	  newval_deforder = heap_value->read_attrepr->def_order;
+
+	  error_code = cdc_convert_value_to_text (&heap_value->dbvalue);
+	  if (error_code != NO_ERROR)
+	    {
+	      goto exit;
+	    }
 
 	  memcpy (&new_values[newval_deforder], &heap_value->dbvalue, sizeof (DB_VALUE));
 
@@ -17583,12 +17789,7 @@ cdc_put_value_to_loginfo (db_value * new_value, char **data_ptr)
       }
 
       break;
-    case DB_TYPE_OBJECT:
-    case DB_TYPE_SET:
-    case DB_TYPE_MULTISET:
-    case DB_TYPE_SEQUENCE:
     case DB_TYPE_ELO:
-    case DB_TYPE_JSON:
     case DB_TYPE_POINTER:
     case DB_TYPE_ERROR:
       func_type = 7;

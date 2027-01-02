@@ -49,6 +49,9 @@
 #include "utility.h"
 #include "csql.h"
 #include "system_parameter.h"
+#include "class_description.hpp"
+#include "object_printer.hpp"
+#include "string_buffer.hpp"
 
 typedef enum
 {
@@ -382,6 +385,40 @@ typedef enum
   PACK_STRING = 7
 } FLASHBACK_PACK_FUNC_TYPE;
 
+/*
+ * flashback_find_in_collection () - Whether the text of a collection, {e1, e2, ...}, has a word outside its strings
+ */
+static bool
+flashback_find_in_collection (const char *text, const char *word)
+{
+  bool in_quotes = false;
+
+  for (; *text != '\0'; text++)
+    {
+      if (*text == '\'')
+	{
+	  /* a quote inside a string is doubled, which ends the string and starts it again */
+	  in_quotes = !in_quotes;
+	}
+      else if (!in_quotes && strncmp (text, word, strlen (word)) == 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * flashback_has_object () - Whether the text of a value is or holds an object, which is given as its OID,
+ *   volid|pageid|slotid
+ */
+static bool
+flashback_has_object (DB_TYPE type, const char *text)
+{
+  return type == DB_TYPE_OBJECT || (TP_IS_SET_TYPE (type) && flashback_find_in_collection (text, "|"));
+}
+
 static int
 flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TYPE type, bool is_condition_column)
 {
@@ -488,10 +525,13 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
 	      strcat (*sql, "null");
 	    }
 	}
-      else if (IS_STRING_TYPE (type) || type == DB_TYPE_CLOB)
+      else if (IS_STRING_TYPE (type) || type == DB_TYPE_CLOB || type == DB_TYPE_JSON
+	       || flashback_has_object (type, s_data))
 	{
-	  /* an internal CLOB comes as its content, and a string becomes a CLOB only by an explicit conversion */
-	  const char *format = (type == DB_TYPE_CLOB) ? "CHAR_TO_CLOB(%s)" : "%s";
+	  /* an internal CLOB comes as its content, and a string becomes a CLOB only by an explicit conversion.
+	   * SQL has no literal for an object: as a string it makes the statement fail when it is run, while {0|1|2} would
+	   * be stored as {3} */
+	  const char *format = (type == DB_TYPE_CLOB) ? "CHAR_TO_CLOB(%s)" : (type == DB_TYPE_JSON) ? "json %s" : "%s";
 	  int result_length = 0;
 	  char *result_string = NULL;
 
@@ -540,7 +580,8 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
 	}
       else
 	{
-	  error = flashback_check_and_resize_sql_memory (sql, (INT64) sql_length + strlen (s_data) + 1, max_sql_size);
+	  /* a collection can fill the buffer: leave room for the ", " or ");" that the caller appends */
+	  error = flashback_check_and_resize_sql_memory (sql, (INT64) sql_length + strlen (s_data) + 3, max_sql_size);
 	  if (error != NO_ERROR)
 	    {
 	      return error;
@@ -560,6 +601,59 @@ flashback_process_column_data (char **data, char **sql, int *max_sql_size, DB_TY
 }
 
 /*
+ * flashback_get_incomparable_condition () - The condition for a value that '=' finds in no row
+ *   return: the format of the condition, which takes the column name, or NULL when '=' finds the value
+ *   text(in): the value in the log info
+ *
+ * NOTE: SQL has no literal for an object, and the JSON null and a collection with a NULL or JSON null element are not
+ *       equal even to themselves. Except for the JSON null, the condition tells only that the column is not NULL: the
+ *       other columns find the row, and the comment in the statement tells the user so.
+ */
+static const char *
+flashback_get_incomparable_condition (DB_TYPE type, const char *text)
+{
+  if (text == NULL)
+    {
+      return NULL;
+    }
+
+  if (type == DB_TYPE_JSON && strcmp (text, "null") == 0)
+    {
+      return "json_type ([%s]) = 'JSON_NULL'";
+    }
+
+  if (flashback_has_object (type, text)
+      || (TP_IS_SET_TYPE (type) && (flashback_find_in_collection (text, "NULL")
+				    || flashback_find_in_collection (text, "json 'null'"))))
+    {
+      return "[%s] is not null /* the value cannot be compared */";
+    }
+
+  return NULL;
+}
+
+/*
+ * flashback_has_float_element () - Whether a collection column can hold a FLOAT, which is not equal to its literal, a
+ *   DOUBLE
+ */
+static bool
+flashback_has_float_element (const SM_ATTRIBUTE * attr)
+{
+  if (TP_IS_SET_TYPE (attr->type->id))
+    {
+      for (const TP_DOMAIN * element = attr->domain->setdomain; element != NULL; element = element->next)
+	{
+	  if (TP_DOMAIN_TYPE (element) == DB_TYPE_FLOAT)
+	    {
+	      return true;
+	    }
+	}
+    }
+
+  return false;
+}
+
+/*
  * flashback_append_condition_column () - Append "[name] = value" of one condition column to sql, after " and " unless
  *   it is the first. An internal LOB has no '=' operator: it is compared as the string or bit string it converts to,
  *   so that a row is not taken for another one that differs only in it.
@@ -570,10 +664,34 @@ flashback_append_condition_column (char **data, char **sql, int *max_sql_size, S
 {
   const DB_TYPE type = attr->type->id;
   const char *format = "[%s] = ";
+  const char *incomparable = NULL;
   DB_TYPE value_type = type;
+  bool is_cast = false;
   int error;
 
-  if (type == DB_TYPE_CLOB)
+  if (type == DB_TYPE_OBJECT || type == DB_TYPE_JSON || TP_IS_SET_TYPE (type))
+    {
+      int func_type;
+      char *text;
+      char *next = or_unpack_int (*data, &func_type);
+
+      assert (func_type == PACK_STRING);
+      next = or_unpack_string_nocopy (next, &text);
+
+      incomparable = flashback_get_incomparable_condition (type, text);
+      if (incomparable != NULL)
+	{
+	  /* the condition is whole: pass over the value */
+	  format = incomparable;
+	  *data = next;
+	}
+      else if (text != NULL && flashback_has_float_element (attr))
+	{
+	  format = "[%s] = cast (";
+	  is_cast = true;
+	}
+    }
+  else if (type == DB_TYPE_CLOB)
     {
       format = "CLOB_TO_CHAR ([%s]) = ";
       value_type = DB_TYPE_STRING;
@@ -600,7 +718,30 @@ flashback_append_condition_column (char **data, char **sql, int *max_sql_size, S
   *is_first = false;
   sprintf (*sql + strlen (*sql), format, attr->header.name);
 
-  return flashback_process_column_data (data, sql, max_sql_size, value_type, true);
+  if (incomparable != NULL)
+    {
+      return NO_ERROR;
+    }
+
+  error = flashback_process_column_data (data, sql, max_sql_size, value_type, true);
+  if (error != NO_ERROR || !is_cast)
+    {
+      return error;
+    }
+
+  string_buffer domain;
+  object_printer printer (domain, true);
+
+  printer.describe_domain (*attr->domain, class_description::SHOW_CREATE_TABLE, false);
+
+  error = flashback_check_and_resize_sql_memory (sql, (INT64) strlen (*sql) + domain.len () + 6, max_sql_size);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
+
+  sprintf (*sql + strlen (*sql), " as %s)", domain.get_buffer ());
+  return NO_ERROR;
 }
 
 /*
