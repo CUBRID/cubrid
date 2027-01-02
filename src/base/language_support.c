@@ -7884,6 +7884,7 @@ lang_locale_data_load_from_lib (LANG_LOCALE_DATA * lld, void *lib_handle, const 
       /* get name of collation */
       char *collation_name = NULL;
       LANG_COLLATION *lang_coll = NULL;
+      LANG_COLLATION *loaded_coll = NULL;
       COLL_DATA *coll = NULL;
 
       err_status = lang_load_get_coll_name_from_lib (i, &collation_name, lib_handle, lf);
@@ -7892,8 +7893,32 @@ lang_locale_data_load_from_lib (LANG_LOCALE_DATA * lld, void *lib_handle, const 
 	  goto exit;
 	}
 
-      if (lang_get_collation_by_name (collation_name) != NULL)
+      loaded_coll = lang_get_collation_by_name (collation_name);
+      if (loaded_coll != NULL)
 	{
+	  int lib_coll_id;
+	  const char *lib_coll_checksum;
+
+	  /* The name matches a loaded collation case-insensitively. It is the same collation only when the id and the
+	   * checksum also match, as with a collation shared by locales compiled together. Otherwise the collation of
+	   * this library could never be found by its name, so do not skip it silently. */
+	  SHLIB_GET_VAL (lib_coll_id, "coll_id", int, lib_handle, collation_name);
+	  SHLIB_GET_ADDR (lib_coll_checksum, "coll_checksum", const char *, lib_handle, collation_name);
+
+	  if (lib_coll_id != loaded_coll->coll.coll_id
+	      || strncasecmp (lib_coll_checksum, loaded_coll->coll.checksum, 32) != 0)
+	    {
+	      snprintf (err_msg, sizeof (err_msg) - 1,
+			"Collation '%s' (id: %d, checksum: %.32s) of the %s locale in the library file %s conflicts "
+			"with the loaded collation '%s' (id: %d, checksum: %s). A collation name, regardless of case, "
+			"must define the same collation in all locales", collation_name, lib_coll_id, lib_coll_checksum,
+			lf->locale_name, lf->lib_file, loaded_coll->coll.coll_name, loaded_coll->coll.coll_id,
+			loaded_coll->coll.checksum);
+	      err_status = ER_LOC_INIT;
+	      LOG_LOCALE_ERROR (err_msg, err_status, false);
+	      goto exit;
+	    }
+
 	  /* collation already loaded */
 	  continue;
 	}
@@ -8462,11 +8487,12 @@ lang_check_coll_compat (const LANG_COLL_COMPAT * coll_array, const int coll_cnt,
 	  goto exit;
 	}
 
-      if (strcmp (lc->coll.coll_name, ref_c->coll_name))
+      /* collation names are looked up case-insensitively, so names that differ only in case are the same */
+      if (strcasecmp (lc->coll.coll_name, ref_c->coll_name))
 	{
 	  snprintf (err_msg, sizeof (err_msg) - 1,
 		    "Names of collation with id %d do not match : " "on %s, is '%s'; on %s, is '%s'", ref_c->coll_id,
-		    client_text, ref_c->coll_name, server_text, lc->coll.coll_name);
+		    client_text, lc->coll.coll_name, server_text, ref_c->coll_name);
 	  er_status = ER_LOC_INIT;
 	  LOG_LOCALE_ERROR (err_msg, ER_LOC_INIT, false);
 	  goto exit;
@@ -8477,7 +8503,7 @@ lang_check_coll_compat (const LANG_COLL_COMPAT * coll_array, const int coll_cnt,
 	  snprintf (err_msg, sizeof (err_msg) - 1,
 		    "Codesets of collation '%s' with id %d do not match : "
 		    "on %s, codeset is %d; on %s, codeset is %d", ref_c->coll_name, ref_c->coll_id, client_text,
-		    ref_c->codeset, server_text, lc->codeset);
+		    lc->codeset, server_text, ref_c->codeset);
 	  er_status = ER_LOC_INIT;
 	  LOG_LOCALE_ERROR (err_msg, ER_LOC_INIT, false);
 	  goto exit;
@@ -8487,7 +8513,7 @@ lang_check_coll_compat (const LANG_COLL_COMPAT * coll_array, const int coll_cnt,
 	{
 	  snprintf (err_msg, sizeof (err_msg) - 1,
 		    "Collation '%s' with id %d has changed : " "on %s, checksum is '%s'; on %s, checksum is '%s'",
-		    ref_c->coll_name, ref_c->coll_id, client_text, ref_c->checksum, server_text, lc->coll.checksum);
+		    ref_c->coll_name, ref_c->coll_id, client_text, lc->coll.checksum, server_text, ref_c->checksum);
 	  er_status = ER_LOC_INIT;
 	  LOG_LOCALE_ERROR (err_msg, ER_LOC_INIT, false);
 	  goto exit;
