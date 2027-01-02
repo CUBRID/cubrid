@@ -5017,7 +5017,7 @@ call_param_slots (T_SRV_HANDLE * srv_handle, int num_markers, std::vector < T_CA
 }
 
 int
-ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
+ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf, T_REQ_INFO * req_info)
 {
   T_SRV_HANDLE *srv_handle;
   int err_code;
@@ -5120,6 +5120,12 @@ ux_get_parameter_info (int srv_h_id, T_NET_BUF * net_buf)
       net_buf_cp_byte (net_buf, param_mode);
       net_buf_column_info_set (net_buf, cas_type, scale, precision, charset,
 			       is_call ? call_slots[i].name.c_str () : NULL);
+    }
+
+  /* the names may be asked for after the commit of the call, when no fetch follows to end the transaction this began */
+  if (srv_handle->auto_commit_mode == TRUE && ux_tran_reads_ended_results_only ())
+    {
+      ux_stream_result_set_commit (req_info);
     }
 
   return 0;
@@ -7252,6 +7258,30 @@ oid_data_set (T_NET_BUF * net_buf, DB_OBJECT * obj, int attr_num, char **attr_na
   return 0;
 }
 
+/*
+ * end_fetched_result () - Close a result the client has read to its end, and commit if its auto-commit waited for that
+ *   return            :
+ *   srv_handle (in)   : server handle of the result
+ *   req_info (in/out) : need_auto_commit is set when the transaction is to be committed
+ *
+ * Note: The result of an ended transaction is closed also when work of the client keeps the running transaction open:
+ *       a holdable result left open keeps the CAS from other clients after that transaction ends too.
+ */
+static void
+end_fetched_result (T_SRV_HANDLE * srv_handle, T_REQ_INFO * req_info)
+{
+  if (!is_result_done_at_its_end (srv_handle))
+    {
+      return;
+    }
+
+  ux_cursor_close (srv_handle);
+  if (can_auto_commit_after_reading (srv_handle))
+    {
+      ux_stream_result_set_commit (req_info);
+    }
+}
+
 static int
 fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char fetch_flag, int result_set_idx,
 	      T_NET_BUF * net_buf, T_REQ_INFO * req_info)
@@ -7327,11 +7357,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
 
 	  net_buf_cp_int (net_buf, 0, NULL);
 
-	  if (check_auto_commit_after_getting_result (srv_handle) == true)
-	    {
-	      ux_cursor_close (srv_handle);
-	      ux_stream_result_set_commit (req_info);
-	    }
+	  end_fetched_result (srv_handle, req_info);
 
 
 	  if (DOES_CLIENT_UNDERSTAND_THE_PROTOCOL (client_version, PROTOCOL_V5))
@@ -7410,11 +7436,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
       cursor_pos++;
       if (srv_handle->max_row > 0 && cursor_pos > srv_handle->max_row)
 	{
-	  if (check_auto_commit_after_getting_result (srv_handle) == true)
-	    {
-	      ux_cursor_close (srv_handle);
-	      ux_stream_result_set_commit (req_info);
-	    }
+	  end_fetched_result (srv_handle, req_info);
 	  break;
 	}
 
@@ -7426,11 +7448,7 @@ fetch_result (T_SRV_HANDLE * srv_handle, int cursor_pos, int fetch_count, char f
 	{
 	  fetch_end_flag = 1;
 
-	  if (check_auto_commit_after_getting_result (srv_handle) == true)
-	    {
-	      ux_cursor_close (srv_handle);
-	      ux_stream_result_set_commit (req_info);
-	    }
+	  end_fetched_result (srv_handle, req_info);
 	  break;
 	}
       else
@@ -11636,10 +11654,8 @@ fetch_call (T_SRV_HANDLE * srv_handle, T_NET_BUF * net_buf, T_REQ_INFO * req_inf
   /* the return value and the out arguments are in net_buf now and fetch_end_flag says nothing is left,
    * so the auto-commit ux_execute_call () had to skip can be done here.  a cursor is the exception: it
    * is a server side query that a commit would close, and the client reads it through its own handle.
-   * is_from_current_transaction keeps a late fetch from committing a transaction this call never ran in
-   * (see check_auto_commit_after_getting_result ()). */
-  if (srv_handle->auto_commit_mode == TRUE && srv_handle->is_from_current_transaction
-      && !call_returns_cursor (call_info))
+   * can_auto_commit_after_reading () keeps a late fetch from committing work the client manages itself. */
+  if (can_auto_commit_after_reading (srv_handle) && !call_returns_cursor (call_info))
     {
       ux_stream_result_set_commit (req_info);
     }
