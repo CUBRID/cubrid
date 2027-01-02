@@ -4531,6 +4531,7 @@ struct parser_context
 
   VIEW_CACHE_INFO *view_cache;	/* parsing cache using in view transformation */
   struct symbol_info *symbols;	/* a place to keep information used in generating query processing (xasl) procedures. */
+  PT_NODE *synonyms;		/* PT_NAME list: the synonyms the statements name (pt_add_synonym ()) */
   char **lcks_classes;
   int *lcks_need_subclasses;	/* [num_lcks_classes] 1 for a class named with ALL, whose subclasses were locked too */
 

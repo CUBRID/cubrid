@@ -232,6 +232,7 @@ extern char *sm_qualifier_name (const char *name, char *buf, int buf_size);
 extern const char *sm_remove_qualifier_name (const char *name);
 extern MOP sm_find_class (const char *name);
 extern MOP sm_find_class_with_purpose (const char *name, bool for_update);
+extern MOP sm_find_class_and_synonym (const char *name, bool for_update, MOP * synonym);
 extern MOP sm_find_synonym (const char *name);
 extern char *sm_get_synonym_target_name (MOP synonym, char *buf, int buf_size);
 

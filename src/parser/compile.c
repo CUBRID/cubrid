@@ -105,12 +105,12 @@ static PT_NODE *pt_clear_semi_anti_do_not_fold (PARSER_CONTEXT * parser, PT_NODE
 
 static PT_NODE *pt_set_trigger_obj_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_set_trigger_obj_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
-static PT_NODE *pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
 static PT_NODE *pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg, int *continue_walk);
-static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached);
+static DB_CLASS_MODIFICATION_STATUS pt_check_class_chn (MOP clsmop, int chn, bool refetch_decached);
 static PT_NODE *pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * tree, void *arg,
 						   int *continue_walk);
 static DB_CLASS_MODIFICATION_STATUS pt_check_modified_classes (PT_NODE * classes, bool refetch_decached);
+static DB_CLASS_MODIFICATION_STATUS pt_has_modified_synonym (PARSER_CONTEXT * parser, const PT_NODE * statement);
 
 /*
  * pt_spec_to_oid_attr () - Generate an oid attribute from a resolved spec.
@@ -820,8 +820,6 @@ pt_class_pre_fetch (PARSER_CONTEXT * parser, PT_NODE * statement)
   lcks.classes = NULL;
   lcks.only_all = NULL;
 
-  (void) parser_walk_tree (parser, statement, pt_set_class_chn, NULL, NULL, NULL);
-
 cleanup:
   if (lcks.classes)
     {
@@ -849,12 +847,13 @@ cleanup:
  *   return:
  *   parser(in):
  *   node(in):
- *   arg(in):
+ *   arg(in): the statement, NULL for a spec added after its compile
  *   continue_walk(out):
  */
-static PT_NODE *
+PT_NODE *
 pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
+  const PT_NODE *statement = (const PT_NODE *) arg;
   PT_NODE *classes = NULL;
   PT_NODE *class_;
   MOP clsmop = NULL;
@@ -889,7 +888,8 @@ pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
 	      continue;
 	    }
 
-	  if (locator_flush_class (clsmop) != NO_ERROR)
+	  /* DROP fetched its class for update, and its execution flushes it */
+	  if ((statement == NULL || statement->node_type != PT_DROP) && locator_flush_class (clsmop) != NO_ERROR)
 	    {
 	      PT_ERRORc (parser, class_, er_msg ());
 	    }
@@ -926,7 +926,7 @@ pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   parser_walk_tree (parser, statement, pt_has_modified_class_helper, &status, NULL, NULL);
 
-  return status;
+  return (status == DB_CLASS_NOT_MODIFIED) ? pt_has_modified_synonym (parser, statement) : status;
 }
 
 /*
@@ -948,7 +948,154 @@ pt_has_modified_kept_class (PARSER_CONTEXT * parser, PT_NODE * statement)
 
   parser_walk_tree (parser, statement, pt_has_modified_kept_class_helper, &status, NULL, NULL);
 
-  return status;
+  return (status == DB_CLASS_NOT_MODIFIED) ? pt_has_modified_synonym (parser, statement) : status;
+}
+
+/*
+ * pt_add_synonym () - record a synonym the statement being compiled names, with the target it stands for
+ *   return: none; a failure is an error of the parser
+ *   parser(in/out):
+ *   synonym_name(in):
+ *   synonym_mop(in): the synonym found by the name
+ *   target(in): the target, NULL for a remote table
+ *   remote_target(in): <table>@<server>, NULL for a local target
+ *
+ * Note: the tree does not keep it: the spec of a remote table is rewritten without its name, and the join elimination
+ *       removes specs.
+ */
+void
+pt_add_synonym (PARSER_CONTEXT * parser, const char *synonym_name, MOP synonym_mop, DB_OBJECT * target,
+		const char *remote_target)
+{
+  PT_NODE *synonym;
+
+  for (synonym = parser->synonyms; synonym != NULL && synonym->etc == NULL; synonym = synonym->next)
+    {
+      if (synonym->info.name.db_object == target
+	  && intl_identifier_casecmp (synonym->info.name.original, synonym_name) == 0)
+	{
+	  return;
+	}
+    }
+
+  synonym = parser_new_node (parser, PT_NAME);
+  if (synonym == NULL)
+    {
+      PT_ERRORm (parser, NULL, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+      return;
+    }
+  synonym->info.name.original = pt_append_string (parser, NULL, synonym_name);
+  synonym->info.name.resolved = (remote_target != NULL) ? pt_append_string (parser, NULL, remote_target) : NULL;
+  synonym->info.name.db_object = target;
+  synonym->info.name.virt_object = synonym_mop;
+  synonym->next = parser->synonyms;
+  parser->synonyms = synonym;
+}
+
+/*
+ * pt_forget_synonyms () - forget the synonyms recorded for a statement
+ *   return: none
+ *   parser(in/out):
+ *   statement(in): NULL for those no statement has yet: a compilation that failed or a DDL being executed left them
+ */
+void
+pt_forget_synonyms (PARSER_CONTEXT * parser, const PT_NODE * statement)
+{
+  PT_NODE **link = &parser->synonyms;
+
+  while (*link != NULL)
+    {
+      if ((*link)->etc == statement)
+	{
+	  *link = (*link)->next;
+	}
+      else
+	{
+	  link = &(*link)->next;
+	}
+    }
+}
+
+/*
+ * pt_record_compiled_objects () - record the CHN of each class of a compiled statement, and give the statement the
+ *                                 synonyms recorded since the last call, so that a later change of them is detected
+ *   return: none; a failure is an error of the parser
+ *   parser(in/out):
+ *   statement(in/out): the compiled statement
+ */
+void
+pt_record_compiled_objects (PARSER_CONTEXT * parser, PT_NODE * statement)
+{
+  PT_NODE *synonym;
+
+  (void) parser_walk_tree (parser, statement, pt_set_class_chn, statement, NULL, NULL);
+
+  /* the node may have been that of a statement freed since */
+  pt_forget_synonyms (parser, statement);
+  for (synonym = parser->synonyms; synonym != NULL && synonym->etc == NULL; synonym = synonym->next)
+    {
+      synonym->etc = statement;
+    }
+}
+
+/*
+ * pt_has_modified_synonym () - check whether a synonym the statement was compiled with stands for another target now
+ *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
+ *   parser(in):
+ *   statement(in):
+ *
+ * Note: synonym DDL changes the CHN of neither target, so the name is resolved again.
+ */
+static DB_CLASS_MODIFICATION_STATUS
+pt_has_modified_synonym (PARSER_CONTEXT * parser, const PT_NODE * statement)
+{
+  char target_name[DB_MAX_IDENTIFIER_LENGTH] = { '\0' };
+  PT_NODE *synonym;
+  MOP mop;
+
+  for (synonym = parser->synonyms; synonym != NULL; synonym = synonym->next)
+    {
+      if (synonym->etc != statement)
+	{
+	  continue;
+	}
+
+      mop = db_find_synonym (synonym->info.name.original);
+      if (mop == NULL)
+	{
+	  return (er_errid () == ER_SYNONYM_NOT_EXIST) ? DB_CLASS_MODIFIED : DB_CLASS_ERROR;
+	}
+      if (mop != synonym->info.name.virt_object)
+	{
+	  /* created again: the next plan has to hold the OID of the new one */
+	  return DB_CLASS_MODIFIED;
+	}
+      if (db_get_synonym_target_name (mop, target_name, DB_MAX_IDENTIFIER_LENGTH) == NULL)
+	{
+	  return DB_CLASS_ERROR;
+	}
+
+      if (synonym->info.name.resolved != NULL)
+	{
+	  if (intl_identifier_casecmp (target_name, synonym->info.name.resolved) != 0)
+	    {
+	      return DB_CLASS_MODIFIED;
+	    }
+	  continue;
+	}
+
+      mop = db_find_class (target_name);
+      if (mop == NULL)
+	{
+	  return (er_errid () == ER_LC_UNKNOWN_CLASSNAME) ? DB_CLASS_MODIFIED : DB_CLASS_ERROR;
+	}
+      if (mop != synonym->info.name.db_object)
+	{
+	  return DB_CLASS_MODIFIED;
+	}
+    }
+
+  return DB_CLASS_NOT_MODIFIED;
 }
 
 /*
@@ -1000,12 +1147,10 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
 	  return DB_CLASS_ERROR;
 	}
 
-      if (class_->info.name.db_object_chn == NULL_CHN)
-	{
-	  class_->info.name.db_object_chn = locator_get_cache_coherency_number (clsmop);
-	  class_->info.name.chn_schema_undo_epoch = tran_get_schema_undo_epoch ();
-	}
-      else if (class_->info.name.db_object_chn != locator_get_cache_coherency_number (clsmop))
+      /* a class whose CHN was not recorded may have changed since the compile */
+      assert (class_->info.name.db_object_chn != NULL_CHN);
+      if (class_->info.name.db_object_chn == NULL_CHN
+	  || class_->info.name.db_object_chn != locator_get_cache_coherency_number (clsmop))
 	{
 	  return DB_CLASS_MODIFIED;
 	}
@@ -1013,7 +1158,7 @@ pt_check_modified_classes (PT_NODE * classes, bool refetch_decached)
       if (class_->info.name.virt_object != NULL)
 	{
 	  status =
-	    pt_check_class_chn (class_->info.name.virt_object, &class_->info.name.virt_object_chn, refetch_decached);
+	    pt_check_class_chn (class_->info.name.virt_object, class_->info.name.virt_object_chn, refetch_decached);
 	  if (status != DB_CLASS_NOT_MODIFIED)
 	    {
 	      return status;
@@ -1099,15 +1244,14 @@ pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void
  * pt_check_class_chn () - check whether a class or a view has changed since its CHN was recorded
  *   return: DB_CLASS_NOT_MODIFIED, DB_CLASS_MODIFIED or DB_CLASS_ERROR
  *   clsmop(in):
- *   chn(in/out): the recorded CHN; recorded here if it is NULL_CHN
+ *   chn(in): the recorded CHN
  *   refetch_decached(in): true = fetch a decached class again and compare its CHN, false = take it as modified
  */
 static DB_CLASS_MODIFICATION_STATUS
-pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached)
+pt_check_class_chn (MOP clsmop, int chn, bool refetch_decached)
 {
   SM_CLASS *sm_class = NULL;
   int error = NO_ERROR;
-  int current_chn;
 
   if (clsmop->decached && !refetch_decached)
     {
@@ -1122,13 +1266,9 @@ pt_check_class_chn (MOP clsmop, int *chn, bool refetch_decached)
       return (error == ER_HEAP_UNKNOWN_OBJECT) ? DB_CLASS_MODIFIED : DB_CLASS_ERROR;
     }
 
-  current_chn = locator_get_cache_coherency_number (clsmop);
-  if (*chn == NULL_CHN)
-    {
-      *chn = current_chn;
-    }
-
-  return (*chn == current_chn) ? DB_CLASS_NOT_MODIFIED : DB_CLASS_MODIFIED;
+  assert (chn != NULL_CHN);
+  return (chn != NULL_CHN && chn == locator_get_cache_coherency_number (clsmop)) ? DB_CLASS_NOT_MODIFIED
+    : DB_CLASS_MODIFIED;
 }
 
 /*
@@ -1862,8 +2002,10 @@ pt_compile_trigger_stmt (PARSER_CONTEXT * parser, const char *trigger_stmt, DB_O
 	}
     }
 
-  /* record each class's CHN as of compile, so that pt_has_modified_class () can detect a later change */
-  (void) parser_walk_tree (parser, statement, pt_set_class_chn, NULL, NULL, NULL);
+  if (statement != NULL)
+    {
+      pt_record_compiled_objects (parser, statement);
+    }
 
   return statement;
 }

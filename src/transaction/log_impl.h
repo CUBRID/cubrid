@@ -539,9 +539,9 @@ typedef enum log_2pc_prepared_slot_kind LOG_2PC_PREPARED_SLOT_KIND;
 
 #define LOG_2PC_XA_MAX_GTRID_SIZE 64	/* MAXGTRIDSIZE of X/Open XA */
 
-/* a _db_serial row the transaction inserted or updated (serial_note_row_write ()) */
-typedef struct log_written_serial LOG_WRITTEN_SERIAL;
-struct log_written_serial
+/* a _db_serial or _db_synonym row the transaction inserted or updated (serial_or_synonym_note_row_write ()) */
+typedef struct log_written_plan_object LOG_WRITTEN_PLAN_OBJECT;
+struct log_written_plan_object
 {
   OID oid;
   LOG_LSA first_lsa;		/* after the first write of the row that the transaction still has */
@@ -610,7 +610,7 @@ struct log_tdes
    * fetching of a page. */
   tx_transient_class_registry m_modified_classes;	// list of classes made dirty
   // *INDENT-OFF*
-  std::vector<LOG_WRITTEN_SERIAL> m_written_serials;	// _db_serial rows inserted or updated
+  std::vector<LOG_WRITTEN_PLAN_OBJECT> m_written_plan_objects;	// _db_serial and _db_synonym rows inserted or updated
   // *INDENT-ON*
 
   int num_transient_classnames;	/* # of transient classnames by this transaction */

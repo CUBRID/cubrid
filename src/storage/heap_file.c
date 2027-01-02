@@ -35340,7 +35340,7 @@ heap_insert_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context, 
 	}
     }
 
-  rc = serial_note_row_write (thread_p, &context->class_oid, &context->res_oid);
+  rc = serial_or_synonym_note_row_write (thread_p, &context->class_oid, &context->res_oid);
   if (rc != NO_ERROR)
     {
       goto error;
@@ -35896,7 +35896,7 @@ heap_update_logical (THREAD_ENTRY * thread_p, HEAP_OPERATION_CONTEXT * context)
 	}
     }
 
-  rc = serial_note_row_write (thread_p, &context->class_oid, &context->oid);
+  rc = serial_or_synonym_note_row_write (thread_p, &context->class_oid, &context->oid);
   if (rc != NO_ERROR)
     {
       goto exit;

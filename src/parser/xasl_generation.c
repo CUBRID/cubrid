@@ -527,6 +527,7 @@ static void pt_push_collected_class_oids (PT_COLLECTED_CLASS_OIDS * outer);
 static void pt_pop_collected_class_oids (const PT_COLLECTED_CLASS_OIDS * outer);
 static int pt_add_subinsert_class_oids (const OID * class_oids, int count);
 static PT_NODE *pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk);
+static int pt_add_synonym_oids (PARSER_CONTEXT * parser, XASL_NODE * xasl);
 static int pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl);
 static int pt_move_subinsert_class_oids (XASL_NODE * xasl);
 static int pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl);
@@ -4429,6 +4430,9 @@ pt_filter_pseudo_specs (PARSER_CONTEXT * parser, PT_NODE * spec)
       info.spec_parent = NULL;
       info.for_update = false;
       spec = parser_walk_tree (parser, spec, pt_flat_spec_pre, &info, pt_continue_walk, NULL);
+
+      /* added after the compile recorded the CHNs of the statement (pt_record_compiled_objects ()) */
+      spec = parser_walk_tree (parser, spec, pt_set_class_chn, NULL, NULL, NULL);
     }
   return spec;
 }
@@ -10821,8 +10825,36 @@ pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 }
 
 /*
- * pt_add_read_class_oids () - add classes the statement reads that the class_oid_list of its XASL misses,
- *			       when a stored procedure was called in the XASL generated (regu_has_sp_call)
+ * pt_add_synonym_oids () - add the synonyms the statement names to the class_oid_list of its XASL
+ *   return: NO_ERROR or ER_FAILED
+ *   parser(in): parser context
+ *   xasl(in/out): the XASL of the statement
+ *
+ * Note: Synonym DDL makes the server drop the plans that hold the OID of the synonym. The target does not do for all of
+ *	 them: the list misses a class the join elimination removed, and a remote table has no OID.
+ */
+static int
+pt_add_synonym_oids (PARSER_CONTEXT * parser, XASL_NODE * xasl)
+{
+  const int lock = (int) NULL_LOCK, tcard = XASL_SERIAL_OID_TCARD;
+
+  for (const PT_NODE * synonym = parser->synonyms; synonym != NULL; synonym = synonym->next)
+    {
+      const OID *oid = ws_identifier (synonym->info.name.virt_object);
+
+      if (oid != NULL && pt_add_to_class_oid_list (xasl, oid, &lock, &tcard, 1) != NO_ERROR)
+	{
+	  return ER_FAILED;
+	}
+    }
+
+  return NO_ERROR;
+}
+
+/*
+ * pt_add_read_class_oids () - add the synonyms the statement names to the class_oid_list of its XASL, and the classes it
+ *			       reads that the list misses, when a stored procedure was called in the XASL generated
+ *			       (regu_has_sp_call)
  *   return: NO_ERROR or ER_FAILED
  *   parser(in): parser context
  *   statement(in): the statement
@@ -10831,6 +10863,11 @@ pt_add_spec_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 static int
 pt_add_read_class_oids (PARSER_CONTEXT * parser, PT_NODE * statement, XASL_NODE * xasl)
 {
+  if (pt_add_synonym_oids (parser, xasl) != NO_ERROR)
+    {
+      return ER_FAILED;
+    }
+
   if (!parser->flag.regu_has_sp_call)
     {
       return NO_ERROR;
@@ -26289,7 +26326,8 @@ pt_to_xasl_for_dblink (PARSER_CONTEXT * parser, PT_NODE * spec)
 				(char *) pdblink->user->info.value.data_value.str->bytes,
 				(char *) pdblink->pwd->info.value.data_value.str->bytes,
 				pdblink->host_vars.count, pdblink->host_vars.index, (char *) sql);
-  return xasl;
+
+  return (pt_add_synonym_oids (parser, xasl) == NO_ERROR) ? xasl : NULL;
 }
 
 /*
@@ -36591,7 +36629,7 @@ pt_to_merge_xasl_remote_source (PARSER_CONTEXT * parser, PT_NODE * statement)
 	}
     }
 
-  if (!pt_finish_remote_dml_xasl (xasl))
+  if (!pt_finish_remote_dml_xasl (xasl) || pt_add_synonym_oids (parser, xasl) != NO_ERROR)
     {
       return NULL;
     }

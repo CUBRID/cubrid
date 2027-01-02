@@ -5569,10 +5569,28 @@ sm_find_class (const char *name)
 MOP
 sm_find_class_with_purpose (const char *name, bool for_update)
 {
+  return sm_find_class_and_synonym (name, for_update, NULL);
+}
+
+/*
+ * sm_find_class_and_synonym() - Given a class name, find the class, and the synonym if the name is that of one.
+ *   return: class object
+ *   name(in): class name
+ *   for_update(in): true, if search the class for update purpose
+ *   synonym(out): the synonym the class was found by, NULL if none; can be NULL
+ */
+MOP
+sm_find_class_and_synonym (const char *name, bool for_update, MOP * synonym)
+{
   char realname[SM_MAX_IDENTIFIER_LENGTH] = { '\0' };
   MOP class_mop = NULL;
   MOP synonym_mop = NULL;
   int error = NO_ERROR;
+
+  if (synonym != NULL)
+    {
+      *synonym = NULL;
+    }
 
   if (name == NULL || name[0] == '\0')
     {
@@ -5600,6 +5618,10 @@ sm_find_class_with_purpose (const char *name, bool for_update)
 	  if (class_mop)
 	    {
 	      er_clear ();
+	      if (synonym != NULL)
+		{
+		  *synonym = synonym_mop;
+		}
 	    }
 	}
       else
