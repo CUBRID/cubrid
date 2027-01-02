@@ -120,8 +120,8 @@ qo_rewrite_select_queries (PARSER_CONTEXT * parser, PT_NODE ** nodep, PT_NODE **
 			      qo_analyze_path_join, (*nodep)->info.query.q.select.where);
 	}			/* if (pred) */
 
-      /* shrink the GROUP BY first, so that qo_reduce_order_by () judges the ORDER BY against the
-       * grouping key that will actually run */
+      /* shrink or remove the GROUP BY first, so that qo_reduce_order_by () judges the ORDER BY
+       * against the grouping that will actually run */
       qo_remove_useless_groupby_columns (parser, (*nodep));
 
       if (qo_reduce_order_by (parser, (*nodep)) != NO_ERROR)
@@ -1517,7 +1517,7 @@ qo_groupby_has_key (PT_NODE * group_by, UINTPTR spec_id, SM_CLASS_CONSTRAINT * c
 
 /*
  * qo_remove_useless_groupby_columns () - remove the GROUP BY columns that are functionally determined
- *			   by a key of the same table
+ *			   by a key of the same table, and the whole clause once every table is keyed
  *   return: void
  *   parser(in): parser global context info for reentrancy
  *   query(in/out): query node has GROUP BY
@@ -1553,6 +1553,8 @@ qo_remove_useless_groupby_columns (PARSER_CONTEXT * parser, PT_NODE * query)
   DB_OBJECT *classop;
   SM_CLASS_CONSTRAINT *cons, *best_cons;
   int i, size, best_size;
+  int save_flag;
+  bool remove_all;
 
   if (query->node_type != PT_SELECT)
     {
@@ -1566,6 +1568,26 @@ qo_remove_useless_groupby_columns (PARSER_CONTEXT * parser, PT_NODE * query)
       return;
     }
 
+  /* A GROUP BY also hands out its groups sorted on its items, ASC or DESC, so the clause goes only
+   * when an ORDER BY sets the output order instead.
+   * ROWNUM is read where the clause leaves it: a GROUP BY hands the select list the counter the scan
+   * finished on, and without one the select list reads it per row. Its value, and which rows its
+   * predicate keeps, would both change. pt_has_inst_num () stops at a query node, so ask it per clause */
+  remove_all = (query->info.query.q.select.from != NULL && query->info.query.q.select.having == NULL
+		&& query->info.query.q.select.connect_by == NULL && query->info.query.order_by != NULL
+		&& !pt_has_inst_num (parser, query->info.query.q.select.list)
+		&& !pt_has_inst_num (parser, query->info.query.q.select.where)
+		&& !pt_has_inst_num (parser, query->info.query.order_by));
+
+  for (group = query->info.query.q.select.group_by; remove_all && group != NULL; group = group->next)
+    {
+      col = group->info.sort_spec.expr;
+      if (col == NULL || col->node_type != PT_NAME)
+	{
+	  remove_all = false;
+	}
+    }
+
   for (spec = query->info.query.q.select.from; spec != NULL; spec = spec->next)
     {
       classop = NULL;
@@ -1573,7 +1595,13 @@ qo_remove_useless_groupby_columns (PARSER_CONTEXT * parser, PT_NODE * query)
       if (classop == NULL)
 	{
 	  /* derived tables and CTEs carry no constraint to rely on */
+	  remove_all = false;
 	  continue;
+	}
+
+      if (mq_is_outer_join_spec (parser, spec))
+	{
+	  remove_all = false;
 	}
 
       best_cons = NULL;
@@ -1601,6 +1629,8 @@ qo_remove_useless_groupby_columns (PARSER_CONTEXT * parser, PT_NODE * query)
 
       if (best_cons == NULL)
 	{
+	  /* no key of this table is grouped on */
+	  remove_all = false;
 	  continue;
 	}
 
@@ -1638,6 +1668,26 @@ qo_remove_useless_groupby_columns (PARSER_CONTEXT * parser, PT_NODE * query)
 	    pt_remove_from_list (parser, group, query->info.query.q.select.group_by);
 	}
     }
+
+  if (!remove_all)
+    {
+      return;
+    }
+
+  /* with the clause detached, only a real aggregate or groupby_num () answers */
+  group = query->info.query.q.select.group_by;
+  save_flag = query->info.query.q.select.flag;
+  query->info.query.q.select.group_by = NULL;
+  PT_SELECT_INFO_CLEAR_FLAG (query, PT_SELECT_INFO_HAS_AGG);
+
+  if (pt_has_aggregate (parser, query))
+    {
+      query->info.query.q.select.group_by = group;
+      query->info.query.q.select.flag = save_flag;
+      return;
+    }
+
+  parser_free_tree (parser, group);
 }
 
 /*
