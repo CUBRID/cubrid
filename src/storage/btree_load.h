@@ -418,6 +418,7 @@ extern int bt_load_decode_sort_record_key (THREAD_ENTRY * thread_p, const RECDES
 					   LOAD_ARGS * load_args, DB_VALUE * key_out);
 extern bool bt_load_parallel_enabled (const LOAD_ARGS * load_args);
 extern void bt_load_demote_to_serial (LOAD_ARGS * load_args);
+extern void bt_load_release_put_pages (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args);
 extern BTSORT_STATUS btree_sort_get_next_parallel (THREAD_ENTRY * thread_p, RECDES * temp_recdes, void *arg);
 /* Recovery routines */
 extern void btree_rv_nodehdr_dump (FILE * fp, int length, void *data);

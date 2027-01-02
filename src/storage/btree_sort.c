@@ -1219,6 +1219,8 @@ btree_sort (THREAD_ENTRY * thread_p, BTSORT_GET_FUNC * get_fn, SORT_ARGS * sort_
       bt_load_heap_scancache_end_for_attrinfo (thread_p, sort_args_p, NULL, NULL);
       if (error != NO_ERROR)
 	{
+	  /* a merge that fails between two puts leaves the pages of the put fixed */
+	  bt_load_release_put_pages (thread_p, (LOAD_ARGS *) sort_param->put_arg);
 	  log_sysop_abort (thread_p);
 	}
     }
@@ -3629,6 +3631,8 @@ btsort_merge_run_for_parallel_index_leaf_build (THREAD_ENTRY * thread_p, BTSORT_
 
   if (btsort_merge_px_runs (thread_p, px_sort_param, sort_param, parallel_num) != NO_ERROR)
     {
+      /* a merge that fails between two puts leaves the pages of the put fixed */
+      bt_load_release_put_pages (thread_p, load_args_p);
       /* A sysop is open here unconditionally (the create-file above), so the abort is unconditional. */
       log_sysop_abort (thread_p);
       error = ER_FAILED;

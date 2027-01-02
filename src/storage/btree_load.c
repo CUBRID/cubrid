@@ -3842,6 +3842,21 @@ bt_load_demote_to_serial (LOAD_ARGS * load_args)
     }
 }
 
+/*
+ * bt_load_release_put_pages () - Unfix the leaf and overflow pages the put keeps fixed between records
+ *   return: void
+ *   load_args(in/out):
+ *
+ * Note: The sort calls this before it aborts the system operation that created the index file, since destroying
+ *       the file waits for its fixed pages.
+ */
+void
+bt_load_release_put_pages (THREAD_ENTRY * thread_p, LOAD_ARGS * load_args)
+{
+  pgbuf_unfix_and_init_after_check (thread_p, load_args->leaf.pgptr);
+  pgbuf_unfix_and_init_after_check (thread_p, load_args->ovf.pgptr);
+}
+
 void
 bt_load_set_px_outcome (LOAD_ARGS * load_args, BT_LOAD_PX_OUTCOME outcome)
 {
