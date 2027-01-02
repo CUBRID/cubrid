@@ -391,7 +391,7 @@ tde_validate_keys_file (int vdes)
     }
 
   read (vdes, magic, CUBRID_MAGIC_MAX_LENGTH);
-  if (memcmp (magic, CUBRID_MAGIC_KEYS, sizeof (CUBRID_MAGIC_MAX_LENGTH)) != 0)
+  if (memcmp (magic, CUBRID_MAGIC_KEYS, sizeof (CUBRID_MAGIC_KEYS)) != 0)
     {
       valid = false;
       goto exit;
