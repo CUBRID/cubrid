@@ -77,6 +77,7 @@ namespace cubschema
     SM_CLASS *class_ = NULL;
     SM_CLASS_CONSTRAINT *pk_constraint = NULL;
     SM_FOREIGN_KEY_INFO *fk_ref;
+    SM_FOREIGN_KEY_INFO *other_fk = NULL;
     OID *fk_cls_oid;
 
     error = au_fetch_class (class_mop, &class_, AU_FETCH_READ, DB_AUTH_ALTER);
@@ -89,9 +90,17 @@ namespace cubschema
     m_trun_classes.emplace (*ws_oid (class_mop));
 
     pk_constraint = classobj_find_cons_primary_key (class_->constraints);
-    if (pk_constraint == NULL || classobj_is_pk_referred (class_mop, pk_constraint->fk_info, false, NULL) == false)
+    if (pk_constraint != NULL)
       {
-	/* if no PK or FK-referred, it can be truncated */
+	error = sm_find_fk_of_other_class (class_mop, pk_constraint->fk_info, &other_fk);
+	if (error != NO_ERROR)
+	  {
+	    return error;
+	  }
+      }
+    if (other_fk == NULL)
+      {
+	/* if no PK, or only the FKs of the class and its partitions refer to it, it can be truncated */
 	return NO_ERROR;
       }
 
@@ -99,7 +108,7 @@ namespace cubschema
 
     if (!is_cascade)
       {
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TRUNCATE_PK_REFERRED, 1, pk_constraint->fk_info->name);
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_TRUNCATE_PK_REFERRED, 1, other_fk->name);
 	return ER_TRUNCATE_PK_REFERRED;
       }
 
@@ -705,6 +714,11 @@ namespace cubschema
 	assert (er_errid () != NO_ERROR);
 	error = er_errid ();
 	return error;
+      }
+
+    if (m_fk_info != NULL)
+      {
+	error = sm_register_partition_self_fk (m_mop);
       }
 
     return error;
