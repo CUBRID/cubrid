@@ -702,6 +702,42 @@ dblink_free_conn_entry (DBLINK_CONN_ENTRY * dblink)
   free (dblink);
 }
 
+static bool dblink_request_failed (THREAD_ENTRY * thread_p);
+
+/*
+ * dblink_request_end_tran () - cci_end_tran () that an interrupt or a kill of the transaction can cancel
+ */
+static int
+dblink_request_end_tran (THREAD_ENTRY * thread_p, int conn_handle, char type, T_CCI_ERROR * err_buf)
+{
+  dblink_request_scope request (thread_p, conn_handle);
+
+  return cci_end_tran (conn_handle, type, err_buf);
+}
+
+/*
+ * dblink_request_savepoint () - cci_savepoint () that an interrupt or a kill of the transaction can cancel
+ */
+static int
+dblink_request_savepoint (THREAD_ENTRY * thread_p, int conn_handle, T_CCI_SAVEPOINT_CMD cmd, char *name,
+			  T_CCI_ERROR * err_buf)
+{
+  dblink_request_scope request (thread_p, conn_handle);
+
+  return cci_savepoint (conn_handle, cmd, name, err_buf);
+}
+
+/*
+ * dblink_request_close_stmt () - cci_close_req_handle () that an interrupt or a kill of the transaction can cancel
+ */
+static int
+dblink_request_close_stmt (THREAD_ENTRY * thread_p, int conn_handle, int stmt_handle)
+{
+  dblink_request_scope request (thread_p, conn_handle);
+
+  return cci_close_req_handle (stmt_handle);
+}
+
 int
 dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort)
 {
@@ -711,7 +747,22 @@ dblink_end_tran (DBLINK_CONN_ENTRY * dblink, bool is_abort)
 
   while (dblink)
     {
-      rc = cci_end_tran (dblink->conn_info.conn_handle, is_abort ? CCI_TRAN_ROLLBACK : CCI_TRAN_COMMIT, &err_buf);
+      {
+	/* not around the disconnect, which frees the handle for another connection */
+	dblink_request_scope request (NULL, dblink->conn_info.conn_handle);
+
+	if (is_abort && qmgr_dblink_is_remote_unresponsive (NULL))
+	  {
+	    /* The transaction was killed or interrupted, and gave up a connection that did not answer. Another one may
+	     * lead to the same server. The remote rolls back by itself when it sees the connection closed. */
+	    (void) cci_set_answer_deadline (dblink->conn_info.conn_handle, DBLINK_KILL_WAIT_MSEC);
+	  }
+	rc = cci_end_tran (dblink->conn_info.conn_handle, is_abort ? CCI_TRAN_ROLLBACK : CCI_TRAN_COMMIT, &err_buf);
+	/* The disconnect below puts the connection into the pool of the driver when the remote broker has
+	 * CCI_PCONNECT=ON, and the next session to the same server would get the limit along. The driver clears it
+	 * there too; the transaction has ended here, so the rollback cci_disconnect () sends finds nothing to wait for. */
+	(void) cci_set_answer_deadline (dblink->conn_info.conn_handle, 0);
+      }
       if (rc < 0 && tran_error == NO_ERROR)
 	{
 	  is_abort = true;
@@ -763,6 +814,7 @@ dblink_end_rewind_conns (DBLINK_REWIND_CONN * rewind_conn)
 /*
  * dblink_declare_client_codeset () - tell a newly opened remote which codeset we send in
  *   return: NO_ERROR, or ER_DBLINK when the remote does not take the declaration
+ *   thread_p(in):
  *   conn_handle(in): connection that has just been opened
  *
  * Note: A remote reads incoming character data in its own codeset unless told otherwise.  When the
@@ -781,7 +833,7 @@ dblink_end_rewind_conns (DBLINK_REWIND_CONN * rewind_conn)
  *   exists to stop.
  */
 static int
-dblink_declare_client_codeset (int conn_handle)
+dblink_declare_client_codeset (THREAD_ENTRY * thread_p, int conn_handle)
 {
   T_CCI_ERROR err_buf;
   char sql[64];
@@ -797,7 +849,10 @@ dblink_declare_client_codeset (int conn_handle)
   snprintf (sql, sizeof (sql), "SET NAMES %s", lang_get_codeset_name ((int) LANG_SYS_CODESET));
 
   /* One round trip; prepare then execute would be two. */
-  req_handle = cci_prepare_and_execute (conn_handle, sql, 0, NULL, &err_buf);
+  {
+    dblink_request_scope request (thread_p, conn_handle);
+    req_handle = cci_prepare_and_execute (conn_handle, sql, 0, NULL, &err_buf);
+  }
   if (req_handle < 0)
     {
       /* Name the statement: what comes back is the remote's own wording, which on its own does not
@@ -805,10 +860,11 @@ dblink_declare_client_codeset (int conn_handle)
       snprintf (errmsg, sizeof (errmsg), "%s failed: %s", sql,
 		err_buf.err_msg[0] != '\0' ? err_buf.err_msg : "no message from the remote");
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, errmsg);
+      (void) dblink_request_failed (thread_p);
       return ER_DBLINK;
     }
 
-  (void) cci_close_req_handle (req_handle);
+  (void) dblink_request_close_stmt (thread_p, conn_handle, req_handle);
 
   return NO_ERROR;
 }
@@ -874,6 +930,9 @@ dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char
 
   if (conn_handle < 0)
     {
+      /* Not limited by a kill or an interrupt: there is no handle to set a deadline on before the connect returns.
+       * It waits for loginTimeout (30 s by default) when the remote server does not answer, and killtran may fail
+       * meanwhile. */
       conn_handle = cci_connect_with_url_ex (conn_url, (char *) user, (char *) pwd, &err_buf);
       if (conn_handle < 0)
 	{
@@ -890,7 +949,7 @@ dblink_acquire_pooled_conn (THREAD_ENTRY * thread_p, const char *url, const char
 	}
 
       /* Only for a connection just created; a pooled one was told when it was opened. */
-      if (dblink_declare_client_codeset (conn_handle) != NO_ERROR)
+      if (dblink_declare_client_codeset (thread_p, conn_handle) != NO_ERROR)
 	{
 	  (void) cci_disconnect (conn_handle, &err_buf);
 	  return ER_DBLINK;
@@ -961,17 +1020,17 @@ dblink_set_unmirrored (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * savept_lsa, c
 
 /*
  * dblink_take_stmt_savepoint () - mirror the latest local savepoint on the remote before a remote DML
- *   return: void
+ *   return: NO_ERROR, or ER_INTERRUPTED when the transaction was interrupted meanwhile: the DML must not run
  *   thread_p(in):
  *   conn_handle(in): connection the DML is about to run on
  *
  * Note: A partial abort always goes back to a local savepoint. So one remote savepoint per local
  *       savepoint is enough, and none is needed while the transaction has no savepoint.
- *       A failure is not an error. The DML runs without the savepoint, and unmirrored_lsa keeps the
+ *       Another failure is not an error. The DML runs without the savepoint, and unmirrored_lsa keeps the
  *       local one. No more are then taken until a partial abort rolls the remote back, so the DML
  *       without a savepoint always comes after every savepoint in the list.
  */
-static void
+static int
 dblink_take_stmt_savepoint (THREAD_ENTRY * thread_p, int conn_handle)
 {
   bool is_autocommit;
@@ -986,16 +1045,16 @@ dblink_take_stmt_savepoint (THREAD_ENTRY * thread_p, int conn_handle)
     }
   if (dblink == NULL || tdes == NULL || LSA_ISNULL (&tdes->savept_lsa))
     {
-      return;
+      return NO_ERROR;
     }
   if (!LSA_ISNULL (&dblink->unmirrored_lsa))
     {
       LSA_COPY (&dblink->unmirrored_lsa, &tdes->savept_lsa);
-      return;
+      return NO_ERROR;
     }
   if (dblink->stmt_sp_count > 0 && LSA_EQ (&dblink->stmt_sp[dblink->stmt_sp_count - 1].lsa, &tdes->savept_lsa))
     {
-      return;
+      return NO_ERROR;
     }
 
   if (dblink->stmt_sp_count == dblink->stmt_sp_capacity)
@@ -1006,21 +1065,23 @@ dblink_take_stmt_savepoint (THREAD_ENTRY * thread_p, int conn_handle)
       if (stmt_sp == NULL)
 	{
 	  dblink_set_unmirrored (dblink, &tdes->savept_lsa, NULL);
-	  return;
+	  return NO_ERROR;
 	}
       dblink->stmt_sp = stmt_sp;
       dblink->stmt_sp_capacity = capacity;
     }
 
   dblink_stmt_sp_name (&tdes->savept_lsa, name, sizeof (name));
-  if (cci_savepoint (conn_handle, CCI_SP_SET, name, &err_buf) < 0)
+  if (dblink_request_savepoint (thread_p, conn_handle, CCI_SP_SET, name, &err_buf) < 0)
     {
       dblink_set_unmirrored (dblink, &tdes->savept_lsa, &err_buf);
-      return;
+      return dblink_request_failed (thread_p) ? ER_INTERRUPTED : NO_ERROR;
     }
   LSA_COPY (&dblink->stmt_sp[dblink->stmt_sp_count].lsa, &tdes->savept_lsa);
   dblink->stmt_sp[dblink->stmt_sp_count].had_dml = dblink->has_uncommitted_dml;
   dblink->stmt_sp_count++;
+
+  return NO_ERROR;
 }
 
 /*
@@ -1052,7 +1113,7 @@ dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * s
     {
       dblink->stmt_sp_count = i;
       dblink_stmt_sp_name (&dblink->stmt_sp[i].lsa, name, sizeof (name));
-      if (cci_savepoint (dblink->conn_info.conn_handle, CCI_SP_ROLLBACK, name, &err_buf) >= 0)
+      if (dblink_request_savepoint (NULL, dblink->conn_info.conn_handle, CCI_SP_ROLLBACK, name, &err_buf) >= 0)
 	{
 	  /* Only the DML before the savepoint is left on the connection. */
 	  dblink->has_uncommitted_dml = dblink->stmt_sp[i].had_dml;
@@ -1069,6 +1130,103 @@ dblink_rollback_to_stmt_savepoint (DBLINK_CONN_ENTRY * dblink, const LOG_LSA * s
     {
       dblink->is_partial_abort_kept = true;
     }
+}
+
+/*
+ * dblink_limit_request () - give up the connection when its request gets no answer in time
+ *   return: void
+ *   conn_handle(in):
+ *   wait_msec(in): how long the request may wait
+ *
+ * Note: dblink_end_cancelled_request () takes the limit back.
+ */
+void
+dblink_limit_request (int conn_handle, int wait_msec)
+{
+  (void) cci_set_answer_deadline (conn_handle, wait_msec);
+}
+
+/*
+ * dblink_cancel_request () - ask the remote to stop the request that the connection waits on
+ *   return: void
+ *   conn_handle(in):
+ *   wait_msec(in): how long the request may still wait for its answer
+ *
+ * Note: Runs on the thread that interrupts the transaction, while the waiting thread is inside the driver:
+ *       cci_cancel () sends the cancel to the broker over a connection of its own.
+ *       The remote CAS cannot act on it while it waits for a cub_server that does not answer. The request then fails
+ *       at the deadline and its connection is closed. The deadline goes first, as the cancel takes time too.
+ */
+void
+dblink_cancel_request (int conn_handle, int wait_msec)
+{
+  int error;
+
+  dblink_limit_request (conn_handle, wait_msec);
+
+  error = cci_cancel (conn_handle);
+  if (error < 0)
+    {
+      er_log_debug (ARG_FILE_LINE, "dblink: cancel of the request on connection %d failed: %d\n", conn_handle, error);
+    }
+}
+
+/*
+ * dblink_end_cancelled_request () - take back the deadline dblink_cancel_request () set, as the request has returned
+ *   return: false when the connection was given up at the deadline
+ *   conn_handle(in):
+ */
+bool
+dblink_end_cancelled_request (int conn_handle)
+{
+  return cci_set_answer_deadline (conn_handle, 0) == CCI_ER_NO_ERROR;
+}
+
+// *INDENT-OFF*
+dblink_request_scope::dblink_request_scope (THREAD_ENTRY * thread_p, int conn_handle)
+  : m_thread_p (thread_p != NULL ? thread_p : thread_get_thread_entry_info ())
+{
+  qmgr_dblink_set_request_conn (m_thread_p, conn_handle);
+}
+
+dblink_request_scope::~dblink_request_scope ()
+{
+  qmgr_dblink_set_request_conn (m_thread_p, -1);
+}
+// *INDENT-ON*
+
+/*
+ * dblink_request_failed () - answer the interrupt of the transaction after a remote request failed
+ *   return: true when the transaction was interrupted, with ER_INTERRUPTED set
+ *   thread_p(in):
+ *
+ * Note: An interrupt of the transaction cancels the remote request it waits on (qmgr_dblink_cancel_request ()),
+ *       and the request returns with the remote's error, which ends the statement. Clear the interrupt then, as a
+ *       lock wait does when it gives up for one, or the next statement of the transaction fails with it too.
+ *       Report the cancel itself (ER_INTERRUPTED) in place of the remote's error, as a local lock wait does: the
+ *       client stops the rest of a batch (ux_execute_batch (), ux_execute_array ()) only for that error.
+ *       A query timeout, which logtb_is_interrupted () reports as well, sets no interrupt and keeps the remote's
+ *       error.
+ */
+static bool
+dblink_request_failed (THREAD_ENTRY * thread_p)
+{
+  bool continue_checking = true;
+  LOG_TDES *tdes;
+
+  if (thread_p == NULL)
+    {
+      thread_p = thread_get_thread_entry_info ();
+    }
+
+  tdes = LOG_FIND_CURRENT_TDES (thread_p);
+  if (tdes != NULL && tdes->interrupt && logtb_is_interrupted (thread_p, true, &continue_checking))
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
+      return true;
+    }
+
+  return false;
 }
 
 /*
@@ -1135,11 +1293,15 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
       return ret;
     }
 
-  stmt_handle = cci_prepare (conn_handle, sql_text, 0, &err_buf);
+  {
+    dblink_request_scope request (thread_p, conn_handle);
+    stmt_handle = cci_prepare (conn_handle, sql_text, 0, &err_buf);
+  }
   if (stmt_handle < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       dblink_check_remote_tran_lost (thread_p, conn_handle, err_buf.err_code);
+      (void) dblink_request_failed (thread_p);
       goto error_exit;
     }
 
@@ -1153,14 +1315,21 @@ dblink_execute_query (THREAD_ENTRY * thread_p, struct access_spec_node *spec, VA
 
   if (!dblink_auto_commit)
     {
-      dblink_take_stmt_savepoint (thread_p, conn_handle);
+      if (dblink_take_stmt_savepoint (thread_p, conn_handle) != NO_ERROR)
+	{
+	  goto error_exit;
+	}
     }
 
-  result = cci_execute (stmt_handle, 0, 0, &err_buf);
+  {
+    dblink_request_scope request (thread_p, conn_handle);
+    result = cci_execute (stmt_handle, 0, 0, &err_buf);
+  }
   if (result < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       dblink_check_remote_tran_lost (thread_p, conn_handle, err_buf.err_code);
+      (void) dblink_request_failed (thread_p);
       goto error_exit;
     }
 
@@ -1306,11 +1475,15 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
       return ret;
     }
 
-  scan_info->stmt_handle = cci_prepare (scan_info->conn_handle, sql_text, 0, &err_buf);
+  {
+    dblink_request_scope request (thread_p, scan_info->conn_handle);
+    scan_info->stmt_handle = cci_prepare (scan_info->conn_handle, sql_text, 0, &err_buf);
+  }
   if (scan_info->stmt_handle < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       dblink_check_remote_tran_lost (thread_p, scan_info->conn_handle, err_buf.err_code);
+      (void) dblink_request_failed (thread_p);
       if (dblink_auto_commit)
 	{
 	  dblink_release_scan_conn (thread_p, scan_info);
@@ -1322,7 +1495,7 @@ dblink_connect_and_prepare (THREAD_ENTRY * thread_p, ACCESS_SPEC_TYPE * spec, DB
   if (cci_get_result_info (scan_info->stmt_handle, &stmt_type, &scan_info->col_cnt) == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, "unknown error");
-      (void) cci_close_req_handle (scan_info->stmt_handle);
+      (void) dblink_request_close_stmt (thread_p, scan_info->conn_handle, scan_info->stmt_handle);
       scan_info->stmt_handle = -1;
       if (dblink_auto_commit)
 	{
@@ -1393,11 +1566,15 @@ dblink_corr_execute (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, VAL_
 	}
     }
 
-  ret = cci_execute (scan_info->stmt_handle, 0, 0, &err_buf);
+  {
+    dblink_request_scope request (thread_p, scan_info->conn_handle);
+    ret = cci_execute (scan_info->stmt_handle, 0, 0, &err_buf);
+  }
   if (ret < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       dblink_check_remote_tran_lost (thread_p, scan_info->conn_handle, err_buf.err_code);
+      (void) dblink_request_failed (thread_p);
       return ER_DBLINK;
     }
   scan_info->cursor = CCI_CURSOR_FIRST;
@@ -1441,7 +1618,10 @@ dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct 
    * Check > 0: CCI handles are positive integers; 0 is the uninitialized/zero-init value. */
   if (scan_info->cursor_rewind && scan_info->conn_handle > 0 && scan_info->stmt_handle > 0)
     {
-      ret = cci_cursor (scan_info->stmt_handle, 1, CCI_CURSOR_FIRST, &err_buf);
+      {
+	dblink_request_scope request (thread_p, scan_info->conn_handle);
+	ret = cci_cursor (scan_info->stmt_handle, 1, CCI_CURSOR_FIRST, &err_buf);
+      }
       /* Success (CCI_ER_NO_ERROR) or 0-row remote result (CCI_ER_NO_MORE_DATA, expected). */
       if (ret == CCI_ER_NO_ERROR || ret == CCI_ER_NO_MORE_DATA)
 	{
@@ -1450,6 +1630,7 @@ dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct 
 	}
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       dblink_check_remote_tran_lost (thread_p, scan_info->conn_handle, err_buf.err_code);
+      (void) dblink_request_failed (thread_p);
       return ER_DBLINK;
     }
 
@@ -1466,11 +1647,15 @@ dblink_open_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, struct 
 	}
     }
 
-  ret = cci_execute (scan_info->stmt_handle, 0, 0, &err_buf);
+  {
+    dblink_request_scope request (thread_p, scan_info->conn_handle);
+    ret = cci_execute (scan_info->stmt_handle, 0, 0, &err_buf);
+  }
   if (ret < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       dblink_check_remote_tran_lost (thread_p, scan_info->conn_handle, err_buf.err_code);
+      (void) dblink_request_failed (thread_p);
       return ER_DBLINK;
     }
   scan_info->cursor = CCI_CURSOR_FIRST;
@@ -1665,7 +1850,7 @@ dblink_close_scan (THREAD_ENTRY * thread_p, DBLINK_SCAN_INFO * scan_info, bool i
       return NO_ERROR;
     }
 
-  if ((error = cci_close_req_handle (scan_info->stmt_handle)) < 0)
+  if ((error = dblink_request_close_stmt (NULL, scan_info->conn_handle, scan_info->stmt_handle)) < 0)
     {
       cci_get_err_msg (error, err_buf.err_msg, sizeof (err_buf.err_msg));
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
@@ -1734,27 +1919,27 @@ dblink_scan_next (DBLINK_SCAN_INFO * scan_info, val_list_node * val_list)
       return S_END;
     }
 
-  if ((error = cci_cursor (scan_info->stmt_handle, 1, (T_CCI_CURSOR_POS) scan_info->cursor, &err_buf)) < 0)
-    {
-      if (error == CCI_ER_NO_MORE_DATA)
-	{
-	  return S_END;
-	}
-      else
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
-	  dblink_check_remote_tran_lost (NULL, scan_info->conn_handle, err_buf.err_code);
-	  goto close_exit;
-	}
-    }
+  {
+    /* the driver asks the remote for the next rows once those it holds are read */
+    dblink_request_scope request (NULL, scan_info->conn_handle);
 
-  /* for next scan, set cursor posioning */
-  scan_info->cursor = CCI_CURSOR_CURRENT;
-
-  if ((error = cci_fetch (scan_info->stmt_handle, &err_buf)) < 0)
+    error = cci_cursor (scan_info->stmt_handle, 1, (T_CCI_CURSOR_POS) scan_info->cursor, &err_buf);
+    if (error == CCI_ER_NO_MORE_DATA)
+      {
+	return S_END;
+      }
+    if (error >= 0)
+      {
+	/* for next scan, set cursor posioning */
+	scan_info->cursor = CCI_CURSOR_CURRENT;
+	error = cci_fetch (scan_info->stmt_handle, &err_buf);
+      }
+  }
+  if (error < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       dblink_check_remote_tran_lost (NULL, scan_info->conn_handle, err_buf.err_code);
+      (void) dblink_request_failed (NULL);
       goto close_exit;
     }
 
@@ -2726,7 +2911,10 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
     }
 
   /* prepare statement */
-  state->stmt_handle = cci_prepare (state->conn_handle, sql, 0, &err_buf);
+  {
+    dblink_request_scope request (thread_p, state->conn_handle);
+    state->stmt_handle = cci_prepare (state->conn_handle, sql, 0, &err_buf);
+  }
   db_private_free (thread_p, sql);
 
   if (state->stmt_handle < 0)
@@ -2746,6 +2934,7 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
       /* This statement sent nothing, but the failure may have ended the remote transaction that holds the
        * earlier statements' work. dblink_dml_stmt_abort () will not see the connection after the line below. */
       dblink_check_remote_tran_lost (thread_p, state->conn_handle, err_buf.err_code);
+      (void) dblink_request_failed (thread_p);
       /* A pooled conn stays for the local txn end. The statement's own conn is closed now. */
       dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
       return ER_DBLINK;
@@ -2758,16 +2947,28 @@ dblink_dml_open (THREAD_ENTRY * thread_p, DBLINK_DML_KIND kind, const REMOTE_DML
 
   /* Before the statement's own savepoint. When the statement fails, the rollback to its own savepoint
    * would discard one taken after it. */
-  dblink_take_stmt_savepoint (thread_p, state->conn_handle);
+  if (dblink_take_stmt_savepoint (thread_p, state->conn_handle) != NO_ERROR)
+    {
+      dblink_dml_close (state);
+      dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
+      return ER_DBLINK;
+    }
 
   /* Take this statement's remote savepoint. Everything that can fail before the first row is behind
    * us, so the savepoint covers exactly this statement's remote work. A remote that does not support
    * savepoints (gateway) fails here; that is not an error - the statement runs without one, and if it
    * does fail, dblink_dml_stmt_abort() falls back to rolling back the whole remote transaction,
    * refusing the local transaction's commit when that rollback loses earlier work. */
-  if (cci_savepoint (state->conn_handle, CCI_SP_SET, (char *) DBLINK_SINK_SAVEPOINT_NAME, &err_buf) >= 0)
+  if (dblink_request_savepoint (thread_p, state->conn_handle, CCI_SP_SET, (char *) DBLINK_SINK_SAVEPOINT_NAME,
+				&err_buf) >= 0)
     {
       state->savepoint_set = true;
+    }
+  else if (dblink_request_failed (thread_p))
+    {
+      dblink_dml_close (state);
+      dblink_dml_forget_conn (state);	/* nothing ran remotely; see Note above */
+      return ER_DBLINK;
     }
 
   return NO_ERROR;
@@ -2820,12 +3021,16 @@ dblink_dml_execute_row (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state, DB_VA
 	}
     }
 
-  result = cci_execute (state->stmt_handle, 0, 0, &err_buf);
+  {
+    dblink_request_scope request (thread_p, state->conn_handle);
+    result = cci_execute (state->stmt_handle, 0, 0, &err_buf);
+  }
   if (result < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1, err_buf.err_msg);
       /* the savepoint dblink_dml_stmt_abort () rolls back to went with a remote transaction that ended */
       dblink_check_remote_tran_lost (thread_p, state->conn_handle, err_buf.err_code);
+      (void) dblink_request_failed (thread_p);
       return ER_DBLINK;
     }
 
@@ -2881,9 +3086,10 @@ dblink_dml_stmt_done (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
   /* Close the stmt before the connection, the same order as dblink_dml_stmt_abort's callers. */
   dblink_dml_close (state);
 
-  if (cci_end_tran (state->conn_handle, CCI_TRAN_COMMIT, &err_buf) < 0)
+  if (dblink_request_end_tran (thread_p, state->conn_handle, CCI_TRAN_COMMIT, &err_buf) < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1, err_buf.err_msg);
+      (void) dblink_request_failed (thread_p);
       return ER_DBLINK_TRAN;
     }
 
@@ -2933,14 +3139,15 @@ dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
   if (state->commit_at_stmt_end)
     {
       /* The remote transaction holds this statement's rows only. */
-      (void) cci_end_tran (state->conn_handle, CCI_TRAN_ROLLBACK, &err_buf);
+      (void) dblink_request_end_tran (thread_p, state->conn_handle, CCI_TRAN_ROLLBACK, &err_buf);
       (void) cci_disconnect (state->conn_handle, &err_buf);
       state->conn_handle = -1;
       return;
     }
 
   if (state->savepoint_set
-      && cci_savepoint (state->conn_handle, CCI_SP_ROLLBACK, (char *) DBLINK_SINK_SAVEPOINT_NAME, &err_buf) >= 0)
+      && dblink_request_savepoint (thread_p, state->conn_handle, CCI_SP_ROLLBACK,
+				   (char *) DBLINK_SINK_SAVEPOINT_NAME, &err_buf) >= 0)
     {
       return;
     }
@@ -2948,7 +3155,7 @@ dblink_dml_stmt_abort (THREAD_ENTRY * thread_p, DBLINK_DML_STATE * state)
   /* Read the mark while the entry is still there: the removal below frees it. */
   conn_had_dml = qmgr_dblink_conn_has_dml (thread_p, state->conn_handle);
 
-  (void) cci_end_tran (state->conn_handle, CCI_TRAN_ROLLBACK, &err_buf);
+  (void) dblink_request_end_tran (thread_p, state->conn_handle, CCI_TRAN_ROLLBACK, &err_buf);
   (void) cci_disconnect (state->conn_handle, &err_buf);
   (void) qmgr_dblink_remove_conn_entry (thread_p, state->conn_handle);
   state->conn_handle = -1;
@@ -2990,7 +3197,7 @@ dblink_dml_close (DBLINK_DML_STATE * state)
 {
   if (state->stmt_handle >= 0)
     {
-      (void) cci_close_req_handle (state->stmt_handle);
+      (void) dblink_request_close_stmt (NULL, state->conn_handle, state->stmt_handle);
       state->stmt_handle = -1;
     }
 

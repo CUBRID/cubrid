@@ -33,6 +33,10 @@
 #include "cas_db_inc.h"
 #include "xa.h"
 
+#if !defined(WINDOWS)
+#include <poll.h>
+#endif
+
 #define CAS_SUPPORT_XA
 #define MAX_GTRIDS	100	/* first guess of the number of prepared transactions */
 
@@ -42,6 +46,7 @@ static void net_buf_cp_xid (T_NET_BUF * net_buf, XID * xid);
 static int compare_xid (XID * xid1, XID * xid2);
 static int get_prepared_gtrids (int **gtrids);
 static bool is_not_xa_branch (int err_code);
+static bool is_client_gone (SOCKET sock_fd);
 #endif /* CAS_SUPPORT_XA */
 
 static bool xa_prepare_flag = false;
@@ -82,6 +87,18 @@ fn_xa_prepare (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_REQ
       ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
       NET_BUF_ERR_SET (net_buf);
       return FN_KEEP_CONN;
+    }
+
+  if (is_client_gone (sock_fd))
+    {
+      /* The client gave up waiting for the answer and closed the connection, so it never hears that the branch is
+       * prepared: its coordinator takes the branch as not prepared, and aborts it. That abort may have come already
+       * and found no prepared branch. Roll the branch back here, or it stays prepared with nobody to decide it. */
+      cas_log_write (0, true, "xa_prepare: the client closed the connection, the branch is rolled back");
+      (void) ux_end_tran (CCI_TRAN_ROLLBACK, true, true);
+      ERROR_INFO_SET (CAS_ER_COMMUNICATION, CAS_ERROR_INDICATOR);
+      NET_BUF_ERR_SET (net_buf);
+      return FN_CLOSE_CONN;
     }
 
   set_xa_prepare_flag ();
@@ -254,8 +271,10 @@ fn_xa_end_tran (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_buf, T_RE
   if (gtrid < 0)
     {
       /* No prepared branch has the XID: the branch is past its decision, and the decision counts as delivered.
-       * Unless the DBA ended the branch the other way with cubrid killtran: then it is refused, and the coordinator
-       * keeps it until the DBA reconciles the data and forgets one of the two. */
+       * Unless the branch has not ended yet, as when the coordinator gave up waiting for the answer to this decision
+       * and sends it again while the branch still commits: then it is refused, and the coordinator sends it again
+       * later. Or unless the DBA ended the branch the other way with cubrid killtran: then it is refused, and the
+       * coordinator keeps it until the DBA reconciles the data and forgets one of the two. */
       err_code = db_2pc_check_heuristic_decision ((void *) &xid, sizeof (XID), tran_type == CCI_TRAN_COMMIT);
       if (err_code < 0)
 	{
@@ -418,6 +437,36 @@ is_not_xa_branch (int err_code)
       return true;
     }
   return false;
+}
+
+/*
+ * is_client_gone () - has the client closed the connection ?
+ *
+ *   return: true if it has
+ *   sock_fd(in): the connection of the client
+ *
+ * Note: Nothing is read. Unread data does not mean the client is there: a client over SSL sends close_notify before it
+ *       closes the connection, so the close comes after data. POLLRDHUP tells the close (FIN) behind such data.
+ */
+static bool
+is_client_gone (SOCKET sock_fd)
+{
+#if defined(WINDOWS)
+  return false;
+#else /* WINDOWS */
+  struct pollfd po;
+
+  if (IS_INVALID_SOCKET (sock_fd))
+    {
+      return false;
+    }
+
+  po.fd = sock_fd;
+  po.events = POLLRDHUP;
+  po.revents = 0;
+
+  return poll (&po, 1, 0) > 0 && (po.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0;
+#endif /* WINDOWS */
 }
 #endif /* CAS_SUPPORT_XA */
 

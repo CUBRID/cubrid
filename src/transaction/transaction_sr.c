@@ -176,9 +176,28 @@ xtran_server_commit (THREAD_ENTRY * thread_p, bool retain_lock)
       return state;
     }
 
+  /* the decision of a coordinator for this branch, which has prepared */
+  LOG_TDES *tdes = LOG_FIND_TDES (tran_index);
+  bool is_prepared = (tdes != NULL && LOG_ISTRAN_2PC_PREPARE (tdes));
+
   /* dblink transaction commit first */
   QMGR_TRAN_STATUS dblink_tran = qmgr_check_dblink_trans (thread_p, false);
-  if (dblink_tran == QMGR_TRAN_DBLINK_ABORTED)
+  if (dblink_tran == QMGR_TRAN_DBLINK_ABORTED && is_prepared)
+    {
+      /* A prepared transaction cannot refuse the commit decision of its coordinator, which has committed the rest of
+       * the global transaction. The connections ended here only read: the prepare made its DBLink participants XA
+       * branches of a nested 2PC and took them off the list (dblink_2pc_send_prepare ()), and a prepared
+       * transaction runs no statement that could add one. Nothing is lost when their end fails, as when a kill cut
+       * the wait for a remote server that does not answer, or that server is down: it rolls back what it has of
+       * the connection when the connection closes. Keep the commit decision, as dblink_2pc_send_prepare () does
+       * after a participant without XA prepare was committed. */
+      er_clear ();
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_DBLINK, 1,
+	      "the end of a read-only remote connection failed while a prepared transaction committed; keeping the"
+	      " commit decision");
+      er_clear ();
+    }
+  else if (dblink_tran == QMGR_TRAN_DBLINK_ABORTED)
     {
       /* transaction is aborted for dblink commit fail */
       state = log_abort (thread_p, tran_index);

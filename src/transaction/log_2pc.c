@@ -48,6 +48,7 @@
 #include "memory_alloc.h"
 #include "object_representation.h"
 #include "page_buffer.h"
+#include "scope_exit.hpp"
 #include "slotted_page.h"
 #include "storage_common.h"
 #include "system_parameter.h"
@@ -575,6 +576,55 @@ log_2pc_dblink_deliver_decision (THREAD_ENTRY * thread_p, LOG_TDES * tdes, int g
 }
 #endif /* CCI_XA */
 
+#ifdef CCI_XA
+/*
+ * log_2pc_dblink_abort_after_prepare - abort a transaction whose first phase failed after its XA prepares went out
+ *
+ * return: state of the transaction after the local abort
+ *
+ *   tdes(in/out): the coordinator transaction
+ *   participants(in): its participants
+ *
+ * NOTE: Some participants may have prepared, and only the decision delivered to them ends their branches: their
+ *       rows of _db_global_tran are on disk at 'P' (the local abort undoes an update of this transaction), which
+ *       only a restart of this server would read. An interrupt (cubrid killtran, the client's cancel) gets here
+ *       too, by failing the page fix of the update of the rows. Hand the abort to the 2PC daemon now, as the
+ *       ordinary abort does, so that the participants do not stay in doubt, holding their locks, until a restart.
+ */
+static TRAN_STATE
+log_2pc_dblink_abort_after_prepare (THREAD_ENTRY * thread_p, LOG_TDES * tdes, DBLINK_CONN_INFO * participants)
+{
+  TRAN_STATE state = log_abort_local (thread_p, tdes, false);
+
+  log_2pc_dblink_deliver_decision (thread_p, tdes, tdes->gtrid, false, tdes->coord->num_particps, participants);
+
+  return state;
+}
+
+/*
+ * log_2pc_dblink_end_after_prepare - end a transaction whose first phase failed after its XA prepares went out
+ *
+ * return: nothing
+ *
+ *   tdes(in/out): the coordinator transaction
+ *   participants(in): its participants
+ *   decision(out): false
+ *   state(out): state of the transaction after it ended
+ *
+ * NOTE: log_2pc_dblink_abort_after_prepare () only aborts locally and hands the abort to the daemon. The transaction
+ *       must also end here, as the abort of the first phase does: the caller of a PREPARE TO COMMIT goes on with a
+ *       true decision to write the prepare record, and a COMMIT leaves the descriptor ABORTED for the next statement.
+ */
+static void
+log_2pc_dblink_end_after_prepare (THREAD_ENTRY * thread_p, LOG_TDES * tdes, DBLINK_CONN_INFO * participants,
+				  bool * decision, TRAN_STATE * state)
+{
+  (void) log_2pc_dblink_abort_after_prepare (thread_p, tdes, participants);
+  *decision = false;
+  *state = log_complete (thread_p, tdes, LOG_ABORT, LOG_NEED_NEWTRID, LOG_NEED_TO_WRITE_EOT_LOG);
+}
+#endif /* CCI_XA */
+
 /*
  * log_2pc_commit_first_phase
  *
@@ -601,6 +651,8 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
   LOG_RECTYPE complete_type;
   char new_state;
   bool has_xa_unsupported = false;
+  bool is_committed_outside_xa = false;
+  bool save_check_interrupt = true;
 #endif
 
   /* Start the first phase of 2PC. Prepare to commit or voting phase */
@@ -679,6 +731,26 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 			      execute_2pc_type == LOG_2PC_EXECUTE_FULL);
 
 #ifdef CCI_XA
+      /* A participant without XA prepare has been committed already: from here an interrupt or a kill, which may have
+       * come while its answer was waited for, must not turn the commit into an abort. With none, it still does. */
+      for (i = 0; *decision && !is_committed_outside_xa && i < tdes->coord->num_particps; i++)
+	{
+	  is_committed_outside_xa = participants[i].xa_unsupported;
+	}
+      if (is_committed_outside_xa)
+	{
+	  save_check_interrupt = logtb_set_check_interrupt (thread_p, false);
+	}
+      // *INDENT-OFF*
+      scope_exit restore_check_interrupt ([thread_p, save_check_interrupt, is_committed_outside_xa] ()
+      {
+	if (is_committed_outside_xa)
+	  {
+	    (void) logtb_set_check_interrupt (thread_p, save_check_interrupt);
+	  }
+      });
+      // *INDENT-ON*
+
       new_state = (*decision) ? DBLINK_2PC_STATE_COMMIT : DBLINK_2PC_STATE_ABORT;
       /* P3: Crash after (2) before (4) UPDATE state - recovery: daemon ABORT then DELETE */
       FI_TEST (thread_p, FI_TEST_DBLINK_2PC_CRASH_BETWEEN_2_4, 0);
@@ -709,7 +781,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 	  if (error != NO_ERROR)
 	    {
 	      log_sysop_abort (thread_p);
-	      *state = log_abort_local (thread_p, tdes, false);
+	      log_2pc_dblink_end_after_prepare (thread_p, tdes, participants, decision, state);
 	      return error;
 	    }
 	}
@@ -729,7 +801,7 @@ log_2pc_commit_first_phase (THREAD_ENTRY * thread_p, LOG_TDES * tdes, LOG_2PC_EX
 						   participants[i].conn_handle, new_state);
 	  if (error != NO_ERROR)
 	    {
-	      *state = log_abort_local (thread_p, tdes, false);
+	      log_2pc_dblink_end_after_prepare (thread_p, tdes, participants, decision, state);
 	      return error;
 	    }
 	}
@@ -1785,6 +1857,46 @@ log_2pc_log_saved_spaces (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 }
 
 /*
+ * log_2pc_prepare_global_tran_fail - end a PREPARE TO COMMIT that failed locally
+ *
+ * return: state of the transaction
+ *
+ *   tdes(in/out): the transaction
+ *   has_prepared_particps(in): its DBLink participants were prepared by the nested 2PC
+ *
+ * NOTE: Without prepared participants the transaction stays active. With them it cannot: their connections are
+ *       gone, so a retried PREPARE TO COMMIT cannot prepare them again, and a commit of new work would leave them in
+ *       doubt, holding their locks, while it commits the rest. Abort the transaction, and hand the abort to the 2PC
+ *       daemon (log_2pc_dblink_abort_after_prepare ()).
+ */
+static TRAN_STATE
+log_2pc_prepare_global_tran_fail (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool has_prepared_particps)
+{
+  TRAN_STATE state = TRAN_UNACTIVE_UNKNOWN;
+
+#ifdef CCI_XA
+  if (has_prepared_particps)
+    {
+      (void) log_2pc_dblink_abort_after_prepare (thread_p, tdes, (DBLINK_CONN_INFO *) tdes->coord->block_particps_ids);
+      /* the nested 2PC left the transaction to this function: complete it as log_abort () does */
+      state = log_complete (thread_p, tdes, LOG_ABORT, LOG_NEED_NEWTRID, LOG_NEED_TO_WRITE_EOT_LOG);
+      /* the client is told that the whole transaction is gone, not only that the statement failed */
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_DBLINK_TRAN, 1,
+	      "PREPARE TO COMMIT failed after the remote participants prepared, so the transaction was rolled back");
+    }
+#else
+  assert (!has_prepared_particps);
+#endif /* CCI_XA */
+
+  if (tdes->prepared_slot != LOG_2PC_NO_PREPARED_SLOT)
+    {
+      log_2pc_release_prepared_slot (thread_p, tdes);
+    }
+
+  return state;
+}
+
+/*
  * log_2pc_prepare_global_tran - Prepare the transaction to commit
  *
  * return: TRAN_STATE
@@ -1820,6 +1932,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
   LOG_PRIOR_NODE *node;
   LOG_LSA start_lsa;
   int error_code;
+  bool has_prepared_particps = false;	/* its DBLink participants are prepared */
 #if !defined (NDEBUG)
   LOG_LSA stats_lsa;
 #endif
@@ -1883,6 +1996,15 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
     }
 #endif /* SA_MODE */
 
+#if !defined (NDEBUG)
+  {
+    /* past the 60 s for which a DBLink coordinator sends again the abort of a prepare it got no answer for */
+    int hold_seconds = 80;
+
+    (void) FI_TEST_ARG (thread_p, FI_TEST_DBLINK_2PC_PREPARE_HOLD, &hold_seconds, FI_INIT_STATE);
+  }
+#endif /* !NDEBUG */
+
   /* Check that the global transaction id is unique, and take a prepared slot, in one scan of the table */
   error_code = log_2pc_reserve_prepared_slot (thread_p, tdes, gtrid);
   if (error_code != NO_ERROR)
@@ -1919,12 +2041,12 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	  return state;
 	}
 
-      /* Now proceed as participant of the distributed transaction. From here a failure leaves the transaction active
-       * with its DBLink participants prepared: its commit or rollback hands them the outcome
-       * (log_2pc_dblink_collect_prepared ()). */
+      /* Now proceed as participant of the distributed transaction. The DBLink participants are prepared, and their
+       * connections are gone: from here a failure aborts the transaction (log_2pc_prepare_global_tran_fail ()). */
+      has_prepared_particps = true;
       if (FI_TEST (thread_p, FI_TEST_DBLINK_2PC_PREPARE_LOCAL_FAIL, 0) != NO_ERROR)
 	{
-	  return TRAN_UNACTIVE_UNKNOWN;
+	  return log_2pc_prepare_global_tran_fail (thread_p, tdes, has_prepared_particps);
 	}
     }
 
@@ -1932,7 +2054,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    * when the transaction logs no statistics. */
   if (log_2pc_log_saved_spaces (thread_p, tdes) != NO_ERROR)
     {
-      return TRAN_UNACTIVE_UNKNOWN;
+      return log_2pc_prepare_global_tran_fail (thread_p, tdes, has_prepared_particps);
     }
 
   /* The commit applies the unique statistics the transaction collected in memory. Restart reads them back from this
@@ -1941,7 +2063,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
    * logs nothing. Logging before the release keeps the shared locks when it fails. */
   if (logtb_tran_log_unique_stats_for_2pc (thread_p, tdes) != NO_ERROR)
     {
-      return TRAN_UNACTIVE_UNKNOWN;
+      return log_2pc_prepare_global_tran_fail (thread_p, tdes, has_prepared_particps);
     }
 #if !defined (NDEBUG)
   stats_lsa = tdes->tail_lsa;
@@ -1974,8 +2096,7 @@ log_2pc_prepare_global_tran (THREAD_ENTRY * thread_p, int gtrid)
 	  free_and_init (acq_locks.locks);
 	}
 
-      log_2pc_release_prepared_slot (thread_p, tdes);
-      return TRAN_UNACTIVE_UNKNOWN;
+      return log_2pc_prepare_global_tran_fail (thread_p, tdes, has_prepared_particps);
     }
 
   prepared = (LOG_REC_2PC_PREPCOMMIT *) node->data_header;
@@ -3908,9 +4029,9 @@ xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid
 	}
       if (state == TRAN_UNACTIVE_ABORTED || state == TRAN_UNACTIVE_ABORTED_INFORMING_PARTICIPANTS)
 	{
-	  /* The branch ended, but rolled back instead (xtran_server_commit () aborts when a DBLink connection of the
-	   * branch failed). Keep what it did as the heuristic record, so that a commit of the coordinator for it is
-	   * still refused, and report the failure to killtran. */
+	  /* The branch ended, but rolled back instead. xtran_server_commit () no longer does that for a prepared branch
+	   * whose DBLink connection failed to end, but keep what the branch did as the heuristic record anyway, so that
+	   * a commit of the coordinator for it is still refused, and report the failure to killtran. */
 	  if (target_has_xid)
 	    {
 	      log_2pc_drop_heuristic (&target_xid, tdes->tran_index);
@@ -3945,14 +4066,65 @@ xlog_2pc_heuristic_end (THREAD_ENTRY * thread_p, int tran_index, const XID * xid
 }
 
 /*
+ * log_2pc_is_branch_ending - Does a transaction with the XID still go towards its end?
+ *
+ * return: true if a transaction other than the one of the caller has the XID and is not active
+ *
+ *   xid(in): XID of the branch
+ *
+ * Note: a branch leaves the list of prepared transactions (log_2pc_recovery_prepared ()) as soon as it starts to
+ *       commit or to roll back, long before its end is durable: the commit log record is waited for after the state
+ *       is TRAN_UNACTIVE_COMMITTED (log_change_tran_as_completed ()), and a rollback undoes the changes after the
+ *       state is TRAN_UNACTIVE_ABORTED (log_abort_local ()). A crash until then brings the branch back prepared.
+ *       The XID stays with the transaction until its end is complete: logtb_clear_tdes () clears it, together with
+ *       the state, once the transaction gets a new transaction id (log_complete ()). So a transaction that still
+ *       has the XID and is not active is a branch that has not ended yet: being prepared, prepared after the list
+ *       was taken, or committing or rolling back.
+ */
+static bool
+log_2pc_is_branch_ending (THREAD_ENTRY * thread_p, const XID * xid)
+{
+  LOG_TDES *tdes;
+  XID tdes_xid;
+  int my_tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  bool is_ending = false;
+  int i;
+
+  TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+  /* gtrinfo of other transactions is read under its lock */
+  log_2pc_gtrinfo_lock ();
+  for (i = 0; i < log_Gl.trantable.num_total_indices && !is_ending; i++)
+    {
+      tdes = log_Gl.trantable.all_tdes[i];
+      if (tdes == NULL || tdes->tran_index == my_tran_index || tdes->tran_index == LOG_SYSTEM_TRAN_INDEX
+	  || tdes->trid == NULL_TRANID || tdes->gtrid == LOG_2PC_NULL_GTRID || tdes->state == TRAN_ACTIVE)
+	{
+	  continue;
+	}
+
+      is_ending = (log_2pc_get_xid (tdes->gtrinfo.info_data, tdes->gtrinfo.info_length, &tdes_xid)
+		   && log_2pc_is_same_xid (&tdes_xid, xid));
+    }
+  log_2pc_gtrinfo_unlock ();
+  TR_TABLE_CS_EXIT (thread_p);
+
+  return is_ending;
+}
+
+/*
  * xlog_2pc_check_heuristic - Check the decision of a coordinator for a branch that is no longer prepared here
  *
- * return: NO_ERROR, or ER_LOG_2PC_HEURISTIC_MISMATCH
+ * return: NO_ERROR, ER_LOG_2PC_DECISION_IN_FLIGHT or ER_LOG_2PC_HEURISTIC_MISMATCH
  *
  *   xid(in): XID of the branch
  *   commit(in): the decision of the coordinator
  *
- * Note: the CAS calls it when no prepared branch has the XID of a decision (fn_xa_end_tran ()). Without a heuristic
+ * Note: the CAS calls it when no prepared branch has the XID of a decision (fn_xa_end_tran ()). A branch that has
+ *       not ended yet (log_2pc_is_branch_ending ()) is not past its decision: it comes back prepared after a crash,
+ *       and the coordinator must keep the decision for it. It is refused with ER_LOG_2PC_DECISION_IN_FLIGHT, which
+ *       the coordinator sends again later. That happens when the coordinator gave up waiting for the answer of the
+ *       request that carries the decision (DBLINK_DECISION_WAIT_MSEC) and sends it again on a new connection.
+ *       Without a heuristic
  *       decision for it the branch is past its decision, and the decision is taken as delivered, as before. With a
  *       heuristic decision that agrees, the decision is delivered and the record is no longer needed. One that
  *       disagrees is refused and the record kept: the coordinator keeps the decision and tries it again, which
@@ -3968,6 +4140,21 @@ xlog_2pc_check_heuristic (THREAD_ENTRY * thread_p, const XID * xid, bool commit)
   char heuristic_decision = 0;
   INT64 now = (INT64) time (NULL) * 1000;
   int first_agreeing = -1, i;
+
+  if (log_2pc_is_branch_ending (thread_p, xid))
+    {
+      int gtrid = LOG_2PC_NULL_GTRID, bqual = LOG_2PC_NULL_GTRID;
+
+      /* the XID of a DBLink participant is its gtrid and bqual (dblink_2pc_send_decision_one_participant ()) */
+      if (xid->gtrid_length == (long) sizeof (int) && xid->bqual_length == (long) sizeof (int))
+	{
+	  memcpy (&gtrid, xid->data, sizeof (int));
+	  memcpy (&bqual, xid->data + sizeof (int), sizeof (int));
+	}
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_2PC_DECISION_IN_FLIGHT, 3, log_2pc_decision_name (decision),
+	      gtrid, bqual);
+      return ER_LOG_2PC_DECISION_IN_FLIGHT;
+    }
 
   pthread_mutex_lock (&log_2pc_Heuristic_mutex);
 

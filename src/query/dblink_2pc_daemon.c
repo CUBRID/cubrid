@@ -659,6 +659,33 @@ dblink_2pc_daemon_deliver_one (int lane)
       return true;
     }
 
+  if (e.participant.prepare_unanswered && send_state == DBLINK_2PC_STATE_ABORT)
+    {
+      INT64 now = log_get_clock_msec ();
+
+      /* The prepare that got no answer may finish after this abort and leave the branch prepared, with nobody to
+       * decide it. Keep the row, and send the abort again for a while on the retry daemon, which does not hold up the
+       * new decisions (dblink_2pc_is_entry_of_lane ()). The commit path does not wait for that. Not delivered yet, so
+       * its row is not handed to the cleanup daemon. */
+      if (e.resend_until == 0)
+	{
+	  e.resend_until = now + DBLINK_2PC_ABORT_RESEND_MSEC;
+	  dblink_2pc_completion_settle (e.completion);
+	  e.completion = NULL;
+	}
+      if (now < e.resend_until)
+	{
+	  e.state = send_state;
+	  e.next_send_time = now + DBLINK_2PC_ABORT_RESEND_INTERVAL_MSEC;
+	  if (global_tran_queue_push (&e, slot) != NO_ERROR)
+	    {
+	      /* its row stays for the next restart */
+	      global_tran_end_in_flight (slot);
+	    }
+	  return true;
+	}
+    }
+
   global_tran_end_in_flight (slot);
 
   /* Delivered: the remote changes are visible now, so release the commit path before doing the
@@ -705,12 +732,14 @@ dblink_2pc_cleanup_daemon_execute (cubthread::entry & thread_ref)
 }
 
 /*
- * dblink_2pc_is_entry_of_lane - the lane that delivers an entry: the retry daemon once a delivery of it failed
+ * dblink_2pc_is_entry_of_lane - the lane that delivers an entry: the retry daemon once a delivery of it failed, and
+ *				 for an abort sent again for a prepare without an answer (resend_until), which must not
+ *				 hold up the new decisions either
  */
 static bool
 dblink_2pc_is_entry_of_lane (const GLOBAL_TRAN_QUEUE_ENTRY * e, int lane)
 {
-  return (e->fail_count > 0) == (lane == DBLINK_2PC_LANE_RETRY);
+  return (e->fail_count > 0 || e->resend_until != 0) == (lane == DBLINK_2PC_LANE_RETRY);
 }
 
 /*
@@ -742,10 +771,13 @@ dblink_2pc_daemon_count (int lane)
  *   e(out): the entry
  *   lane(in): DBLINK_2PC_LANE_FIRST or DBLINK_2PC_LANE_RETRY
  *   slot(out): its place in global_tran_in_flight
+ *
+ * Note: an entry whose next_send_time has not come yet (an abort sent again) is left on the queue
  */
 static bool
 dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e, int lane, int *slot)
 {
+  INT64 now = log_get_clock_msec ();
   int i, n;
   bool is_taken = false;
 
@@ -757,7 +789,7 @@ dblink_2pc_daemon_dequeue (GLOBAL_TRAN_QUEUE_ENTRY * e, int lane, int *slot)
     {
       const GLOBAL_TRAN_QUEUE_ENTRY *src = &global_tran_queue[(global_tran_queue_head + i) % global_tran_queue_size];
 
-      if (!dblink_2pc_is_entry_of_lane (src, lane))
+      if (!dblink_2pc_is_entry_of_lane (src, lane) || src->next_send_time > now)
 	{
 	  continue;
 	}
@@ -873,7 +905,7 @@ global_tran_queue_push (const GLOBAL_TRAN_QUEUE_ENTRY * entry, int end_in_flight
 
   pthread_mutex_unlock (&global_tran_queue_mutex);
 
-  /* a decision that failed waits for the next run of the retry daemon */
+  /* a decision that failed, or an abort sent again, waits for the next run of the retry daemon */
   if (is_first)
     {
       /* *INDENT-OFF* */

@@ -62,6 +62,11 @@
  * the visibility gap back. */
 #define DBLINK_2PC_DECISION_WAIT_MSEC 1000
 
+/* An abort for a participant that did not answer the XA prepare is sent again for this long after the first one it
+ * accepted, this often. The first one may have found no branch only because the prepare was not over yet. */
+#define DBLINK_2PC_ABORT_RESEND_MSEC (60 * 1000)
+#define DBLINK_2PC_ABORT_RESEND_INTERVAL_MSEC (5 * 1000)
+
 /* Size of the message kept of the last failed delivery of a decision */
 #define DBLINK_2PC_ERROR_MSG_SIZE 256
 
@@ -99,6 +104,10 @@ struct global_tran_queue_entry
   char state;			/* DBLINK_2PC_STATE_PREPARE / ABORT / COMMIT */
   DBLINK_CONN_INFO participant;	/* single participant (embedded) */
   DBLINK_2PC_COMPLETION *completion;	/* commit path waiting on this decision, NULL if nobody waits */
+  /* an abort for a prepare that was not answered (DBLINK_CONN_INFO.prepare_unanswered), once it was delivered: it is
+   * sent again until resend_until, not before next_send_time (log_get_clock_msec ()). Both are 0 for the others */
+  INT64 resend_until;
+  INT64 next_send_time;
   /* delivery history, shown by tranlist --global */
   INT64 queued_time;		/* wall clock msec the decision was first queued (in this server run) */
   INT64 last_try_time;		/* wall clock msec of the last failed delivery, 0 if none failed yet */

@@ -143,7 +143,13 @@ dblink_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, v
       memcpy (xid.data, &gtrid, xid.gtrid_length);
       memcpy (xid.data + xid.gtrid_length, &(dblink[i].conn_handle), xid.bqual_length);
 
-      if (cci_xa_prepare (dblink[i].conn_handle, &xid, &err_buf) != NO_ERROR)
+      int prepare_error;
+
+      {
+	dblink_request_scope request (thread_p, dblink[i].conn_handle);
+	prepare_error = cci_xa_prepare (dblink[i].conn_handle, &xid, &err_buf);
+      }
+      if (prepare_error != NO_ERROR)
 	{
 	  if (err_buf.err_code == CAS_ER_NOT_IMPLEMENTED && !one_phase_allowed)
 	    {
@@ -166,6 +172,9 @@ dblink_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, v
 	      xa_unsupported_cnt++;
 	      continue;
 	    }
+
+	  /* the participant may finish the prepare it did not answer: one abort does not settle it */
+	  dblink[i].prepare_unanswered = qmgr_dblink_is_remote_unresponsive (thread_p);
 
 	  /* XA prepare failed; abort and disconnect all remaining entries: this failed
 	   * participant, any not-yet-attempted participants, deferred XA-incapable
@@ -217,6 +226,8 @@ dblink_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, v
 	    {
 	      char commit_log_msg[MAX_LEN_CONNECTION_URL + 80];
 
+	      /* No dblink_request_scope: a kill must not cut this wait. The commit may be done already, and without XA
+	       * nothing could tell its outcome afterwards. */
 	      if (cci_end_tran (dblink[i].conn_handle, CCI_TRAN_COMMIT, &err_buf) < 0)
 		{
 		  qmgr_dblink_clear_conn_entry (thread_p, false);
@@ -397,7 +408,15 @@ dblink_2pc_send_decision_one_participant (int gtrid, DBLINK_CONN_INFO * particip
       return ER_DBLINK;
     }
 
+  /* A participant whose server does not answer must not hold the daemon, which has other decisions to deliver. The
+   * decision is sent again later: to a branch that did end meanwhile it is an unknown transaction, handled below.
+   * A branch that still commits or rolls back is no longer prepared either, but it comes back prepared if its server
+   * crashes before the end is durable: the participant refuses the decision for it with ER_LOG_2PC_DECISION_IN_FLIGHT
+   * (xlog_2pc_check_heuristic ()), so that it is kept and sent again. */
+  (void) cci_set_answer_deadline (conn_handle, DBLINK_DECISION_WAIT_MSEC);
   err = cci_xa_end_tran (conn_handle, &xid, type, &err_buf);
+  /* A CAS that answers with an error keeps the connection, which may go into the pool of the driver (CCI_PCONNECT) */
+  (void) cci_set_answer_deadline (conn_handle, 0);
   /* cci_disconnect resets the error buffer it is given, so give it its own: err_buf
    * must keep the XA end-tran result inspected below. */
   (void) cci_disconnect (conn_handle, &disconn_err_buf);
@@ -410,7 +429,10 @@ dblink_2pc_send_decision_one_participant (int gtrid, DBLINK_CONN_INFO * particip
   /* An unknown global transaction id means the participant no longer has this branch, so the decision
    * is already complete and re-sending it is idempotent (required for crash recovery, e.g. the P5 path
    * where a crash happens after the decision is sent but before the _db_global_tran row is deleted):
-   *   - ABORT: the branch was never prepared or was already rolled back.
+   *   - ABORT: the branch was never prepared or was already rolled back. A prepare given up without an answer may
+   *     still finish after this. The CAS of the participant then finds the connection closed and rolls the branch
+   *     back (fn_xa_prepare ()); for a participant of an older version, the daemon sends that abort again for a
+   *     while (prepare_unanswered).
    *   - COMMIT: a row only reaches the 'C' state after every participant has successfully prepared, so
    *     a missing branch here means it was already committed (a prepared branch only disappears once it
    *     completes). There is no path that sends COMMIT to a never-prepared branch.
