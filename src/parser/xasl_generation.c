@@ -23312,6 +23312,10 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 	    {
 	      goto analytic_exit_on_error;
 	    }
+
+	  /* the items of a_outptr_list_ex and a_scan_regu_list are paired by position below */
+	  assert (buildlist->a_outptr_list_ex->valptr_cnt == buildlist->a_val_list->val_cnt);
+
 	  /* CBRD-27583: the regu list reads the list the initial outlist writes, before the window list copies the
 	   * value list's domains; the functions over the operands it reads then type their own columns */
 	  pt_set_list_position_domains (buildlist->a_regu_list, buildlist->a_val_list, NULL,
@@ -23441,6 +23445,29 @@ pt_to_buildlist_proc (PARSER_CONTEXT * parser, PT_NODE * select_node, QO_PLAN * 
 			  db_make_null (&out->value.value.dbval);
 			}
 		    }
+		}
+	    }
+
+	  if (XASL_IS_FLAGED (xasl, XASL_ANALYTIC_USES_LIMIT_OPT) || XASL_IS_FLAGED (xasl, XASL_ANALYTIC_SKIP_SORT))
+	    {
+	      /* the scan evaluates a_scan_regu_list before it writes a row (qexec_analytic_eval_in_processing ()): write the
+	       * values fetched there, an item evaluated again takes another NEXT_VALUE or calls its stored function twice */
+	      REGU_VARIABLE_LIST scan = buildlist->a_scan_regu_list;
+	      for (REGU_VARIABLE_LIST out = buildlist->a_outptr_list_ex->valptrp; out != NULL && scan != NULL;
+		   out = out->next, scan = scan->next)
+		{
+		  if (out->value.type != TYPE_INARITH && out->value.type != TYPE_FUNC && out->value.type != TYPE_SP)
+		    {
+		      continue;
+		    }
+		  if (out->value.type == TYPE_INARITH
+		      && (out->value.value.arithptr->opcode == T_INCR || out->value.value.arithptr->opcode == T_DECR))
+		    {
+		      /* selected_upd_list reads the expression itself */
+		      continue;
+		    }
+		  out->value.type = TYPE_CONSTANT;
+		  out->value.value.dbvalptr = scan->value.vfetch_to;
 		}
 	    }
 

@@ -382,6 +382,7 @@ namespace memoize
 	    {
 	      collect (buildlist->g_outptr_list->valptrp);
 	    }
+	  collect (buildlist->a_scan_regu_list);
 	  for (ANALYTIC_EVAL_TYPE *eval = buildlist->a_eval_list; eval != nullptr; eval = eval->next)
 	    {
 	      for (ANALYTIC_TYPE *func = eval->head; func != nullptr; func = func->next)
