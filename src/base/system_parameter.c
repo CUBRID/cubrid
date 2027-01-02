@@ -1054,6 +1054,9 @@ static const char sysprm_ha_conf_file_name[] = "cubrid_ha.conf";
  * Other macros
  */
 #define PRM_DEFAULT_BUFFER_SIZE 256
+/* the longest value of a string parameter that is part of the text of a query (PRM_FOR_QRY_STRING); the names of
+ * languages and time zones are much shorter */
+#define PRM_QRY_STRING_VALUE_MAX_LENGTH 128
 #define PRM_REQUEST_CONCURRENCY_PER_CORE 6
 
 /* initial error and integer lists */
@@ -8493,39 +8496,21 @@ static int
 prm_rewrite_int_list (int *int_list, char *left_side, char *buf, int len)
 {
   int list_size, i;
-  char *s;
-  int n;
+  int n, length;
 
-  if (int_list == NULL)
+  assert (len > 0);
+
+  list_size = (int_list != NULL) ? int_list[0] : 0;
+  length = snprintf (buf, len, "%s", left_side);
+
+  /* when the text is truncated, snprintf () returns its full length, or a negative number on Windows: stop there */
+  for (i = 1; i <= list_size && length >= 0 && length < len; i++)
     {
-      return snprintf (buf, len, "%s", left_side);
+      n = snprintf (buf + length, len - length, (i == 1) ? "%d" : ",%d", int_list[i]);
+      length = (n >= 0) ? length + n : len;
     }
 
-  list_size = int_list[0];
-  s = buf;
-  n = snprintf (s, len, "%s", left_side);
-  s += n;
-  len -= n;
-
-  for (i = 1; i <= list_size; i++)
-    {
-      n = snprintf (s, len, "%d,", int_list[i]);
-      s += n;
-      len -= n;
-    }
-
-  if (list_size > 0)
-    {
-      /* remove last "," */
-      s -= 1;
-      len += 1;
-    }
-  if (len > 0)
-    {
-      *s = '\0';
-    }
-
-  return strlen (buf);
+  return (length >= 0 && length < len) ? length : len - 1;
 }
 
 static const KEYVAL *
@@ -9944,6 +9929,14 @@ sysprm_generate_new_value (SYSPRM_PARAM * prm, const char *value, bool check, SY
 	}
     }
 #endif
+  /* sysprm_print_parameters_for_qry_string () has to print all of these values into one buffer. A client that does not
+   * set timezone takes the value of server_timezone for it, so the server must refuse what the client would refuse. */
+  if (PRM_IS_STRING (prm) && (PRM_IS_FOR_QRY_STRING (prm) || prm->id == PRM_ID_SERVER_TIMEZONE)
+      && strlen (value) > PRM_QRY_STRING_VALUE_MAX_LENGTH)
+    {
+      return PRM_ERR_BAD_VALUE;
+    }
+
   if (set_max || set_min)
     {
       ret = sysprm_get_param_range (prm, &min, &max);
@@ -13448,11 +13441,21 @@ sysprm_print_assign_values (SYSPRM_ASSIGN_VALUE * prm_values, char *buffer, int 
   for (; prm_values != NULL; prm_values = prm_values->next)
     {
       n = sysprm_print_sysprm_value (prm_values->prm_id, prm_values->value, ptr, length, PRM_PRINT_NAME);
+      if (n >= length)
+	{
+	  /* the value was cut; n is the length of the untruncated text */
+	  n = length - 1;
+	}
       ptr += n;
       length -= n;
 
       if (prm_values->next)
 	{
+	  if (length <= 2)
+	    {
+	      /* no space for the separator */
+	      break;
+	    }
 	  *ptr++ = ';';
 	  *ptr++ = ' ';
 	  length -= 2;
