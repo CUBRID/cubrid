@@ -8319,7 +8319,7 @@ create_trigger_block_procedure (PARSER_CONTEXT * parser, const char *trigger_nam
       return error;
     }
 
-  error = jsp_create_system_generated_procedure (create_sql);
+  error = jsp_create_system_generated_procedure (create_sql, parser->flag.strings_have_no_escapes);
   if (error != NO_ERROR)
     {
       return report_block_procedure_error (parser, trigger_name, error);

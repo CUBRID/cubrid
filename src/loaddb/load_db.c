@@ -25,6 +25,7 @@
 #include "chartype.h"
 #include "db.h"
 #include "db_session.h"
+#include "dbtype.h"
 #include "intl_support.h"
 #include "load_object.h"
 #if defined (SA_MODE)
@@ -35,6 +36,7 @@
 #include "porting.h"
 #include "schema_manager.h"
 #include "schema_system_catalog_constants.h"
+#include "system_parameter.h"
 #include "utility.h"
 #include "authenticate.h"
 #include "ddl_log.h"
@@ -76,6 +78,7 @@ static FILE *ldr_check_file (std::string & file_name, int &error_code);
 static int loaddb_internal (UTIL_FUNCTION_ARG * arg, int dba_mode);
 static void ldr_exec_query_interrupt_handler (void);
 static bool ldr_skip_failed_trigger (int *skipped_trigger_cnt, int stmt_type, int error, bool had_changes);
+static bool ldr_sets_backslash_escapes (DB_SESSION * session);
 static bool ldr_report_skipped_triggers (int skipped_trigger_cnt);
 static int ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
 				     int *skipped_trigger_cnt);
@@ -1140,6 +1143,46 @@ ldr_report_skipped_triggers (int skipped_trigger_cnt)
 }
 
 /*
+ * ldr_sets_backslash_escapes - check if the parsed statement is a SET SYSTEM PARAMETERS of no_backslash_escapes
+ *    return: true if so, whatever the value is
+ *    session(in): the session that holds the statement
+ *
+ * Note: the value of the parameter does not tell it, since the statement can set the value the parameter already has.
+ */
+static bool
+ldr_sets_backslash_escapes (DB_SESSION * session)
+{
+  PT_NODE *statement = session->statements[0];
+  bool found = false;
+
+  if (statement == NULL || statement->node_type != PT_SET_SYS_PARAMS)
+    {
+      return false;
+    }
+
+  for (PT_NODE * val = statement->info.set_sys_params.val; val != NULL && !found; val = val->next)
+    {
+      SYSPRM_ASSIGN_VALUE *assignments = NULL;
+      DB_VALUE *db_val = pt_value_to_db (session->parser, val);
+
+      if (db_val == NULL || DB_IS_NULL (db_val))
+	{
+	  continue;
+	}
+
+      /* only parses the text; an invalid one gives no assignment, and fails when it is executed */
+      (void) sysprm_validate_change_parameters (db_get_string (db_val), false, &assignments);
+      for (SYSPRM_ASSIGN_VALUE * ptr = assignments; ptr != NULL && !found; ptr = ptr->next)
+	{
+	  found = (ptr->prm_id == PRM_ID_NO_BACKSLASH_ESCAPES);
+	}
+      sysprm_free_assign_values (&assignments);
+    }
+
+  return found;
+}
+
+/*
  * ldr_has_external_blob_clob - check if BLOB and CLOB of a file are those of a version before CBRD-26929
  *    return: true if the file does not have UNLOADDB_INTERNAL_LOB_MARK
  *    input_stream(in): the file; its position does not change
@@ -1192,6 +1235,11 @@ ldr_has_external_blob_clob (FILE * input_stream)
  *    commit_period(in): commit period
  *    skipped_trigger_cnt(out): when not NULL, a CREATE TRIGGER that fails is counted here and skipped,
  *                              unless the transaction was aborted
+ *
+ * Note: unloaddb writes a backslash in a string literal as it is, whatever no_backslash_escapes is. So a backslash is
+ *       read as an ordinary character, until the file itself sets no_backslash_escapes: the statements after that
+ *       follow the parameter. Only the literals of the file are read so. The parameter is left as it is, since it
+ *       also decides the default escape character of LIKE.
  */
 static int
 ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start_line, load_args * args,
@@ -1207,6 +1255,8 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
   int client_type;
   int save_client_type = DB_CLIENT_TYPE_LOADDB_UTILITY;	/* prevents compat check in 'end' on early goto */
   bool had_changes = false;	/* before the CREATE TRIGGER being executed */
+  bool strings_have_no_escapes = true;	/* until the file sets no_backslash_escapes */
+  bool sets_backslash_escapes;
   bool has_external_blob_clob = ldr_has_external_blob_clob (input_stream);
   bool is_blob_clob_reported = false;
 
@@ -1264,6 +1314,7 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 
       CUBRID_STMT_TYPE statement_type = CUBRID_STMT_NONE;
 
+      session->parser->flag.strings_have_no_escapes = strings_have_no_escapes ? 1 : 0;
       session->parser->flag.has_blob_clob_as_external = 0;
       stmt_cnt = db_parse_one_statement (session);
       if (session->parser->flag.has_blob_clob_as_external && !is_blob_clob_reported)
@@ -1356,6 +1407,7 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	}
 
       stmt_type = db_get_statement_type (session, stmt_id);
+      sets_backslash_escapes = ldr_sets_backslash_escapes (session);
 
       res = (DB_QUERY_RESULT *) NULL;
       error = db_execute_statement (session, stmt_id, &res);
@@ -1384,6 +1436,10 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
 	  db_close_session (session);
 	  logddl_set_file_line (line + base_line);
 	  break;
+	}
+      if (sets_backslash_escapes)
+	{
+	  strings_have_no_escapes = false;
 	}
       executed_cnt++;
       error = db_query_end (res);

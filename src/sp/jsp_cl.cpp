@@ -4485,12 +4485,15 @@ jsp_create_stored_procedure (PARSER_CONTEXT *parser, PT_NODE *statement)
  * jsp_create_system_generated_procedure
  *   return: if failed return error code else NO_ERROR
  *   create_sql(in): a CREATE PROCEDURE statement
+ *   strings_have_no_escapes(in): a backslash in a string literal of create_sql is an ordinary character
  *
  * Note: The procedure is marked as system generated, so users cannot see, alter or drop it.
+ *       strings_have_no_escapes does not apply to the static SQL of the procedure. It runs by no_backslash_escapes,
+ *       so it is compiled by it, too.
  */
 
 int
-jsp_create_system_generated_procedure (const char *create_sql)
+jsp_create_system_generated_procedure (const char *create_sql, bool strings_have_no_escapes)
 {
   PARSER_CONTEXT *parser;
   PT_NODE **statements;
@@ -4506,7 +4509,7 @@ jsp_create_system_generated_procedure (const char *create_sql)
       return err;
     }
 
-  statements = parser_parse_string_with_escapes (parser, create_sql, false);
+  statements = parser_parse_string_with_escapes (parser, create_sql, strings_have_no_escapes);
   if (statements == NULL || pt_has_error (parser))
     {
       pt_report_to_ersys (parser, PT_SYNTAX);

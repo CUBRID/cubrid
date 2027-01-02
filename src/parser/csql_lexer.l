@@ -2096,7 +2096,7 @@ parser_yyinput_string_literal (char *buff, int max_size, int end_char, int *pos)
 	  return parser_yyinput_end_of_input ();
 	}
 
-      if (c == '\\' && (prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES) == false))
+      if (c == '\\' && !prm_get_bool_value (PRM_ID_NO_BACKSLASH_ESCAPES) && !this_parser->flag.strings_have_no_escapes)
 	{
 	  if ((*pos) >= max_size - 1)
 	    {
