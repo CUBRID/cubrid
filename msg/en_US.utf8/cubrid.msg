@@ -1637,7 +1637,9 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1473 Vacuum stopped taking new log blocks at block %1$lld: out of memory. Archive logs pile up until the server restarts. Restart it with the TDE key file (_keys) in place; vacuum then processes those blocks.
 
-1474 Last Error
+1474 The log of database %1$s was not completely recreated. Run emergency_patchlog -r again, or restore the database from a backup: the database cannot be used until one of them ends without an error.
+
+1475 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):
@@ -2474,6 +2476,8 @@ including those from the current backup level and higher.\n
    Database Volume: %1$s\n\
     Database Volid: %2$d\n\
 ** WARNING: Do not use the database until an error-free restore is achieved.\n
+33 ** WARNING: %1$d page(s) of volume %2$s could not be read and were skipped. A crash recovery can lose later changes\n\
+of a skipped page. The error log has the numbers of the pages, but only the first one if the file ends before them.\n
 $set 17 MSGCAT_SET_GLOSSARY
 1 class
 2 trigger

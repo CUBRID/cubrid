@@ -1919,6 +1919,7 @@ diagdb (UTIL_FUNCTION_ARG * arg)
     {
       sysprm_set_force (PRM_ID_DISABLE_VACUUM, "yes");
       sysprm_set_force (PRM_ID_FORCE_RESTART_TO_SKIP_RECOVERY, "yes");
+      log_Diagnose_recreate_incomplete = true;
     }
 
   output_file = utility_get_option_string_value (arg_map, DIAG_OUTPUT_FILE_S, 0);

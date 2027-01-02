@@ -253,7 +253,7 @@ extern void fileio_unformat_and_rename (THREAD_ENTRY * thread_p, const char *vla
 extern int fileio_copy_volume (THREAD_ENTRY * thread_p, int from_vdes, DKNPAGES npages, const char *to_vlabel,
 			       VOLID to_volid, bool reset_recvinfo);
 extern int fileio_reset_volume (THREAD_ENTRY * thread_p, int vdes, const char *vlabel, DKNPAGES npages,
-				const LOG_LSA * reset_lsa);
+				const LOG_LSA * reset_lsa, DKNPAGES * num_unread_pages);
 extern int fileio_mount (THREAD_ENTRY * thread_p, const char *db_fullname, const char *vlabel, VOLID volid,
 			 int lockwait, bool dosync);
 extern void fileio_dismount (THREAD_ENTRY * thread_p, int vdes);

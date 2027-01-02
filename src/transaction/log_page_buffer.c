@@ -295,6 +295,9 @@ LOG_PB_GLOBAL_DATA log_Pb;
 LOG_LOGGING_STAT log_Stat;
 static ARV_LOG_PAGE_INFO_TABLE logpb_Arv_page_info_table;
 
+/* where a restore without an active log starts to look for the archive of a log page, or -1 */
+static int logpb_Restore_arv_num = -1;
+
 static bool logpb_Initialized = false;
 static bool logpb_Logging = false;
 
@@ -386,7 +389,7 @@ static int logpb_compute_page_checksum (THREAD_ENTRY * thread_p, LOG_PAGE * log_
 static int logpb_page_has_valid_checksum (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgptr, bool * has_valid_checksum);
 
 static bool logpb_is_log_active_from_backup_useful (THREAD_ENTRY * thread_p, const char *active_log_path,
-						    const char *db_full_name);
+						    const char *archive_path, const char *db_full_name);
 static int logpb_peek_header_of_active_log_from_backup (THREAD_ENTRY * thread_p, const char *active_log_path,
 							LOG_HEADER * hdr);
 
@@ -1428,6 +1431,7 @@ logpb_initialize_header (THREAD_ENTRY * thread_p, LOG_HEADER * loghdr, const cha
   /* vacuum has processed no block of a new log, not even block 0 */
   loghdr->vacuum_last_blockid = VACUUM_NULL_LOG_BLOCKID;
   loghdr->is_restore_incomplete = 0;
+  LOG_HDR_RECREATE_RESET (loghdr);
 
   for (i = 0; i < FILEIO_BACKUP_UNDEFINED_LEVEL; i++)
     {
@@ -1680,8 +1684,10 @@ end:
 
 // it probes whether the next archive file exists
 // if the case, the backuped log active file is regarded as unuseful and restore will reset log.
+// archive_path is the directory of the archives, or NULL if they are next to the log active file.
 static bool
-logpb_is_log_active_from_backup_useful (THREAD_ENTRY * thread_p, const char *active_log_path, const char *db_full_name)
+logpb_is_log_active_from_backup_useful (THREAD_ENTRY * thread_p, const char *active_log_path, const char *archive_path,
+					const char *db_full_name)
 {
   LOG_HEADER hdr;
 
@@ -1694,8 +1700,12 @@ logpb_is_log_active_from_backup_useful (THREAD_ENTRY * thread_p, const char *act
   // make next archive name
   char next_archive_file_path[PATH_MAX], log_path[PATH_MAX];
 
-  fileio_get_directory_path (log_path, active_log_path);
-  fileio_make_log_archive_name (next_archive_file_path, log_path, fileio_get_base_file_name (db_full_name),
+  if (archive_path == NULL)
+    {
+      fileio_get_directory_path (log_path, active_log_path);
+      archive_path = log_path;
+    }
+  fileio_make_log_archive_name (next_archive_file_path, archive_path, fileio_get_base_file_name (db_full_name),
 				hdr.nxarv_num);
 
   if (fileio_is_volume_exist (next_archive_file_path))
@@ -1703,6 +1713,7 @@ logpb_is_log_active_from_backup_useful (THREAD_ENTRY * thread_p, const char *act
       // if the next archive exists, regard the backuped log active is older and useless.
       er_log_debug (ARG_FILE_LINE, "log active from backup is older than available archive (%s).\n",
 		    next_archive_file_path);
+      logpb_Restore_arv_num = hdr.nxarv_num;
       return false;
     }
 
@@ -4794,7 +4805,20 @@ logpb_get_guess_archive_num (THREAD_ENTRY * thread_p, LOG_PAGEID pageid)
        */
       if (log_Gl.append.vdes != NULL_VOLDES)
 	{
-	  arv_num = (int) (pageid / LOGPB_ACTIVE_NPAGES);
+	  /* The log information lacks the archives from before an emergency_patchlog -r: ask the archives themselves.
+	   * One that cannot be read is not an error of this guess. */
+	  er_stack_push ();
+	  arv_num = logpb_get_archive_num_for_pageid (thread_p, pageid);
+	  er_stack_pop ();
+	  if (arv_num == -1)
+	    {
+	      arv_num = (int) (pageid / LOGPB_ACTIVE_NPAGES);
+	    }
+	}
+      else if (logpb_Restore_arv_num != -1)
+	{
+	  /* the first archives may have been removed after the backup */
+	  arv_num = logpb_Restore_arv_num;
 	}
       else
 	{
@@ -9232,6 +9256,59 @@ logpb_check_stop_at_time (FILEIO_BACKUP_SESSION * session, time_t stop_at, time_
 using namespace std;
 
 /*
+ * logpb_is_same_file - do two path names lead to the same file?
+ *
+ * return: true if they do
+ *
+ *   path1(in): path name of a file
+ *   path2(in): path name of a file
+ *
+ * NOTE: A directory can have more than one name, for instance through a symbolic link.
+ */
+static bool
+logpb_is_same_file (const char *path1, const char *path2)
+{
+#if !defined (WINDOWS)
+  struct stat stat1, stat2;
+
+  if (stat (path1, &stat1) == 0 && stat (path2, &stat2) == 0)
+    {
+      return stat1.st_dev == stat2.st_dev && stat1.st_ino == stat2.st_ino;
+    }
+#endif /* !WINDOWS */
+
+  /* on Windows st_ino does not tell files apart */
+  return util_compare_filepath (path1, path2) == 0;
+}
+
+/*
+ * logpb_is_recreate_incomplete - does the header of an active log say that its recreation has not ended?
+ *
+ * return: true if emergency_patchlog -r made the log and has not ended. false if not, or if there is no header to read
+ *
+ *   vdes(in): the active log. The caller holds the lock of the file through it: another descriptor of the same file
+ *             would drop the lock when it is closed.
+ */
+bool
+logpb_is_recreate_incomplete (THREAD_ENTRY * thread_p, int vdes)
+{
+  char log_pgbuf[IO_MAX_PAGE_SIZE + MAX_ALIGNMENT];
+  LOG_PAGE *log_pgptr = (LOG_PAGE *) PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
+  bool is_incomplete = false;
+
+  er_stack_push ();
+  if (fileio_get_number_of_volume_pages (vdes, LOG_PAGESIZE) > 0
+      && fileio_read (thread_p, vdes, log_pgptr, LOGPB_PHYSICAL_HEADER_PAGE_ID, LOG_PAGESIZE) != NULL
+      && log_pgptr->hdr.logical_pageid == LOGPB_HEADER_PAGE_ID && log_pgptr->hdr.offset == NULL_OFFSET)
+    {
+      is_incomplete = LOG_HDR_RECREATE_IS_INCOMPLETE ((LOG_HEADER *) log_pgptr->area);
+    }
+  er_stack_pop ();
+
+  return is_incomplete;
+}
+
+/*
  * logpb_mark_restore_incomplete - mark the header of an active log as a restore that has not ended
  *
  * return: NO_ERROR or error code
@@ -9351,6 +9428,7 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
   bool error_expected = false;
   bool restore_in_progress = false;	/* true if any vols restored */
   bool is_restore_marked = false;	/* true once the active log is marked as an incomplete restore */
+  bool is_recreate_incomplete = false;	/* true while the active log is one that emergency_patchlog -r did not finish */
   int lgat_vdes = NULL_VOLDES;
   time_t restore_start_time, restore_end_time;
   char time_val[CTIME_MAX];
@@ -9379,6 +9457,8 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 
   LOG_CS_ENTER (thread_p);
 
+  logpb_Restore_arv_num = -1;
+
   if (logpb_find_header_parameters (thread_p, true, db_fullname, logpath, prefix_logname, &db_iopagesize,
 				    &log_page_size, &db_creation, &db_compatibility, &dummy) == -1)
     {
@@ -9403,6 +9483,8 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 	  LOG_CS_EXIT (thread_p);
 	  goto error;
 	}
+
+      is_recreate_incomplete = logpb_is_recreate_incomplete (thread_p, lgat_vdes);
     }
 
   nopath_name = fileio_get_base_file_name (db_fullname);
@@ -9646,6 +9728,21 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 		  strcpy (verbose_to_volname, to_volname);
 		}
 
+	      /* The mark is of log_Name_active. The backup may name another path (no -u, and the log has moved): an active log
+	       * there has no mark, and may be the only one with the work after the backup. */
+	      bool is_log_marked = (to_volid == LOG_DBLOG_ACTIVE_VOLID && is_recreate_incomplete
+				    && logpb_is_same_file (to_volname, log_Name_active));
+	      if (is_log_marked)
+		{
+		  char real_path[PATH_MAX];
+
+		  /* A rename to a symbolic link would replace the link, and leave the log with the mark. */
+		  if (realpath (to_volname, real_path) != NULL)
+		    {
+		      strncpy_bufsize (to_volname, real_path);
+		    }
+		}
+
 	      if (to_volid == LOG_DBLOG_ACTIVE_VOLID || to_volid == LOG_DBLOG_INFO_VOLID
 		  || to_volid == LOG_DBLOG_ARCHIVE_VOLID)
 		{
@@ -9762,13 +9859,17 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 		  // when an archive exists, always respect it.
 		  // when the active exists and the next archive of it does not, use it to restore.
 		  bool is_backup_log_useful = false;
+		  bool is_log_missing = (stat (to_volname, &stat_buf) != 0 || is_log_marked);
 
-		  if (stat (to_volname, &stat_buf) != 0 && stat (tmp_logfiles_from_backup, &stat_buf) == 0)
+		  if (is_log_missing && stat (tmp_logfiles_from_backup, &stat_buf) == 0)
 		    {
 		      is_backup_log_useful = true;
 
+		      // the recovery reads the archives of log_Archive_path. the log with the mark can be a link to elsewhere.
 		      if (to_volid == LOG_DBLOG_ACTIVE_VOLID
-			  && !logpb_is_log_active_from_backup_useful (thread_p, tmp_logfiles_from_backup, db_fullname))
+			  && !logpb_is_log_active_from_backup_useful (thread_p, tmp_logfiles_from_backup,
+								      is_log_marked ? log_Archive_path : NULL,
+								      db_fullname))
 			{
 			  // log active from backup is useless since it is older than the available log archives
 			  is_backup_log_useful = false;
@@ -9809,7 +9910,15 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 			  lgat_vdes = NULL_VOLDES;
 			}
 
-		      os_rename_file (tmp_logfiles_from_backup, to_volname);
+		      if (os_rename_file (tmp_logfiles_from_backup, to_volname) != 0)
+			{
+			  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_RENAME_FAIL, 2,
+					       tmp_logfiles_from_backup, to_volname);
+			  error_code = ER_IO_RENAME_FAIL;
+			  success = ER_FAILED;
+			  LOG_CS_EXIT (thread_p);
+			  goto error;
+			}
 
 		      if (to_volid == LOG_DBLOG_ACTIVE_VOLID)
 			{
@@ -9824,6 +9933,12 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
 					    "logpb_restore: could not lock %s; restore continues unlocked\n",
 					    to_volname);
 			      er_clear ();
+			    }
+			  if (is_recreate_incomplete)
+			    {
+			      /* log_Gl.append.vdes was of log_Name_active, which is dismounted above */
+			      log_Gl.append.vdes = lgat_vdes;
+			      is_recreate_incomplete = false;
 			    }
 			}
 		    }

@@ -5823,7 +5823,7 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 
   if (log_get_io_page_size (thread_p, boot_Db_full_name, log_path, log_prefix) == -1)
     {
-      if (recreate_log != 0)
+      if (recreate_log != 0 && er_errid () != ER_IO_MOUNT_LOCKED)
 	{
 	  /*
 	   * User must indicate the database pagesize through its own environment
@@ -5832,9 +5832,22 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 	}
       else
 	{
+	  /* A log that another process has locked is in use, not lost: do not recreate it, or the work that a running
+	   * server writes to it is lost. */
 	  error_code = ER_FAILED;
 	  goto error_exit;
 	}
+    }
+
+  if (recreate_log == false && logpb_is_recreate_incomplete (thread_p, log_Gl.append.vdes))
+    {
+      /* log_get_io_page_size () left the active log mounted. Pages of the volumes may keep LSAs of the old log, and a
+       * patch that only skips the recovery does not reset them: do not end as if the database could be used. With -r, the
+       * patch refuses a log that is sane: a restore over it has not ended, and only another restore can complete it. */
+      error_code = (log_is_active_log_sane (thread_p, boot_Db_full_name, log_path, log_prefix)
+		    ? ER_LOG_RESTORE_INCOMPLETE : ER_LOG_RECREATE_INCOMPLETE);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 1, boot_Db_full_name);
+      goto error_exit;
     }
 
   /* Initialize the transaction table */
@@ -6026,12 +6039,24 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 	}
 
       /* the blocks in vacuum data name pages of the old log, and the entries of dropped files hold its MVCC IDs; empty
-       * both even when vacuum is disabled now, as a later restart may enable it. the new log is already there, so the
-       * patch could not run again: a failure leaves them as they were, and the error stays in the error log */
+       * both even when vacuum is disabled now, as a later restart may enable it. another run of the patch would fail
+       * here again: a failure leaves them as they were, and the error stays in the error log */
       if (vacuum_reset_data_after_log_recreate (thread_p, &boot_Db_parm->vacuum_data_vfid,
 						&boot_Db_parm->dropped_files_vfid) != NO_ERROR)
 	{
 	  er_clear ();
+	}
+
+      /* the patch is complete: the volumes match the new log, and that log has the reset of vacuum. write this to disk
+       * before the shutdown below writes the pages of the reset: after a crash in between, a restart replays the log,
+       * while another run of the patch would drop it and free the same pages again */
+      LOG_HDR_RECREATE_RESET (&log_Gl.hdr);
+      logpb_force_flush_header_and_pages (thread_p);
+      if (fileio_synchronize (thread_p, log_Gl.append.vdes, log_Name_active, false) == NULL_VOLDES)
+	{
+	  /* end without the shutdown: the pages of the reset must not be on disk while the mark may still be there */
+	  ASSERT_ERROR_AND_SET (error_code);
+	  goto error_exit;
 	}
     }
 
