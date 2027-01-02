@@ -18670,8 +18670,8 @@ pt_to_dblink_table_spec_list (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE *
   int count = 0;
   REGU_VARIABLE *corr_regu = NULL;
 
-  /* The keys are set before the push, and the push can stop early (e.g. a NO_PUSH_PRED hint, CONNECT BY).
-   * Then conn_sql has no "col = ?" and no term is flagged, so the key is not used. */
+  /* mq_dblink_push_corr_key () sets the key, "col = ?" and the flagged term together.
+   * A failed append drops the key, so the key and "col = ?" are always set together. */
   bool corr_pushed = (pdblink->corr_key_count > 0 && pdblink->corr_sql_built);
 
   /* Outer-column regu for per-row bind (same val_list slots as access_pred) */
@@ -24891,6 +24891,9 @@ pt_plan_query (PARSER_CONTEXT * parser, PT_NODE * select_node)
 
   /* let the index-based MIN/MAX scan skip NULL keys of the ordering column (CBRD-24890) */
   pt_add_null_filter_for_min_max_opt (parser, select_node);
+
+  /* Every statement kind plans its SELECT here, so the DBLink correlated key is pushed here. */
+  mq_dblink_push_corr_key (parser, select_node);
 
   /* Check for join, path expr, and index optimizations */
   plan = qo_optimize_query (parser, select_node);
