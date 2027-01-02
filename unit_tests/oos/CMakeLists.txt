@@ -62,6 +62,7 @@ set(SA_MODE_TESTS
   test_oos_spacedb
   test_oos_vacuum_retry_filter
   test_vacuum_sa_interrupt
+  test_pgbuf_stats
 )
 
 foreach(test_name ${SA_MODE_TESTS})
@@ -102,6 +103,7 @@ set(SERVER_MODE_TESTS
   test_pgbuf_conditional_latch_server
   test_pgbuf_ordered_refix_server
   test_pgbuf_oldest_unflush_lsa_server
+  test_pgbuf_stats_server
   test_pgbuf_peek_stats_server
   test_vacuum_block_handoff_server
 )
@@ -466,6 +468,9 @@ add_test(NAME test_oos_bestspace COMMAND test_oos_bestspace)
 add_test(NAME test_oos_growth_sweep COMMAND test_oos_growth_sweep)
 # spacedb counts FILE_OOS under its own OOS category, not under HEAP, and its reply carries it (CBRD-27350).
 add_test(NAME test_oos_spacedb COMMAND test_oos_spacedb)
+# Page buffer statistics semantics in SA_MODE (CBRD-27266).
+add_test(NAME test_pgbuf_stats COMMAND test_pgbuf_stats)
+set_tests_properties(test_pgbuf_stats PROPERTIES FIXTURES_REQUIRED OOS_DB RESOURCE_LOCK OOS_SHARED_UNITTESTDB TIMEOUT 60)
 # pure-logic test for separating record metadata from MVCC lifecycle flags.
 add_test(NAME test_oos_record_flags COMMAND test_oos_record_flags)
 # pure-logic test for keeping a parallel scan's OOS read time within the scan's time (CBRD-28074); no DB fixture.
@@ -576,6 +581,19 @@ set_tests_properties(
 add_test(NAME test_pgbuf_oldest_unflush_lsa_server COMMAND test_pgbuf_oldest_unflush_lsa_server)
 set_tests_properties(
   test_pgbuf_oldest_unflush_lsa_server
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+    ENVIRONMENT "CUBRID_DOUBLE_WRITE_BUFFER_SIZE=0"
+)
+
+# Page buffer statistics semantics in SERVER_MODE (CBRD-27266).
+add_test(NAME test_pgbuf_stats_server_dwb COMMAND test_pgbuf_stats_server --gtest_filter=PgbufStatsDwb.*)
+set_tests_properties(
+  test_pgbuf_stats_server_dwb
+  PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
+)
+add_test(NAME test_pgbuf_stats_server_nodwb COMMAND test_pgbuf_stats_server --gtest_filter=PgbufStatsNoDwb.*)
+set_tests_properties(
+  test_pgbuf_stats_server_nodwb
   PROPERTIES FIXTURES_REQUIRED OOS_DB RUN_SERIAL TRUE TIMEOUT 60
     ENVIRONMENT "CUBRID_DOUBLE_WRITE_BUFFER_SIZE=0"
 )

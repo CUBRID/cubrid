@@ -2125,6 +2125,10 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
       if (fileio_write (thread_p, last_written_vol_fd, p_dwb_ordered_slots[i].io_page, vpid->pageid, IO_PAGESIZE,
 			FILEIO_WRITE_NO_COMPENSATE_WRITE) == NULL)
 	{
+	  if (count_writes > 0)
+	    {
+	      perfmon_add_stat (thread_p, PSTAT_PB_NUM_IOWRITES, count_writes);
+	    }
 	  ASSERT_ERROR ();
 	  dwb_log_error ("DWB write page VPID=(%d, %d) LSA=(%lld,%d) with %d error: \n",
 			 vpid->volid, vpid->pageid, LSA_AS_ARGS (&p_dwb_ordered_slots[i].io_page->prv.lsa),
@@ -2186,7 +2190,10 @@ dwb_write_block (THREAD_ENTRY *thread_p, DWB_BLOCK *block, DWB_SLOT *p_dwb_order
 #endif
 
   /* Add statistics. */
-  perfmon_add_stat (thread_p, PSTAT_PB_NUM_IOWRITES, count_writes);
+  if (count_writes > 0)
+    {
+      perfmon_add_stat (thread_p, PSTAT_PB_NUM_IOWRITES, count_writes);
+    }
 
   /* Remove the corresponding entries from hash. */
   if (remove_from_hash)
