@@ -2124,8 +2124,8 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
 	  if (tcards[index] >= 0)
 	    {
 	      /* The recompile threshold compares the statistics of the server with these. The client's number is of the
-	       * statistics it holds, which it does not read again for a class the optimizer does not look at (a table a
-	       * FK join elimination removed): the plan would be taken for outdated at every check. */
+	       * statistics it holds, which it does not read again for a class the optimizer does not look at (a table
+	       * the join elimination removed): the plan would be taken for outdated at every check. */
 	      error_code = xcache_get_class_size (thread_p, &related_objects[index].oid, &related_objects[index].tcard,
 						  &related_objects[index].nrows);
 	      if (error_code != NO_ERROR)

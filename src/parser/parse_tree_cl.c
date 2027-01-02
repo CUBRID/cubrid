@@ -707,6 +707,13 @@ pt_lambda_check_reduce_eq (PARSER_CONTEXT * parser, PT_NODE * tree_or_name, void
       return tree_or_name;
     }
 
+  /* a location inside a subquery refers to a spec of its own FROM */
+  if (lambda_arg->loc_check && PT_IS_QUERY (tree_or_name))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return tree_or_name;
+    }
+
   switch (tree_or_name->node_type)
     {
     case PT_DOT_:
@@ -10163,6 +10170,11 @@ pt_print_delete (PARSER_CONTEXT * parser, PT_NODE * p)
 	  q = pt_append_nulstring (parser, q, " NO_PARALLEL_HASH_JOIN ");
 	}
 
+      if (p->info.delete_.hint & PT_HINT_NO_ELIMINATE_JOIN)
+	{
+	  q = pt_append_nulstring (parser, q, " NO_ELIMINATE_JOIN ");
+	}
+
       if (p->info.delete_.hint & PT_HINT_ROW_SNAPSHOT)
 	{
 	  q = pt_append_nulstring (parser, q, " ROW_SNAPSHOT ");
@@ -16289,7 +16301,7 @@ pt_apply_select (PARSER_CONTEXT * parser, PT_NODE * p, void *arg)
   PT_APPLY_WALK (parser, p->info.query.q.select.use_merge, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.no_use_hash, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.use_hash, arg);
-  PT_APPLY_WALK (parser, p->info.query.q.select.fk_reduced_classes, arg);
+  PT_APPLY_WALK (parser, p->info.query.q.select.eliminated_classes, arg);
   PT_APPLY_WALK (parser, p->info.query.q.select.waitsecs_hint, arg);
   PT_APPLY_WALK (parser, p->info.query.into_list, arg);
   PT_APPLY_WALK (parser, p->info.query.order_by, arg);
@@ -16875,9 +16887,9 @@ pt_print_select (PARSER_CONTEXT * parser, PT_NODE * p)
 	}
 
       /* keeps the XASL cache entry apart from a query written without the removed tables */
-      if (p->info.query.q.select.fk_reduced_classes != NULL && (parser->custom_print & PT_PRINT_USER) != 0)
+      if (p->info.query.q.select.eliminated_classes != NULL && (parser->custom_print & PT_PRINT_USER) != 0)
 	{
-	  r1 = pt_print_bytes_l (parser, p->info.query.q.select.fk_reduced_classes);
+	  r1 = pt_print_bytes_l (parser, p->info.query.q.select.eliminated_classes);
 	  q = pt_append_nulstring (parser, q, " /* -");
 	  q = pt_append_varchar (parser, q, r1);
 	  q = pt_append_nulstring (parser, q, " */");
@@ -18204,6 +18216,11 @@ pt_print_update (PARSER_CONTEXT * parser, PT_NODE * p)
       if (p->info.update.hint & PT_HINT_NO_PARALLEL_HASH_JOIN)
 	{
 	  b = pt_append_nulstring (parser, b, " NO_PARALLEL_HASH_JOIN ");
+	}
+
+      if (p->info.update.hint & PT_HINT_NO_ELIMINATE_JOIN)
+	{
+	  b = pt_append_nulstring (parser, b, " NO_ELIMINATE_JOIN ");
 	}
 
       if (p->info.update.hint & PT_HINT_ROW_SNAPSHOT)

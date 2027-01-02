@@ -544,7 +544,7 @@ static PT_NODE *parser_generate_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * nod
 static int pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, OID ** oid_listp,
 					   int **lock_listp, int **tcard_listp, int *nump, int *sizep,
 					   int *includes_tde_class, bool is_scanned);
-static int pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes,
+static int pt_eliminated_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes,
 							 XASL_SUPP_INFO * info);
 static int pt_path_entities_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec,
 						    XASL_SUPP_INFO * info);
@@ -10643,7 +10643,7 @@ pt_add_separate_xasl (PARSER_CONTEXT * parser, const XASL_NODE * xasl)
  *
  * Note: The server locks the classes of the list before it runs the plan, and drops the plan when one of them changes. A
  *	 class in both lists merges its lock the way pt_spec_to_xasl_class_oid_list () does when two specs reach the same
- *	 class; the first tcard stands unless it is XASL_CLASS_NO_TCARD (e.g. one part removed the class by the FK join
+ *	 class; the first tcard stands unless it is XASL_CLASS_NO_TCARD (e.g. one part removed the class by the join
  *	 elimination) and the other scanned the class.
  */
 static int
@@ -25520,7 +25520,7 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
  *   nump(out):
  *   sizep(out):
  *   includes_tde_class(out):
- *   is_scanned(in): false for classes removed by the FK join elimination, which are not scanned
+ *   is_scanned(in): false for classes removed by the join elimination, which are not scanned
  */
 static int
 pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, OID ** oid_listp, int **lock_listp,
@@ -25641,7 +25641,7 @@ pt_spec_to_xasl_class_oid_list (PARSER_CONTEXT * parser, const PT_NODE * spec, O
 		  /* Merge existing lock with IS_LOCK/IX_LOCK. */
 		  lck_list[index] = lock_conv ((LOCK) lck_list[index], (LOCK) lock);
 
-		  /* a class first added as removed by the FK join elimination takes #pages from a spec that scans it */
+		  /* a class first added as removed by the join elimination takes #pages from a spec that scans it */
 		  if (is_scanned && t_list[index] == XASL_CLASS_NO_TCARD)
 		    {
 		      if (au_fetch_class (flat->info.name.db_object, &smclass, AU_FETCH_READ, AU_SELECT) != NO_ERROR)
@@ -25737,15 +25737,15 @@ error:
 }
 
 /*
- * pt_fk_reduced_classes_to_xasl_class_oid_list () - add the classes of the PK tables removed by the FK join
- *						      elimination to the class OID list of the XASL
+ * pt_eliminated_classes_to_xasl_class_oid_list () - add the classes of the tables removed by the join elimination to
+ *						     the class OID list of the XASL
  *   return: same as pt_spec_to_xasl_class_oid_list ()
  *   parser(in): parser context
- *   classes(in): PT_NAME list (fk_reduced_classes of a SELECT)
+ *   classes(in): PT_NAME list (eliminated_classes of a SELECT)
  *   info(in/out): XASL cache related information
  */
 static int
-pt_fk_reduced_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes, XASL_SUPP_INFO * info)
+pt_eliminated_classes_to_xasl_class_oid_list (PARSER_CONTEXT * parser, PT_NODE * classes, XASL_SUPP_INFO * info)
 {
   PT_NODE spec;
 
@@ -28505,7 +28505,7 @@ pt_copy_upddel_hints_to_select (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE
     PT_HINT_USE_IDX | PT_HINT_USE_MERGE | PT_HINT_NO_MULTI_RANGE_OPT | PT_HINT_RECOMPILE | PT_HINT_NO_SORT_LIMIT |
     PT_HINT_LEADING | PT_HINT_NO_USE_HASH | PT_HINT_USE_HASH | PT_HINT_NO_PARALLEL_SCAN |
     PT_HINT_NO_PARALLEL_SUBQUERY | PT_HINT_NO_PARALLEL_HASH_JOIN | PT_HINT_PARALLEL | PT_HINT_ROW_SNAPSHOT |
-    PT_HINT_NO_ROW_SNAPSHOT | PT_HINT_NO_INDEX_SS | PT_HINT_INDEX_SS_ANY;
+    PT_HINT_NO_ROW_SNAPSHOT | PT_HINT_NO_INDEX_SS | PT_HINT_INDEX_SS_ANY | PT_HINT_NO_ELIMINATE_JOIN;
   PT_NODE *arg = NULL;
   PT_NODE *ss_args[3] = { NULL, NULL, NULL };
   PT_NODE **ss_targets[3];
@@ -31788,9 +31788,9 @@ parser_generate_xasl_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
 						  &info->class_locks, &info->tcard_list, &info->n_oid_list,
 						  &info->oid_list_size, &info->includes_tde_class, true) < 0
 		  || pt_path_entities_to_xasl_class_oid_list (parser, node->info.query.q.select.from, info) < 0
-		  || (node->info.query.q.select.fk_reduced_classes != NULL
-		      && pt_fk_reduced_classes_to_xasl_class_oid_list (parser,
-								       node->info.query.q.select.fk_reduced_classes,
+		  || (node->info.query.q.select.eliminated_classes != NULL
+		      && pt_eliminated_classes_to_xasl_class_oid_list (parser,
+								       node->info.query.q.select.eliminated_classes,
 								       info) < 0)))
 	    {
 	      /* might be memory allocation error */

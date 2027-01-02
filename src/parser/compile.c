@@ -866,7 +866,7 @@ pt_set_class_chn (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *conti
     }
   else if (node->node_type == PT_SELECT)
     {
-      classes = node->info.query.q.select.fk_reduced_classes;
+      classes = node->info.query.q.select.eliminated_classes;
     }
 
   if (classes != NULL)
@@ -937,7 +937,7 @@ pt_has_modified_class (PARSER_CONTEXT * parser, PT_NODE * statement)
  *   parser(in):
  *   statement(in/out):
  *
- * Note: the classes are those of the specs and the PK tables a FK join elimination removed. Unlike
+ * Note: the classes are those of the specs and the tables the join elimination removed. Unlike
  *       pt_has_modified_class (), a decached class is fetched again and its CHN compared, since the tree is kept
  *       across transactions and a rollback decaches every class even when no schema has changed.
  */
@@ -1051,7 +1051,7 @@ pt_has_modified_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void *arg
     }
   else if (node->node_type == PT_SELECT)
     {
-      *status = pt_check_modified_classes (node->info.query.q.select.fk_reduced_classes, false);
+      *status = pt_check_modified_classes (node->info.query.q.select.eliminated_classes, false);
     }
 
   if (*status != DB_CLASS_NOT_MODIFIED)
@@ -1086,7 +1086,7 @@ pt_has_modified_kept_class_helper (PARSER_CONTEXT * parser, PT_NODE * node, void
 	}
       else if (node->node_type == PT_SELECT)
 	{
-	  *status = pt_check_modified_classes (node->info.query.q.select.fk_reduced_classes, true);
+	  *status = pt_check_modified_classes (node->info.query.q.select.eliminated_classes, true);
 	}
     }
 

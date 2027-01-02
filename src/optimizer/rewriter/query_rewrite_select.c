@@ -40,6 +40,7 @@ static PT_TYPE_ENUM qo_get_host_var_bound_type (PARSER_CONTEXT * parser, const P
 static bool qo_eq_keeps_distinct (PARSER_CONTEXT * parser, PT_NODE * col_side, const PT_NODE * other_side);
 static PT_NODE *qo_collect_name_with_eq_const (PARSER_CONTEXT * parser, PT_NODE * on_cond, PT_NODE * spec);
 static PT_NODE *qo_reduce_outer_joined_tbls (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query);
+static void qo_discard_eliminated_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query);
 static void qo_reduce_joined_tbls_ref_by_fk (PARSER_CONTEXT * parser, PT_NODE * query);
 static bool qo_is_exclude_spec (PT_NODE * exclude_spec_point_list, PT_NODE * spec);
 static bool qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
@@ -2346,7 +2347,7 @@ qo_get_name_cnt_keep_unique (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 }
 
 /*
- * qo_get_name_cnt_by_spec_no_on () - looks for a name with a matching id
+ * qo_get_name_cnt_outside_spec () - looks for a name with a matching id outside the spec itself
  *   return: PT_NODE *
  *   parser(in): parser environment
  *   spec(in):
@@ -2354,15 +2355,12 @@ qo_get_name_cnt_keep_unique (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
  *   continue_walk(in):
  */
 static PT_NODE *
-qo_get_name_cnt_by_spec_no_on (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+qo_get_name_cnt_outside_spec (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
 {
   SPEC_CNT_INFO *info = (SPEC_CNT_INFO *) arg;
   *continue_walk = PT_CONTINUE_WALK;
 
-  /* ignore on_cond of my spec */
-  if ((pt_is_expr_node (node) && node->info.expr.location == info->spec->info.spec.location)
-      || (pt_is_value_node (node) && node->info.value.location == info->spec->info.spec.location)
-      || (node->node_type == PT_SPEC && node->info.spec.id == info->spec->info.spec.id))
+  if (node->node_type == PT_SPEC && node->info.spec.id == info->spec->info.spec.id)
     {
       *continue_walk = PT_LIST_WALK;
       return node;
@@ -2386,6 +2384,87 @@ qo_get_name_cnt_by_spec_no_on (PARSER_CONTEXT * parser, PT_NODE * node, void *ar
       *continue_walk = PT_STOP_WALK;
     }
   return node;
+}
+
+/*
+ * qo_is_spec_read_outside_where () - is a column of the spec read anywhere in the query but in its WHERE?
+ *   return: bool
+ *   parser(in): parser environment
+ *   query(in): SELECT whose FROM has the spec
+ *   spec(in):
+ */
+static bool
+qo_is_spec_read_outside_where (PARSER_CONTEXT * parser, PT_NODE * query, PT_NODE * spec)
+{
+  SPEC_CNT_INFO info;
+  PT_NODE *where;
+
+  memset (&info, 0, sizeof (SPEC_CNT_INFO));
+  info.spec = spec;
+
+  where = query->info.query.q.select.where;
+  query->info.query.q.select.where = NULL;
+  parser_walk_tree (parser, query, qo_get_name_cnt_outside_spec, &info, NULL, NULL);
+  query->info.query.q.select.where = where;
+
+  return info.my_spec_cnt >= 1;
+}
+
+/*
+ * qo_is_term_at () - does the WHERE term have the location?
+ *   return: bool
+ *   term(in):
+ *   location(in): location of the spec whose ON the term came from, 0 for a term of WHERE
+ */
+static bool
+qo_is_term_at (const PT_NODE * term, int location)
+{
+  switch (term->node_type)
+    {
+    case PT_EXPR:
+      return term->info.expr.location == location;
+    case PT_VALUE:
+      return term->info.value.location == location;
+    case PT_NAME:
+      return term->info.name.location == location;
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_is_spec_read_in_where () - is a column of the spec read in the WHERE by a term that is not of its ON?
+ *   return: bool
+ *   parser(in): parser environment
+ *   where(in): WHERE of the SELECT whose FROM has the spec
+ *   spec(in): outer joined spec, whose location is not 0
+ *
+ * Note: Only the terms of the list itself are compared with the location of the spec. A location inside a subquery
+ *       refers to a spec of its own FROM.
+ */
+static bool
+qo_is_spec_read_in_where (PARSER_CONTEXT * parser, PT_NODE * where, PT_NODE * spec)
+{
+  SPEC_CNT_INFO info;
+  PT_NODE *term, *next;
+
+  memset (&info, 0, sizeof (SPEC_CNT_INFO));
+  info.spec = spec;
+
+  for (term = where; term != NULL && info.my_spec_cnt == 0; term = next)
+    {
+      next = term->next;
+      if (qo_is_term_at (term, spec->info.spec.location))
+	{
+	  continue;
+	}
+
+      term->next = NULL;
+      parser_walk_tree (parser, term, qo_get_name_cnt_outside_spec, &info, NULL, NULL);
+      term->next = next;
+    }
+
+  return info.my_spec_cnt >= 1;
 }
 
 /*
@@ -2721,7 +2800,6 @@ qo_reduce_outer_joined_tbls (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * 
   SM_ATTRIBUTE *attrp;
   PT_NODE *point_list = NULL, *point, *where, *col, *tmp_spec, *prev_spec, *pred, *prev_pred, *next_pred;
   PT_NODE *next_spec;
-  SPEC_CNT_INFO info;
   bool all_unique_col_match = false;
   int i;
 
@@ -2750,6 +2828,12 @@ qo_reduce_outer_joined_tbls (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * 
       return query;
     }
 
+  /* FOR UPDATE locks the rows of the table */
+  if (spec->info.spec.flag & PT_SPEC_FLAG_FOR_UPDATE_CLAUSE)
+    {
+      return query;
+    }
+
   /* check no_eliminate_join sql hint */
   if (query->info.query.q.select.hint & PT_HINT_NO_ELIMINATE_JOIN)
     {
@@ -2757,17 +2841,13 @@ qo_reduce_outer_joined_tbls (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * 
     }
 
   /* check referenced columns except on_cond */
-  info.spec = spec;
-  info.my_spec_cnt = 0;
-  info.other_spec_cnt = 0;
-  parser_walk_tree (parser, query, qo_get_name_cnt_by_spec_no_on, &info, NULL, NULL);
-  if (info.my_spec_cnt >= 1)
+  where = query->info.query.q.select.where;
+  if (qo_is_spec_read_outside_where (parser, query, spec) || qo_is_spec_read_in_where (parser, where, spec))
     {
       /* Except for on_cond, the referenced columns exist. */
       return query;
     }
 
-  where = query->info.query.q.select.where;
   /* get columns with equal op and constant in on_cond */
   point_list = qo_collect_name_with_eq_const (parser, where, spec);
   if (point_list == NULL)
@@ -2786,7 +2866,8 @@ qo_reduce_outer_joined_tbls (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * 
   consp = sm_class_constraints (cls);
   while (consp != NULL)
     {
-      if (!SM_IS_CONSTRAINT_UNIQUE_FAMILY (consp->type))
+      /* an index still being built online does not guarantee uniqueness yet */
+      if (!SM_IS_CONSTRAINT_UNIQUE_FAMILY (consp->type) || consp->index_status == SM_ONLINE_INDEX_BUILDING_IN_PROGRESS)
 	{
 	  consp = consp->next;
 	  continue;
@@ -2851,8 +2932,7 @@ qo_reduce_outer_joined_tbls (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * 
       while (pred != NULL)
 	{
 	  next_pred = pred->next;
-	  if ((pt_is_expr_node (pred) && pred->info.expr.location == spec->info.spec.location)
-	      || (pt_is_value_node (pred) && pred->info.value.location == spec->info.spec.location))
+	  if (qo_is_term_at (pred, spec->info.spec.location))
 	    {
 	      if (prev_pred == NULL)
 		{
@@ -2878,8 +2958,7 @@ qo_reduce_outer_joined_tbls (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * 
       /* reset location */
       qo_reset_spec_location (parser, next_spec, query);
 
-      /* free spec */
-      parser_free_tree (parser, spec);
+      qo_discard_eliminated_spec (parser, spec, query);
     }
 
 end:
@@ -2888,6 +2967,28 @@ end:
       parser_free_tree (parser, point_list);
     }
   return query;
+}
+
+/*
+ * qo_discard_eliminated_spec () - free a spec the join elimination cut off from the FROM clause, and keep its classes
+ *				   in the query
+ *   return: void
+ *   parser(in): parser context
+ *   spec(in): spec to free
+ *   query(in/out): query the spec was removed from
+ *
+ * Note: The plan relies on a constraint of the removed class, so a change to the class must still invalidate it.
+ */
+static void
+qo_discard_eliminated_spec (PARSER_CONTEXT * parser, PT_NODE * spec, PT_NODE * query)
+{
+  query->info.query.q.select.eliminated_classes =
+    parser_append_node (spec->info.spec.flat_entity_list, query->info.query.q.select.eliminated_classes);
+  spec->info.spec.flat_entity_list = NULL;
+
+  /* it may still point to the specs that stay */
+  spec->next = NULL;
+  parser_free_tree (parser, spec);
 }
 
 /*
@@ -3048,12 +3149,7 @@ qo_reduce_joined_tbls_ref_by_fk (PARSER_CONTEXT * parser, PT_NODE * query)
 	  /* reset location */
 	  qo_reset_spec_location (parser, next_pk_spec, query);
 
-	  /* the plan must still be invalidated by a change to the removed class */
-	  query->info.query.q.select.fk_reduced_classes =
-	    parser_append_node (curr_pk_spec->info.spec.flat_entity_list,
-				query->info.query.q.select.fk_reduced_classes);
-	  curr_pk_spec->info.spec.flat_entity_list = NULL;
-	  parser_free_node (parser, curr_pk_spec);
+	  qo_discard_eliminated_spec (parser, curr_pk_spec, query);
 	  curr_pk_spec = next_pk_spec;
 
 	  has_reduce = true;
@@ -3152,6 +3248,7 @@ qo_is_exclude_spec (PT_NODE * exclude_spec_point_list, PT_NODE * spec)
  *         5. No foreign key referencing the primary key.
  *         6. Non-join predicates exist.
  *         7. The primary key index is shared in a class hierarchy.
+ *         8. FOR UPDATE locks the rows of the table.
  */
 static bool
 qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
@@ -3193,6 +3290,12 @@ qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
 
   /* PT_ALL is not supported. */
   if (PT_SPEC_IS_ALL (curr_pk_spec))
+    {
+      goto exit_on_fail_with_exclude;
+    }
+
+  /* FOR UPDATE locks the rows of the table */
+  if (curr_pk_spec->info.spec.flag & PT_SPEC_FLAG_FOR_UPDATE_CLAUSE)
     {
       goto exit_on_fail_with_exclude;
     }
@@ -3387,46 +3490,11 @@ qo_check_pk_ref_by_fk_in_parent_spec (PARSER_CONTEXT * parser, PT_NODE * query,
       goto exit_on_fail_with_exclude;
     }
 
-  {
-    SPEC_CNT_INFO info;
-    PT_NODE *backup_from = NULL;
-    PT_NODE *backup_where = NULL;
-
-    /* qo_get_name_cnt_by_spec_no_on does not check PT_EXPR in the select_list.
-     * qo_get_name_cnt_by_spec increases my_spec_cnt too much if from exists.
-     * So I check both.
-     */
-
-    /* STEP 1 */
-    memset (&info, 0, sizeof (SPEC_CNT_INFO));
-    info.spec = curr_pk_spec;
-
-    backup_from = query->info.query.q.select.from;
-    backup_where = query->info.query.q.select.where;
-    query->info.query.q.select.from = NULL;
-    query->info.query.q.select.where = NULL;
-
-    parser_walk_tree (parser, query, qo_get_name_cnt_by_spec, &info, NULL, NULL);
-
-    query->info.query.q.select.from = backup_from;
-    query->info.query.q.select.where = backup_where;
-
-    if (info.my_spec_cnt >= 1)
-      {
-	goto exit_on_fail_with_exclude;
-      }
-
-    /* STEP 2 */
-    memset (&info, 0, sizeof (SPEC_CNT_INFO));
-    info.spec = curr_pk_spec;
-
-    parser_walk_tree (parser, query->info.query.q.select.from, qo_get_name_cnt_by_spec_no_on, &info, NULL, NULL);
-
-    if (info.my_spec_cnt >= 1)
-      {
-	goto exit_on_fail_with_exclude;
-      }
-  }
+  /* the terms of WHERE were checked above */
+  if (qo_is_spec_read_outside_where (parser, query, curr_pk_spec))
+    {
+      goto exit_on_fail_with_exclude;
+    }
 
   reduce_reference_info->pk_mop = curr_pk_mop;
   reduce_reference_info->pk_cons = curr_pk_cons;
@@ -4351,26 +4419,10 @@ static bool
 qo_has_term_at (PT_NODE * where, PT_NODE * skip_point_list, PT_NODE * skip_point_list2, int location)
 {
   PT_NODE *term;
-  int term_location;
 
   for (term = where; term != NULL; term = term->next)
     {
-      switch (term->node_type)
-	{
-	case PT_EXPR:
-	  term_location = term->info.expr.location;
-	  break;
-	case PT_VALUE:
-	  term_location = term->info.value.location;
-	  break;
-	case PT_NAME:
-	  term_location = term->info.name.location;
-	  break;
-	default:
-	  continue;
-	}
-
-      if (term_location == location && !qo_is_in_point_list (skip_point_list, term)
+      if (qo_is_term_at (term, location) && !qo_is_in_point_list (skip_point_list, term)
 	  && !qo_is_in_point_list (skip_point_list2, term))
 	{
 	  return true;
