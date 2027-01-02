@@ -6497,12 +6497,14 @@ log_abort_partial (THREAD_ENTRY * thread_p, const char *savepoint_name, LOG_LSA 
 	}
     }
 
+  /* Move the LOB files back before the undo. The undo of a LOB column that was created after the savepoint removes the
+   * directory of the column (RVHF_LOB_REMOVE_DIR) with all the files in it. */
+  tx_lob_locator_clear (thread_p, tdes, false, savept_lsa);
+
   log_sysop_abort (thread_p);
 
   log_cleanup_modified_class_list (thread_p, tdes, savept_lsa, false, true);
   serial_decache_rolled_back (thread_p, tdes, savept_lsa);
-
-  tx_lob_locator_clear (thread_p, tdes, false, savept_lsa);
 
   /*
    * The following is done so that if we go over several savepoints, they
