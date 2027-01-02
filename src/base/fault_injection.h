@@ -117,6 +117,8 @@ typedef enum
   FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD = 500004,	/* hold a rollback of a prepared XA branch before its undo */
   FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID = 500006,	/* (FI_INSERTED only) copylogdb starts every archive with the
 							 * current page id of its background archive file NULL */
+  FI_TEST_LOG_MANAGER_SYSOP_POSTPONE_HOLD = 500010,	/* hold a system operation right before its LOG_SYSOP_END */
+  FI_TEST_LOG_MANAGER_COMMIT_POSTPONE_HOLD = 500011,	/* hold a commit right after LOG_COMMIT_WITH_POSTPONE */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */

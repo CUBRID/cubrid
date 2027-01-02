@@ -7400,12 +7400,34 @@ logpb_checkpoint_trans (LOG_INFO_CHKPT_TRANS * chkpt_entries, log_tdes * tdes, i
    */
   if (tdes != NULL && tdes->trid != NULL_TRANID && !tdes->tail_lsa.is_null () && tdes->commit_abort_lsa.is_null ())
     {
+      /* tdes->state is also set outside prior_lsa_mutex, so it can change at any time (read it once) and may not match
+       * the log. In a postpone phase, go by the rcv LSAs: they are set under the mutex with their log records. */
+      const TRAN_STATE tran_state = VOLATILE_ACCESS (tdes->state, TRAN_STATE);
+      const bool in_sysop_postpone = !LSA_ISNULL (&tdes->rcv.sysop_start_postpone_lsa);
+      const bool in_commit_postpone = (!LSA_ISNULL (&tdes->rcv.tran_start_postpone_lsa)
+				       && (tran_state == TRAN_UNACTIVE_WILL_COMMIT
+					   || tran_state == TRAN_UNACTIVE_ABORTED));
+
       chkpt_entry->isloose_end = tdes->isloose_end;
       chkpt_entry->trid = tdes->trid;
-      chkpt_entry->state = tdes->state;
+      if (in_sysop_postpone)
+	{
+	  /* LOG_SYSOP_END is not appended yet. Restart recovery finishes the system operation only from this state. */
+	  chkpt_entry->state = TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE;
+	}
+      else if (in_commit_postpone)
+	{
+	  /* LOG_COMMIT_WITH_POSTPONE is appended, so the commit is final although tdes->state does not show it.
+	   * Other states, such as those of 2PC, are kept below. */
+	  chkpt_entry->state = TRAN_UNACTIVE_COMMITTED_WITH_POSTPONE;
+	}
+      else
+	{
+	  chkpt_entry->state = tran_state;
+	}
       LSA_COPY (&chkpt_entry->head_lsa, &tdes->head_lsa);
       LSA_COPY (&chkpt_entry->tail_lsa, &tdes->tail_lsa);
-      if (chkpt_entry->state == TRAN_UNACTIVE_ABORTED)
+      if (tran_state == TRAN_UNACTIVE_ABORTED)
 	{
 	  /*
 	   * Transaction is in the middle of an abort, since rollback does
@@ -7413,6 +7435,7 @@ logpb_checkpoint_trans (LOG_INFO_CHKPT_TRANS * chkpt_entries, log_tdes * tdes, i
 	   * same as its tail. The recovery process will read the last
 	   * record which is likely a compensating one, and find where to
 	   * continue a rollback operation.
+	   * This goes by the real state, not by the one stored above.
 	   */
 	  LSA_COPY (&chkpt_entry->undo_nxlsa, &tdes->tail_lsa);
 	}
@@ -7427,9 +7450,10 @@ logpb_checkpoint_trans (LOG_INFO_CHKPT_TRANS * chkpt_entries, log_tdes * tdes, i
       LSA_COPY (&chkpt_entry->start_postpone_lsa, &tdes->rcv.tran_start_postpone_lsa);
       strncpy_bufsize (chkpt_entry->user_name, tdes->client.get_db_user ());
       ntrans++;
-      if (tdes->topops.last >= 0 && (tdes->state == TRAN_UNACTIVE_TOPOPE_COMMITTED_WITH_POSTPONE))
+      if (in_sysop_postpone || !LSA_ISNULL (&tdes->rcv.atomic_sysop_start_lsa))
 	{
-	  ntops += tdes->topops.last + 1;
+	  /* makes logpb_checkpoint call logpb_checkpoint_topops, which stores the system operation */
+	  ntops++;
 	}
 
       if (LSA_ISNULL (&smallest_lsa) || LSA_GT (&smallest_lsa, &tdes->head_lsa))
