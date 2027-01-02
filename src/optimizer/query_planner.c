@@ -4530,6 +4530,12 @@ qo_index_holds_minmax_column (QO_ENV * env, QO_INDEX_ENTRY * index_entry, BITSET
       return true;
     }
 
+  if (qo_is_prefix_index (index_entry))
+    {
+      /* its key order is not the order of the column (pt_optimize_min_max_list ()): the scan reads every row */
+      return false;
+    }
+
   nterms = (range_terms != NULL) ? bitset_cardinality (range_terms) : 0;
   equi_nterms = nterms;
   if (nterms > 0)
@@ -20688,14 +20694,16 @@ qo_index_covers_analytic_sort (QO_ENV * env, QO_NODE * node, QO_NODE_INDEX_ENTRY
 
   /* The analytic functions see the scan order only when the scan feeds them directly: no join, grouping or
    * hierarchical query in between. A partitioned class or a class hierarchy is scanned one class at a time, which
-   * does not keep the index order across the classes. */
+   * does not keep the index order across the classes. The rows of one key of a prefix length index are not in the
+   * order of the column. */
   if (tree->info.query.q.select.group_by != NULL || tree->info.query.q.select.connect_by != NULL
-      || pt_has_aggregate (parser, tree) || !pt_has_analytic (parser, tree) || QO_NODE_IS_CLASS_HIERARCHY (node))
+      || pt_has_aggregate (parser, tree) || !pt_has_analytic (parser, tree) || QO_NODE_IS_CLASS_HIERARCHY (node)
+      || qo_is_prefix_index (index_entryp))
     {
       return false;
     }
 
-  if (!any && (env->nnodes != 1 || qo_is_prefix_index (index_entryp) || !qo_index_holds_all_rows (env, index_entryp)))
+  if (!any && (env->nnodes != 1 || !qo_index_holds_all_rows (env, index_entryp)))
     {
       return false;
     }

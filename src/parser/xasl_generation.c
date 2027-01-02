@@ -5410,10 +5410,18 @@ pt_find_attribute (PARSER_CONTEXT * parser, const PT_NODE * name, const PT_NODE 
 static void
 pt_optimize_min_max_list (PARSER_CONTEXT * parser, PT_NODE * node, QO_PLAN * plan, AGGREGATE_TYPE * aggregate)
 {
-  bool dummy;
+  bool is_index_w_prefix;
   assert (node->node_type == PT_FUNCTION);
   PT_NODE *arg_list = node->info.function.arg_list;
-  PT_NODE *iscan_sort_list = qo_plan_compute_iscan_sort_list (plan, NULL, &dummy, true);
+  PT_NODE *iscan_sort_list = qo_plan_compute_iscan_sort_list (plan, NULL, &is_index_w_prefix, true);
+
+  if (is_index_w_prefix)
+    {
+      /* a key of a prefix length index holds only the first characters of the column, so the rows of one key are not in
+       * the order of the column: the first row at an end of the range need not hold the MIN or the MAX */
+      aggregate->flag.min_max_optimized = false;
+      return;
+    }
 
   switch (aggregate->function)
     {
@@ -39528,6 +39536,11 @@ pt_count_analytic_covered_sort_list (PARSER_CONTEXT * parser, QO_PLAN * qo_plan,
       /* a partitioned class or a class hierarchy is scanned one class at a time, which does not keep the index order
        * across the classes */
       if (QO_NODE_IS_CLASS_HIERARCHY (qo_plan->plan_un.scan.node))
+	{
+	  return 0;
+	}
+      /* the rows of one key of a prefix length index are not in the order of the column */
+      if (qo_is_prefix_index (qo_plan->plan_un.scan.index->head))
 	{
 	  return 0;
 	}
