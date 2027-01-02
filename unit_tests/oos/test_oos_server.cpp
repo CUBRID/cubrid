@@ -474,9 +474,10 @@ TEST (OosServerTest, OosOwnerDescriptorSupportsDiagnosticsAndProtectedIteration)
       dump_output += line;
     }
 
+  /* the heap of this test is not the heap of _db_user, so the dump does not name _db_user as the owner (CBRD-29469) */
   char expected_owner[256];
   snprintf (expected_owner, sizeof (expected_owner),
-	    "CLASS_OID: %5d|%10d|%5d (_db_user), OOS for HFID: %10d|%5d|%10d", class_oid.volid,
+	    "CLASS_OID: %5d|%10d|%5d (*UNKNOWN-CLASS*), OOS for HFID: %10d|%5d|%10d", class_oid.volid,
 	    class_oid.pageid, class_oid.slotid, hfid.hpgid, hfid.vfid.volid, hfid.vfid.fileid);
   EXPECT_NE (dump_output.find (expected_owner), std::string::npos);
 
