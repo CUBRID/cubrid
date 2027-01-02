@@ -845,14 +845,14 @@ query_cancel (int signo)
   struct timespec ts;
 
   /* No statement runs while waiting for the next request. An interrupt sent there would only be applied to the next
-   * statement, and ignoring the signal here would lose the cancel of that next statement. */
-  if (cas_Is_waiting_request)
+   * statement, and ignoring the signal here would lose the cancel of that next statement. The cancel is still counted
+   * and written to the SQL log. */
+  if (!cas_Is_waiting_request)
     {
-      return;
+      signal (signo, SIG_IGN);
+      db_set_interrupt (1);
     }
 
-  signal (signo, SIG_IGN);
-  db_set_interrupt (1);
   as_info->num_interrupts %= MAX_DIAG_DATA_VALUE;
   as_info->num_interrupts++;
 
