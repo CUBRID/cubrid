@@ -59,6 +59,14 @@ if(UNIX)
   install(PROGRAMS
     ${CMAKE_SOURCE_DIR}/contrib/scripts/ha/common/common.sh
     DESTINATION ${CUBRID_DATADIR}/scripts/ha/common)
+  # ha_task.sh: the HA node add task that CUBRID Manager Server runs. The manager and the nodes refuse to run it when
+  # a group or other user can change it or its folder, so both are 755 whatever the umask of the install
+  install(PROGRAMS
+    ${CMAKE_SOURCE_DIR}/contrib/scripts/ha/ha_task.sh
+    DESTINATION ${CUBRID_DATADIR}/scripts/ha
+    PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+  install(CODE "file(CHMOD \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CUBRID_DATADIR}/scripts/ha\"
+    PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)")
 endif(UNIX)
 
 
