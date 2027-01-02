@@ -49,9 +49,10 @@
   ((err) == ER_LC_PARTIALLY_FAILED_TO_FLUSH || (err) == ER_LC_FAILED_TO_FLUSH_REPL_ITEMS)
 
 /* applylogdb restarts and applies the item again from the last commit instead of skipping it:
- * a flush failed, or memory ran out, which is no fault of the item */
+ * a flush failed, memory ran out, or the local server is active, which is no fault of the item.
+ * When the server is active, it first waits (la_wait_while_refused) */
 #define LA_IS_RESTART_ERROR(err) \
-  (LA_IS_FLUSH_ERROR (err) || (err) == ER_OUT_OF_VIRTUAL_MEMORY)
+  (LA_IS_FLUSH_ERROR (err) || (err) == ER_OUT_OF_VIRTUAL_MEMORY || (err) == ER_HA_REPL_REFUSED_ON_ACTIVE)
 
 typedef enum
 {

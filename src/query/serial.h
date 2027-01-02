@@ -53,7 +53,7 @@ typedef enum
 {
   SERIAL_REPL_TAKE,		/* the image as it is */
   SERIAL_REPL_WRITE_BACK,	/* only while the page holds the block end the write-back replaced, with started 1 */
-  SERIAL_REPL_FORWARD		/* only when it does not move current_val back; an active node's rule */
+  SERIAL_REPL_FORWARD		/* only when it does not move current_val back; on a node active or to be standby */
 } SERIAL_REPL_RULE;
 
 typedef struct serial_repl_apply SERIAL_REPL_APPLY;
