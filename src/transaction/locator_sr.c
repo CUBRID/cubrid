@@ -14364,7 +14364,7 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 	    }
 	  else
 	    {
-	      isvalid = btree_keyoid_checkscan_check (thread_p, &bt_checkscan, class_oid, key, &inst_oid);
+	      isvalid = btree_keyoid_checkscan_check (thread_p, &bt_checkscan, class_oid, key, &inst_oid, NULL, NULL);
 
 	      if (er_errid () == ER_INTERRUPTED)
 		{
@@ -14851,7 +14851,11 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 		}
 	      else
 		{
-		  isvalid = btree_keyoid_checkscan_check (thread_p, &bt_checkscan, class_oid, key, &inst_oid);
+		  bool is_other_class;
+		  OID other_cls_oid;
+
+		  isvalid = btree_keyoid_checkscan_check (thread_p, &bt_checkscan, class_oid, key, &inst_oid,
+							  &is_other_class, &other_cls_oid);
 
 		  if (er_errid () == ER_INTERRUPTED)
 		    {
@@ -14870,7 +14874,8 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 		    }
 		  else if (isvalid == DISK_INVALID)
 		    {
-		      if (repair)
+		      /* An entry recorded with another class exists: an insert would fail as a unique violation. */
+		      if (repair && !is_other_class)
 			{
 			  isvalid = locator_repair_btree_by_insert (thread_p, class_oid, btid, key, &inst_oid);
 			}
@@ -14889,11 +14894,24 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 				}
 			    }
 
-			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_INCONSISTENT_BTREE_ENTRY_TYPE1, 12,
-				  (btname) ? btname : "*UNKNOWN-INDEX*", (classname) ? classname : "*UNKNOWN-CLASS*",
-				  class_oid->volid, class_oid->pageid, class_oid->slotid,
-				  (key_dmp) ? key_dmp : "_NULL_KEY", inst_oid.volid, inst_oid.pageid, inst_oid.slotid,
-				  btid->vfid.volid, btid->vfid.fileid, btid->root_pageid);
+			  if (!is_other_class)
+			    {
+			      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_INCONSISTENT_BTREE_ENTRY_TYPE1, 12,
+				      (btname) ? btname : "*UNKNOWN-INDEX*",
+				      (classname) ? classname : "*UNKNOWN-CLASS*", class_oid->volid, class_oid->pageid,
+				      class_oid->slotid, (key_dmp) ? key_dmp : "_NULL_KEY", inst_oid.volid,
+				      inst_oid.pageid, inst_oid.slotid, btid->vfid.volid, btid->vfid.fileid,
+				      btid->root_pageid);
+			    }
+			  else
+			    {
+			      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_INCONSISTENT_BTREE_ENTRY_TYPE9, 15,
+				      (btname) ? btname : "*UNKNOWN-INDEX*",
+				      (classname) ? classname : "*UNKNOWN-CLASS*", class_oid->volid, class_oid->pageid,
+				      class_oid->slotid, (key_dmp) ? key_dmp : "_NULL_KEY", inst_oid.volid,
+				      inst_oid.pageid, inst_oid.slotid, other_cls_oid.volid, other_cls_oid.pageid,
+				      other_cls_oid.slotid, btid->vfid.volid, btid->vfid.fileid, btid->root_pageid);
+			    }
 
 			  if (key_dmp)
 			    {

@@ -817,7 +817,8 @@ extern DISK_ISVALID btree_check_by_class_oid (THREAD_ENTRY * thread_p, OID * cls
 extern DISK_ISVALID btree_check_all (THREAD_ENTRY * thread_p);
 extern int btree_keyoid_checkscan_start (THREAD_ENTRY * thread_p, BTID * btid, BTREE_CHECKSCAN * btscan);
 extern DISK_ISVALID btree_keyoid_checkscan_check (THREAD_ENTRY * thread_p, BTREE_CHECKSCAN * btscan, OID * cls_oid,
-						  DB_VALUE * key, OID * oid);
+						  DB_VALUE * key, OID * oid, bool * is_other_class,
+						  OID * other_cls_oid);
 extern void btree_keyoid_checkscan_end (THREAD_ENTRY * thread_p, BTREE_CHECKSCAN * btscan);
 #if defined(ENABLE_UNUSED_FUNCTION)
 extern int btree_estimate_total_numpages (THREAD_ENTRY * thread_p, int dis_key_cnt, int avg_key_len, int tot_val_cnt,
