@@ -58,6 +58,7 @@ enum log_top_error_code
 extern int check_log_time (char *start_date, char *end_date);
 extern int log_top_tran (int argc, char *argv[], int arg_start);
 extern int get_file_offset (char *filename, long *start_offset, long *end_offset);
+extern void print_stop_line (FILE * fp, const char *filename);
 extern void get_brokername_from_filename (const char *filename, char *prefix, int max_len);
 extern int make_splitdir (char *splitdir);
 extern int make_change_split_brokerdir (char *splitdir, char *broker);

@@ -370,6 +370,35 @@ check_log_time (char *start_date, char *end_date)
   return 0;
 }
 
+/*
+ * print_stop_line () - print the file name and the line at which log_top () stopped reading
+ *   fp(in): the log file, right after the last line that was read
+ *   filename(in):
+ *
+ *   The line is counted from the top of the file. The line number that log_top () keeps starts at the -F date, and it
+ *   counts a bind value longer than the read buffer as two lines.
+ */
+void
+print_stop_line (FILE * fp, const char *filename)
+{
+  long stop_offset = ftell (fp);
+  long offset;
+  int lineno = 0;
+  int prev = '\n';
+
+  rewind (fp);
+  for (offset = 0; offset < stop_offset; offset++)
+    {
+      if (prev == '\n')
+	{
+	  lineno++;
+	}
+      prev = getc (fp);
+    }
+
+  fprintf (stderr, "%s:%d: stopped reading here, the rest of the file is not counted\n", filename, lineno);
+}
+
 static int
 log_top_query (int argc, char *argv[], int arg_start)
 {
@@ -383,6 +412,7 @@ log_top_query (int argc, char *argv[], int arg_start)
   char curr_prefix[256] = "";
   char org_cwd[PATH_MAX];
   bool is_found_files = false;
+  int num_cut_files = 0;
 #ifdef MT_MODE
   T_THREAD thrid;
   int j;
@@ -497,6 +527,11 @@ log_top_query (int argc, char *argv[], int arg_start)
 	}
 #else
       error = log_top (fp, filename, start_offset, end_offset);
+      if (error == LT_OTHER_ERROR)
+	{
+	  print_stop_line (fp, filename);
+	  num_cut_files++;
+	}
       fclose (fp);
       if (error == LT_INVAILD_VERSION)
 	{
@@ -544,6 +579,12 @@ log_top_query (int argc, char *argv[], int arg_start)
       query_info_clear_array ();
     }
 
+  if (num_cut_files > 0)
+    {
+      fprintf (stderr, "%d log file(s) not read to the end: the report is incomplete\n", num_cut_files);
+      return LT_OTHER_ERROR;
+    }
+
   return 0;
 }
 
@@ -589,6 +630,8 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
   char read_flag = 1;
   char cur_date[DATE_STR_LEN + 1];
   char start_date[DATE_STR_LEN + 1];
+  bool is_end_reached = false;
+
   start_date[0] = '\0';
 
   for (i = 0; i < MAX_SRV_HANDLE; i++)
@@ -623,6 +666,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 	{
 	  if (ftell (fp) > end_offset)
 	    {
+	      is_end_reached = true;
 	      break;
 	    }
 	}
@@ -652,6 +696,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 
       if (strncmp (linebuf + 23, "END OF LOG", 10) == 0)
 	{
+	  is_end_reached = true;
 	  break;
 	}
 
@@ -686,7 +731,7 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 	   */
 	  qi_idx = log_execute (query_info_buf, linebuf, &query_p);
 	  if (qi_idx < 0 || query_p == NULL)
-	    goto log_top_err;
+	    break;
 
 	  t_string_clear (sql_buf);
 	  t_string_clear (cas_log_buf);
@@ -810,7 +855,10 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
   t_string_free (cas_log_buf);
   t_string_free (sql_buf);
   t_string_free (linebuf_tstr);
-  return LT_NO_ERROR;
+
+  /* The loop also ends at a line that cannot be read, so the file was read to its end only if nothing is left in it. The
+   * last line of a log that is being written may be cut off, but nothing is left after it. */
+  return (is_end_reached || feof (fp)) ? LT_NO_ERROR : LT_OTHER_ERROR;
 
 log_top_err:
   t_string_free (cas_log_buf);

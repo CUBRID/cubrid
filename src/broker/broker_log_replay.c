@@ -860,6 +860,12 @@ log_bind_value (int req, T_STRING * linebuf, char *sql_log, char *output_result,
 	{
 	  *q = '\0';
 	  value_p = q + 1;
+	  if (strcmp (value_p, "NULL") == 0)
+	    {
+	      /* a NULL logged with its type, as "INT NULL". The string "NULL" has its size: "VARCHAR (4)NULL" */
+	      p = value_p;
+	      value_p = (char *) "";
+	    }
 	}
     }
 

@@ -176,6 +176,12 @@ is_bind_with_size (char *buf, int *tot_val_size, int *info_size)
       return false;
     }
 
+  if (strncmp (q + 1, "NULL", 4) == 0 && (q[5] == '\0' || q[5] == '\n' || q[5] == '\r'))
+    {
+      /* a NULL is logged without a size and ends the line, as "VARCHAR NULL" */
+      return false;
+    }
+
   *q = '\0';
   value_p = q + 1;
 
