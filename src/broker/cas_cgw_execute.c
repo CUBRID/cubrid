@@ -1281,6 +1281,10 @@ ux_cgw_fetch_schema_attribute (T_SRV_HANDLE * srv_handle, int cursor_pos, int fe
 	  cgw_schema_res_short (net_buf, (short) at->cci_type);
 	  /* 17. codeset - the same value the prepare path reports via T_ODBC_COL_INFO */
 	  cgw_schema_res_short (net_buf, (short) at->charset);
+	  /* 18. is auto increment - the remote is not asked, so -1 for unknown */
+	  cgw_schema_res_short (net_buf, -1);
+	  /* 19. has on update - the remote is not asked, so -1 for unknown */
+	  cgw_schema_res_short (net_buf, -1);
 	}
     }
 
