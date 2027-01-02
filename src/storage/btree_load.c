@@ -6807,7 +6807,6 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
   BTREE_SCAN pk_bt_scan;
   INT16 fk_slot_id = -1;
   bool found = false, pk_has_slot_visible = false, fk_has_visible = false;
-  char *val_print = NULL;
   bool is_fk_scan_desc = false;
   MVCC_SNAPSHOT mvcc_snapshot_dirty;
   int lock_ret = LK_GRANTED;
@@ -7042,11 +7041,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	  if (pos < 0)
 	    {
 	      /* No partition can hold the value: the foreign key is invalid. */
-	      val_print = pr_valstring (&fk_key);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, sort_args->fk_name,
-		      (val_print ? val_print : "unknown value"));
-	      ret = ER_FK_INVALID;
-	      db_private_free (thread_p, val_print);
+	      ret = btree_set_fk_invalid_error (thread_p, &fk_key, sort_args->key_type, sort_args->fk_name);
 	      break;
 	    }
 
@@ -7088,11 +7083,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	  else if (!found)
 	    {
 	      /* Value was not found at all, it means the foreign key is invalid. */
-	      val_print = pr_valstring (&fk_key);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, sort_args->fk_name,
-		      (val_print ? val_print : "unknown value"));
-	      ret = ER_FK_INVALID;
-	      db_private_free (thread_p, val_print);
+	      ret = btree_set_fk_invalid_error (thread_p, &fk_key, sort_args->key_type, sort_args->fk_name);
 	      break;
 	    }
 	  else
@@ -7111,11 +7102,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	      if (!pk_has_slot_visible)
 		{
 		  /* No visible object in current page, but the key was located here. Should not happen often. */
-		  val_print = pr_valstring (&fk_key);
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, sort_args->fk_name,
-			  (val_print ? val_print : "unknown value"));
-		  ret = ER_FK_INVALID;
-		  db_private_free (thread_p, val_print);
+		  ret = btree_set_fk_invalid_error (thread_p, &fk_key, sort_args->key_type, sort_args->fk_name);
 		  break;
 		}
 
@@ -7143,11 +7130,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 		{
 		  /* The primary key has ended, but the value from foreign key was not found. */
 		  /* Foreign key is invalid. Set error. */
-		  val_print = pr_valstring (&fk_key);
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, sort_args->fk_name,
-			  (val_print ? val_print : "unknown value"));
-		  ret = ER_FK_INVALID;
-		  db_private_free (thread_p, val_print);
+		  ret = btree_set_fk_invalid_error (thread_p, &fk_key, sort_args->key_type, sort_args->fk_name);
 		  goto end;
 		}
 
@@ -7171,11 +7154,7 @@ btree_load_check_fk (THREAD_ENTRY * thread_p, const LOAD_ARGS * load_args, const
 	      else
 		{
 		  /* Fk is invalid. Set error. */
-		  val_print = pr_valstring (&fk_key);
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, sort_args->fk_name,
-			  (val_print ? val_print : "unknown value"));
-		  ret = ER_FK_INVALID;
-		  db_private_free (thread_p, val_print);
+		  ret = btree_set_fk_invalid_error (thread_p, &fk_key, sort_args->key_type, sort_args->fk_name);
 		  goto end;
 		}
 	    }

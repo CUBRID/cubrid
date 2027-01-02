@@ -963,7 +963,10 @@ extern int btree_check_valid_record (THREAD_ENTRY * thread_p, BTID_INT * btid, R
 				     DB_VALUE * key);
 #endif
 extern int btree_check_foreign_key (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid, OID * oid, DB_VALUE * keyval,
-				    int n_attrs, OID * pk_cls_oid, BTID * pk_btid, const char *fk_name);
+				    TP_DOMAIN * key_type, int n_attrs, OID * pk_cls_oid, BTID * pk_btid,
+				    const char *fk_name);
+extern int btree_set_fk_invalid_error (THREAD_ENTRY * thread_p, DB_VALUE * key, TP_DOMAIN * key_type,
+				       const char *fk_name);
 
 extern void btree_get_root_vpid_from_btid (THREAD_ENTRY * thread_p, BTID * btid, VPID * root_vpid);
 extern int btree_get_btid_from_file (THREAD_ENTRY * thread_p, const VFID * vfid, BTID * btid_out);
