@@ -35,10 +35,20 @@ namespace test_packing
     size_t i = 0;
     while (i < len)
       {
-	str[i] = chars[std::rand () % sizeof (chars)];
+	str[i] = chars[std::rand () % (sizeof (chars) - 1)];
 	i++;
       }
     str[i] = '\0';
+  }
+
+  po1::po1 ()
+  {
+    // The test and libcubrid each link their own copy of libstdc++ (-static-libstdc++). With the reference-counted
+    // std::string of _GLIBCXX_USE_CXX11_ABI=0 (devtoolset-8), each copy has its own empty string and frees the other's
+    // as if it were allocated. So give the strings that unpack_string () of libcubrid replaces a buffer of their own,
+    // and generate_str () never packs an empty string, which libcubrid would unpack into its own empty string.
+    large_str.reserve (1);
+    str1.reserve (1);
   }
 
   void po1::pack (cubpacking::packer &serializator) const
@@ -277,7 +287,8 @@ namespace test_packing
       }
 
     char *ptr1, *ptr2;
-    size_t buf_size = 1024 * 1024;
+    // 100 objects of at most about 31 KB each (two strings of up to 10000 characters and ten values)
+    size_t buf_size = 4 * 1024 * 1024;
     ptr1 = new char[buf_size];
     ptr2 = new char[buf_size];
     cubmem::pinnable_buffer buf1 (ptr1, buf_size);
@@ -292,7 +303,7 @@ namespace test_packing
 	obj_size += test_objects[i].get_packed_size (packer_instance);
       }
 
-    //assert (obj_size < buf1.get_buffer_size ());
+    test_common::custom_assert (obj_size <= buf1.get_buffer_size ());
 
     for (i = 0; i < TEST_OBJ_CNT; i++)
       {
