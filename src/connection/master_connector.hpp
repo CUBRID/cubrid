@@ -166,6 +166,7 @@ namespace cubconn::master
 
       inline void sent_reply_to_client (context *ctx) noexcept;
 
+      inline void mark_registered () noexcept;
       inline bool handle_master_transmission (context *ctx) noexcept;
 
       /* --------------------------------------------------------------------------- */

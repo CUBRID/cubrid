@@ -58,7 +58,6 @@
 
 // c headers
 #include <errno.h>
-#include <fcntl.h>
 #if defined (SOLARIS)
 #include <netdb.h>
 #endif /* SOLARIS */
@@ -88,6 +87,7 @@
 #include <time.h>
 #if !defined (WINDOWS)
 #include <unistd.h>
+#include "process_util.h"
 #endif /* !WINDOWS */
 
 #include <mutex>
@@ -306,6 +306,9 @@ static unsigned int er_Eid = 0;
 
 /* Event handler related */
 static FILE *er_Event_pipe = NULL;
+#if !defined(WINDOWS)
+static int er_Event_pid = -1;
+#endif /* not WINDOWS */
 static bool er_Event_started = false;
 
 /* Other supporting global variables */
@@ -533,13 +536,14 @@ er_event_close (FILE * pipe)
   /* the close writes again what a broken pipe did not take */
   sigset_t saved_mask;
   bool was_pending = er_event_block_sigpipe (&saved_mask);
-#endif /* not WINDOWS */
+  int event_pid = er_Event_pid;
 
-  (void) pclose (pipe);
-
-#if !defined(WINDOWS)
+  er_Event_pid = -1;
+  (void) process_close_write_pipe (pipe, event_pid);
   er_event_unblock_sigpipe (&saved_mask, was_pending);
-#endif /* not WINDOWS */
+#else /* WINDOWS */
+  (void) pclose (pipe);
+#endif /* WINDOWS */
 }
 
 /*
@@ -604,7 +608,15 @@ er_event_init (void)
 
   er_event_final ();
 
+#if defined(WINDOWS)
   er_Event_pipe = popen (prm_get_string_value (PRM_ID_EVENT_HANDLER), "w");
+#else /* WINDOWS */
+  /* the handler must not keep the descriptors of whoever started this process, or a pipe to that caller never sees EOF
+   * (CBRD-27443). In a background process its output goes to the console log of the process. The pipe is closed on exec:
+   * the handler ends when the pipe is closed, so a program started later, such as cub_pl, must not keep it open. */
+  er_Event_pipe =
+    process_open_write_pipe (prm_get_string_value (PRM_ID_EVENT_HANDLER), process_get_console_name (), &er_Event_pid);
+#endif /* WINDOWS */
   if (er_Event_pipe == NULL)
     {
       if (er_Hasalready_initiated)
@@ -614,12 +626,6 @@ er_event_init (void)
 	}
       return ER_EV_CONNECT_HANDLER;
     }
-
-#if !defined(WINDOWS)
-  /* The handler ends when the pipe is closed. A program that this process starts later, such as cub_pl, must not keep
-   * it open. */
-  (void) fcntl (fileno (er_Event_pipe), F_SETFD, FD_CLOEXEC);
-#endif /* not WINDOWS */
 
   if (er_Hasalready_initiated)
     {

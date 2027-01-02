@@ -333,6 +333,59 @@ run_child (const char *appl_name)
 }
 #endif
 
+#if !defined(WINDOWS)
+static char *broker_console_name (char *console_name, size_t size, const char *broker_name);
+
+/*
+ * broker_detach_prepare () - prepare process_detach_child () for a broker process
+ *   info(out): for the child
+ *   broker_name(in): broker (or gateway) whose console log gets the output of the child
+ */
+void
+broker_detach_prepare (PROCESS_DETACH_INFO * info, const char *broker_name)
+{
+  char console_name[PATH_MAX];
+
+  process_detach_prepare (info, broker_console_name (console_name, sizeof (console_name), broker_name));
+}
+
+/*
+ * broker_print_console_hint () - tell where the output of a broker process that did not start is (CBRD-27443)
+ *   broker_name(in): broker (or gateway)
+ */
+void
+broker_print_console_hint (const char *broker_name)
+{
+  char console_name[PATH_MAX];
+  char path[PATH_MAX];
+
+  (void) broker_console_name (console_name, sizeof (console_name), broker_name);
+  fprintf (stderr, "%s: a process did not start. See %s for its output.\n", broker_name,
+	   process_console_path (path, sizeof (path), console_name));
+}
+
+/*
+ * broker_console_name () - console log of a broker relative to the log directory
+ *   return: console_name
+ *   console_name(out): buffer
+ *   size(in): size of the buffer
+ *   broker_name(in): broker (or gateway)
+ *
+ * Note: not under log/broker or log/gateway: these must not appear when the configuration puts the logs of the broker
+ *       somewhere else (CBRD-25630).
+ */
+static char *
+broker_console_name (char *console_name, size_t size, const char *broker_name)
+{
+#if defined (FOR_ODBC_GATEWAY)
+  snprintf (console_name, size, "gateway_%s_console.log", broker_name);
+#else
+  snprintf (console_name, size, "broker_%s_console.log", broker_name);
+#endif
+  return console_name;
+}
+#endif /* !WINDOWS */
+
 void
 ut_cd_work_dir (void)
 {
