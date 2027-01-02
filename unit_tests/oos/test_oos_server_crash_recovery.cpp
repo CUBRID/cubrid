@@ -49,6 +49,17 @@
  *   1. A child deletes a row with OOS values and holds its heap header, so the OOS file lookup of each vacuum run of
  *      the delete's log block fails. It stops after two such runs.
  *   2. A second child boots: vacuum must run the block again and reclaim the row's OOS values.
+ *
+ * HeapServerRedistributeCrashRecovery: partition redistribution inserts a row with the MVCC header of its source
+ * (UPDATE_INPLACE_OLD_MVCCID). The header can have flags without a value (CBRD-28463): INSID = MVCCID_ALL_VISIBLE,
+ * which no insert log record stores, or DELID = MVCCID_NULL, which redo of RVHF_MVCC_INSERT does not accept.
+ *   1. A child inserts such rows, commits, and stops before the heap page is written.
+ *   2. A second child boots: restart recovery must finish and rebuild each row with the flags, INSID, DELID, length,
+ *      and data it had before the stop, and only a valid DELID may be left in the header. The CHN is not compared:
+ *      redo of a row with a valid DELID stores NULL_CHN.
+ * Vacuum is disabled in both children, so that it cannot change or remove a row before the comparison. The heap is not
+ * destroyed: with vacuum disabled the drop is not registered in the dropped files, and vacuum in a later test would
+ * follow the log of these inserts to pages that do not exist.
  */
 
 #include "test_oos_server_common.hpp"
@@ -126,7 +137,7 @@ namespace
 
   const int HEAP_HDR_SIZE = 8;	/* OR_MVCC_REP_SIZE + OR_CHN_SIZE */
   const int VOT_ENTRY_SZ = 4;	/* OR_INT_SIZE (4-byte offset mode) */
-  const int MVCC_HEADER_SPARE = 2 * OR_MVCCID_SIZE;
+  const int MVCC_HEADER_SPARE = 2 * OR_MVCCID_SIZE + OR_MVCC_PREV_VERSION_LSA_SIZE;
 
   /* SERVER_MODE boot of DB_NAME, as ServerModeEnv does for unittestdb. */
   int
@@ -1180,6 +1191,194 @@ namespace
     std::_Exit (0);
   }
 
+  const int EXIT_STOPPED_AFTER_REDISTRIBUTE = 49;
+  const int EXIT_ROW_HEADER_CHANGED = 61;
+  const int EXIT_ROW_LOST = 62;
+  const int EXIT_ROW_DATA_CHANGED = 63;
+  const int EXIT_INSID_DROPPED = 64;
+  /* The flags of the source headers. The third row has all flags, as a header that was set to the maximum size. */
+  const int REDISTRIBUTED_FLAGS[] =
+  {
+    OR_MVCC_FLAG_VALID_INSID,
+    OR_MVCC_FLAG_VALID_INSID | OR_MVCC_FLAG_VALID_DELID,
+    OR_MVCC_FLAG_VALID_INSID | OR_MVCC_FLAG_VALID_DELID | OR_MVCC_FLAG_VALID_PREV_VERSION,
+    OR_MVCC_FLAG_VALID_DELID
+  };
+  const int NUM_REDISTRIBUTED_ROWS = sizeof (REDISTRIBUTED_FLAGS) / sizeof (REDISTRIBUTED_FLAGS[0]);
+  const int REDISTRIBUTED_DATA_SIZE = 64;
+
+  struct redistribute_layout
+  {
+    HFID hfid;
+    OID class_oid;
+    MVCCID delid;			/* the DELID of the rows with a DELID flag */
+    OID heap_oids[NUM_REDISTRIBUTED_ROWS];
+    int lengths[NUM_REDISTRIBUTED_ROWS];
+    MVCC_REC_HEADER headers[NUM_REDISTRIBUTED_ROWS];
+  };
+
+  char
+  redistributed_data_byte (int row, int pos)
+  {
+    return (char) (row * 71 + pos + 1);
+  }
+
+  /* The header and the length of the record of the row stored at oid, and whether its data is what was inserted. */
+  bool
+  read_stored_row (const OID &oid, int row, MVCC_REC_HEADER &header, int &length, bool &is_data_same)
+  {
+    const VPID vpid = { oid.pageid, oid.volid };
+    PAGE_PTR page = pgbuf_fix (thread_p, &vpid, OLD_PAGE, PGBUF_LATCH_READ, PGBUF_UNCONDITIONAL_LATCH);
+    if (page == NULL)
+      {
+	return false;
+      }
+    RECDES stored {};
+    const bool ok = spage_get_record (thread_p, page, oid.slotid, &stored, PEEK) == S_SUCCESS
+		    && stored.type == REC_HOME && or_mvcc_get_header (&stored, &header) == NO_ERROR;
+    length = stored.length;
+    is_data_same = ok && length >= HEAP_HDR_SIZE + REDISTRIBUTED_DATA_SIZE;
+    for (int pos = 0; is_data_same && pos < REDISTRIBUTED_DATA_SIZE; pos++)
+      {
+	is_data_same = stored.data[length - REDISTRIBUTED_DATA_SIZE + pos] == redistributed_data_byte (row, pos);
+      }
+    pgbuf_unfix_and_init (thread_p, page);
+    return ok;
+  }
+
+  /* Inserts a row as redistribution does, from a source with these header flags and values, and reads it back. */
+  void
+  insert_redistributed_row (const redistribute_layout &layout, HEAP_SCANCACHE &scan_cache, int row, int flags,
+			    MVCCID insid, OID &oid, MVCC_REC_HEADER &stored_header, int &stored_length)
+  {
+    RECDES heap_rec {};
+    MVCC_REC_HEADER header = MVCC_REC_HEADER_INITIALIZER;
+    MVCC_SET_FLAG (&header, flags);
+    MVCC_SET_INSID (&header, insid);
+    MVCC_SET_DELID (&header, layout.delid);
+    if (build_plain_heap_recdes (REDISTRIBUTED_DATA_SIZE, heap_rec) != NO_ERROR
+	|| or_mvcc_set_header (&heap_rec, &header) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    for (int pos = 0; pos < REDISTRIBUTED_DATA_SIZE; pos++)
+      {
+	heap_rec.data[heap_rec.length - REDISTRIBUTED_DATA_SIZE + pos] = redistributed_data_byte (row, pos);
+      }
+    HEAP_OPERATION_CONTEXT ctx;
+    heap_create_insert_context (&ctx, const_cast<HFID *> (&layout.hfid), const_cast<OID *> (&layout.class_oid),
+				&heap_rec, &scan_cache);
+    ctx.update_in_place = UPDATE_INPLACE_OLD_MVCCID;
+    const int err = heap_insert_logical (thread_p, &ctx, NULL);
+    oid = ctx.res_oid;
+    recdes_free_data_area (&heap_rec);
+    bool is_data_same = false;
+    if (err != NO_ERROR || !read_stored_row (oid, row, stored_header, stored_length, is_data_same) || !is_data_same)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+  }
+
+  /* Step 1: insert rows as redistribution does, commit, and stop before the heap page is written. An INSID is
+   * MVCCID_ALL_VISIBLE, a previous version LSA is null, and a DELID is MVCCID_NULL or the MVCCID of a committed
+   * transaction. One more row has an INSID with a value, which the insert must keep. That row is checked only here:
+   * redo gives it the MVCCID of the inserting transaction. */
+  void
+  stop_after_redistribute_insert (int layout_fd, bool with_null_delid)
+  {
+    if (setenv ("CUBRID_VACUUM_DISABLE", "yes", 1) != 0 || boot_server () != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+    redistribute_layout layout {};
+    if (xlocator_find_class_oid (thread_p, "db_user", &layout.class_oid, NULL_LOCK) != LC_CLASSNAME_EXIST
+	|| xheap_create (thread_p, &layout.hfid, &layout.class_oid, false) != NO_ERROR)
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    const MVCCID committed_mvccid = logtb_get_current_mvccid (thread_p);
+    layout.delid = with_null_delid ? MVCCID_NULL : committed_mvccid;
+    if (!commit_current_tran ())
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+
+    HEAP_SCANCACHE scan_cache;
+    start_scan_cache (scan_cache, layout.hfid, layout.class_oid);
+    for (int i = 0; i < NUM_REDISTRIBUTED_ROWS; i++)
+      {
+	insert_redistributed_row (layout, scan_cache, i, REDISTRIBUTED_FLAGS[i], MVCCID_ALL_VISIBLE,
+				  layout.heap_oids[i], layout.headers[i], layout.lengths[i]);
+      }
+    OID valued_oid = OID_INITIALIZER;
+    MVCC_REC_HEADER valued_header = MVCC_REC_HEADER_INITIALIZER;
+    int valued_length = 0;
+    insert_redistributed_row (layout, scan_cache, NUM_REDISTRIBUTED_ROWS, OR_MVCC_FLAG_VALID_INSID, committed_mvccid,
+			      valued_oid, valued_header, valued_length);
+    if (valued_header.mvcc_flag != OR_MVCC_FLAG_VALID_INSID || MVCC_GET_INSID (&valued_header) != committed_mvccid
+	|| valued_length != HEAP_HDR_SIZE + OR_MVCCID_SIZE + REDISTRIBUTED_DATA_SIZE)
+      {
+	std::_Exit (EXIT_INSID_DROPPED);
+      }
+    (void) heap_scancache_end (thread_p, &scan_cache);
+
+    if (!commit_current_tran () || write (layout_fd, &layout, sizeof (layout)) != (ssize_t) sizeof (layout))
+      {
+	std::_Exit (EXIT_SETUP_FAILED);
+      }
+    std::_Exit (EXIT_STOPPED_AFTER_REDISTRIBUTE);
+  }
+
+  /* Step 2: restart; the rows must be as they were before the stop, with no flag but that of a valid DELID. */
+  void
+  recover_redistributed_rows (const redistribute_layout &layout)
+  {
+    if (setenv ("CUBRID_VACUUM_DISABLE", "yes", 1) != 0 || boot_server () != NO_ERROR)
+      {
+	std::_Exit (EXIT_BOOT_FAILED);
+      }
+    int result = 0;
+    for (int i = 0; i < NUM_REDISTRIBUTED_ROWS; i++)
+      {
+	const MVCC_REC_HEADER &before = layout.headers[i];
+	MVCC_REC_HEADER after = MVCC_REC_HEADER_INITIALIZER;
+	int length = 0;
+	bool is_data_same = false;
+	if (!read_stored_row (layout.heap_oids[i], i, after, length, is_data_same))
+	  {
+	    std::_Exit (EXIT_ROW_LOST);
+	  }
+	printf ("[CBRD-28463] row %d: flags %d -> %d, INSID %llu -> %llu, DELID %llu -> %llu, length %d -> %d\n", i,
+		(int) before.mvcc_flag, (int) after.mvcc_flag, (unsigned long long) MVCC_GET_INSID (&before),
+		(unsigned long long) MVCC_GET_INSID (&after), (unsigned long long) MVCC_GET_DELID (&before),
+		(unsigned long long) MVCC_GET_DELID (&after), layout.lengths[i], length);
+	if (after.mvcc_flag != before.mvcc_flag || MVCC_GET_INSID (&after) != MVCC_GET_INSID (&before)
+	    || MVCC_GET_DELID (&after) != MVCC_GET_DELID (&before) || length != layout.lengths[i])
+	  {
+	    result = EXIT_ROW_HEADER_CHANGED;
+	  }
+	const bool has_delid = (REDISTRIBUTED_FLAGS[i] & OR_MVCC_FLAG_VALID_DELID) != 0 && layout.delid != MVCCID_NULL;
+	if (after.mvcc_flag != (has_delid ? OR_MVCC_FLAG_VALID_DELID : 0)
+	    || MVCC_GET_DELID (&after) != (has_delid ? layout.delid : MVCCID_NULL)
+	    || length != HEAP_HDR_SIZE + (has_delid ? OR_MVCCID_SIZE : 0) + REDISTRIBUTED_DATA_SIZE)
+	  {
+	    result = EXIT_ROW_HEADER_CHANGED;
+	  }
+	if (!is_data_same)
+	  {
+	    std::_Exit (EXIT_ROW_DATA_CHANGED);
+	  }
+      }
+    fflush (stdout);
+    if (result != 0)
+      {
+	std::_Exit (result);
+      }
+
+    shutdown_server ();
+    std::_Exit (0);
+  }
+
   /* Waits for the child at most 50 seconds, so that a hung child fails the case within the ctest timeout. */
   int
   wait_child (pid_t pid)
@@ -1249,6 +1448,42 @@ namespace
 			     << EXIT_FILE_PAGES_CHANGED << ": the file's page count changed; " << EXIT_REUSE_FAILED
 			     << ": the insert failed; " << EXIT_FILE_GREW << ": the insert did not reuse the page; "
 			     << EXIT_VALUE_LOST << ": the value read back differs; 134: abort (assert)";
+  }
+
+  void
+  run_redistribute_recovery_test (bool with_null_delid)
+  {
+    int fds[2];
+    ASSERT_EQ (pipe (fds), 0);
+
+    fflush (NULL);
+    pid_t pid = fork ();
+    if (pid == 0)
+      {
+	close (fds[0]);
+	stop_after_redistribute_insert (fds[1], with_null_delid);
+      }
+    close (fds[1]);
+    const int stopped = wait_child (pid);
+    redistribute_layout layout {};
+    const ssize_t got = read (fds[0], &layout, sizeof (layout));
+    close (fds[0]);
+    ASSERT_EQ (stopped, EXIT_STOPPED_AFTER_REDISTRIBUTE)
+	<< "the child did not stop after the inserts (" << EXIT_BOOT_FAILED << ": boot; " << EXIT_SETUP_FAILED
+	<< ": setup; " << EXIT_INSID_DROPPED << ": the insert did not keep an INSID with a value)";
+    ASSERT_EQ (got, (ssize_t) sizeof (layout));
+
+    fflush (NULL);
+    pid = fork ();
+    if (pid == 0)
+      {
+	recover_redistributed_rows (layout);
+      }
+    const int recovered = wait_child (pid);
+    EXPECT_EQ (recovered, 0) << "restart: " << EXIT_BOOT_FAILED << ": boot (recovery) failed; " << EXIT_ROW_LOST
+			     << ": a committed row was lost; " << EXIT_ROW_HEADER_CHANGED
+			     << ": the header of a row is wrong; " << EXIT_ROW_DATA_CHANGED
+			     << ": the data of a row changed; 134: abort (assert); -2: hung, killed";
   }
 }
 
@@ -1402,6 +1637,16 @@ TEST (OosServerVacuumRestart, RestartRunsTheInterruptedBlockAgainAndReclaimsItsC
 			   << EXIT_RESTART_LEFT_CHAIN << ": vacuum did not reclaim the deleted row's OOS values; "
 			   << EXIT_RESTART_KEPT_WAIT << ": vacuum reclaimed them 2 seconds or more after the boot; "
 			   << "134: abort (assert); -2: hung, killed";
+}
+
+TEST (HeapServerRedistributeCrashRecovery, RowsWithValidDelidKeepTheirMvccIds)
+{
+  run_redistribute_recovery_test (false);
+}
+
+TEST (HeapServerRedistributeCrashRecovery, RowsWithNullDelidKeepTheirMvccIds)
+{
+  run_redistribute_recovery_test (true);
 }
 
 int
