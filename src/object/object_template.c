@@ -356,11 +356,10 @@ check_att_domain (SM_ATTRIBUTE * att, DB_VALUE * proposed_value)
 	case DOMAIN_INCOMPATIBLE:
 	default:
 	  /* checking an object domain fetches classes (sm_check_object_domain); a fetch that failed because the
-	   * transaction ended, the lock wait timed out or the request was interrupted is not a domain conflict, and
-	   * neither is a value that found no memory */
+	   * transaction ended, a wait timed out or the request was interrupted is not a domain conflict, and neither is a
+	   * value that found no memory */
 	  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY || ER_IS_SERVER_DOWN_ERROR (er_errid ())
-	      || ER_IS_LOCK_TIMEOUT_ERROR (er_errid ()) || er_errid () == ER_LK_PAGE_TIMEOUT
-	      || er_errid () == ER_INTERRUPTED)
+	      || ER_IS_REQUEST_GIVEN_UP_ERROR (er_errid ()))
 	    {
 	      break;
 	    }

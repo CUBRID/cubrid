@@ -11170,9 +11170,16 @@ pt_check_drop (PARSER_CONTEXT * parser, PT_NODE * node)
 
 		      continue;
 		    }
+
 		  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
 		    {
 		      pt_report_no_memory (parser, node);	/* the class can exist */
+		      return;
+		    }
+		  if (ER_IS_SERVER_DOWN_ERROR (er_errid ()) || ER_IS_REQUEST_GIVEN_UP_ERROR (er_errid ()))
+		    {
+		      /* the lookup failed; it does not tell the class is missing */
+		      PT_ERRORc (parser, node, er_msg ());
 		      return;
 		    }
 		}

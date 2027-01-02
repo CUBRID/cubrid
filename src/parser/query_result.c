@@ -299,7 +299,7 @@ pt_report_to_ersys (const PARSER_CONTEXT * parser, const PT_ERROR_TYPE error_typ
       /* CBRD-29228: ER_QPROC_INVALID_XASLNODE refuses a tree compiled against an older schema object (a stored
        * function created again with another return type, pt_stored_procedure_to_regu ()). Keep it: the client
        * prepares the statement text again on it, and ER_PT_SEMANTIC would end the execution with an error */
-      if (!ER_IS_LOCK_TIMEOUT_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err) && err != ER_QPROC_INVALID_XASLNODE)
+      if (!ER_IS_REQUEST_GIVEN_UP_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err) && err != ER_QPROC_INVALID_XASLNODE)
 	{
 	  switch (error_type)
 	    {
@@ -367,7 +367,7 @@ pt_report_to_ersys_with_statement (PARSER_CONTEXT * parser, const PT_ERROR_TYPE 
 #endif
       err = er_errid ();
       /* CBRD-29228: keep ER_QPROC_INVALID_XASLNODE, as pt_report_to_ersys () does */
-      if (!ER_IS_LOCK_TIMEOUT_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err) && err != ER_QPROC_INVALID_XASLNODE)
+      if (!ER_IS_REQUEST_GIVEN_UP_ERROR (err) && !ER_IS_SERVER_DOWN_ERROR (err) && err != ER_QPROC_INVALID_XASLNODE)
 	{
 	  switch (error_type)
 	    {

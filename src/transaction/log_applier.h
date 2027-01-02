@@ -38,6 +38,7 @@
    (error == ER_LK_OBJECT_TIMEOUT_CLASSOF_MSG)        || \
    (error == ER_LK_PAGE_TIMEOUT)                      || \
    (error == ER_PAGE_LATCH_TIMEDOUT)                  || \
+   (error == ER_PB_FREE_BUFFER_TIMEDOUT)              || \
    (error == ER_PAGE_LATCH_ABORTED)                   || \
    (error == ER_LK_OBJECT_DL_TIMEOUT_SIMPLE_MSG)      || \
    (error == ER_LK_OBJECT_DL_TIMEOUT_CLASS_MSG)       || \

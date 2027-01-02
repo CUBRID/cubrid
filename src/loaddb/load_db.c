@@ -1265,6 +1265,8 @@ ldr_exec_query_from_file (const char *file_name, FILE * input_stream, int *start
       CUBRID_STMT_TYPE statement_type = CUBRID_STMT_NONE;
 
       session->parser->flag.has_blob_clob_as_external = 0;
+      /* a timeout that a skipped trigger left would stand for a syntax error of this statement (db_get_next_error ()) */
+      er_clear ();
       stmt_cnt = db_parse_one_statement (session);
       if (session->parser->flag.has_blob_clob_as_external && !is_blob_clob_reported)
 	{

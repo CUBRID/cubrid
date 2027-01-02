@@ -2699,8 +2699,8 @@ db_get_errors (DB_SESSION * session)
  * col(out): source column number of error
  *
  * note : Do not free this list of errors.
- *        A lock timeout or an interrupt stays the current error, as in pt_report_to_ersys (): the parser error then
- *        only follows from it (e.g. a lookup that timed out reads as "not in the database"). A server down is
+ *        A wait that timed out or an interrupt stays the current error, as in pt_report_to_ersys (): the parser error
+ *        then only follows from it (e.g. a lookup that timed out reads as "not in the database"). A server down is
  *        replaced as before, because csql reports a current server down again and exits on it; the statement
  *        still fails with it through the statement failure mark.
  */
@@ -2719,7 +2719,7 @@ db_get_next_error (DB_SESSION_ERROR * errors, int *line, int *col)
 
   result = pt_get_next_error (errors, &stmt_no, line, col, &e_msg);
   err = er_errid ();
-  if (e_msg && !ER_IS_LOCK_TIMEOUT_ERROR (err) && err != ER_LK_PAGE_TIMEOUT && err != ER_INTERRUPTED)
+  if (e_msg && !ER_IS_REQUEST_GIVEN_UP_ERROR (err))
     {
       er_set (ER_SYNTAX_ERROR_SEVERITY, ARG_FILE_LINE, ER_PT_ERROR, 1, e_msg);
     }
@@ -3595,6 +3595,10 @@ db_recompile_for_bind_signature (DB_SESSION * session, int count, DB_VALUE * val
   const PT_NODE *statement = session->statements[0];
   DB_SESSION *typed = NULL;
   int err = NO_ERROR;
+
+  /* as db_compile_statement () does: a timeout or an interrupt that an earlier request left would stand for an error of
+   * this compilation (pt_report_to_ersys ()) */
+  er_clear ();
 
   assert (session->dimension == 1);
   if (statement->sql_user_text == NULL || statement->sql_user_text_len <= 0)

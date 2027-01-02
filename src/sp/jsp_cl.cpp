@@ -306,7 +306,7 @@ jsp_is_existing_stored_procedure (const char *name)
 
 /*
  * jsp_is_lookup_failure - did a routine or package lookup fail, rather than find nothing?
- *   return: true for a server down, lock timeout, page timeout or interrupt
+ *   return: true for a server down, lock timeout, page wait timeout or interrupt
  *   error(in): the error the lookup left
  *
  * Note: such a lookup does not tell the object is missing, so its error is left to the caller (CBRD-27549).
@@ -314,8 +314,7 @@ jsp_is_existing_stored_procedure (const char *name)
 bool
 jsp_is_lookup_failure (int error)
 {
-  return ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_LOCK_TIMEOUT_ERROR (error) || error == ER_LK_PAGE_TIMEOUT
-	 || error == ER_INTERRUPTED;
+  return ER_IS_SERVER_DOWN_ERROR (error) || ER_IS_REQUEST_GIVEN_UP_ERROR (error);
 }
 
 int
