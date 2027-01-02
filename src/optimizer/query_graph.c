@@ -5564,6 +5564,8 @@ get_local_subqueries_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, i
  * Note:
  *	Gather the correlated level == 1 subqueries.
  *	EXCLUDE nested queries.
+ *	EXCLUDE those of the select list and HAVING: qo_to_xasl () and pt_to_buildlist_proc () put each of them on one
+ *	XASL list. The nodes of a list are linked by their next, so a node on two lists would join the lists.
  *	INCLUDING the node being passed in.
  */
 static void
@@ -5571,7 +5573,7 @@ get_local_subqueries (QO_ENV * env, PT_NODE * node)
 {
   PARSER_CONTEXT *parser;
   PT_NODE *tree;
-  QO_DETACHED_LINK next_link, select_list_link;
+  QO_DETACHED_LINK next_link, select_list_link, having_link;
   int i;
 
   parser = QO_ENV_PARSER (env);
@@ -5579,10 +5581,12 @@ get_local_subqueries (QO_ENV * env, PT_NODE * node)
 
   qo_detach_link (env, &next_link, &tree->next);
   qo_detach_link (env, &select_list_link, &tree->info.query.q.select.list);
+  qo_detach_link (env, &having_link, &tree->info.query.q.select.having);
 
   parser_walk_leaves (parser, tree, get_local_subqueries_pre, env, get_local_subqueries_post, env);
 
   /* restore next list pointer */
+  qo_reattach_link (env, &having_link);
   qo_reattach_link (env, &select_list_link);
   qo_reattach_link (env, &next_link);
 
