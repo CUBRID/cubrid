@@ -5187,7 +5187,13 @@ la_find_log_pagesize (LA_ACT_LOG * act_log, const char *logpath, const char *dbn
     }
   else if (act_log->db_logpagesize > LA_DEFAULT_LOG_PAGE_SIZE)
     {
-      act_log->hdr_page = (LOG_PAGE *) realloc (act_log->hdr_page, act_log->db_logpagesize);
+      LOG_PAGE *new_hdr_page = (LOG_PAGE *) realloc (act_log->hdr_page, act_log->db_logpagesize);
+      if (new_hdr_page == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) act_log->db_logpagesize);
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      act_log->hdr_page = new_hdr_page;
       act_log->log_hdr = (LOG_HEADER *) act_log->hdr_page->area;
     }
 

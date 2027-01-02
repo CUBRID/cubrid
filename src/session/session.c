@@ -1639,6 +1639,7 @@ session_add_variable (THREAD_ENTRY * thread_p, SESSION_STATE * state_p, const DB
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (SESSION_VARIABLE));
       return ER_FAILED;
     }
+  var->value = NULL;
 
   len = db_get_string_size (name);
   var->name = (char *) malloc (len + 1);
