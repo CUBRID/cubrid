@@ -3469,6 +3469,68 @@ pgbuf_unfix_all (THREAD_ENTRY * thread_p)
     }
 }
 
+#if defined (SERVER_MODE)
+/*
+ * pgbuf_is_permanent_page_latched_for_write () - whether this thread latched a page of a permanent volume for write
+ *
+ * return        : true if there is such a page
+ * thread_p (in) : thread entry
+ */
+bool
+pgbuf_is_permanent_page_latched_for_write (THREAD_ENTRY * thread_p)
+{
+  PGBUF_HOLDER *holder = pgbuf_Pool.thrd_holder_info[thread_get_entry_index (thread_p)].thrd_hold_list;
+
+  for (; holder != NULL; holder = holder->thrd_link)
+    {
+      if (get_latch (&holder->bufptr->atomic_latch) == PGBUF_LATCH_WRITE
+	  && !pgbuf_is_temporary_volume (holder->bufptr->vpid.volid))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * pgbuf_unfix_all_after_exception () - Give back every page that an exception left fixed by this thread
+ *
+ * return                 : void
+ * thread_p (in)          : thread entry
+ * is_only_permanent (in) : leave the pages of temporary volumes, which the lists that are still to be closed hold
+ *
+ * Note: whoever fixed the pages is gone with the exception, and so is the memory of its watchers.
+ */
+void
+pgbuf_unfix_all_after_exception (THREAD_ENTRY * thread_p, bool is_only_permanent)
+{
+  PGBUF_HOLDER *holder = pgbuf_Pool.thrd_holder_info[thread_get_entry_index (thread_p)].thrd_hold_list;
+  PGBUF_HOLDER *next;
+  PAGE_PTR pgptr;
+  int count;
+
+  for (; holder != NULL; holder = next)
+    {
+      /* the last unfix takes the holder off the list */
+      next = holder->thrd_link;
+      if (is_only_permanent && pgbuf_is_temporary_volume (holder->bufptr->vpid.volid))
+	{
+	  continue;
+	}
+
+      holder->first_watcher = NULL;
+      holder->last_watcher = NULL;
+      holder->watch_count = 0;
+
+      CAST_BFPTR_TO_PGPTR (pgptr, holder->bufptr);
+      for (count = holder->fix_count; count > 0; count--)
+	{
+	  pgbuf_unfix (thread_p, pgptr);
+	}
+    }
+}
+#endif /* SERVER_MODE */
+
 /*
  * pgbuf_invalidate () - Invalidate page in buffer
  *   return: NO_ERROR, or ER_code

@@ -36,18 +36,6 @@
 #define SORT_MAX_PARALLEL	PRM_MAX_PARALLELISM
 #define SORT_IS_PARALLEL(t)	((t)->px_parallel_num > 1)
 
-// *INDENT-OFF*
-#define SORT_EXECUTE_PARALLEL(num, px_sort_param, function)  \
-    do {                          \
-	for (int i = 0; i < num; i++) {				\
-	    parallel_query::callable_task * task =		\
-	       new parallel_query::callable_task (sort_param->px_worker_manager, std::		\
-	          bind (function, std::placeholders::_1, &px_sort_param[i]));	\
-	    sort_param->px_worker_manager->push_task(task);	\
-	  }	\
-    } while (0)
-// *INDENT-ON*
-
 #define SORT_WAIT_PARALLEL(parallel_num, sort_param, px_sort_param) \
     do {                          \
 	  pthread_mutex_lock (sort_param->px_mtx); \

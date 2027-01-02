@@ -108,6 +108,8 @@
 #if defined (SERVER_MODE)
 #include "px_callable_task.hpp"
 #include "px_worker_manager.hpp"
+#include "log_manager.h"
+#include "thread_task_exception.hpp"
 #endif /* SERVER_MODE */
 #include <atomic>
 #include <mutex>
@@ -360,6 +362,18 @@ struct covered_visit_state
   XASL_STATE *xasl_state;
   QFILE_TUPLE_RECORD *tplrec;
 };
+
+#if defined (SERVER_MODE)
+/* what a query may change outside of its tree, as it was before (qexec_end_query_after_exception ()) */
+typedef struct qexec_query_start QEXEC_QUERY_START;
+struct qexec_query_start
+{
+  LOG_WORK_START work;
+  int reservations;		/* parallel_query::worker_manager::get_reservations_of_thread () */
+  int lock_scope_depth;
+  int wait_msecs;		/* a LOCK_TIMEOUT hint changes it for the transaction */
+};
+#endif /* SERVER_MODE */
 
 /* GROUP BY skip aggregated during the scan (qexec_gby_skip_open ()) */
 struct gby_skip_state
@@ -3482,6 +3496,173 @@ qexec_clear_xasl (THREAD_ENTRY * thread_p, xasl_node * xasl, bool is_final, bool
 
   return pg_cnt;
 }
+
+#if defined (SERVER_MODE)
+/*
+ * qexec_visit_own_blocks () - call a function for each node of a block and of the blocks that this thread runs for it
+ *   return: none
+ *   xasl(in): a block that this thread executed
+ *   visit(in): the function
+ *
+ * Note: a subquery that the block handed to its executor is left out, with all below it: another thread may run it now.
+ */
+static void
+qexec_visit_own_blocks (THREAD_ENTRY * thread_p, XASL_NODE * xasl, void (*visit) (THREAD_ENTRY *, XASL_NODE *))
+{
+  XASL_NODE *xptr, *child;
+
+  if (xasl == NULL)
+    {
+      return;
+    }
+
+  for (xptr = xasl; xptr != NULL; xptr = xptr->scan_ptr)
+    {
+      visit (thread_p, xptr);
+
+      for (child = xptr->aptr_list; child != NULL; child = child->next)
+	{
+	  /* the executor is the first node's. Without one, is_px_job may be left from an earlier execution */
+	  if (xasl->px_executor == NULL || !child->is_px_job)
+	    {
+	      qexec_visit_own_blocks (thread_p, child, visit);
+	    }
+	}
+      for (child = xptr->bptr_list; child != NULL; child = child->next)
+	{
+	  qexec_visit_own_blocks (thread_p, child, visit);
+	}
+      for (child = xptr->dptr_list; child != NULL; child = child->next)
+	{
+	  qexec_visit_own_blocks (thread_p, child, visit);
+	}
+      for (child = xptr->fptr_list; child != NULL; child = child->next)
+	{
+	  qexec_visit_own_blocks (thread_p, child, visit);
+	}
+    }
+
+  qexec_visit_own_blocks (thread_p, xasl->connect_by_ptr, visit);
+  switch (xasl->type)
+    {
+    case BUILDLIST_PROC:
+      for (child = xasl->proc.buildlist.eptr_list; child != NULL; child = child->next)
+	{
+	  qexec_visit_own_blocks (thread_p, child, visit);
+	}
+      break;
+
+    case CTE_PROC:
+      qexec_visit_own_blocks (thread_p, xasl->proc.cte.non_recursive_part, visit);
+      qexec_visit_own_blocks (thread_p, xasl->proc.cte.recursive_part, visit);
+      break;
+
+    case MERGE_PROC:
+      qexec_visit_own_blocks (thread_p, xasl->proc.merge.update_xasl, visit);
+      qexec_visit_own_blocks (thread_p, xasl->proc.merge.insert_xasl, visit);
+      break;
+
+    default:
+      break;
+    }
+}
+
+/* qexec_end_scans_after_exception () for one node */
+static void
+qexec_end_scans_of_node (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  ACCESS_SPEC_TYPE *specs[2] = { xasl->spec_list, xasl->merge_spec };
+  ACCESS_SPEC_TYPE *specp;
+  int i;
+
+  hjoin_px_exchange_destroy (thread_p, xasl);
+
+  for (i = 0; i < 2; i++)
+    {
+      for (specp = specs[i]; specp != NULL; specp = specp->next)
+	{
+	  if (specp->s_id.status == S_OPENED || specp->s_id.status == S_STARTED)
+	    {
+	      qexec_end_scan (thread_p, specp);
+	      qexec_close_scan (thread_p, specp);
+	    }
+	}
+    }
+}
+
+/*
+ * qexec_end_scans_after_exception () - end the scans that an exception left open, as the error exit of
+ *					qexec_execute_mainblock () does for each block
+ *   return: none
+ *   xasl(in): a block that this thread executed. The caller clears it next.
+ */
+void
+qexec_end_scans_after_exception (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  qexec_visit_own_blocks (thread_p, xasl, qexec_end_scans_of_node);
+}
+
+/* qexec_end_jobs_after_exception () for one node */
+static void
+qexec_end_jobs_of_node (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+#if !defined (WINDOWS)
+  if (xasl->px_executor != NULL)
+    {
+      xasl->px_executor->end_jobs_on_error (thread_p);
+    }
+#endif /* !WINDOWS */
+}
+
+/*
+ * qexec_end_jobs_after_exception () - wait for the subqueries that other threads run for a block that an exception cut
+ *				       short: the clear of the block would free what they use
+ *   return: none
+ *   xasl(in): a block that this thread executed. Its scans are ended (qexec_end_scans_after_exception ()), so that no
+ *	       page is held during the wait.
+ */
+void
+qexec_end_jobs_after_exception (THREAD_ENTRY * thread_p, XASL_NODE * xasl)
+{
+  qexec_visit_own_blocks (thread_p, xasl, qexec_end_jobs_of_node);
+}
+
+/*
+ * qexec_end_query_after_exception () - put back what a query that an exception cut short changed outside of its tree,
+ *					as the error exits that it skipped do
+ *   return: none
+ *   xasl(in): the query
+ *   start(in): the state before it
+ *
+ * Note: called when the tree is cleared. When the query wrote log, the error becomes ER_LK_UNILATERALLY_ABORTED, at which
+ *	 the caller aborts the transaction: a part of the query may be done.
+ */
+static void
+qexec_end_query_after_exception (THREAD_ENTRY * thread_p, const XASL_NODE * xasl, const QEXEC_QUERY_START * start)
+{
+  /* qexec_execute_insert () opens its scope where it starts to note the insert id of the session */
+  bool is_insert_begun = (xasl->type == INSERT_PROC && lock_transient_scope_depth (thread_p) > start->lock_scope_depth);
+  LOG_TDES *tdes;
+
+  if (log_end_work_after_exception (thread_p, &start->work))
+    {
+      tdes = LOG_FIND_CURRENT_TDES (thread_p);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_UNILATERALLY_ABORTED, 4, thread_p->tran_index,
+	      tdes->client.get_db_user (), tdes->client.get_host_name (), tdes->client.process_id);
+    }
+
+  /* after the undo, so the rows carry no stamp of the query. The locks stay: which rows it changed is not known */
+  while (lock_transient_scope_depth (thread_p) > start->lock_scope_depth)
+    {
+      lock_transient_scope_end (thread_p, false);
+    }
+  (void) xlogtb_reset_wait_msecs (thread_p, start->wait_msecs);
+  if (is_insert_begun)
+    {
+      (void) session_reset_cur_insert_id (thread_p);
+    }
+}
+#endif /* SERVER_MODE */
 
 /*
  * qexec_clear_worker_xasl () - clear the tree that a parallel worker unpacked for itself, not a cached clone, before its
@@ -8643,7 +8824,7 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
   QFILE_LIST_ID *out_rows = NULL, *out_partials = NULL;
   DB_VALUE *temp_dbvals = NULL;
   UINT64 *saved_px_stats = NULL;
-  bool saved_uses_px_stats = false, traced = false;
+  bool saved_uses_px_stats = false, traced = false, has_thrown = false;
   TSC_TICKS start_tick, end_tick;
   TSCTIMEVAL tv_diff;
   int p, v, rc = NO_ERROR;
@@ -8703,11 +8884,14 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
 	}
       if (rc == NO_ERROR)
 	{
-	  rc = qexec_gby_px_split_list (thread_p, px, &wr->rd, w, false);
-	}
-      if (rc == NO_ERROR)
-	{
-	  rc = qexec_gby_px_split_list (thread_p, px, &wr->rd, w, true);
+	  /* *INDENT-OFF* */
+	  rc = cubthread::catch_task_exception (*thread_p, [&] ()
+	    {
+	      int error = qexec_gby_px_split_list (thread_p, px, &wr->rd, w, false);
+
+	      return (error != NO_ERROR) ? error : qexec_gby_px_split_list (thread_p, px, &wr->rd, w, true);
+	    }, &has_thrown);
+	  /* *INDENT-ON* */
 	}
       for (p = 0; p < 2 * px->n_parts; p++)
 	{
@@ -8768,7 +8952,17 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
 	      piece_rows[v] = px->pieces[((size_t) v * px->n_parts + p) * 2];
 	      piece_partials[v] = px->pieces[((size_t) v * px->n_parts + p) * 2 + 1];
 	    }
-	  rc = qexec_gby_merge_partition (thread_p, &job, piece_rows, piece_partials, px->n_workers);
+	  /* *INDENT-OFF* */
+	  rc = cubthread::catch_task_exception (*thread_p, [&] ()
+	    {
+	      return qexec_gby_merge_partition (thread_p, &job, piece_rows, piece_partials, px->n_workers);
+	    }, &has_thrown);
+	  /* *INDENT-ON* */
+	  if (has_thrown)
+	    {
+	      /* pages of the pieces may still be fixed: the leader frees the pieces */
+	      break;
+	    }
 	  /* partition p is this worker's alone in the round, folded or split by now: its pieces go at once rather than
 	   * at the merge's end, so the round does not hold every partition's copy of the input to the last */
 	  for (v = 0; v < px->n_workers; v++)
@@ -8862,6 +9056,11 @@ qexec_gby_px_worker (THREAD_ENTRY * thread_p, QEXEC_GBY_PX * px, QEXEC_GBY_PX_RE
   for (v = 0; wr->vals != NULL && v < wr->n_vals; v++)
     {
       pr_clear_value (&wr->vals[v]);
+    }
+  if (has_thrown)
+    {
+      /* this worker's lists are closed: what is still fixed is of the functions that the exception left */
+      (void) log_end_work_after_exception (thread_p, NULL);
     }
   if (rc != NO_ERROR)
     {
@@ -30104,6 +30303,8 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
 
 #if defined (SERVER_MODE)
   int qlist_enter_count;
+  QEXEC_QUERY_START query_start;
+  bool has_thrown = false;
 #endif // SERVER_MODE
 
 #if defined(ENABLE_SYSTEMTAP)
@@ -30265,7 +30466,30 @@ qexec_execute_query (THREAD_ENTRY * thread_p, xasl_node * xasl, int dbval_cnt, c
    * tree out from under us in the event the transaction is unilaterally aborted during query execution. */
 
   xasl->query_in_progress = true;
+#if defined (SERVER_MODE)
+  /* an exception becomes an error of the query, so that this function and its callers put back what they changed: the
+   * trigger state of the session, the time limit of the transaction, the fix of the plan */
+  log_get_work_start (thread_p, &query_start.work);
+  query_start.lock_scope_depth = lock_transient_scope_depth (thread_p);
+  query_start.wait_msecs = logtb_find_wait_msecs (tran_index);
+  // *INDENT-OFF*
+  query_start.reservations = parallel_query::worker_manager::get_reservations_of_thread ();
+  stat = cubthread::catch_task_exception (*thread_p, [&] ()
+    {
+      return qexec_execute_mainblock (thread_p, xasl, &xasl_state, NULL);
+    }, &has_thrown);
+  // *INDENT-ON*
+  if (has_thrown)
+    {
+      /* first: where the server cannot go on, nothing may wait or be cleared */
+      log_check_state_after_exception (thread_p, query_start.reservations);
+      qexec_end_scans_after_exception (thread_p, xasl);
+      pgbuf_unfix_all_after_exception (thread_p, true);
+      qexec_end_jobs_after_exception (thread_p, xasl);
+    }
+#else /* !SERVER_MODE */
   stat = qexec_execute_mainblock (thread_p, xasl, &xasl_state, NULL);
+#endif /* !SERVER_MODE */
   xasl->query_in_progress = false;
 
 query_error:
@@ -30321,6 +30545,18 @@ query_error:
       list_id = qexec_get_xasl_list_id (xasl);
 
       (void) qexec_clear_xasl (thread_p, xasl, true, false);
+#if defined (SERVER_MODE)
+      if (has_thrown)
+	{
+	  qexec_end_query_after_exception (thread_p, xasl, &query_start);
+	}
+      else if (thread_p->m_is_cut_short)
+	{
+	  /* a subquery job that this thread ran was cut short: the pages it left could not be told from those of the
+	   * scans around it */
+	  pgbuf_unfix_all_after_exception (thread_p, false);
+	}
+#endif /* SERVER_MODE */
       (void) logtb_set_check_interrupt (thread_p, check_interrupt);
 
       /* caller will detect the error condition and free the listid */
@@ -30383,7 +30619,17 @@ end:
 			  "[thread %d with tran index %d] ending query execution with qlist_count = %d\n",
 			  thread_p->index, thread_p->tran_index, thread_p->m_qlist_count.load ());
     }
-  if (list_id && list_id->type_list.type_cnt != 0)
+  if (thread_p->m_is_cut_short)
+    {
+      // the lists of the functions that an exception left are still counted
+      thread_p->m_qlist_count = qlist_enter_count;
+      for (QFILE_LIST_ID * list_id_p = list_id; list_id_p != NULL && list_id_p->type_list.type_cnt != 0;
+	   list_id_p = list_id_p->dependent_list_id)
+	{
+	  thread_p->m_qlist_count++;
+	}
+    }
+  else if (list_id && list_id->type_list.type_cnt != 0)
     {
       // one new list file
 #if !defined (NDEBUG)

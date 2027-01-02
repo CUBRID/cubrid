@@ -25,6 +25,7 @@
 #include "server_support.h"
 
 #include "config.h"
+#include "alloc_error.hpp"
 #include "load_worker_manager.hpp"
 #include "log_append.hpp"
 #include "serial.h"
@@ -32,6 +33,7 @@
 #include "thread_entry_task.hpp"
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
+#include "thread_task_exception.hpp"
 #include "master_connector.hpp"
 #include "connection_pool.hpp"
 #include "connection_worker.hpp"
@@ -63,6 +65,7 @@
 #include "system_parameter.h"
 #include "environment_variable.h"
 #include "error_manager.h"
+#include "fault_injection.h"
 #include "connection_error.h"
 #include "message_catalog.h"
 #include "critical_section.h"
@@ -1089,6 +1092,28 @@ css_send_error_to_client (CSS_CONN_ENTRY * conn, unsigned int eid, char *buffer,
 
   return css_send_response_buffers_to_client (conn, eid, ERROR_TYPE, buffers, buffer_sizes, 1, false, 1,
 					      std::function<void ()> (), 0);
+}
+
+/*
+ * css_break_connection () - end the connection of a request that must not be answered. Needs no memory
+ *   return: none
+ *   conn(in/out): connection entry
+ *
+ * Note: The connection worker sees the end of the socket and closes the connection as if the client had gone.
+ */
+void
+css_break_connection (CSS_CONN_ENTRY * conn)
+{
+  int r;
+
+  r = rmutex_lock (NULL, &conn->cmutex);
+  assert (r == NO_ERROR);
+  if (!IS_INVALID_SOCKET (conn->fd))
+    {
+      (void) shutdown (conn->fd, SHUT_RDWR);
+    }
+  r = rmutex_unlock (NULL, &conn->cmutex);
+  assert (r == NO_ERROR);
 }
 
 /*
@@ -2226,15 +2251,32 @@ css_get_current_conn_entry (void)
 /*
  * css_push_server_task () - push a task on server request worker pool
  *
- * return          : void
- * thread_ref (in) : thread context
- * task (in)       : task to execute
+ * return        : void
+ * conn_ref (in) : connection whose next request the task executes
+ * options (in)  : how the pool takes the task
+ *
+ * Note: without memory for the task nobody would answer the request, so its connection is closed.
  *
  * TODO: this is also used externally due to legacy design; should be internalized completely
  */
 void
 css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_options options)
 {
+  css_server_task *task = NULL;
+
+  if (FI_TEST (NULL, FI_TEST_QUERY_REQUEST_TASK_ALLOC_FAIL, 0) == NO_ERROR)
+    {
+      task = cubmem::new_nothrow<css_server_task> (ARG_FILE_LINE, conn_ref);
+    }
+  /* once in a thread, or no request could turn it off */
+  FI_SET (NULL, FI_TEST_QUERY_REQUEST_TASK_ALLOC_FAIL, 1);
+
+  if (task == NULL)
+    {
+      css_break_connection (&conn_ref);
+      return;
+    }
+
   // push the task
   //
   // note: cores are partitioned by connection index. this is particularly important in order to avoid having tasks
@@ -2244,24 +2286,51 @@ css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_optio
   conn_ref.add_pending_request ();
   conn_ref.add_working_task ();
 
-  thread_get_manager ()->push_task_on_core (css_Server_request_worker_pool, new css_server_task (conn_ref),
-					    static_cast<size_t> (conn_ref.idx), options);
+  thread_get_manager ()->push_task_on_core (css_Server_request_worker_pool, task, static_cast<size_t> (conn_ref.idx),
+					    options);
 }
 
-void
+/*
+ * css_push_external_task () - push a task of another module on server request worker pool
+ *
+ * return    : false if there is no memory to push it. The task is retired then
+ * conn (in) : connection the task works for, or NULL
+ * task (in) : task to execute
+ */
+bool
 css_push_external_task (CSS_CONN_ENTRY *conn, cubthread::entry_task *task)
 {
-  thread_get_manager ()->push_task (css_Server_request_worker_pool, new css_server_external_task (conn, task));
+  css_server_external_task *external_task = cubmem::new_nothrow<css_server_external_task> (ARG_FILE_LINE, conn, task);
+
+  if (external_task == NULL)
+    {
+      task->retire ();
+      return false;
+    }
+  thread_get_manager ()->push_task (css_Server_request_worker_pool, external_task);
+  return true;
 }
 
 void
 css_server_task::execute (context_type &thread_ref)
 {
-  /* run the request this task was pushed for */
-  css_run_one_request (thread_ref, m_conn);
+  bool has_thrown = false;
 
-  /* eager receive: run the next requests of this connection before giving the thread back */
-  css_eager_receive_loop (thread_ref, m_conn);
+  (void) cubthread::catch_task_exception (thread_ref, [&] ()
+    {
+      /* run the request this task was pushed for */
+      css_run_one_request (thread_ref, m_conn);
+
+      /* eager receive: run the next requests of this connection before giving the thread back */
+      css_eager_receive_loop (thread_ref, m_conn);
+    }, &has_thrown);
+  if (has_thrown)
+    {
+      /* net_server_request () answers for its request itself. This one came from the receiving of a request: nobody
+       * would answer the client, and the connection may be left claimed, which its close waits for */
+      logpb_fatal_error_exit_immediately_wo_flush (&thread_ref, ARG_FILE_LINE,
+						   "css_server_task: an allocation failed outside of a request");
+    }
 
   thread_ref.conn_entry = NULL;
   thread_ref.m_status = cubthread::entry::status::TS_FREE;
@@ -2299,7 +2368,19 @@ css_server_external_task::execute (context_type &thread_ref)
   //       However, I am not convinced we really need this
   pthread_mutex_lock (&thread_ref.tran_index_lock);
 
-  m_task->execute (thread_ref);
+  LOG_WORK_START work_start;
+  bool has_thrown = false;
+
+  log_get_work_start (&thread_ref, &work_start);
+  (void) cubthread::catch_task_exception (thread_ref, [&] ()
+    {
+      m_task->execute (thread_ref);
+    }, &has_thrown);
+  if (has_thrown)
+    {
+      /* the pusher sees what the task left undone: a transaction that is still active, for the only task there is */
+      (void) log_end_work_after_exception (&thread_ref, &work_start);
+    }
 
   thread_ref.conn_entry = NULL;
   thread_ref.m_status = cubthread::entry::status::TS_FREE;

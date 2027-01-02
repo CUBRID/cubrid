@@ -29,6 +29,7 @@
 
 #include "system_parameter.h"
 #include "error_manager.h"
+#include "fault_injection.h"
 #include "heap_file.h"
 #include "fetch.h"
 #include "list_file.h"
@@ -47,6 +48,8 @@
 #include "string_opfunc.h"
 #include "thread_entry.hpp"
 #include "xasl_predicate.hpp"
+
+#include <new>
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -2988,6 +2991,11 @@ eval_pred_rlike7 (THREAD_ENTRY * thread_p, const PRED_EXPR * pr, val_descr * vd,
   else if (db_value_is_null (peek_val3))
     {
       return V_UNKNOWN;
+    }
+
+  if (FI_TEST (thread_p, FI_TEST_QUERY_RLIKE_BAD_ALLOC, 0) != NO_ERROR)
+    {
+      throw std::bad_alloc ();
     }
 
   /* evaluate regular expression match */

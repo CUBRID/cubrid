@@ -29,6 +29,7 @@
 #include "error_manager.h"
 #include "object_primitive.h"
 #include "page_buffer.h"
+#include "scope_exit.hpp"
 #include "slotted_page.h"
 #include "storage_common.h"
 
@@ -414,8 +415,12 @@ namespace parallel_index_scan
 
 		if (handler->begin_overflow_claim (m_chain_pool_idx, cursor) == S_SUCCESS)
 		  {
+		    /* an exception ends the claim too: the other helpers of the chain wait for it */
+		    auto claim_guard = make_scope_exit ([&] ()
+		    {
+		      handler->end_overflow_claim (m_chain_pool_idx, cursor, walked || rerr != NO_ERROR);
+		    });
 		    rerr = read_key_chain (thread_p, cursor, &walked);
-		    handler->end_overflow_claim (m_chain_pool_idx, cursor, walked || rerr != NO_ERROR);
 		    if (rerr == NO_ERROR)
 		      {
 			/* drain what the claim read; the claim after the chain's last finds it walked */

@@ -51,6 +51,7 @@ check_error (bool expect_error, int line)
 
 static void test_push_pop (void);
 static void test_leaks (void);
+static void test_give_up (void);
 static void test_amount (void);
 static void test_abort (void);
 static void test_csect (void);
@@ -76,6 +77,7 @@ main (int, char **)
 
   test_push_pop ();
   test_leaks ();
+  test_give_up ();
   test_amount ();
   test_abort ();
   test_csect ();
@@ -199,6 +201,29 @@ test_leaks (void)
     rt.pop_track ();
   }
   check_no_error ();
+}
+
+void
+test_give_up (void)
+{
+  test_restrack rt (DEFAULT_CT_ARGS);
+
+  // what the levels hold is not a leak, and nothing is tracked until the last one is popped
+  rt.push_track ();
+  rt.increment (ARG_FILE_LINE, 0);
+  rt.push_track ();
+  rt.increment (ARG_FILE_LINE, 1);
+  rt.give_up ();
+  rt.increment (ARG_FILE_LINE, 2);
+  rt.pop_track ();
+  rt.pop_track ();
+  check_no_error ();
+
+  // the next track starts again
+  rt.push_track ();
+  rt.increment (ARG_FILE_LINE, 0);
+  rt.pop_track ();
+  check_has_error ();
 }
 
 void

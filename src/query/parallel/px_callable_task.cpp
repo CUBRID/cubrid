@@ -27,7 +27,7 @@
 
 namespace parallel_query
 {
-  void callable_task::execute (cubthread::entry &context)
+  void callable_task::execute (cubthread::entry &context) noexcept
   {
     assert (m_worker_manager_p != nullptr);
     m_exec_f (context);
