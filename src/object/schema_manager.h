@@ -203,7 +203,7 @@ struct class_attr_ndv;
  * server reuses it and skips its own NDV scan. NULL => server computes NDV itself. */
 extern int sm_update_statistics (MOP classop, bool with_fullscan, struct class_attr_ndv *provided_ndv = NULL);
 extern int sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram,
-				     MOP * skip_histogram_mops, int n_skip);
+				     MOP * skip_histogram_mops, int n_skip, bool commit_each_class);
 
 /* Misc information functions */
 extern const char *sm_get_ch_name (MOP op);

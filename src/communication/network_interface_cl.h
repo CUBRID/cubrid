@@ -332,9 +332,11 @@ extern int histogram_build_multi_by_reservoir_request (OID * class_oid, int attr
 						       CLASS_ATTR_NDV * out_parts = NULL);
 extern int stats_update_statistics (MOP classop, int with_fullscan, CLASS_ATTR_NDV * provided_ndv = NULL);
 extern int stats_update_new_index_statistics (OID * class_oid);
-extern int stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_start_msec);
+extern int stats_commit_updated_class (void);
+extern int stats_update_all_statistics (int with_fullscan, int print_summary, bool commit_each_class,
+					INT64 run_start_msec);
 extern int update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip_mops, int n_skip,
-					     INT64 run_start_msec);
+					     bool commit_each_class, INT64 run_start_msec);
 extern INT64 stats_progress_clock_msec (void);
 extern void stats_log_update_progress (MOP classop, int phase, int state, int seq, int total, INT64 class_start_msec,
 				       INT64 run_start_msec, int error);

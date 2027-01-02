@@ -4459,11 +4459,14 @@ sm_update_statistics_without_gathering_stats (MOP classop, bool with_fullscan)
  *   skip_histogram_mops(in): classes excluded from the histogram pass (optimizedb --no-histogram-classes);
  *                            their class statistics are still updated. NULL if none
  *   n_skip(in): number of entries in skip_histogram_mops
+ *   commit_each_class(in): commit each class before the next one, so that the run does not hold the locks of every class
+ *                          to its end (stats_commit_updated_class ())
  *   return: NO_ERROR on success, non-zero for ERROR
  */
 
 int
-sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram, MOP * skip_histogram_mops, int n_skip)
+sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram, MOP * skip_histogram_mops, int n_skip,
+			  bool commit_each_class)
 {
   int error = NO_ERROR;
   DB_OBJLIST *cl;
@@ -4480,16 +4483,19 @@ sm_update_all_statistics (bool with_fullscan, int random_seed, int no_histogram,
 
   if (no_histogram)
     {
-      error = stats_update_all_statistics (with_fullscan, true /* print_summary */ , run_start_msec);
+      error = stats_update_all_statistics (with_fullscan, true /* print_summary */ , commit_each_class, run_start_msec);
     }
   else
     {
       /* one pass per class: the histogram scan updates the class statistics too, in the same mode */
       error = update_histogram_for_all_classes (with_fullscan, random_seed, skip_histogram_mops, n_skip,
-						run_start_msec);
+						commit_each_class, run_start_msec);
     }
-  if (error != NO_ERROR)
+  if (error != NO_ERROR || commit_each_class)
     {
+      /* a statement that commits each class holds the lock of the last one only, and reading the statistics asks for it:
+       * it would wait for the DDL of another session on a class that is done. No cached statistics stay old without
+       * the loop below: sm_get_class_with_statistics () asks for newer ones each time they are used. */
       return error;
     }
 

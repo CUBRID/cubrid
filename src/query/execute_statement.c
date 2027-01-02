@@ -5394,7 +5394,8 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
       error = sm_update_all_statistics (statement->info.update_stats.with_fullscan
 					? STATS_WITH_FULLSCAN : STATS_WITH_SAMPLING,
 					statement->info.update_stats.random_seed,
-					statement->info.update_stats.no_histogram, NULL, 0);
+					statement->info.update_stats.no_histogram, NULL, 0,
+					statement->info.update_stats.commit_each_class);
       return error;
     }
   else if (statement->info.update_stats.all_classes < 0)
@@ -5481,8 +5482,24 @@ do_update_stats (PARSER_CONTEXT * parser, PT_NODE * statement)
 	   * att_count is read now, next to class_type, because the class must not be touched again
 	   * after the statistics calls: it may be decached again by the time the summary needs it. */
 	  error = au_fetch_class_force (class_mop, &sm_class, AU_FETCH_READ);
+	  if (error == NO_ERROR && statement->info.update_stats.commit_each_class && n_tables > 0
+	      && sm_class->class_type == SM_CLASS_CT)
+	    {
+	      error = stats_commit_updated_class ();
+	      if (error == NO_ERROR)
+		{
+		  /* the commit has released the lock of this class, too */
+		  error = au_fetch_class_force (class_mop, &sm_class, AU_FETCH_READ);
+		}
+	    }
 	  if (error != NO_ERROR)
 	    {
+	      if (WS_IS_DELETED (class_mop))
+		{
+		  /* the locks of the check above went with the first commit, and another session dropped the class: say it
+		   * by its name as the check does, not by its OID */
+		  ERROR_SET_ERROR_1ARG (error, ER_LC_UNKNOWN_CLASSNAME, cls->info.name.original);
+		}
 	      return error;
 	    }
 	  class_type = sm_class->class_type;

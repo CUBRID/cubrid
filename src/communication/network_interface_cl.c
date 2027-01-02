@@ -6751,18 +6751,45 @@ stats_log_update_progress (MOP classop, int phase, int state, int seq, int total
 }
 
 /*
+ * stats_commit_updated_class () - commit the class that an auto-commit UPDATE STATISTICS has updated, and go on with the
+ *                                 statement (PT_UPDATE_STATS_INFO.commit_each_class)
+ *   return: NO_ERROR or error code
+ *
+ * NOTE: a statement over many classes holds the lock of every class it has updated, and the MVCCID its first histogram
+ *       row took, until it ends: DDL on those classes and the requests behind it wait, and vacuum keeps every row
+ *       deleted since. An auto-commit statement has nothing to undo by keeping them.
+ *       It is called when the next class to update is fetched, and not when a class is done: the last class updated is
+ *       left to the commit that ends the statement, which writes no replication log of the statement if it has nothing
+ *       else to log. The lock of the next class is released here, too, so the caller fetches it again.
+ */
+int
+stats_commit_updated_class (void)
+{
+  int error = tran_commit (false);
+
+  if (error == NO_ERROR && !HA_DISABLED ())
+    {
+      /* the statement is replicated as a statement, and the server forgets at each commit that its rows are not
+       * (do_statement (), do_execute_statement ()) */
+      error = db_set_suppress_repl_on_transaction (true);
+    }
+  return error;
+}
+
+/*
  * stats_update_all_statistics -
  *
  * return:
  *   with_fullscan(in): true iff WITH FULLSCAN
  *   print_summary(in): print the summary line here; true only for WITH NO HISTOGRAM, which skips the
  *                      histogram pass that normally prints it
+ *   commit_each_class(in): commit each class before the next one (stats_commit_updated_class ())
  *   run_start_msec(in): stats_progress_clock_msec () when the run started
  *
  * NOTE: the progress of each class goes to the server event log.
  */
 int
-stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_start_msec)
+stats_update_all_statistics (int with_fullscan, int print_summary, bool commit_each_class, INT64 run_start_msec)
 {
   int error = NO_ERROR;
   MOP class_mop = NULL;
@@ -6781,6 +6808,15 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
 
       class_mop = lmops->mops[i];
       error = stats_fetch_listed_class (class_mop, &is_dropped);
+      if (error == NO_ERROR && commit_each_class && n_tables > 0)
+	{
+	  error = stats_commit_updated_class ();
+	  if (error == NO_ERROR)
+	    {
+	      /* the commit has released the lock of this class, too */
+	      error = stats_fetch_listed_class (class_mop, &is_dropped);
+	    }
+	}
       if (is_dropped)
 	{
 	  error = NO_ERROR;
@@ -6832,6 +6868,7 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
  *   skip_mops(in): classes to leave out of the histogram build (optimizedb --no-histogram-classes). Their
  *                  statistics are still updated and their existing histograms are kept as they are. NULL if none
  *   n_skip(in): number of entries in skip_mops
+ *   commit_each_class(in): commit each class before the next one (stats_commit_updated_class ())
  *   run_start_msec(in): stats_progress_clock_msec () when the run started
  *
  * NOTE: each class is done once, the way UPDATE STATISTICS ON <class> does it: the histogram scan also updates
@@ -6840,7 +6877,8 @@ stats_update_all_statistics (int with_fullscan, int print_summary, INT64 run_sta
  *       pair.
  */
 int
-update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip_mops, int n_skip, INT64 run_start_msec)
+update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip_mops, int n_skip,
+				  bool commit_each_class, INT64 run_start_msec)
 {
   int error = NO_ERROR;
   MOP class_mop = NULL;
@@ -6882,6 +6920,15 @@ update_histogram_for_all_classes (int with_fullscan, int random_seed, MOP * skip
       bool is_dropped;
 
       error = stats_fetch_listed_class (class_mop, &is_dropped);
+      if (error == NO_ERROR && commit_each_class && n_tables > 0)
+	{
+	  error = stats_commit_updated_class ();
+	  if (error == NO_ERROR)
+	    {
+	      /* the commit has released the lock of this class, too */
+	      error = stats_fetch_listed_class (class_mop, &is_dropped);
+	    }
+	}
       if (error != NO_ERROR)
 	{
 	  stats_log_update_progress (class_mop, STATS_PROGRESS_STATISTICS, STATS_PROGRESS_FINISHED, i + 1,
