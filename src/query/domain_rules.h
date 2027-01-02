@@ -413,6 +413,7 @@ void domain_resolve_comparison_uncoerced (const DOMAIN_COMPARE_KEY * lhs, const 
 
 int domain_resolve_hash_key (const TP_DOMAIN * first, const TP_DOMAIN * second, const TP_DOMAIN ** common);
 bool domain_hashable_resolve (const TP_DOMAIN * first, const TP_DOMAIN * second, const TP_DOMAIN ** common);
+DB_TYPE domain_hash_type (DB_TYPE type);
 
 /* How a side of a hash join key reaches the common domain (domain_decide_hash_join_key ()'s conv_kind): as it is, by
  * the IMPLICIT converter into it, or by tp_value_coerce at the row (a JSON value, which converts by its scalar). */
