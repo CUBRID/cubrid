@@ -73,6 +73,7 @@ static int query_sequence_num;
 FN_RETURN cas_main_fn_ret = FN_KEEP_CONN;
 
 volatile sig_atomic_t cas_shutdown_signo = 0;
+volatile sig_atomic_t cas_Is_waiting_request = 0;
 
 static cas_cleanup_callback_t cleanup_callback = NULL;
 static cas_database_shutdown_callback_t database_shutdown_callback = NULL;
@@ -842,8 +843,16 @@ query_cancel (int signo)
 {
 #if !defined(WINDOWS)
   struct timespec ts;
-  signal (signo, SIG_IGN);
-  db_set_interrupt (1);
+
+  /* No statement runs while waiting for the next request. An interrupt sent there would only be applied to the next
+   * statement, and ignoring the signal here would lose the cancel of that next statement. The cancel is still counted
+   * and written to the SQL log. */
+  if (!cas_Is_waiting_request)
+    {
+      signal (signo, SIG_IGN);
+      db_set_interrupt (1);
+    }
+
   as_info->num_interrupts %= MAX_DIAG_DATA_VALUE;
   as_info->num_interrupts++;
 

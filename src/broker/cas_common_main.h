@@ -36,6 +36,7 @@ void cas_final (void);
 void cas_free (bool from_shutdown_signal);
 
 extern volatile sig_atomic_t cas_shutdown_signo;	/* The SIGTERM/SIGINT that asked us to shut down, 0 if none. */
+extern volatile sig_atomic_t cas_Is_waiting_request;	/* Nonzero while waiting for the next request with no statement running. */
 
 #if !defined(WINDOWS)
 void cas_register_signal_handlers (void);

@@ -117,6 +117,9 @@ typedef enum
   FI_TEST_LOG_MANAGER_ABORT_PREPARED_HOLD = 500004,	/* hold a rollback of a prepared XA branch before its undo */
   FI_TEST_LOG_WRITER_ARCHIVE_NULL_PAGE_ID = 500006,	/* (FI_INSERTED only) copylogdb starts every archive with the
 							 * current page id of its background archive file NULL */
+  FI_TEST_LOG_SET_INTERRUPT_SET_DELAY = 500007,	/* (FI_INSERTED only) a worker applies an interrupt (set) 0.3 seconds
+						 * after it took the request */
+  FI_TEST_LOG_SET_INTERRUPT_CLEAR_DELAY = 500008,	/* (FI_INSERTED only) the same for the clear of an interrupt */
 
   /* DBLINK 2PC RECOVERY */
   FI_TEST_DBLINK_2PC_CRASH_BEFORE_1 = 600000,	/* before _db_global_tran INSERT (state 'P') */

@@ -85,12 +85,24 @@ public class Context {
     // context system parameters; a session can be executing on several threads at once
     private Map<Integer, SysParam> systemParameters = null;
 
+    // see ContextManager.getContext(long, long)
+    private final long generation;
+
     public Context(long id) {
+        this(id, 0);
+    }
+
+    public Context(long id, long generation) {
         sessionId = id;
+        this.generation = generation;
     }
 
     public long getSessionId() {
         return sessionId;
+    }
+
+    public long getGeneration() {
+        return generation;
     }
 
     public synchronized Connection getConnection() {
@@ -158,14 +170,14 @@ public class Context {
         }
     }
 
-    public void destroy() {
+    // A call that was interrupted may still be running with this context (see
+    // ContextManager.getContext(long, long)), so keep the class loader it may be using.
+    public synchronized void destroy() {
         clear();
         if (catalogClassLoaderRelay != null) {
             catalogClassLoaderRelay.clear();
             catalogClassLoaderRelay = null;
         }
-
-        fileClassLoader = null;
 
         if (messageBuffer != null) {
             messageBuffer.clear();
