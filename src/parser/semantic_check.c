@@ -153,7 +153,7 @@ static bool pt_combine_compatible_info (PARSER_CONTEXT * parser, SEMAN_COMPATIBL
 					SEMAN_COMPATIBLE_INFO * cinfo2, PT_NODE * att1, PT_NODE * att2, int index);
 static bool pt_update_compatible_info (PARSER_CONTEXT * parser, SEMAN_COMPATIBLE_INFO * cinfo, PT_TYPE_ENUM common_type,
 				       SEMAN_COMPATIBLE_INFO * att1_info, SEMAN_COMPATIBLE_INFO * att2_info);
-static bool pt_fold_union_needs_derived (PT_NODE * union_node, PT_NODE * active);
+static bool pt_fold_union_needs_derived (PARSER_CONTEXT * parser, PT_NODE * union_node, PT_NODE * active);
 static bool pt_folds_without_distinct (PT_NODE * query);
 static PT_NODE *pt_set_operation_select_list (PARSER_CONTEXT * parser, PT_NODE * union_node, PT_NODE * first);
 static bool pt_orderby_matches_select_list (PARSER_CONTEXT * parser, PT_NODE * order_by, PT_NODE * select_list,
@@ -17633,19 +17633,44 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 
   if (query->node_type == PT_SELECT && pt_is_single_tuple (parser, query))
     {
+      if (query->flag.do_not_replace_orderby)
+	{
+	  /* CREATE and ALTER VIEW store the query as it is written, and each query that reads the view changes it as
+	   * below. ORDER BY, ORDERBY_NUM () and LIMIT depend on each other there, so a part of the changes would store a
+	   * query that cannot be read. Check a copy, for the errors of these clauses. */
+	  PT_NODE *copy = parser_copy_tree (parser, query);
+
+	  if (copy == NULL)
+	    {
+	      PT_ERRORm (parser, query, MSGCAT_SET_PARSER_SEMANTIC, MSGCAT_SEMANTIC_OUT_OF_MEMORY);
+	      return MSGCAT_SEMANTIC_OUT_OF_MEMORY;
+	    }
+	  copy->flag.do_not_replace_orderby = 0;
+	  error = pt_check_order_by (parser, copy);
+	  if (error == NO_ERROR && query->info.query.limit != NULL && query->info.query.q.select.having != NULL)
+	    {
+	      /* HAVING that moves out with the aggregation for LIMIT can fail the type check, and then no query can read the
+	       * view. Report it here, before CREATE OR REPLACE VIEW replaces a view that can be read. */
+	      (void) pt_semantic_type (parser, copy, NULL);
+	      if (pt_has_error (parser))
+		{
+		  return ER_FAILED;
+		}
+	    }
+	  return error;
+	}
+
       /*
        * This case means "select count(*) from athlete order by code"
        * we will remove order by clause to avoid error message
        * but, "select count(*) from athlete order by 2" should make out of range err
        */
-      if (query->info.query.order_by != NULL && !query->flag.do_not_replace_orderby
-	  && query->info.query.q.select.connect_by == NULL)
+      if (query->info.query.order_by != NULL && query->info.query.q.select.connect_by == NULL)
 	{
 	  /* the one row of the query is row 1 of its ORDER BY, and the BUILDVALUE XASL of the query evaluates neither
 	   * FOR ORDERBY_NUM () nor ORDERBY_NUM () in the select list (CBRD-28197): fold the number to 1 and move the
 	   * FOR condition to HAVING, which filters that row. It goes before the derived table of LIMIT below, which
-	   * moves HAVING out with the row. A CREATE or ALTER VIEW check keeps the clause as written (see
-	   * do_not_replace_orderby below); the query that reads the view gets the fold. */
+	   * moves HAVING out with the row. */
 	  if (query->info.query.orderby_for != NULL)
 	    {
 	      PT_NODE *for_pred;
@@ -17665,9 +17690,7 @@ pt_check_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
 	    }
 	}
 
-      /* a view definition that still has FOR ORDERBY_NUM () keeps its ORDER BY: the clause cannot be parsed without it */
-      if (query->info.query.order_by != NULL
-	  && !(query->flag.do_not_replace_orderby && query->info.query.orderby_for != NULL))
+      if (query->info.query.order_by != NULL)
 	{
 	  PT_NODE head;
 	  PT_NODE *last = &head;
@@ -21652,6 +21675,13 @@ pt_try_remove_order_by (PARSER_CONTEXT * parser, PT_NODE * query)
       return;
     }
 
+  if (query->node_type == PT_SELECT && query->flag.do_not_replace_orderby && pt_is_single_tuple (parser, query))
+    {
+      /* a view definition is stored as it is written: an ORDERBY_NUM () in an expression needs the clause, and an
+       * aggregate function can be only there (pt_check_order_by ()) */
+      return;
+    }
+
   /* if select list has orderby_num(), can not remove ORDER BY clause for example:
    * (i, j) = (select i, orderby_num() from t order by i)
    */
@@ -21942,7 +21972,7 @@ pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node)
        * outside them is left to the set operation, which reports it as when its empty operand is not constant
        * (pt_check_order_by ()). Beside the WITH clause of the set operation, an active node with INTO or FOR UPDATE
        * is not folded either, as before. */
-      if (PT_IS_QUERY_NODE_TYPE (active->node_type) && pt_fold_union_needs_derived (union_node, active))
+      if (PT_IS_QUERY_NODE_TYPE (active->node_type) && pt_fold_union_needs_derived (parser, union_node, active))
 	{
 	  select_list = pt_set_operation_select_list (parser, union_node, arg1);
 	  if (select_list == NULL)
@@ -21977,14 +22007,22 @@ pt_check_union_is_foldable (PARSER_CONTEXT * parser, PT_NODE * union_node)
  * pt_fold_union_needs_derived - whether the operand a set operation folds to keeps clauses that those of the set
  *				  operation cannot join in its block
  *
- *  return : true when both have a WITH clause, or the operand has LIMIT and the set operation ORDER BY or LIMIT
+ *  return : true when both have a WITH clause, or the operand has LIMIT and the set operation ORDER BY or LIMIT, or both
+ *	     have an ORDER BY and that of the operand is stored in a view definition (pt_check_order_by ())
+ *  parser (in) :
  *  union_node (in) : the set operation
  *  active (in) : the operand it folds to
  */
 static bool
-pt_fold_union_needs_derived (PT_NODE * union_node, PT_NODE * active)
+pt_fold_union_needs_derived (PARSER_CONTEXT * parser, PT_NODE * union_node, PT_NODE * active)
 {
   if (active->info.query.with != NULL && union_node->info.query.with != NULL)
+    {
+      return true;
+    }
+
+  if (active->node_type == PT_SELECT && active->flag.do_not_replace_orderby && active->info.query.order_by != NULL
+      && union_node->info.query.order_by != NULL && pt_is_single_tuple (parser, active))
     {
       return true;
     }
@@ -22690,7 +22728,7 @@ pt_fold_union (PARSER_CONTEXT * parser, PT_NODE * union_node, STATEMENT_SET_FOLD
 		       && pt_orderby_matches_select_list (parser, union_node->info.query.order_by, select_list, false)
 		       && pt_fold_union_collation (parser, active, empty_list, false, &cinfo, &cinfo_cnt));
       as_derived = (PT_IS_QUERY_NODE_TYPE (active->node_type)
-		    && (keep_distinct || pt_fold_union_needs_derived (union_node, active)));
+		    && (keep_distinct || pt_fold_union_needs_derived (parser, union_node, active)));
 
       if (cinfo != NULL)
 	{

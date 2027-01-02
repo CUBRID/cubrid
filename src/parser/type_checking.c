@@ -241,6 +241,8 @@ static bool pt_is_int_value_at_least (PT_NODE * node, DB_BIGINT min_value);
 static bool pt_exists_limit_is_removable (PT_NODE * node);
 static void pt_remove_exists_limit (PARSER_CONTEXT * parser, PT_NODE * node);
 static bool pt_query_has_intersect_or_difference (PT_NODE * node);
+static bool pt_chop_loses_aggregate (PARSER_CONTEXT * parser, PT_NODE * node);
+static bool pt_move_aggregate_item_first (PARSER_CONTEXT * parser, PT_NODE * node);
 static void pt_record_host_var_bind_domain (PARSER_CONTEXT * parser, const PT_NODE * hv_node);
 static void pt_preset_hostvar_domain (PARSER_CONTEXT * parser, PT_NODE * hv_node, bool record_bind_domain);
 static int pt_coerce_auto_param_as_literal (PARSER_CONTEXT * parser, PT_NODE * hv_node, PT_TYPE_ENUM desired_type,
@@ -8612,6 +8614,13 @@ pt_rewrite_select_limit (PARSER_CONTEXT * parser, PT_NODE * node)
       return;
     }
 
+  if (node->flag.do_not_replace_orderby && pt_is_single_tuple (parser, node))
+    {
+      /* a view definition keeps the LIMIT of an aggregate query that returns one row: it counts that row, which
+       * INST_NUM () does not, and the query that reads the view moves the aggregation under it (pt_check_order_by ()) */
+      return;
+    }
+
   if (node->info.query.order_by && !node->info.query.flag.order_siblings)	/* when order siblings by */
     {
       expr_pred = &node->info.query.orderby_for;
@@ -9843,6 +9852,67 @@ pt_remove_exists_limit (PARSER_CONTEXT * parser, PT_NODE * node)
 }
 
 /*
+ * pt_chop_loses_aggregate () - whether an EXISTS subquery, or an operand of it, is an aggregate query that returns one
+ *				row and has no aggregate function in the select item that pt_chop_to_one_select_item () keeps
+ *   return:
+ *   parser(in):
+ *   node(in): a query
+ *
+ * Note: a view definition is stored as it is written, since the item can have an ORDERBY_NUM () that needs the ORDER BY.
+ */
+static bool
+pt_chop_loses_aggregate (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  if (!pt_is_query (node))
+    {
+      return false;
+    }
+
+  if (node->node_type == PT_SELECT)
+    {
+      return (pt_is_single_tuple (parser, node)
+	      && (node->flag.do_not_replace_orderby || !pt_has_aggregate (parser, node->info.query.q.select.list)));
+    }
+
+  return (pt_chop_loses_aggregate (parser, node->info.query.q.union_.arg1)
+	  || pt_chop_loses_aggregate (parser, node->info.query.q.union_.arg2));
+}
+
+/*
+ * pt_move_aggregate_item_first () - move the first select item that has an aggregate function to the front of the list,
+ *				     so that pt_chop_to_one_select_item () keeps it
+ *   return: false if the select list must be kept as it is
+ *   parser(in):
+ *   node(in/out): an EXISTS subquery that has no aggregate function in its first item (pt_chop_loses_aggregate ())
+ *
+ * Note: the operands of a set operation must keep items of the same type, a view definition is stored as it is written,
+ *	 and a hierarchical query keeps its ORDER BY, which can refer to an item by position.
+ */
+static bool
+pt_move_aggregate_item_first (PARSER_CONTEXT * parser, PT_NODE * node)
+{
+  PT_NODE *prev, *item;
+
+  if (node->node_type != PT_SELECT || node->flag.do_not_replace_orderby || node->info.query.q.select.connect_by != NULL)
+    {
+      return false;
+    }
+
+  for (prev = node->info.query.q.select.list; (item = prev->next) != NULL; prev = item)
+    {
+      if (!item->flag.is_hidden_column && pt_has_aggregate (parser, item))
+	{
+	  prev->next = item->next;
+	  item->next = node->info.query.q.select.list;
+	  node->info.query.q.select.list = item;
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
  * pt_chop_to_one_select_item () -
  *   return: none
  *   parser(in):
@@ -9871,6 +9941,13 @@ pt_chop_to_one_select_item (PARSER_CONTEXT * parser, PT_NODE * node)
 	{
 	  /* LIMIT (FOR ORDERBY_NUM()) decides whether a row is returned, so ORDER BY can not be removed. Also the
 	   * select list must be kept since ORDER BY may refer to its items by position. */
+	  return;
+	}
+
+      /* An aggregate function makes the subquery return one row, whatever it reads. Without it the printed query is the
+       * one of another subquery: a view would be stored as that one, and the two would share an XASL cache entry. */
+      if (pt_chop_loses_aggregate (parser, node) && !pt_move_aggregate_item_first (parser, node))
+	{
 	  return;
 	}
 
