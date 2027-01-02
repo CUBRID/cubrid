@@ -22,10 +22,13 @@
 #include "px_query_task.hpp"
 #include "list_file.h"
 #include "log_impl.h"
+#include "log_manager.h"
+#include "page_buffer.h"
 #include "perf_monitor.h"
 #include "query_executor.h"
 #include "runtime_memory.h"
 #include "session.h"
+#include "thread_task_exception.hpp"
 
 #if !defined(NDEBUG)
 #include <unistd.h>
@@ -118,6 +121,8 @@ namespace parallel_query_execute
     bool is_on_root_thread = false;
     bool is_outer_worker = false;
     bool uses_px_stats = false;
+    bool has_thrown = false;
+    const int reservations = parallel_query::worker_manager::get_reservations_of_thread ();
     QFILE_LIST_ID list_id;
     UINT64 old_fetches = 0, old_ioreads = 0, old_fetch_time = 0;
     XASL_STATE *new_xasl_state;
@@ -176,7 +181,10 @@ namespace parallel_query_execute
     /* job execution */
     /* a state copy that failed (no memory) fails the job as an execution error does */
     err_code = new_xasl_state == nullptr ? ER_OUT_OF_VIRTUAL_MEMORY
-	       : qexec_execute_mainblock (cur_thread_p, xasl, new_xasl_state, NULL);
+	       : cubthread::catch_task_exception (*cur_thread_p, [&] ()
+    {
+      return qexec_execute_mainblock (cur_thread_p, xasl, new_xasl_state, NULL);
+    }, &has_thrown);
 
     if (err_code == NO_ERROR && xasl->list_id && xasl->list_id->type_list.type_cnt > 0)
       {
@@ -250,7 +258,25 @@ namespace parallel_query_execute
     er_log_debug (ARG_FILE_LINE, "thread %8ld clears xasl : %p",
 		  syscall (SYS_gettid), xasl);
 #endif
+    if (has_thrown)
+      {
+	/* first: where the server cannot go on, nothing may wait or be cleared */
+	log_check_state_after_exception (cur_thread_p, reservations);
+	qexec_end_scans_after_exception (cur_thread_p, xasl);
+	if (!is_on_root_thread)
+	  {
+	    /* the root thread keeps them: the scans around this executor may hold pages. Those that this job left go at
+	     * the end of the query */
+	    pgbuf_unfix_all_after_exception (cur_thread_p, true);
+	  }
+	/* the other threads see the interrupt that the error raised above */
+	qexec_end_jobs_after_exception (cur_thread_p, xasl);
+      }
     (void) qexec_clear_xasl_for_parallel_aptr (cur_thread_p, xasl, true);
+    if (has_thrown && !is_on_root_thread)
+      {
+	(void) log_end_work_after_exception (cur_thread_p, nullptr);
+      }
     if (is_list_id_exists)
       {
 	/* Transfer the saved descriptor back without allocating after error handling. */

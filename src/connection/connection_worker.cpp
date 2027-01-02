@@ -255,8 +255,10 @@ namespace cubconn::connection
     std::size_t total_size = 0;
     std::size_t sent_size = 0;
     std::size_t pending_size = 0;
+    uint64_t ctx_id;
     ssize_t bytes = -1;
     bool retain_deleter = false;
+    bool is_locked = true;
     int send_errno = 0;
     int r;
     auto release_allocated = [&allocated, &allocated_count] ()
@@ -301,6 +303,7 @@ namespace cubconn::connection
 	  }
 	return NO_ERROR;
       }
+    ctx_id = ctx->m_id;
 
     if (ctx->m_send.m_transmitter.empty ())
       {
@@ -357,178 +360,221 @@ namespace cubconn::connection
 	return ERROR_ON_WRITE;
       }
 
-    {
-      std::size_t skip = sent_size;
-
-      for (std::size_t index = 0; index < wire_count; index++)
-	{
-	  std::size_t available = wire[index].iov_len;
-	  std::byte *source = static_cast<std::byte *> (wire[index].iov_base);
-	  std::byte *copy;
-
-	  if (skip >= available)
-	    {
-	      skip -= available;
-	      continue;
-	    }
-	  source += skip;
-	  available -= skip;
-	  skip = 0;
-	  pending_size += available;
-
-	  if (wire_owned[index])
-	    {
-	      pending[pending_count++] = { source, available };
-	      retain_deleter = true;
-	      continue;
-	    }
-
-	  copy = new std::byte[available];
-	  if (copy == nullptr)
-	    {
-	      release_allocated ();
-	      r = rmutex_unlock (NULL, &conn->cmutex);
-	      assert (r == NO_ERROR);
-	      if (deleter)
-		{
-		  deleter ();
-		}
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, available);
-	      css_request_shutdown_conn (conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
-	      return CANT_ALLOC_BUFFER;
-	    }
-	  std::memcpy (copy, source, available);
-	  allocated[allocated_count++] = copy;
-	  pending[pending_count++] = { copy, available };
-	}
-      assert (skip == 0);
-      assert (pending_size == total_size - sent_size);
-    }
-
-    if (!ctx->m_send.m_transmitter.prepare_append (pending_count))
+    try
       {
-	std::byte *coalesced;
+	{
+	  std::size_t skip = sent_size;
 
-	if (!ctx->m_send.m_transmitter.prepare_append (1))
+	  for (std::size_t index = 0; index < wire_count; index++)
+	    {
+	      std::size_t available = wire[index].iov_len;
+	      std::byte *source = static_cast<std::byte *> (wire[index].iov_base);
+	      std::byte *copy;
+
+	      if (skip >= available)
+		{
+		  skip -= available;
+		  continue;
+		}
+	      source += skip;
+	      available -= skip;
+	      skip = 0;
+	      pending_size += available;
+
+	      if (wire_owned[index])
+		{
+		  pending[pending_count++] = { source, available };
+		  retain_deleter = true;
+		  continue;
+		}
+
+	      copy = new std::byte[available];
+	      if (copy == nullptr)
+		{
+		  release_allocated ();
+		  is_locked = false;
+		  r = rmutex_unlock (NULL, &conn->cmutex);
+		  assert (r == NO_ERROR);
+		  if (deleter)
+		    {
+		      deleter ();
+		    }
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, available);
+		  css_request_shutdown_conn (conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
+		  return CANT_ALLOC_BUFFER;
+		}
+	      std::memcpy (copy, source, available);
+	      allocated[allocated_count++] = copy;
+	      pending[pending_count++] = { copy, available };
+	    }
+	  assert (skip == 0);
+	  assert (pending_size == total_size - sent_size);
+	}
+
+	if (!ctx->m_send.m_transmitter.prepare_append (pending_count))
 	  {
-	    room_wait_result waited = may_wait_for_room
-				      ? wait_for_send_queue_room (thread_get_thread_entry_info (), conn, ctx, owner)
-				      : room_wait_result::NOT_PERMITTED;
+	    std::byte *coalesced;
 
-	    if (waited != room_wait_result::ROOM_AVAILABLE)
+	    if (!ctx->m_send.m_transmitter.prepare_append (1))
 	      {
-		release_allocated ();
+		room_wait_result waited = may_wait_for_room
+					  ? wait_for_send_queue_room (thread_get_thread_entry_info (), conn, ctx, owner)
+					  : room_wait_result::NOT_PERMITTED;
+
+		if (waited != room_wait_result::ROOM_AVAILABLE)
+		  {
+		    release_allocated ();
+		    is_locked = false;
+		    r = rmutex_unlock (NULL, &conn->cmutex);
+		    assert (r == NO_ERROR);
+		    if (deleter)
+		      {
+			deleter ();
+		      }
+
+		    /* unconditional: it is the only record of why a send failed */
+		    _er_log_debug (ARG_FILE_LINE, "send queue full for connection %d: %s\n", conn->idx,
+				   room_wait_result_name (waited));
+
+		    if (waited == room_wait_result::CONNECTION_GONE)
+		      {
+			/* like the entry check: the connection is closing or already reused, so conn is not ours to close */
+			return NO_ERROR;
+		      }
+
+		    /* a dropped message must cost the connection, or its client waits for it forever */
+		    css_request_shutdown_conn (conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
+		    return INTERNAL_CSS_ERROR;
+		  }
+	      }
+
+	    release_allocated ();
+	    pending_count = 0;
+	    retain_deleter = false;
+
+	    coalesced = new std::byte[pending_size];
+	    if (coalesced == nullptr)
+	      {
+		is_locked = false;
 		r = rmutex_unlock (NULL, &conn->cmutex);
 		assert (r == NO_ERROR);
 		if (deleter)
 		  {
 		    deleter ();
 		  }
-
-		/* unconditional: it is the only record of why a send failed */
-		_er_log_debug (ARG_FILE_LINE, "send queue full for connection %d: %s\n", conn->idx,
-			       room_wait_result_name (waited));
-
-		if (waited == room_wait_result::CONNECTION_GONE)
-		  {
-		    /* like the entry check: the connection is closing or already reused, so conn is not ours to close */
-		    return NO_ERROR;
-		  }
-
-		/* a dropped message must cost the connection, or its client waits for it forever */
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, pending_size);
 		css_request_shutdown_conn (conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
-		return INTERNAL_CSS_ERROR;
+		return CANT_ALLOC_BUFFER;
 	      }
+
+	    std::size_t skip = sent_size;
+	    std::size_t copied = 0;
+	    for (std::size_t index = 0; index < wire_count; index++)
+	      {
+		std::size_t available = wire[index].iov_len;
+		std::byte *source = static_cast<std::byte *> (wire[index].iov_base);
+
+		if (skip >= available)
+		  {
+		    skip -= available;
+		    continue;
+		  }
+		source += skip;
+		available -= skip;
+		skip = 0;
+		std::memcpy (coalesced + copied, source, available);
+		copied += available;
+	      }
+	    assert (skip == 0 && copied == pending_size);
+	    allocated[allocated_count++] = coalesced;
+	    pending[pending_count++] = { coalesced, pending_size };
 	  }
 
-	release_allocated ();
-	pending_count = 0;
-	retain_deleter = false;
-
-	coalesced = new std::byte[pending_size];
-	if (coalesced == nullptr)
+	for (std::size_t index = 0; index < pending_count; index++)
 	  {
+	    ctx->m_send.m_transmitter.push (pending[index]);
+	  }
+	for (std::size_t index = 0; index < allocated_count; index++)
+	  {
+	    std::byte *copy = allocated[index];
+	    ctx->m_send.m_transmitter.push_for_deleter ([copy] ()
+	    {
+	      delete [] copy;
+	    });
+	    allocated[index] = nullptr;	/* the transmitter's now */
+	  }
+	if (retain_deleter)
+	  {
+	    ctx->m_send.m_transmitter.push_for_deleter (std::move (deleter));
+	  }
+	ctx->m_send.m_transmitter.stamp ();
+
+	/* A context between handoff and takeover is not registered yet. Takeover
+	 * observes the queued transmitter and registers EPOLLOUT. */
+	if (ctx->m_epoll_registered
+	    && !owner->m_events.modify_descriptor (conn->fd, EPOLLET | EPOLLIN | EPOLLOUT | EPOLLRDHUP, ctx))
+	  {
+	    ctx->m_send.m_transmitter.clear ();
+	    failed_waiter = std::move (ctx->m_send.m_blocker);
+	    failed_room = std::move (ctx->m_send.m_room);
+	    is_locked = false;
 	    r = rmutex_unlock (NULL, &conn->cmutex);
 	    assert (r == NO_ERROR);
-	    if (deleter)
+	    if (!retain_deleter && deleter)
 	      {
 		deleter ();
 	      }
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, pending_size);
+	    owner->wakeup_blocked_worker (failed_waiter);
+	    owner->wakeup_blocked_worker (failed_room);
 	    css_request_shutdown_conn (conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
-	    return CANT_ALLOC_BUFFER;
+	    return INTERNAL_CSS_ERROR;
 	  }
 
-	std::size_t skip = sent_size;
-	std::size_t copied = 0;
-	for (std::size_t index = 0; index < wire_count; index++)
+	if (wait_time != 0)
 	  {
-	    std::size_t available = wire[index].iov_len;
-	    std::byte *source = static_cast<std::byte *> (wire[index].iov_base);
-
-	    if (skip >= available)
+	    waiter = ctx->m_send.m_blocker;
+	    if (waiter == nullptr)
 	      {
-		skip -= available;
-		continue;
+		waiter = std::make_shared<message_blocker> ();
+		waiter->done = false;
+		ctx->m_send.m_blocker = waiter;
 	      }
-	    source += skip;
-	    available -= skip;
-	    skip = 0;
-	    std::memcpy (coalesced + copied, source, available);
-	    copied += available;
 	  }
-	assert (skip == 0 && copied == pending_size);
-	allocated[allocated_count++] = coalesced;
-	pending[pending_count++] = { coalesced, pending_size };
       }
+    catch (const std::exception &e)
+      {
+	/* the message may be on the wire in part, so the connection cannot go on. nothing here needs memory. every path
+	 * above that unlocks has called the deleter */
+	bool has_deleted = !is_locked;
 
-    for (std::size_t index = 0; index < pending_count; index++)
-      {
-	ctx->m_send.m_transmitter.push (pending[index]);
-      }
-    for (std::size_t index = 0; index < allocated_count; index++)
-      {
-	std::byte *copy = allocated[index];
-	ctx->m_send.m_transmitter.push_for_deleter ([copy] ()
-	{
-	  delete [] copy;
-	});
-      }
-    if (retain_deleter)
-      {
-	ctx->m_send.m_transmitter.push_for_deleter (std::move (deleter));
-      }
-    ctx->m_send.m_transmitter.stamp ();
-
-    /* A context between handoff and takeover is not registered yet. Takeover
-     * observes the queued transmitter and registers EPOLLOUT. */
-    if (ctx->m_epoll_registered
-	&& !owner->m_events.modify_descriptor (conn->fd, EPOLLET | EPOLLIN | EPOLLOUT | EPOLLRDHUP, ctx))
-      {
-	ctx->m_send.m_transmitter.clear ();
-	failed_waiter = std::move (ctx->m_send.m_blocker);
-	failed_room = std::move (ctx->m_send.m_room);
+	if (!is_locked)
+	  {
+	    r = rmutex_lock (NULL, &conn->cmutex);
+	    assert (r == NO_ERROR);
+	  }
+	if (conn->context == ctx && ctx->m_id == ctx_id)
+	  {
+	    ctx->m_send.m_transmitter.clear ();
+	    failed_waiter = std::move (ctx->m_send.m_blocker);
+	    failed_room = std::move (ctx->m_send.m_room);
+	    (void) ::shutdown (conn->fd, SHUT_RDWR);
+	    owner = conn->worker;
+	  }
 	r = rmutex_unlock (NULL, &conn->cmutex);
 	assert (r == NO_ERROR);
-	if (!retain_deleter && deleter)
+
+	release_allocated ();
+	if (!has_deleted && deleter)
 	  {
 	    deleter ();
 	  }
-	owner->wakeup_blocked_worker (failed_waiter);
-	owner->wakeup_blocked_worker (failed_room);
-	css_request_shutdown_conn (conn, static_cast<uint8_t> (ignore_level::IGNORE_ALL), false, 0);
-	return INTERNAL_CSS_ERROR;
-      }
-
-    if (wait_time != 0)
-      {
-	waiter = ctx->m_send.m_blocker;
-	if (waiter == nullptr)
+	if (owner != nullptr)
 	  {
-	    waiter = std::make_shared<message_blocker> ();
-	    waiter->done = false;
-	    ctx->m_send.m_blocker = waiter;
+	    owner->wakeup_blocked_worker (failed_waiter);
+	    owner->wakeup_blocked_worker (failed_room);
 	  }
+	_er_log_debug (ARG_FILE_LINE, "closing connection %d: cannot queue a message: %s\n", conn->idx, e.what ());
+	return CANT_ALLOC_BUFFER;
       }
 
     r = rmutex_unlock (NULL, &conn->cmutex);

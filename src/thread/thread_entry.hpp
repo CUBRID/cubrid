@@ -373,6 +373,7 @@ namespace cubthread
       } work;
 #endif
       std::atomic_int m_qlist_count;
+      std::atomic_bool m_is_cut_short;	// see set_cut_short (); the end of the request or of the task resets it
       int read_ovfl_pages_count; // For Vacuum only.
 
       cubload::driver *m_loaddb_driver;
@@ -511,6 +512,10 @@ namespace cubthread
       }
       void claim_system_worker ();
       void retire_system_worker ();
+
+      // an exception left functions of this thread: what they held is lost, and is neither tracked nor counted any more.
+      // the leader of a parallel worker counts the lists of its workers, so it is marked too
+      void set_cut_short (void);
 
       void end_resource_tracks (void);
       void push_resource_tracks (void);

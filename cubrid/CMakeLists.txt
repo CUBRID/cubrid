@@ -66,6 +66,7 @@ set(THREAD_HEADERS
   ${THREAD_DIR}/thread_looper.hpp
   ${THREAD_DIR}/thread_manager.hpp
   ${THREAD_DIR}/thread_task.hpp
+  ${THREAD_DIR}/thread_task_exception.hpp
   ${THREAD_DIR}/thread_waiter.hpp
   ${THREAD_DIR}/thread_worker_pool.hpp
   ${THREAD_DIR}/thread_worker_pool_impl.hpp

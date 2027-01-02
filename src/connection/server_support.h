@@ -72,6 +72,7 @@ extern unsigned int css_send_reply_and_3_data_to_client (CSS_CONN_ENTRY * conn, 
 extern unsigned int css_receive_data_from_client (CSS_CONN_ENTRY * conn, unsigned int eid, char **buffer, int *size);
 extern unsigned int css_receive_data_from_client_with_timeout (CSS_CONN_ENTRY * conn, unsigned int eid, char **buffer,
 							       int *size, int timeout);
+extern void css_break_connection (CSS_CONN_ENTRY * conn);
 extern unsigned int css_send_abort_to_client (CSS_CONN_ENTRY * conn, unsigned int eid);
 extern void
 css_initialize_server_interfaces (int (*request_handler)
@@ -110,7 +111,7 @@ extern int css_change_ha_server_state (THREAD_ENTRY * thread_p, HA_SERVER_STATE 
 				       bool heartbeat);
 extern int css_notify_ha_log_applier_state (THREAD_ENTRY * thread_p, HA_LOG_APPLIER_STATE state);
 
-extern void css_push_external_task (CSS_CONN_ENTRY * conn, cubthread::entry_task * task);
+extern bool css_push_external_task (CSS_CONN_ENTRY * conn, cubthread::entry_task * task);
 extern void css_push_server_task (CSS_CONN_ENTRY & conn_ref, cubthread::task_submission_options options);
 extern void css_get_thread_stats (UINT64 * stats_out);
 extern void css_get_thread_runtime_stats (UINT64 * total_slots, UINT64 * target_slots, UINT64 * busy_slots,

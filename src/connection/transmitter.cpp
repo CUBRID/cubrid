@@ -136,7 +136,9 @@ namespace cubconn
       }
 
     /* keep the data alive until every iovec preceding this deleter is fully consumed. */
-    m_deleter.push_back ({ m_appended_iov_count, std::move (deleter) });
+    m_deleter.push_back ({ m_appended_iov_count, nullptr });
+    /* only now: if the queue has no memory to grow, the deleter stays with the caller */
+    m_deleter.back ().m_deleter = std::move (deleter);
   }
 
   void transmitter::stamp ()

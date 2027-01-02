@@ -55,7 +55,9 @@ namespace parallel_query
       template <typename FuncExec, typename FuncRetire>
       callable_task (worker_manager *worker_manager_p, FuncExec &&fe, FuncRetire &&fr);
 
-      void execute (cubthread::entry &context) override;
+      // noexcept: a function that lets an exception out has not told its leader, which would wait forever or take a
+      // part of the result for all of it. the function has to turn it into an error; if it does not, the server ends
+      void execute (cubthread::entry &context) noexcept override;
       void retire () override;
 
     private:

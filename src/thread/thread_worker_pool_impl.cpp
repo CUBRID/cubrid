@@ -63,6 +63,24 @@ namespace cubthread
     return os::resources::cpu::effective ().adjusted_max;
   }
 
+  void
+  wp_report_task_out_of_memory (const std::string &pool_name)
+  {
+    // the error levels that the task pushed and did not pop: none may be left at the end of the thread
+    er_stack_clearall ();
+    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+    _er_log_debug (ARG_FILE_LINE, "worker pool '%s': a task ran out of memory and did not finish\n", pool_name.c_str ());
+  }
+
+  void
+  wp_report_task_exception (const std::string &pool_name, const char *what)
+  {
+    er_stack_clearall ();
+    // not a lack of memory but a broken invariant
+    _er_log_debug (ARG_FILE_LINE, "worker pool '%s': a task did not finish, exception: %s\n", pool_name.c_str (), what);
+    assert_release_error (false);
+  }
+
   //////////////////////////////////////////////////////////////////////////
   // [optional] useful when using perf
   //////////////////////////////////////////////////////////////////////////

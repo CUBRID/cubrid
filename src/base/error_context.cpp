@@ -346,6 +346,12 @@ namespace cuberr
     return m_spare_depth > 0 || !m_stack.empty ();
   }
 
+  std::size_t
+  context::get_error_stack_size (void) const
+  {
+    return m_stack.size () + m_spare_depth;
+  }
+
   const bool &
   context::get_logging (void)
   {
