@@ -721,7 +721,7 @@ check_include_object_domain (DB_DOMAIN * dom_list, DB_TYPE * db_type)
 static void
 extractobjects_cleanup ()
 {
-  internal_lob_unload_sidecar_close ();
+  (void) internal_lob_unload_sidecar_close ();
   close_object_file ();
 
   if (obj_table != NULL)
@@ -1409,7 +1409,14 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 	      if (datafile_per_class && IS_CLASS_REQUESTED (i))
 		{
 		  close_object_file ();
-		  internal_lob_unload_sidecar_close ();
+		  if (internal_lob_unload_sidecar_close () != NO_ERROR)
+		    {
+		      status = 1;
+		      if (!ignore_err_flag)
+			{
+			  goto end;
+			}
+		    }
 		}
 
 	      if (ret_val != NO_ERROR)
@@ -1467,6 +1474,10 @@ extract_objects (extract_context & ctxt, const char *output_dirname, int nthread
 
 /* in case of both normal and error */
 end:
+  if (internal_lob_unload_sidecar_close () != NO_ERROR)
+    {
+      status = 1;
+    }
   if (unloadlog_file != NULL)
     {
       fclose (unloadlog_file);
