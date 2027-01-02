@@ -426,7 +426,9 @@ cubrid_log_tracelog (const char *filename, const int line_no, const char *functi
       return;
     }
 
-  er_time = time (NULL);
+  /* time () can be a tick behind gettimeofday (), so take the second and the millisecond from one read */
+  gettimeofday (&tv, NULL);
+  er_time = tv.tv_sec;
 
   er_tm_p = localtime_r (&er_time, &er_tm);
   if (er_tm_p == NULL)
@@ -437,7 +439,6 @@ cubrid_log_tracelog (const char *filename, const int line_no, const char *functi
     {
       size_t len;
 
-      gettimeofday (&tv, NULL);
       len = strftime (curr_time, sizeof (curr_time), "%m/%d/%y %H:%M:%S", er_tm_p);
       snprintf (curr_time + len, sizeof (curr_time) - len, ".%03ld", tv.tv_usec / 1000);
     }
