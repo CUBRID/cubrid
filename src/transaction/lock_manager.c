@@ -1630,7 +1630,7 @@ lock_make_default_config (void)
   /* Transaction lock table sizing. */
   config.num_trans = MAX_NTRANS;
   config.tran_local_pool_max_size =
-    workmem_has_shared_limit () ? TRAN_LOCAL_POOL_MAX_SIZE_AT_LIMIT : DEFAULT_TRAN_LOCAL_POOL_MAX_SIZE;
+    workmem_has_shared_limit ()? TRAN_LOCAL_POOL_MAX_SIZE_AT_LIMIT : DEFAULT_TRAN_LOCAL_POOL_MAX_SIZE;
 
   /* Object lock hash table/freelist sizing. */
   config.initial_object_locks = 10000;

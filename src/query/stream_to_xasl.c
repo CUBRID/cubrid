@@ -3565,10 +3565,10 @@ stx_build_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_ARRAY_T
   /* *INDENT-OFF* */
   if (cubmem::catch_alloc_error ([&] () { unpacker.unpack_all (*sig_array); }) != NO_ERROR)
   /* *INDENT-ON* */
-    {
-      stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
-      return NULL;
-    }
+  {
+    stx_set_xasl_errcode (thread_p, ER_OUT_OF_VIRTUAL_MEMORY);
+    return NULL;
+  }
 
   return (char *) unpacker.get_curr_ptr ();
 }

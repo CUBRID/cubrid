@@ -582,7 +582,8 @@ TEST_CASE_METHOD (registry_fixture, "handle numbers are positive and never repea
 {
   std::set<std::int64_t> seen;
   stream_handle_table tables[3] { stream_handle_table (TEST_HEAP_ID), stream_handle_table (TEST_HEAP_ID),
-				  stream_handle_table (TEST_HEAP_ID) };
+				  stream_handle_table (TEST_HEAP_ID)
+				};
 
   for (int round = 0; round < 100; round++)
     {
