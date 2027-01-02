@@ -25468,14 +25468,18 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
 	}
 
       /* Correlated DBLink: equality push-down (per-row bind, XASL_CORR_DBLINK) vs cursor rewind reuse
-       * (XASL_DBLINK_CURSOR_REWIND).  The two flags are mutually exclusive.  */
-      if (PT_IS_QUERY (node) && node->info.query.correlation_level != 0 && pt_xasl_spec_has_dblink (xasl))
+       * (XASL_DBLINK_CURSOR_REWIND).  The two flags are mutually exclusive.
+       * A key alone decides the first. The second also needs a nonzero correlation level. */
+      if (PT_IS_QUERY (node))
 	{
 	  if (pt_xasl_spec_has_corr_dblink (xasl))
 	    {
+	      /* The remote SQL has a "?" for the key, which must be bound even at level 0. The
+	       * level can be 0 when the key is a trigger correlation name (obj, new, old), a
+	       * constant here. */
 	      XASL_SET_FLAG (xasl, XASL_CORR_DBLINK);
 	    }
-	  else
+	  else if (node->info.query.correlation_level != 0 && pt_xasl_spec_has_dblink (xasl))
 	    {
 	      /* Cursor rewind path: conn_sql invariant across outer rows; correlated terms only in access_pred. */
 	      XASL_SET_FLAG (xasl, XASL_DBLINK_CURSOR_REWIND);
@@ -38642,7 +38646,8 @@ pt_find_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node,
  *       predicates of the DBLink query (XASL_DBLINK_CURSOR_REWIND). The cache key has its outer
  *       value only when it visits that query. In a nested subquery the DBLink query can be on the
  *       aptr_list of an enclosing block, which the cache key does not visit. An uncorrelated DBLink
- *       query has neither XASL flag and uses no outer value.
+ *       query has neither XASL flag and uses no outer value, except one whose key is a trigger
+ *       correlation name (obj, new, old). It has XASL_CORR_DBLINK, so the subquery is not cached.
  */
 static bool
 pt_is_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl)
