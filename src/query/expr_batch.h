@@ -76,6 +76,10 @@ namespace cubxasl
   struct aggregate_list_node;
   struct aggregate_accumulator;
 }
+namespace cubquery
+{
+  struct agg_key_column;
+}
 
 /* one row the page yielded (HEAP_PAGE_ROW, heap_file.h): its identity and the record bytes
  * (PEEK, valid while the page is latched) */
@@ -231,17 +235,18 @@ extern int expr_batch_agg_extremum (const EXPR_BATCH_PLAN * plan, const EXPR_BAT
 /* row r's operand value, packed as expr_batch_agg_next_value () packs it; false when it is NULL */
 extern bool expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int r,
 				     DB_VALUE * out);
-/* COUNT(*), COUNT, SUM, AVG (function, a FUNC_CODE) over rows[*pos .. n), each into its own group's accumulators (accs[t][node_ord]), in
- * order.  *pos stops at a SUM/AVG row whose accumulator is not open in the vector's type (the caller seeds it as
- * the row path does and goes on from the next row), or reaches n.  grown[t]: the accumulator's DB_VALUE changed
- * size.  NO_ERROR, or the overflow the row path's add raises. */
+/* accumulates rows[*pos .. n) in order, each into its own group's accs[t][cell]; *pos stops early at a row whose
+ * SUM/AVG accumulator the caller has to open.  grown[t]: the accumulator's DB_VALUE changed size */
 extern int expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord,
-				   int function, const int *rows, cubxasl::aggregate_accumulator * const *accs, int n,
-				   int *pos, unsigned char *grown);
-/* A GROUP BY key of row r of the chunk as its record's bytes (the key columns' bytes and NULL marks, in key
- * order): equal bytes are equal keys.  The length, or -1 when the key does not fit cap bytes. */
-extern int expr_batch_key_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, unsigned char *buf,
-				 int cap);
+				   int function, const int *rows, cubxasl::aggregate_accumulator * const *accs,
+				   int cell, int n, int *pos, unsigned char *grown);
+/* the GROUP BY key of a row and its hash; packed: the hash is of the stored bytes, until expr_batch_key_unpack () reads
+ * the values.  An error leaves nothing to clear (expr_batch_key_clear ()) */
+extern int expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r,
+				cubquery::agg_key_column * cols, unsigned int *hash, bool * packed);
+extern int expr_batch_key_unpack (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * cols, unsigned int *hash);
+extern void expr_batch_key_clear (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * cols);
+extern bool expr_batch_keys_need_clear (const EXPR_BATCH_PLAN * plan);
 
 /* the DB type of the node's operand vector (what its values would carry) */
 extern DB_TYPE expr_batch_agg_type (const EXPR_BATCH_PLAN * plan, int node_ord);

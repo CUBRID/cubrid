@@ -4057,9 +4057,9 @@ qdump_print_stats_json (xasl_node * xasl_p, trace_json_t * parent)
 	  trace_json_object_set_new (groupby, "batch_rows_cached",
 				     trace_json_integer (gstats->batch_rows - gstats->batch_rows_rowpath));
 	  trace_json_object_set_new (groupby, "batch_rows_rowpath", trace_json_integer (gstats->batch_rows_rowpath));
-	  trace_json_object_set_new (groupby, "batch_groups", trace_json_integer (gstats->batch_groups_cached));
+	  trace_json_object_set_new (groupby, "batch_groups", trace_json_integer (gstats->batch_groups));
+	  trace_json_object_set_new (groupby, "batch_evicted", trace_json_integer (gstats->batch_evicted));
 	  trace_json_object_set_new (groupby, "batch_flushes", trace_json_integer (gstats->batch_flushes));
-	  trace_json_object_set_new (groupby, "batch_clears", trace_json_integer (gstats->batch_clears));
 	  trace_json_object_set_new (groupby, "batch_time", trace_json_integer (TO_MSEC (gstats->batch_time)));
 	}
 
@@ -5286,12 +5286,12 @@ qdump_print_stats_text (FILE * fp, xasl_node * xasl_p, int indent)
       if (gstats->batch_rows > 0)
 	{
 	  /* the page batch's node of the serial scan, counted as it runs like the scan's batch pages: the rows it
-	   * accumulated from its cache, the ones the row path's table call took (their time is the GROUP BY's) */
+	   * accumulated itself, the ones the row path's table call took (their time is the GROUP BY's) */
 	  fprintf (fp,
-		   ", batch: rows %lld (cached %lld, row path %lld), groups %lld, flushes %lld, clears %lld, time %d",
+		   ", batch: rows %lld (cached %lld, row path %lld), groups %lld, evicted %lld, flushes %lld, time %d",
 		   (long long) gstats->batch_rows, (long long) (gstats->batch_rows - gstats->batch_rows_rowpath),
-		   (long long) gstats->batch_rows_rowpath, (long long) gstats->batch_groups_cached,
-		   (long long) gstats->batch_flushes, (long long) gstats->batch_clears, TO_MSEC (gstats->batch_time));
+		   (long long) gstats->batch_rows_rowpath, (long long) gstats->batch_groups,
+		   (long long) gstats->batch_evicted, (long long) gstats->batch_flushes, TO_MSEC (gstats->batch_time));
 	}
       fprintf (fp, ", readrows: %lld", (long long int) gstats->read_rows);
       fprintf (fp, ", rows: %d)\n", gstats->rows);

@@ -76,6 +76,8 @@ extern size_t workmem_area_acquire (workmem_area_t * area, bool backed_by_heap, 
 /* What the operator may hold now, asked before it holds want_bytes in all: less than before when global_bound dropped or
  * when no more can be reserved. */
 extern size_t workmem_area_check_grant (workmem_area_t * area, size_t want_bytes);
+/* What the operator would be granted if it released the area and acquired it again: a grant only goes down. */
+extern size_t workmem_area_get_fresh_grant (const workmem_area_t * area);
 /* The operator will not grow again (a hash table that is built): it keeps what it holds and gives back the rest. */
 extern void workmem_area_finish_growth (workmem_area_t * area);
 /* Report actual tunable usage change (batched at 4 KiB to global/account atomics); returns true if within grant. */

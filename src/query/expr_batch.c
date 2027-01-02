@@ -75,6 +75,7 @@
 #include "object_primitive.h"
 #include "object_representation.h"
 #include "qfile_tuple_layout.h"
+#include "query_aggregate.hpp"
 #include "query_hash_join.h"
 #include "query_opfunc.h"
 #include "query_sum_accumulator.h"
@@ -282,10 +283,13 @@ struct eb_key
   int size;			/* fixed: bytes */
   unsigned char is_fixed;
   unsigned char type;		/* DB_TYPE on disk */
+  bool in_cell;			/* qdata_key_type_in_cell () */
   int precision;		/* the domain's */
   int scale;
   int collation;
   int codeset;
+  TP_DOMAIN *domain;
+  const PR_TYPE *pr_type;	/* its type's functions */
 };
 
 typedef struct eb_step EB_STEP;
@@ -464,6 +468,7 @@ struct expr_batch_plan
   int n_aggs;
   EB_KEY *keys;			/* a hash GROUP BY's key columns */
   int n_keys;
+  bool keys_need_clear;		/* expr_batch_keys_need_clear () */
   EB_SHARE *shared;		/* the filter's shared values (the share registry, in its order) */
   int n_shared;
   int n_shared_rows;		/* of them, the ones a term computes per row (they have a vector) */
@@ -4068,7 +4073,7 @@ eb_build_gby (EB_BUILD * b)
       return eb_decline (b, "unmappable GROUP BY");
     }
 
-  /* the key columns: their bytes only */
+  /* the key columns */
   plan->keys = (EB_KEY *) db_private_alloc (b->thread_p, sizeof (EB_KEY) * g->n_keys);
   if (plan->keys == NULL)
     {
@@ -4094,6 +4099,10 @@ eb_build_gby (EB_BUILD * b)
 	{
 	  return eb_decline (b, "GROUP BY key not a scan column");
 	}
+      if (TP_IS_LOB_TYPE (loc.type))
+	{
+	  return eb_decline (b, "GROUP BY key a LOB");
+	}
       if (plan->repid_set && (plan->repid != loc.repid || !OID_EQ (&plan->class_oid, &attr_cache->class_oid)))
 	{
 	  return eb_decline (b, "attribute caches disagree");
@@ -4111,6 +4120,10 @@ eb_build_gby (EB_BUILD * b)
       plan->keys[k].scale = loc.scale;
       plan->keys[k].collation = loc.collation;
       plan->keys[k].codeset = loc.codeset;
+      plan->keys[k].domain = loc.domain;
+      plan->keys[k].pr_type = pr_type_from_id (loc.type);
+      plan->keys[k].in_cell = qdata_key_type_in_cell ((DB_TYPE) loc.type);
+      plan->keys_need_clear |= (!plan->keys[k].in_cell && loc.type != DB_TYPE_NUMERIC);
       plan->reprs[0].keys[k].location = loc.location;
       plan->reprs[0].keys[k].position = loc.position;
       plan->reprs[0].keys[k].size = size;
@@ -4254,55 +4267,326 @@ eb_build_gby (EB_BUILD * b)
   return NO_ERROR;
 }
 
-int
-expr_batch_key_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, unsigned char *buf, int cap)
+/*
+ * eb_key_column () - where a GROUP BY key column of a row sits
+ *   return: its bytes in the record, or NULL when it is NULL
+ *   plan(in), batch(in): the chunk
+ *   r(in): the row
+ *   k(in): the key column
+ *   len(out): the bytes
+ */
+static inline const char *
+eb_key_column (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, int k, int *len)
 {
   const HEAP_REC_LAYOUT *lay = &batch->layout[r];
-  const EB_LOC *locs = plan->reprs[batch->repr_ix[r]].keys;
-  int k, n = 0;
+  const EB_LOC *loc = &plan->reprs[batch->repr_ix[r]].keys[k];
+  int this_off, next_off;
+
+  if (plan->keys[k].is_fixed)
+    {
+      *len = loc->size;
+      return (lay->bound_bits != NULL && !OR_GET_BOUND_BIT (lay->bound_bits, loc->position))
+	? NULL : lay->fixed_base + loc->location;
+    }
+  this_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location, lay->offset_size);
+  next_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location + 1, lay->offset_size);
+  *len = next_off - this_off;
+  return (*len > 0) ? lay->var_table + this_off : NULL;
+}
+
+/*
+ * eb_key_cell () - the cell of a key column that is not NULL on disk
+ *   return: its hash, as mht_valhash64 () hashes the value
+ *   type(in): the column's type
+ *   p(in): its bytes in the record
+ *   cell(out): the cell
+ */
+static inline UINT64
+eb_key_cell (DB_TYPE type, const char *p, cubquery::agg_key_cell * cell)
+{
+  INT64 i;
+  UINT32 u;
+  float f;
+  double d;
+
+  cell->is_null = false;
+  switch (type)
+    {
+    case DB_TYPE_SHORT:
+      i = OR_GET_SHORT (p);
+      cell->bits = (UINT64) i;
+      return mht_hash_int64 (i);
+    case DB_TYPE_INTEGER:
+      i = OR_GET_INT (p);
+      cell->bits = (UINT64) i;
+      return mht_hash_int64 (i);
+    case DB_TYPE_BIGINT:
+      OR_GET_BIGINT (p, &i);
+      cell->bits = (UINT64) i;
+      return mht_hash_int64 (i);
+    case DB_TYPE_DATE:
+    case DB_TYPE_TIME:
+    case DB_TYPE_TIMESTAMP:
+      u = OR_GET_INT (p);
+      cell->bits = u;
+      return mht_mixhash64 (cell->bits);
+    case DB_TYPE_DATETIME:
+      {
+	DB_DATETIME datetime;
+
+	OR_GET_DATETIME (p, &datetime);
+	if (DATETIME_IS_NULL (&datetime))
+	  {
+	    cell->bits = 0;
+	    cell->is_null = true;
+	    return 0;
+	  }
+	cell->bits = ((UINT64) datetime.date << 32) | datetime.time;
+	return mht_mixhash64 (cell->bits);
+      }
+    case DB_TYPE_FLOAT:
+      OR_GET_FLOAT (p, &f);
+      cell->bits = 0;
+      memcpy (&cell->bits, &f, sizeof (f));
+      return mht_hash_double (f);
+    case DB_TYPE_DOUBLE:
+      OR_GET_DOUBLE (p, &d);
+      memcpy (&cell->bits, &d, sizeof (d));
+      return mht_hash_double (d);
+    default:
+      assert (false);
+      cell->bits = 0;
+      return 0;
+    }
+}
+
+/*
+ * eb_key_clear () - give back what the first columns of a loaded key hold
+ *   return:
+ *   plan(in): the plan
+ *   cols(in): the key's columns
+ *   n(in): how many to clear
+ */
+static void
+eb_key_clear (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * cols, int n)
+{
+  int k;
+
+  for (k = 0; k < n; k++)
+    {
+      if (!plan->keys[k].in_cell && cols[k].str == NULL)
+	{
+	  pr_clear_value (&cols[k].value);
+	}
+    }
+}
+
+/*
+ * eb_key_string () - find a VARCHAR or CHAR key column's string in the record
+ *   return: true, or false for one to be read as a value: empty (oracle_style_empty_string), or an internal LOB's
+ *	     marker
+ *   p(in): the column's bytes in the record
+ *   len(in): how many
+ *   col(out): str, size, unpacked_size and stored
+ */
+static inline bool
+eb_key_string (const char *p, int len, cubquery::agg_key_column * col)
+{
+  const int prefix = OR_GET_BYTE (p);
+
+  col->unpacked_size = 0;
+  if (prefix < OR_MINIMUM_STRING_LENGTH_FOR_COMPRESSION)
+    {
+      col->str = p + OR_BYTE_SIZE;
+      col->size = prefix;
+    }
+  else
+    {
+      const int header = OR_BYTE_SIZE + 2 * OR_INT_SIZE;
+
+      if (len < header)
+	{
+	  return false;
+	}
+      col->str = p + header;
+      col->size = OR_GET_INT (p + OR_BYTE_SIZE);
+      if (col->size == 0)
+	{
+	  col->size = OR_GET_INT (p + OR_BYTE_SIZE + OR_INT_SIZE);
+	}
+      else
+	{
+	  col->unpacked_size = OR_GET_INT (p + OR_BYTE_SIZE + OR_INT_SIZE);
+	  if (col->unpacked_size <= 0)
+	    {
+	      return false;
+	    }
+	}
+    }
+  col->stored = (col->unpacked_size > 0);
+  return col->size > 0 && col->size <= len - (int) (col->str - p);
+}
+
+/*
+ * eb_key_hash () - the hash of a key from its columns'
+ *   return: qdata_hash_agg_hkey () of the key when no column is stored (agg_key_column)
+ *   plan(in): the plan
+ *   cols(in): the key's columns
+ */
+static inline unsigned int
+eb_key_hash (const EXPR_BATCH_PLAN * plan, const cubquery::agg_key_column * cols)
+{
+  UINT64 h = 0;
+  int k;
+
+  for (k = 0; k < plan->n_keys; k++)
+    {
+      h = mht_combinehash64 (h, cols[k].hash);
+    }
+  return mht_foldhash64_to_32 (h);
+}
+
+/*
+ * expr_batch_key_load () - the GROUP BY key of a row, and its hash
+ *   return: NO_ERROR, or the error a read raises
+ *   plan(in), batch(in): the chunk
+ *   r(in): the row
+ *   cols(out): the key's columns
+ *   hash(out): qdata_hash_agg_hkey () of them, or with packed a hash of their bytes
+ *   packed(out): a column is stored (agg_key_column)
+ */
+int
+expr_batch_key_load (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, cubquery::agg_key_column * cols,
+		     unsigned int *hash, bool * packed)
+{
+  int k, len, rc;
+
+  *packed = false;
+  for (k = 0; k < plan->n_keys; k++)
+    {
+      const EB_KEY *key = &plan->keys[k];
+      const char *p = eb_key_column (plan, batch, r, k, &len);
+      cubquery::agg_key_column * col = &cols[k];
+      OR_BUF buf;
+
+      col->type = (DB_TYPE) key->type;
+      col->str = NULL;
+      if (p == NULL)
+	{
+	  col->cell.bits = 0;
+	  col->cell.is_null = true;
+	  if (!key->in_cell)
+	    {
+	      db_make_null (&col->value);
+	    }
+	  col->hash = 0;	/* as mht_valhash64 () hashes a NULL */
+	  continue;
+	}
+      if (key->in_cell)
+	{
+	  col->hash = eb_key_cell (col->type, p, &col->cell);
+	  continue;
+	}
+      if (TP_IS_CHAR_TYPE (key->type) && eb_key_string (p, len, col))
+	{
+	  col->disk = p;
+	  col->disk_size = len;
+	  col->domain = key->domain;
+	  *packed |= col->stored;
+	  /* as mht_valhash64 () hashes the string */
+	  col->hash = mht_mixhash64 (MHT2STR_COLL (col->stored ? LANG_COLL_BINARY : key->collation,
+						   (unsigned char *) col->str, col->size));
+	  continue;
+	}
+      if (key->type == DB_TYPE_NUMERIC && key->domain->precision > 0)
+	{
+	  const int size = p[0] & 0x7F;
+
+	  if (size > NUMERIC_HEADER_SIZE && size <= NUMERIC_HEADER_SIZE + DB_NUMERIC_BUF_SIZE && size <= len)
+	    {
+	      col->str = col->disk = p;
+	      col->size = size;
+	      col->disk_size = len;
+	      col->domain = key->domain;
+	      col->stored = true;
+	      *packed = true;
+	      col->hash = mht_mixhash64 (MHT2STR_COLL (LANG_COLL_BINARY, (unsigned char *) p, size));
+	      continue;
+	    }
+	}
+      col->str = NULL;
+      or_init (&buf, (char *) p, len);
+      rc = key->pr_type->data_readval (&buf, &col->value, key->domain, len, false, NULL, 0);
+      if (rc != NO_ERROR)
+	{
+	  db_make_null (&col->value);
+	  eb_key_clear (plan, cols, k);
+	  return rc;
+	}
+      col->hash = mht_valhash64 (&col->value);
+    }
+  *hash = eb_key_hash (plan, cols);
+  return NO_ERROR;
+}
+
+/*
+ * expr_batch_key_unpack () - read the stored columns of a loaded key as values
+ *   return: NO_ERROR, or the error a read raises
+ *   plan(in): the plan
+ *   cols(in/out): the key's columns
+ *   hash(out): qdata_hash_agg_hkey () of them
+ */
+int
+expr_batch_key_unpack (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * cols, unsigned int *hash)
+{
+  int k, rc;
 
   for (k = 0; k < plan->n_keys; k++)
     {
       const EB_KEY *key = &plan->keys[k];
-      const EB_LOC *loc = &locs[k];
-      const char *p;
-      int len;
+      cubquery::agg_key_column * col = &cols[k];
+      OR_BUF buf;
 
-      if (key->is_fixed)
+      if (key->in_cell || col->str == NULL || !col->stored)
 	{
-	  if (lay->bound_bits != NULL && !OR_GET_BOUND_BIT (lay->bound_bits, loc->position))
-	    {
-	      p = NULL;
-	      len = 0;
-	    }
-	  else
-	    {
-	      p = lay->fixed_base + loc->location;
-	      len = loc->size;
-	    }
+	  continue;
 	}
-      else
+      or_init (&buf, (char *) col->disk, col->disk_size);
+      col->str = NULL;
+      rc = key->pr_type->data_readval (&buf, &col->value, key->domain, col->disk_size, false, NULL, 0);
+      if (rc != NO_ERROR)
 	{
-	  int this_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location, lay->offset_size);
-	  int next_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location + 1, lay->offset_size);
-
-	  len = next_off - this_off;
-	  p = (len > 0) ? lay->var_table + this_off : NULL;
+	  db_make_null (&col->value);
+	  expr_batch_key_clear (plan, cols);
+	  return rc;
 	}
-      if (n + 1 + (int) sizeof (int) + len > cap)
-	{
-	  return -1;
-	}
-      buf[n++] = (p != NULL) ? 1 : 0;
-      memcpy (buf + n, &len, sizeof (int));
-      n += (int) sizeof (int);
-      if (p != NULL)
-	{
-	  memcpy (buf + n, p, len);
-	  n += len;
-	}
+      col->hash = mht_valhash64 (&col->value);
     }
-  return n;
+  *hash = eb_key_hash (plan, cols);
+  return NO_ERROR;
+}
+
+/*
+ * expr_batch_key_clear () - give back what a loaded key's values hold
+ *   return:
+ *   plan(in): the plan
+ *   cols(in): the key's columns
+ */
+void
+expr_batch_key_clear (const EXPR_BATCH_PLAN * plan, cubquery::agg_key_column * cols)
+{
+  eb_key_clear (plan, cols, plan->n_keys);
+}
+
+/*
+ * expr_batch_keys_need_clear () - whether a loaded key may hold memory of its own
+ *   return: true when it may
+ *   plan(in): the plan
+ */
+bool
+expr_batch_keys_need_clear (const EXPR_BATCH_PLAN * plan)
+{
+  return plan->keys_need_clear;
 }
 
 /* ---------------------------------------------------------------------------------------- */
@@ -7631,13 +7915,14 @@ expr_batch_agg_value_at (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch,
  *   function(in): its FUNC_CODE: COUNT(*), COUNT, SUM or AVG
  *   rows(in): the rows, in row order
  *   accs(in): accs[t] is the accumulator array of row t's group
+ *   cell(in): the aggregate's place in it
  *   n(in): the rows
  *   pos(in/out): the first row to take; on return n, or the SUM/AVG row whose accumulator the caller must open
  *   grown(out): grown[t] set when row t changed its accumulator's DB_VALUE size
  */
 int
 expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int node_ord, int function,
-			const int *rows, cubxasl::aggregate_accumulator * const *accs, int n, int *pos,
+			const int *rows, cubxasl::aggregate_accumulator * const *accs, int cell, int n, int *pos,
 			unsigned char *grown)
 {
   const EB_AGG *a = &plan->aggs[node_ord];
@@ -7649,9 +7934,7 @@ expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
     {
       for (; t < n; t++)
 	{
-	  cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
-
-	  acc->curr_cnt += (acc->shared_from == 0) ? 1 : 0;
+	  accs[t][cell].curr_cnt++;
 	}
       *pos = n;
       return NO_ERROR;
@@ -7660,22 +7943,7 @@ expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
     {
       for (; t < n; t++)
 	{
-	  cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
-
-	  if (acc->shared_from > 0 || EB_NULL_AT (v, rows[t]))
-	    {
-	      continue;
-	    }
-	  if (acc->curr_cnt < 1)
-	    {
-	      db_make_bigint (acc->value, 1);
-	      grown[t] = 1;
-	    }
-	  else
-	    {
-	      db_make_bigint (acc->value, db_get_bigint (acc->value) + 1);
-	    }
-	  acc->curr_cnt++;
+	  accs[t][cell].curr_cnt += EB_NULL_AT (v, rows[t]) ? 0 : 1;
 	}
       *pos = n;
       return NO_ERROR;
@@ -7687,11 +7955,10 @@ expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
   for (; t < n; t++)
     {
       int r = rows[t];
-      cubxasl::aggregate_accumulator * acc = &accs[t][node_ord];
-      SUM_ACC *sum = &acc->sum_acc;
+      SUM_ACC *sum = &accs[t][cell].sum_acc;
       bool over;
 
-      if (acc->shared_from > 0 || EB_NULL_AT (v, r))
+      if (EB_NULL_AT (v, r))
 	{
 	  continue;
 	}
@@ -7735,7 +8002,7 @@ expr_batch_agg_scatter (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, 
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_QPROC_OVERFLOW_ADDITION, 0);
 	  return ER_QPROC_OVERFLOW_ADDITION;
 	}
-      acc->curr_cnt++;
+      accs[t][cell].curr_cnt++;
     }
   *pos = n;
   return NO_ERROR;

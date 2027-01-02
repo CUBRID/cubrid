@@ -63,8 +63,6 @@ struct hentry
 {
   HENTRY_PTR act_next;		/* Next active entry on hash table */
   HENTRY_PTR act_prev;		/* Previous active entry on hash table */
-  HENTRY_PTR lru_next;		/* least recentry used list next item */
-  HENTRY_PTR lru_prev;		/* least recentry used list prev item */
   HENTRY_PTR next;		/* Next hash table entry for colisions */
   const void *key;		/* Key associated with entry */
   void *data;			/* Data associated with key entry */
@@ -82,8 +80,6 @@ struct mht_table
 				 * table. */
   HENTRY_PTR act_tail;		/* Tail of active double link list entries. Used to perform quick mappings of hash
 				 * table. */
-  HENTRY_PTR lru_head;		/* least recently used head */
-  HENTRY_PTR lru_tail;		/* least recently used tail */
   HENTRY_PTR prealloc_entries;	/* Free entries allocated for locality reasons */
   unsigned int size;		/* Better if prime number */
   unsigned int rehash_at;	/* Rehash at this num of entries */
@@ -92,7 +88,6 @@ struct mht_table
   unsigned int ncollisions;	/* Number of collisions in HT */
   HL_HEAPID heap_id;		/* Id of heap allocator */
   HL_HEAPID parent_heap_id;	/* where the table, its buckets and the chunks of heap_id come from; 0 for malloc */
-  bool build_lru_list;		/* true if LRU list must be built */
 };
 
 extern unsigned int mht_2str_pseudo_key (const void *key, int key_size);
@@ -150,7 +145,6 @@ extern int mht_rem2 (MHT_TABLE * ht, const void *key, const void *data,
 extern int mht_map (const MHT_TABLE * ht, int (*map_func) (const void *key, void *data, void *args), void *func_args);
 extern int mht_map_no_key (THREAD_ENTRY * thread_p, const MHT_TABLE * ht,
 			   int (*map_func) (THREAD_ENTRY * thread_p, void *data, void *args), void *func_args);
-extern int mht_adjust_lru_list (MHT_TABLE * ht, HENTRY_PTR hentry);
 extern unsigned int mht_count (const MHT_TABLE * ht);
 extern int mht_dump (THREAD_ENTRY * thread_p, FILE * out_fp, const MHT_TABLE * ht, const int print_id_opt,
 		     int (*print_func) (THREAD_ENTRY * thread_p, FILE * fp, const void *key, void *data, void *args),
@@ -160,7 +154,7 @@ extern int mht_dump (THREAD_ENTRY * thread_p, FILE * out_fp, const MHT_TABLE * h
  * Hash table for HASH LIST SCAN
  * In order to minimize the size of the hash entry, a hash table for HASH LIST SCAN is created separately.
  * It has the following features.
- * 1. lru, act is not used. (remove variable related to lru, act)
+ * 1. act is not used. (remove variable related to act)
  * 2. key comparison is performed in executor. (remove key of hash entry)
  * 3. Since hash size is fixed, rehashing the hash table is not necessary.
  * 4. Open addressing (linear probing) gives each distinct hash one slot;
@@ -198,7 +192,6 @@ struct mht_hls_table
   unsigned int nentries;	/* Actual number of entries */
   unsigned int ncollisions;	/* Number of collisions in HT */
   HL_HEAPID heap_id;		/* obstack (arena) for the entry payloads (tuple copy / position) */
-  bool build_lru_list;		/* true if LRU list must be built */
 };
 
 extern const void *mht_put_hls (MHT_HLS_TABLE * ht, const void *key, MHT_HLS_ENTRY * entry);

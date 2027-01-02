@@ -71,6 +71,7 @@ struct ostk_heap
   HL_HEAPID parent_heap_id;	/* where the chunks come from; 0 for malloc */
   size_t chunk_size;		/* of the next chunk; doubles up to max_chunk_size */
   size_t max_chunk_size;
+  size_t size;			/* of all chunks, with their headers */
   OSTK_CHUNK *top;
 };
 
@@ -331,6 +332,7 @@ ostk_create (HL_HEAPID parent_heap_id, int chunk_size, int max_chunk_size)
   heap->parent_heap_id = parent_heap_id;
   heap->chunk_size = (chunk_size > 0) ? MAX (chunk_size, OSTK_MIN_CHUNK_SIZE) : DEFAULT_OBSTACK_CHUNK_SIZE;
   heap->max_chunk_size = MAX (heap->chunk_size, (size_t) max_chunk_size);
+  heap->size = 0;
   heap->top = NULL;
   return (HL_HEAPID) heap;
 }
@@ -412,6 +414,19 @@ db_destroy_ostk_heap (HL_HEAPID heap_id)
 }
 
 /*
+ * db_get_ostk_heap_size () - the memory an obstack heap has taken from its parent
+ *   return: bytes
+ *   heap_id(in): memory heap identifier, or 0
+ */
+size_t
+db_get_ostk_heap_size (HL_HEAPID heap_id)
+{
+  const OSTK_HEAP *heap = (const OSTK_HEAP *) heap_id;
+
+  return (heap == NULL) ? 0 : sizeof (OSTK_HEAP) + heap->size;
+}
+
+/*
  * db_ostk_alloc () - call allocation function for the obstack heap
  *   return: allocated memory pointer, or NULL with the error set
  *   heap_id(in): memory heap identifier
@@ -450,6 +465,7 @@ db_ostk_alloc (HL_HEAPID heap_id, size_t size)
       chunk->next_pos = (char *) chunk + header_size;
       chunk->end = chunk->next_pos + data_size;
       heap->top = chunk;
+      heap->size += header_size + data_size;
       heap->chunk_size = MIN (heap->chunk_size * 2, heap->max_chunk_size);
     }
 
