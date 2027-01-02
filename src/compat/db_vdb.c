@@ -69,7 +69,6 @@
 
 #define MAX_SERVER_TIME_CACHE	60	/* secs */
 
-#define MAX_XASL_RETRIES 3	/* times an execution prepares again a statement whose XASL left the cache */
 
 #define DB_MAX_SIGNATURE_PLANS 16	/* compilations a statement handle keeps for its other bind signatures */
 
@@ -4398,6 +4397,12 @@ db_execute_and_keep_statement_local_internal (DB_SESSION * session, int stmt_ndx
 		}
 	      else
 		{
+		  if (statement->xasl_id == NULL)
+		    {
+		      /* as in do_replan_statement_internal () */
+		      statement->flag.plan_deferred = 1;
+		      statement->flag.hv_pred_plan_unpeeked = 1;
+		    }
 		  if (ER_IS_ABORTED_DUE_TO_DEADLOCK (prepare_err) || ER_IS_SERVER_DOWN_ERROR (prepare_err))
 		    {
 		      /* the transaction was aborted during the retry: report the abort, not the error that asked for the
@@ -6085,6 +6090,12 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
    * consult the cache again */
   statement->flag.recompile = save_recompile;
 
+  if (err != NO_ERROR && statement->xasl_id == NULL)
+    {
+      /* as in db_make_deferred_plan (): the next execution makes the plan, it does not take its lack for nothing to do */
+      statement->flag.plan_deferred = 1;
+      statement->flag.hv_pred_plan_unpeeked = 1;
+    }
   return err;
 }
 

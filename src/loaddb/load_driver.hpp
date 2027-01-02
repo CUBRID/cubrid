@@ -75,8 +75,17 @@ namespace cubload
       // Destructor
       ~driver ();
 
-      void initialize (class_installer *cls_installer, object_loader *obj_loader, error_handler *error_handler);
+      void initialize (class_installer *cls_installer, object_loader *obj_loader, error_handler *error_handler,
+		       cubmem::heap_id heap_id);
       bool is_initialized ();
+      cubmem::heap_id get_heap_id () const noexcept
+      {
+	return m_heap_id;
+      }
+      void set_heap_id (cubmem::heap_id heap_id) noexcept
+      {
+	m_heap_id = heap_id;
+      }
 
       void clear ();
 
@@ -96,6 +105,7 @@ namespace cubload
       bool is_stopped ();
 
     private:
+      cubmem::heap_id m_heap_id;
       scanner *m_scanner;
       class_installer *m_class_installer;
       object_loader *m_object_loader;

@@ -78,8 +78,13 @@ namespace cubload
   class session
   {
     public:
-      explicit session (load_args &args);
+      explicit session (load_args &args, cubmem::heap_id heap_id);
       ~session ();
+
+      cubmem::heap_id get_heap_id () const noexcept
+      {
+	return m_heap_id;
+      }
 
       session (session &&other) = delete; // Move c-tor: deleted
       session (const session &copy) = delete; // Copy c-tor: deleted
@@ -94,7 +99,7 @@ namespace cubload
        *    thread_ref(in): thread entry
        *    batch(in)     : a batch where content is a line starting with '%id' or '%class' from object file
        */
-      int install_class (cubthread::entry &thread_ref, const batch &batch, bool &is_ignored, std::string &cls_name);
+      int install_class (cubthread::entry &thread_ref, const batch &batch, bool &is_ignored, load_str &cls_name);
 
       /*
        * Load a batch from object file on the the server
@@ -111,9 +116,10 @@ namespace cubload
       bool wait_for_previous_batch (batch_id id);
       void notify_batch_done (batch_id id);
       void notify_batch_done_and_register_tran_end (batch_id id, int tran_index);
+      void notify_task_retired ();
       void register_tran_start (int tran_index);
 
-      void on_error (std::string &err_msg);
+      void on_error (load_str &err_msg);
 
       void fail (bool has_lock = false);
       bool is_failed ();
@@ -163,14 +169,16 @@ namespace cubload
       template<typename T>
       void update_atomic_value_with_max (std::atomic<T> &atomic_val, T new_max);
 
+      cubmem::heap_id m_heap_id;
       std::mutex m_mutex;
       std::condition_variable m_cond_var;
-      std::set<int> m_tran_indexes;
+      load_set<int> m_tran_indexes;
 
       load_args m_args;
       batch_id m_last_batch_id;
       std::atomic<batch_id> m_max_batch_id;
       std::atomic<size_t> m_active_task_count;    // note: all decrements need to be protected by mutex
+      std::atomic<size_t> m_unretired_task_count; // waits until load_task::retire () deletes the task
 
       class_registry m_class_registry;
 
@@ -178,7 +186,7 @@ namespace cubload
 
       stats m_stats; // load db stats
       bool m_is_failed;
-      std::vector<stats> m_collected_stats;
+      load_vec<stats> m_collected_stats;
 
       driver *m_driver;
 
@@ -187,7 +195,7 @@ namespace cubload
       std::shared_ptr<internal_lob_load_ring> m_lob_ring;	// ring of the batch whose Internal LOB payloads are arriving
       batch_id m_lob_batch_id;
       INT64 m_lob_slot_count;
-      std::unordered_map<int, internal_lob_load_slot_table *> m_lob_slot_tables;	// worker tran index -> payloads it wrote
+      load_umap<int, internal_lob_load_slot_table *> m_lob_slot_tables;	// worker tran index -> payloads it wrote
 
   };
 
@@ -205,7 +213,7 @@ namespace cubload
   {
     if (get_args ().verbose)
       {
-	std::string log_msg = error_handler::format_log_msg (msg_id, std::forward<Args> (args)...);
+	load_str log_msg = error_handler::format_log_msg (msg_id, std::forward<Args> (args)...);
 
 	std::unique_lock<std::mutex> ulock (m_mutex);
 

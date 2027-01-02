@@ -22,6 +22,9 @@
 #include "lock_free.h"
 #include "lockfree_hashmap.hpp"
 #include "lockfree_transaction_system.hpp"
+#if defined (SERVER_MODE)
+#include "memory_segment.h"
+#endif
 
 #include <atomic>
 #include <chrono>
@@ -37,6 +40,26 @@ using namespace lockfree;
 
 namespace test_lockfree
 {
+  static inline std::uintptr_t
+  test_lf_heap_id (void)
+  {
+#if defined (SERVER_MODE)
+    return shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE);
+#else
+    return 0;
+#endif
+  }
+
+  static inline int
+  test_lf_tran_system_init (LF_TRAN_SYSTEM *sys, int max_threads)
+  {
+#if defined (SERVER_MODE)
+    return lf_tran_system_init_on_heap (sys, max_threads, shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE));
+#else
+    return lf_tran_system_init (sys, max_threads);
+#endif
+  }
+
   using dummy_int_hashmap = hashmap<int, int>;    // for compile
 
   // A per-thread xorshift, because the two generators this file used before cost more than everything they were
@@ -1010,7 +1033,7 @@ namespace test_lockfree
       {
 	// note: reserve () only sizes the buffer, it does not create the elements. assigning through
 	// all_threads[i] wrote past the end and left join () below walking uninitialized threads.
-	all_threads.emplace_back (f, std::ref (tres), std::ref (hash), std::ref (tran_array[i]), args...);
+	all_threads.emplace_back (with_error_context (f), std::ref (tres), std::ref (hash), std::ref (tran_array[i]), args...);
       }
     for (size_t i = 0; i < count; i++)
       {
@@ -1025,7 +1048,7 @@ namespace test_lockfree
       size_t hash_size, F &&f, Args &&...args)
   {
     lf_tran_system l_transys;
-    lf_tran_system_init (&l_transys, (int) thread_count);
+    test_lf_tran_system_init (&l_transys, (int) thread_count);
 
     std::vector<lf_tran_entry *> l_tran_ents;
     for (size_t i = 0; i < thread_count; ++i)
@@ -1054,7 +1077,7 @@ namespace test_lockfree
   hash_tester<my_hashmap, tran::index>::build_hash_and_test (test_result &tres, size_t thread_count, size_t hash_size,
       F &&f, Args &&...args)
   {
-    tran::system l_transys { thread_count };
+    tran::system l_transys { thread_count, test_lf_heap_id () };
 
     std::vector<tran::index> l_indexes;
     for (size_t i = 0; i < thread_count; i++)
@@ -1336,7 +1359,7 @@ namespace test_lockfree
     int err = 0;
 
     {
-      tran::system transys { 1 };
+      tran::system transys { 1, test_lf_heap_id () };
       tran::index tran_index = transys.assign_index ();
       my_hashmap hash;
       init_hashmap (transys, HASH_SIZE, hash);
@@ -1346,7 +1369,7 @@ namespace test_lockfree
     }
     {
       lf_tran_system transys;
-      lf_tran_system_init (&transys, 1);
+      test_lf_tran_system_init (&transys, 1);
       lf_tran_entry *tran_entry = lf_tran_request_entry (&transys);
       my_lf_hash_table hash;
       init_lf_hash_table (transys, (int) HASH_SIZE, hash);

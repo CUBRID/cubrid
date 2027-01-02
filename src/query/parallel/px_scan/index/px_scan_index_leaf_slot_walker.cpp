@@ -68,14 +68,14 @@ namespace parallel_index_scan
       m_slot_key_valid (false),
       m_slot_clear_key (false),
       m_key_values_ready (false),
-      m_ahead (),
+      m_ahead (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
       m_ahead_head (0),
       m_ahead_last (),
       m_ahead_slot (0),
       m_ahead_end (false),
       m_ahead_skipped_keys (0),
       m_ahead_interrupted (false),
-      m_chains (),
+      m_chains (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
       m_chain_head (0),
       m_unit_open (false),
       m_unit_next_oid (0),
@@ -104,11 +104,24 @@ namespace parallel_index_scan
 
     /* m_btid_int set lazily on first set_page / from FSM late-joiner entry. */
     m_btid_int = nullptr;
+
+    if (m_ahead.empty () && m_chains.empty ()
+	&& vd != nullptr && vd->xasl_state != nullptr && vd->xasl_state->qctx != nullptr)
+      {
+	const cubmem::heap_id hid = cubmem::qctx_heap_id (vd->xasl_state->qctx, SHMEM_ID_QUERY_MGR);
+	cubmem::vector<ahead_key> (hid).swap (m_ahead);
+	cubmem::vector<chain_key> (hid).swap (m_chains);
+      }
   }
 
   void
   leaf_slot_walker::unwire ()
   {
+    if (m_ahead.empty () && m_chains.empty ())
+      {
+	cubmem::vector<ahead_key> (cubmem::heap_id_of (m_ahead.get_allocator ())).swap (m_ahead);
+	cubmem::vector<chain_key> (cubmem::heap_id_of (m_chains.get_allocator ())).swap (m_chains);
+      }
     m_scan_id = nullptr;
     m_vd = nullptr;
     m_btid_int = nullptr;

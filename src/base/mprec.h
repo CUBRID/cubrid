@@ -333,6 +333,7 @@ extern "C"
 
     struct _Jv_Bigint **_freelist;
     int _max_k;
+    void *_workmem_heap;
   };
 
 

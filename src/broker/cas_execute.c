@@ -496,11 +496,12 @@ ux_set_session_id (const SESSION_ID session_id)
   db_set_session_id (session_id);
 }
 
-int
-ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_err_msg)
+static int
+ux_database_connect_internal (char *db_name, char *db_user, char *db_passwd, char **db_err_msg, bool allow_retry)
 {
   int err_code, client_type;
   char *p = NULL;
+  char *saved_err_msg = NULL;
   const char *host_connected = NULL;
 
   as_info->force_reconnect = false;
@@ -623,16 +624,19 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
     }
   else
     {
-      int err_code;
       /* Already connected to a database, make sure to clear errors from previous clients */
       er_clear ();
 
       err_code = au_login (db_user, db_passwd, true);
       if (err_code < 0)
 	{
+	  if (!allow_retry)
+	    {
+	      goto shutdown_connect_error;
+	    }
 	  ux_database_shutdown_for_reconnect ();
 
-	  return ux_database_connect (db_name, db_user, db_passwd, db_err_msg);
+	  return ux_database_connect_internal (db_name, db_user, db_passwd, db_err_msg, false);
 	}
 
       /* the server switches the session to db_user here; if it refuses, reconnect as the
@@ -640,9 +644,13 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
       err_code = db_find_or_create_session (db_user, program_name);
       if (err_code < 0)
 	{
+	  if (!allow_retry)
+	    {
+	      goto shutdown_connect_error;
+	    }
 	  ux_database_shutdown_for_reconnect ();
 
-	  return ux_database_connect (db_name, db_user, db_passwd, db_err_msg);
+	  return ux_database_connect_internal (db_name, db_user, db_passwd, db_err_msg, false);
 	}
 
       strncpy (database_user, db_user, sizeof (database_user) - 1);
@@ -655,19 +663,44 @@ ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_er
    * ux_set_default_setting () for a shard CAS. */
   return 0;
 
-connect_error:
+shutdown_connect_error:
+  /* db_shutdown () calls er_final (ER_ALL_FINAL), so save the message before closing. */
   p = (char *) db_error_string (1);
-  if (p == NULL)
+  if (p != NULL)
     {
-      p = (char *) "";
+      saved_err_msg = strdup (p);
+    }
+  ux_database_shutdown_for_reconnect ();
+
+connect_error:
+  if (saved_err_msg != NULL)
+    {
+      p = saved_err_msg;
+    }
+  else
+    {
+      p = (char *) db_error_string (1);
+      if (p == NULL)
+	{
+	  p = (char *) "";
+	}
     }
 
   if (db_err_msg)
     {
-      *db_err_msg = strdup (p);
+      *db_err_msg = (saved_err_msg != NULL) ? saved_err_msg : strdup (p);
+      saved_err_msg = NULL;
     }
 
-  return ERROR_INFO_SET_WITH_MSG (err_code, DBMS_ERROR_INDICATOR, p);
+  err_code = ERROR_INFO_SET_WITH_MSG (err_code, DBMS_ERROR_INDICATOR, p);
+  free (saved_err_msg);
+  return err_code;
+}
+
+int
+ux_database_connect (char *db_name, char *db_user, char *db_passwd, char **db_err_msg)
+{
+  return ux_database_connect_internal (db_name, db_user, db_passwd, db_err_msg, true);
 }
 
 /* a statement that may change the database (not a query) was executed in the current request; see

@@ -21,14 +21,31 @@
 #include "porting.h"
 
 #include <algorithm>
+#include <utility>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
+// Other transactions read the names of a client without a lock (lock timeout, deadlock, tranlist, lockdb). The first
+// name of a field takes the room for each later one, so that none of them frees the block under a reader. The room is
+// zeroed and its last byte stays 0: a reader finds an end also while a name is written, but can see parts of two names.
+// shortcut: a program name over NAME_ROOM_MAX takes a block of its own, as killtran compares the whole name.
+static const size_t NAME_ROOM_MAX = 256;
+
 static void
-string_ncopy (std::string &dest, const char *src, size_t max_size)
+string_ncopy (cubmem::string &dest, const char *src, size_t max_size)
 {
   const char *copyupto = std::find (src, src + max_size, 0);  // find terminator
-  dest.assign (src, copyupto);
+  const size_t length = static_cast<size_t> (copyupto - src);
+  const size_t room = std::min (max_size, NAME_ROOM_MAX);
+
+  if (length > 0 && length <= room && dest.capacity () < room)
+    {
+      cubmem::string first_name (dest.get_heap_id (), room, '\0');
+      first_name.assign (src, length);
+      dest = std::move (first_name);
+      return;
+    }
+  dest.assign (src, length);
 }
 
 const char *
@@ -36,12 +53,12 @@ clientids::UNKNOWN_ID = "(unknown)";
 
 clientids::clientids ()
   : client_type (DB_CLIENT_TYPE_UNKNOWN)
-  , client_info {}
-  , db_user {}
-  , program_name {}
-  , login_name {}
-  , host_name {}
-  , client_ip_addr {}
+  , client_info (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
+  , db_user (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
+  , program_name (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
+  , login_name (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
+  , host_name (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
+  , client_ip_addr (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
   , process_id (0)
 {
 }
@@ -172,7 +189,7 @@ void
 clientids::set_system_internal_with_user (const char *db_user_arg)
 {
   set_system_internal ();
-  db_user = db_user_arg;
+  set_user (db_user_arg);
 }
 
 void
@@ -222,7 +239,7 @@ clientids::unpack (cubpacking::unpacker &deserializator)
 
 boot_client_credential::boot_client_credential ()
   : clientids ()
-  , db_name {}
+  , db_name (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE))
   , preferred_hosts (NULL)
   , connect_order (0)
 {

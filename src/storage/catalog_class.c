@@ -47,6 +47,7 @@
 #include "storage_common.h"
 #include "heap_oos.hpp"
 #include "heap_pending_record.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -198,7 +199,7 @@ catcls_allocate_entry (THREAD_ENTRY * thread_p)
     }
   else
     {
-      entry_p = (CATCLS_ENTRY *) malloc (sizeof (CATCLS_ENTRY));
+      entry_p = (CATCLS_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, sizeof (CATCLS_ENTRY));
       if (entry_p == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (CATCLS_ENTRY));
@@ -254,7 +255,9 @@ catcls_initialize_class_oid_to_oid_hash_table (THREAD_ENTRY * thread_p, int num_
       return ER_FAILED;
     }
 
-  catcls_Class_oid_to_oid_hash_table = mht_create ("Class OID to OID", num_entry, oid_hash, oid_compare_equals);
+  catcls_Class_oid_to_oid_hash_table =
+    mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_CATALOG_REPR), "Class OID to OID", num_entry, oid_hash,
+			oid_compare_equals);
 
   if (catcls_Class_oid_to_oid_hash_table == NULL)
     {
@@ -291,7 +294,7 @@ catcls_finalize_class_oid_to_oid_hash_table (THREAD_ENTRY * thread_p)
   for (entry_p = catcls_Free_entry_list; entry_p; entry_p = next_p)
     {
       next_p = entry_p->next;
-      free_and_init (entry_p);
+      shmem_free_and_init (entry_p);
     }
   catcls_Free_entry_list = NULL;
   catcls_Class_oid_to_oid_hash_table = NULL;
@@ -762,7 +765,7 @@ catcls_convert_class_oid_to_oid (THREAD_ENTRY * thread_p, DB_VALUE * oid_val_p)
 
       if (catcls_find_oid_by_class_name (thread_p, name_p, oid_p) != NO_ERROR)
 	{
-	  free_and_init (name_p);
+	  shmem_free_and_init (name_p);
 
 	  assert (er_errid () != NO_ERROR);
 	  return er_errid ();
@@ -795,7 +798,7 @@ catcls_convert_class_oid_to_oid (THREAD_ENTRY * thread_p, DB_VALUE * oid_val_p)
 
   if (name_p)
     {
-      free_and_init (name_p);
+      shmem_free_and_init (name_p);
     }
 
   return NO_ERROR;

@@ -58,6 +58,7 @@
 #include "error_manager.h"
 #include "connection_globals.h"
 #include "memory_alloc.h"
+#include "memory_segment.h"
 #include "environment_variable.h"
 #include "system_parameter.h"
 #include "boot_sr.h"
@@ -800,7 +801,7 @@ alloc_vector_buffer (void)
   if (css_Vector_buffer == NULL)
     {
       r = pthread_cond_init (&css_Vector_buffer_cond, NULL);
-      css_Vector_buffer = (char *) malloc (CSS_NUM_INTERNAL_VECTOR_BUF * CSS_VECTOR_SIZE);
+      css_Vector_buffer = (char *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, CSS_NUM_INTERNAL_VECTOR_BUF * CSS_VECTOR_SIZE);
 
       if (css_Vector_buffer == NULL)
 	{
@@ -2037,8 +2038,8 @@ css_free_ip_info (IP_INFO *ip_info)
 {
   if (ip_info)
     {
-      free_and_init (ip_info->address_list);
-      free (ip_info);
+      shmem_free_and_init (ip_info->address_list);
+      shmem_free (ip_info);
     }
 
   return NO_ERROR;
@@ -2070,7 +2071,7 @@ css_read_ip_info (IP_INFO **out_ip_info, char *filename)
 
   is_current_db_section = false;
 
-  ip_info = (IP_INFO *) malloc (sizeof (IP_INFO));
+  ip_info = (IP_INFO *) shmem_alloc_unlimited (SHMEM_ID_CONN_TABLE, sizeof (IP_INFO));
   if (ip_info == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (IP_INFO));
@@ -2080,7 +2081,7 @@ css_read_ip_info (IP_INFO **out_ip_info, char *filename)
 
   ip_info->num_list = 0;
   ip_address_list_buffer_size = INITIAL_IP_NUM * IP_BYTE_COUNT;
-  ip_info->address_list = (unsigned char *) malloc (ip_address_list_buffer_size);
+  ip_info->address_list = (unsigned char *) shmem_alloc_unlimited (SHMEM_ID_CONN_TABLE, ip_address_list_buffer_size);
 
   if (ip_info->address_list == NULL)
     {
@@ -2138,13 +2139,15 @@ css_read_ip_info (IP_INFO **out_ip_info, char *filename)
       if (address_index >= ip_address_list_buffer_size)
 	{
 	  ip_address_list_buffer_size *= 2;
-	  ip_info->address_list = (unsigned char *) realloc (ip_info->address_list, ip_address_list_buffer_size);
-	  if (ip_info->address_list == NULL)
+	  unsigned char *new_list = (unsigned char *) shmem_realloc_unlimited (SHMEM_ID_CONN_TABLE, ip_info->address_list,
+				    ip_address_list_buffer_size);
+	  if (new_list == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 		      (size_t) ip_address_list_buffer_size);
 	      goto error;
 	    }
+	  ip_info->address_list = new_list;
 	}
 
       for (i = 0; i < 4; i++)
@@ -2342,7 +2345,8 @@ css_user_access_status_start_scan (THREAD_ENTRY *thread_p, int type, DB_VALUE **
 #if defined(SERVER_MODE)
   num_user = css_Num_access_user;
 
-  access_status_array = (LAST_ACCESS_STATUS **) malloc (sizeof (LAST_ACCESS_STATUS *) * num_user);
+  access_status_array = (LAST_ACCESS_STATUS **) db_private_alloc (thread_p,
+			sizeof (LAST_ACCESS_STATUS *) * num_user);
   if (access_status_array == NULL)
     {
       showstmt_free_array_context (thread_p, ctx);
@@ -2391,7 +2395,7 @@ css_user_access_status_start_scan (THREAD_ENTRY *thread_p, int type, DB_VALUE **
 
   if (access_status_array != NULL)
     {
-      free_and_init (access_status_array);
+      db_private_free_and_init (thread_p, access_status_array);
     }
 
   *ptr = ctx;
@@ -2406,7 +2410,7 @@ error:
 
   if (access_status_array != NULL)
     {
-      free_and_init (access_status_array);
+      db_private_free_and_init (thread_p, access_status_array);
     }
 
   return error;

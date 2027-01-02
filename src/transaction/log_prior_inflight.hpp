@@ -138,24 +138,26 @@ class log_prior_need
     int m_chunks[CLASSES] = {};
 };
 
-/* Sets chunks aside for the records of a commit while the transaction can still roll back. This thread takes them when the
- * system has no memory for another chunk; log_prior_reserve_record () does it for one large record. false with an error
- * set, and nothing set aside, when it has none now. keep_one leaves a single chunk of the common size with the
+/* Sets chunks aside for the records of a commit while the transaction can still roll back. This thread takes them before
+ * it asks for another chunk; log_prior_reserve_record () does it for one large record. false with an error set, and
+ * nothing set aside, when it has none now. keep_one leaves a single chunk of the common size with the
  * thread, so that a short commit does not visit the pool. */
 bool log_prior_reserve (THREAD_ENTRY *thread_p, const log_prior_need &need);
 void log_prior_release_reserve (THREAD_ENTRY *thread_p, bool keep_one);
 
 /* Memory of one owner in chunks of the same pool, given back as a whole. NULL with an error set without memory. */
-char *log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size);
+char *log_prior_chunk_list_alloc (log_prior_chunk *&list, size_t size, bool bypass_limit = false);
 void log_prior_chunk_list_free (log_prior_chunk *&list);
 
 /* The thread cuts no more nodes from its open chunk, if it has one. */
 void log_prior_chunk_close (log_prior_chunk *&chunk);
 
-/* Once a second: unmaps the free chunks that no thread needed since the last call, all of them near the memory limit. */
+/* Unmaps the free chunks that no thread needed since the last call, all of them near the memory limit. */
 void log_prior_pool_trim ();
+void log_prior_pool_trim_trylock ();
 
 /* Bytes of the chunks in use, and of the free ones. */
 size_t log_prior_pool_get_bytes (size_t &free_bytes);
+size_t log_prior_pool_get_mapped_bytes_relaxed ();
 
 #endif // !_LOG_PRIOR_INFLIGHT_HPP_

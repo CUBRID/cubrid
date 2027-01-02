@@ -23,12 +23,18 @@
 #ifndef _THREAD_TASK_HPP_
 #define _THREAD_TASK_HPP_
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <thread>
 
 #include <cassert>
+
+#if defined (SERVER_MODE)
+#include "memory_segment.h"
+#endif
 
 namespace cubthread
 {
@@ -83,6 +89,39 @@ namespace cubthread
 
       // abstract class requires virtual destructor
       virtual ~task (void) = default;
+
+#if defined (SERVER_MODE)
+      static void operator delete (void *ptr) noexcept
+      {
+	if (ptr != nullptr && !memseg_try_free (ptr))
+	  {
+	    ::operator delete (ptr);
+	  }
+      }
+      static void operator delete (void *ptr, std::size_t) noexcept
+      {
+	if (ptr != nullptr && !memseg_try_free (ptr))
+	  {
+	    ::operator delete (ptr);
+	  }
+      }
+#if __cpp_aligned_new
+      static void operator delete (void *ptr, std::align_val_t align) noexcept
+      {
+	if (ptr != nullptr && !memseg_try_free (ptr))
+	  {
+	    ::operator delete (ptr, align);
+	  }
+      }
+      static void operator delete (void *ptr, std::size_t, std::align_val_t align) noexcept
+      {
+	if (ptr != nullptr && !memseg_try_free (ptr))
+	  {
+	    ::operator delete (ptr, align);
+	  }
+      }
+#endif
+#endif
 
       // virtual functions to be implemented by inheritors
       virtual void execute (context_type &) = 0;
@@ -145,6 +184,39 @@ namespace cubthread
     public:
       task (void) = default;
       virtual ~task (void) = default;
+
+#if defined (SERVER_MODE)
+      static void operator delete (void *ptr) noexcept
+      {
+	if (ptr != nullptr && !memseg_try_free (ptr))
+	  {
+	    ::operator delete (ptr);
+	  }
+      }
+      static void operator delete (void *ptr, std::size_t) noexcept
+      {
+	if (ptr != nullptr && !memseg_try_free (ptr))
+	  {
+	    ::operator delete (ptr);
+	  }
+      }
+#if __cpp_aligned_new
+      static void operator delete (void *ptr, std::align_val_t align) noexcept
+      {
+	if (ptr != nullptr && !memseg_try_free (ptr))
+	  {
+	    ::operator delete (ptr, align);
+	  }
+      }
+      static void operator delete (void *ptr, std::size_t, std::align_val_t align) noexcept
+      {
+	if (ptr != nullptr && !memseg_try_free (ptr))
+	  {
+	    ::operator delete (ptr, align);
+	  }
+      }
+#endif
+#endif
 
       virtual void execute (void) = 0;
       virtual void retire (void)

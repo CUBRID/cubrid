@@ -259,6 +259,9 @@ set_server_error (int error)
 	case ER_LOG_2PC_PREPARED_ONLY_END:
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, server_error, 0);
 	  return server_error;
+	case ER_OUT_OF_VIRTUAL_MEMORY:
+	  /* Keep the server's message (size and shared_memory_limit reason) without disconnecting. */
+	  return server_error;
 	}
       [[fallthrough]];
     default:
@@ -2044,6 +2047,11 @@ net_client_request_method_callback (int request, char *argbuf, int argsize, char
 		  }
 		*replydata_ptr = replydata;
 		*replydatasize_ptr = replydata_size;
+	      }
+	    else if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	      {
+		/* the server has sent the reason why it has no data */
+		return ER_OUT_OF_VIRTUAL_MEMORY;
 	      }
 	    else
 	      {

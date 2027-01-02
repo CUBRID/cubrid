@@ -27,6 +27,7 @@
 
 #include "packer.hpp"
 #include "packable_object.hpp"
+#include "sp_constants.hpp"
 
 namespace cubmethod
 {
@@ -63,7 +64,7 @@ namespace cubmethod
       bool has_error ();
       void clear ();
       int get_error ();
-      std::string get_error_msg ();
+      pl_str get_error_msg ();
 
       void set_error (int number, const char *msg, const char *file, int line);
 
@@ -73,12 +74,12 @@ namespace cubmethod
 
     private:
       int err_id;
-      std::string err_string;
-      std::string err_file;
+      pl_str err_string { pl_heap_id () };
+      pl_str err_file { pl_heap_id () };
       int err_line;
   };
 
-  void handle_method_error (int err_id, const std::string &err_msg);
+  void handle_method_error (int err_id, const pl_str &err_msg);
 }
 
 #endif

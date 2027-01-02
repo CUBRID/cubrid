@@ -113,6 +113,10 @@
 #include "flashback.h"
 #include "system_metadata_version.h"
 #include "fault_injection.h"
+#if defined (SERVER_MODE)
+#include <stdarg.h>
+#include "memory_segment.h"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -297,6 +301,10 @@ static ARV_LOG_PAGE_INFO_TABLE logpb_Arv_page_info_table;
 
 static bool logpb_Initialized = false;
 static bool logpb_Logging = false;
+static LOG_INFO_CHKPT_TRANS *logpb_chkpt_trans_buf = NULL;
+static int logpb_chkpt_trans_cap = 0;
+static LOG_INFO_CHKPT_SYSOP *logpb_chkpt_topops_buf = NULL;
+static int logpb_chkpt_topops_cap = 0;
 
 /*
  * Functions
@@ -602,7 +610,7 @@ logpb_initialize_pool (THREAD_ENTRY * thread_p)
 
   /* allocate a pointer array to point to each buffer */
   size = ((size_t) log_Pb.num_buffers * sizeof (*log_Pb.buffers));
-  log_Pb.buffers = (LOG_BUFFER *) malloc (size);
+  log_Pb.buffers = (LOG_BUFFER *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, size);
   if (log_Pb.buffers == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
@@ -610,10 +618,10 @@ logpb_initialize_pool (THREAD_ENTRY * thread_p)
     }
 
   size = ((size_t) log_Pb.num_buffers * (LOG_PAGESIZE));
-  log_Pb.pages_area = (LOG_PAGE *) malloc (size);
+  log_Pb.pages_area = (LOG_PAGE *) shmem_alloc_unlimited (SHMEM_ID_LOG_BUFFER, size);
   if (log_Pb.pages_area == NULL)
     {
-      free_and_init (log_Pb.buffers);
+      shmem_free_and_init (log_Pb.buffers);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
@@ -627,11 +635,11 @@ logpb_initialize_pool (THREAD_ENTRY * thread_p)
     }
 
   size = LOG_PAGESIZE;
-  log_Pb.header_page = (LOG_PAGE *) malloc (size);
+  log_Pb.header_page = (LOG_PAGE *) shmem_alloc_unlimited (SHMEM_ID_LOG_BUFFER, size);
   if (log_Pb.header_page == NULL)
     {
-      free_and_init (log_Pb.buffers);
-      free_and_init (log_Pb.pages_area);
+      shmem_free_and_init (log_Pb.buffers);
+      shmem_free_and_init (log_Pb.pages_area);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, size);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
@@ -678,6 +686,28 @@ logpb_initialize_pool (THREAD_ENTRY * thread_p)
 
   pthread_cond_init (&writer_info->flush_end_cond, NULL);
   pthread_mutex_init (&writer_info->flush_end_mutex, NULL);
+
+  size = (size_t) MAX (log_Gl.trantable.num_total_indices, 1) * sizeof (*logpb_chkpt_trans_buf);
+  logpb_chkpt_trans_cap = MAX (log_Gl.trantable.num_total_indices, 1);
+  logpb_chkpt_trans_buf = (LOG_INFO_CHKPT_TRANS *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, size);
+  if (logpb_chkpt_trans_buf == NULL)
+    {
+      logpb_chkpt_trans_cap = 0;
+      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto error;
+    }
+  size = (size_t) logpb_chkpt_trans_cap *sizeof (*logpb_chkpt_topops_buf);
+  logpb_chkpt_topops_cap = logpb_chkpt_trans_cap;
+  logpb_chkpt_topops_buf = (LOG_INFO_CHKPT_SYSOP *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, size);
+  if (logpb_chkpt_topops_buf == NULL)
+    {
+      logpb_chkpt_topops_cap = 0;
+      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      goto error;
+    }
+#if defined (SERVER_MODE)
+  logwr_init_spare_logpg_area ();
+#endif /* SERVER_MODE */
 
   writer_info->is_init = true;
 
@@ -731,9 +761,9 @@ logpb_finalize_pool (THREAD_ENTRY * thread_p)
     }
 #endif /* CUBRID_DEBUG */
 
-  free_and_init (log_Pb.buffers);
-  free_and_init (log_Pb.pages_area);
-  free_and_init (log_Pb.header_page);
+  shmem_free_and_init (log_Pb.buffers);
+  shmem_free_and_init (log_Pb.pages_area);
+  shmem_free_and_init (log_Pb.header_page);
   log_Pb.num_buffers = 0;
   logpb_Initialized = false;
   logpb_finalize_flush_info ();
@@ -744,6 +774,19 @@ logpb_finalize_pool (THREAD_ENTRY * thread_p)
   pthread_cond_destroy (&log_Gl.group_commit_info.gc_cond);
 
   logpb_finalize_writer_info ();
+#if defined (SERVER_MODE)
+  logwr_finalize_spare_logpg_area ();
+#endif /* SERVER_MODE */
+  if (logpb_chkpt_trans_buf != NULL)
+    {
+      shmem_free_and_init (logpb_chkpt_trans_buf);
+      logpb_chkpt_trans_cap = 0;
+    }
+  if (logpb_chkpt_topops_buf != NULL)
+    {
+      shmem_free_and_init (logpb_chkpt_topops_buf);
+      logpb_chkpt_topops_cap = 0;
+    }
 
   log_append_final_zip ();
 }
@@ -1735,7 +1778,7 @@ logpb_flush_header (THREAD_ENTRY * thread_p)
 
       /* This is just a safe guard. log_initialize frees log_Gl.loghdr_pgptr when it fails. It can only happen when
        * deletedb or emergency utilities fail to initialize log. */
-      log_Gl.loghdr_pgptr = (LOG_PAGE *) malloc (LOG_PAGESIZE);
+      log_Gl.loghdr_pgptr = (LOG_PAGE *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, LOG_PAGESIZE);
       if (log_Gl.loghdr_pgptr == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) LOG_PAGESIZE);
@@ -5478,7 +5521,7 @@ logpb_set_unavailable_archive (THREAD_ENTRY * thread_p, int arv_num)
   if (log_Gl.archive.unav_archives == NULL)
     {
       size = sizeof (*log_Gl.archive.unav_archives) * 10;
-      ptr = (int *) malloc (size);
+      ptr = (int *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, size);
       if (ptr == NULL)
 	{
 	  return;
@@ -5492,7 +5535,7 @@ logpb_set_unavailable_archive (THREAD_ENTRY * thread_p, int arv_num)
       if ((log_Gl.archive.next_unav + 1) >= log_Gl.archive.max_unav)
 	{
 	  size = (sizeof (*log_Gl.archive.unav_archives) * (log_Gl.archive.max_unav + 10));
-	  ptr = (int *) realloc (log_Gl.archive.unav_archives, size);
+	  ptr = (int *) shmem_realloc_unlimited (SHMEM_ID_LOG_MGR, log_Gl.archive.unav_archives, size);
 	  if (ptr == NULL)
 	    {
 	      return;
@@ -5545,7 +5588,7 @@ logpb_decache_archive_info (THREAD_ENTRY * thread_p)
 
   if (log_Gl.archive.unav_archives != NULL)
     {
-      free_and_init (log_Gl.archive.unav_archives);
+      shmem_free_and_init (log_Gl.archive.unav_archives);
       log_Gl.archive.max_unav = 0;
       log_Gl.archive.next_unav = 0;
     }
@@ -7453,20 +7496,24 @@ logpb_checkpoint_topops (THREAD_ENTRY * thread_p, LOG_INFO_CHKPT_SYSOP * &chkpt_
        *       however, setting tdes->rcv.sysop_start_postpone_lsa is protected by
        *       log_Gl.prior_info.prior_lsa_mutex. so we check this instead of state.
        */
-      if (ntops >= tmp_chkpt.ntops)
+      if (ntops >= logpb_chkpt_topops_cap)
 	{
-	  tmp_chkpt.ntops += log_Gl.trantable.num_assigned_indices;
-	  length_all_tops = sizeof (*chkpt_topops) * tmp_chkpt.ntops;
-	  LOG_INFO_CHKPT_SYSOP *ptr = (LOG_INFO_CHKPT_SYSOP *) realloc (chkpt_topops, length_all_tops);
+	  int new_cap = logpb_chkpt_topops_cap + MAX (log_Gl.trantable.num_assigned_indices, 1);
+	  size_t new_size = sizeof (*chkpt_topops) * (size_t) new_cap;
+	  LOG_INFO_CHKPT_SYSOP *ptr =
+	    (LOG_INFO_CHKPT_SYSOP *) shmem_realloc_unlimited (SHMEM_ID_LOG_MGR, logpb_chkpt_topops_buf, new_size);
 	  if (ptr == NULL)
 	    {
-	      free_and_init (chkpt_trans);
 	      log_Gl.prior_info.prior_lsa_mutex.unlock ();
 	      TR_TABLE_CS_EXIT (thread_p);
 	      return ER_FAILED;
 	    }
+	  logpb_chkpt_topops_buf = ptr;
+	  logpb_chkpt_topops_cap = new_cap;
 	  chkpt_topops = ptr;
 	}
+      tmp_chkpt.ntops = logpb_chkpt_topops_cap;
+      length_all_tops = sizeof (*chkpt_topops) * (size_t) tmp_chkpt.ntops;
 
       LOG_INFO_CHKPT_SYSOP *chkpt_topop = &chkpt_topops[ntops];
       chkpt_topop->trid = tdes->trid;
@@ -7659,16 +7706,24 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 
   TR_TABLE_CS_ENTER (thread_p);
 
-  /* allocate memory space for the transaction descriptors */
+  /* allocate or reuse pre-allocated buffer for the transaction descriptors */
   tmp_chkpt.ntrans = log_Gl.trantable.num_assigned_indices;
   length_all_chkpt_trans = sizeof (*chkpt_trans) * tmp_chkpt.ntrans;
 
-  chkpt_trans = (LOG_INFO_CHKPT_TRANS *) malloc (length_all_chkpt_trans);
-  if (chkpt_trans == NULL)
+  if (tmp_chkpt.ntrans > logpb_chkpt_trans_cap)
     {
-      TR_TABLE_CS_EXIT (thread_p);
-      goto error_cannot_chkpt;
+      LOG_INFO_CHKPT_TRANS *ptr =
+	(LOG_INFO_CHKPT_TRANS *) shmem_realloc_unlimited (SHMEM_ID_LOG_MGR, logpb_chkpt_trans_buf,
+							  (size_t) length_all_chkpt_trans);
+      if (ptr == NULL)
+	{
+	  TR_TABLE_CS_EXIT (thread_p);
+	  goto error_cannot_chkpt;
+	}
+      logpb_chkpt_trans_buf = ptr;
+      logpb_chkpt_trans_cap = tmp_chkpt.ntrans;
     }
+  chkpt_trans = logpb_chkpt_trans_buf;
 
   log_Gl.prior_info.prior_lsa_mutex.lock ();
 
@@ -7721,19 +7776,27 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
    */
 
   chkpt_topops = NULL;
-  if (ntops > 0)
+  tmp_chkpt.ntops = (ntops > 0) ? log_Gl.trantable.num_assigned_indices : 1;
+  length_all_tops = sizeof (*chkpt_topops) * (size_t) tmp_chkpt.ntops;
+  if (tmp_chkpt.ntops > logpb_chkpt_topops_cap)
     {
-      tmp_chkpt.ntops = log_Gl.trantable.num_assigned_indices;
-      length_all_tops = sizeof (*chkpt_topops) * tmp_chkpt.ntops;
-      chkpt_topops = (LOG_INFO_CHKPT_SYSOP *) malloc (length_all_tops);
-      if (chkpt_topops == NULL)
+      LOG_INFO_CHKPT_SYSOP *ptr =
+	(LOG_INFO_CHKPT_SYSOP *) shmem_realloc_unlimited (SHMEM_ID_LOG_MGR, logpb_chkpt_topops_buf, length_all_tops);
+      if (ptr == NULL)
 	{
-	  free_and_init (chkpt_trans);
 	  log_Gl.prior_info.prior_lsa_mutex.unlock ();
 	  TR_TABLE_CS_EXIT (thread_p);
 	  goto error_cannot_chkpt;
 	}
+      logpb_chkpt_topops_buf = ptr;
+      logpb_chkpt_topops_cap = tmp_chkpt.ntops;
+    }
+  tmp_chkpt.ntops = logpb_chkpt_topops_cap;
+  length_all_tops = sizeof (*chkpt_topops) * (size_t) tmp_chkpt.ntops;
+  chkpt_topops = logpb_chkpt_topops_buf;
 
+  if (ntops > 0)
+    {
       /* CHECKPOINTING THE TOP ACTIONS */
       for (i = 0, ntops = 0; i < log_Gl.trantable.num_total_indices; i++)
 	{
@@ -7752,19 +7815,6 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 	    {
 	      goto error_cannot_chkpt;
 	    }
-	}
-    }
-  else
-    {
-      tmp_chkpt.ntops = 1;
-      length_all_tops = sizeof (*chkpt_topops) * tmp_chkpt.ntops;
-      chkpt_topops = (LOG_INFO_CHKPT_SYSOP *) malloc (length_all_tops);
-      if (chkpt_topops == NULL)
-	{
-	  free_and_init (chkpt_trans);
-	  log_Gl.prior_info.prior_lsa_mutex.unlock ();
-	  TR_TABLE_CS_EXIT (thread_p);
-	  goto error_cannot_chkpt;
 	}
     }
 
@@ -7792,12 +7842,6 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
 				   (char *) chkpt_trans, (int) length_all_tops, (char *) chkpt_topops, LOG_PRIOR_FAIL);
   if (node == NULL)
     {
-      free_and_init (chkpt_trans);
-
-      if (chkpt_topops != NULL)
-	{
-	  free_and_init (chkpt_topops);
-	}
       log_Gl.prior_info.prior_lsa_mutex.unlock ();
       TR_TABLE_CS_EXIT (thread_p);
       goto error_cannot_chkpt;
@@ -7811,14 +7855,6 @@ logpb_checkpoint (THREAD_ENTRY * thread_p)
   log_Gl.prior_info.prior_lsa_mutex.unlock ();
 
   TR_TABLE_CS_EXIT (thread_p);
-
-  free_and_init (chkpt_trans);
-
-  /* Any topops to log ? */
-  if (chkpt_topops != NULL)
-    {
-      free_and_init (chkpt_topops);
-    }
 
   /*
    * END append
@@ -9368,7 +9404,7 @@ logpb_restore (THREAD_ENTRY * thread_p, const char *db_fullname, const char *log
   int dummy;
 
   bool is_prev_volheader_restored = false;
-  FILEIO_UNLINKED_VOLINFO_MAP unlinked_volinfo;
+  FILEIO_UNLINKED_VOLINFO_MAP unlinked_volinfo (shmem_heap_id_unlimited (SHMEM_ID_FILE_IO));
 
   try_level = (FILEIO_BACKUP_LEVEL) r_args->level;
   start_level = try_level;
@@ -10120,7 +10156,7 @@ logpb_start_where_path (const char *to_db_fullname, const char *toext_path, cons
        * Each volume is copied to the same place where the original volume
        * resides
        */
-      *alloc_extpath = (char *) malloc (PATH_MAX);
+      *alloc_extpath = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, PATH_MAX);
       if (*alloc_extpath == NULL)
 	{
 	  return ER_FAILED;
@@ -10507,7 +10543,7 @@ logpb_copy_database (THREAD_ENTRY * thread_p, VOLID num_perm_vols, const char *t
    * Make sure that nobody else is using this database
    */
 
-  to_malloc_log_pgptr = (LOG_PAGE *) malloc (LOG_PAGESIZE);
+  to_malloc_log_pgptr = (LOG_PAGE *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, LOG_PAGESIZE);
   if (to_malloc_log_pgptr == NULL)
     {
       error_code = ER_FAILED;
@@ -10737,10 +10773,10 @@ logpb_copy_database (THREAD_ENTRY * thread_p, VOLID num_perm_vols, const char *t
 
   if (alloc_extpath != NULL)
     {
-      free_and_init (alloc_extpath);
+      shmem_free_and_init (alloc_extpath);
     }
 
-  free_and_init (to_malloc_log_pgptr);
+  shmem_free_and_init (to_malloc_log_pgptr);
 
   return NO_ERROR;
 
@@ -10749,7 +10785,7 @@ error:
 
   if (to_malloc_log_pgptr)
     {
-      free_and_init (to_malloc_log_pgptr);
+      shmem_free_and_init (to_malloc_log_pgptr);
     }
 
   if (fromfile_paths_fp != NULL)
@@ -10759,7 +10795,7 @@ error:
 
   if (alloc_extpath != NULL)
     {
-      free_and_init (alloc_extpath);
+      shmem_free_and_init (alloc_extpath);
     }
 
   /* Destroy the log */
@@ -11196,7 +11232,7 @@ logpb_rename_all_volumes_files (THREAD_ENTRY * thread_p, VOLID num_perm_vols, co
 
   if (alloc_extpath != NULL)
     {
-      free_and_init (alloc_extpath);
+      shmem_free_and_init (alloc_extpath);
     }
 
   if (!is_volinfo_written)
@@ -11226,7 +11262,7 @@ error:
 
   if (alloc_extpath != NULL)
     {
-      free_and_init (alloc_extpath);
+      shmem_free_and_init (alloc_extpath);
     }
 
   /* May need to rename back whatever was renamed */
@@ -11428,7 +11464,7 @@ logpb_delete (THREAD_ENTRY * thread_p, VOLID num_perm_vols, const char *db_fulln
 	      (void) pgbuf_invalidate_all (thread_p, volid);
 	      fileio_dismount (thread_p, fileio_get_volume_descriptor (volid));
 	      fileio_unformat (thread_p, vlabel);
-	      free (vlabel);
+	      shmem_free (vlabel);
 	    }
 	}
     }
@@ -11810,6 +11846,45 @@ logpb_backup_needed_archive_logs (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION
  * NOTE:Ask the user if it is ok to proceed with a destructive operation, namely
  *   deleting one or more prior backups.
  */
+#if defined (SERVER_MODE)
+static int logpb_asprintf (char **out, const char *fmt, ...) __attribute__ ((format (printf, 2, 3)));
+
+static int
+logpb_asprintf (char **out, const char *fmt, ...)
+{
+  va_list ap, ap_copy;
+  int len;
+  char *buf;
+
+  *out = NULL;
+  va_start (ap, fmt);
+  va_copy (ap_copy, ap);
+  len = vsnprintf (NULL, 0, fmt, ap);
+  va_end (ap);
+  if (len < 0)
+    {
+      va_end (ap_copy);
+      return -1;
+    }
+  buf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_LOG_MGR, (size_t) len + 1);
+  if (buf == NULL)
+    {
+      va_end (ap_copy);
+      return -1;
+    }
+  vsnprintf (buf, (size_t) len + 1, fmt, ap_copy);
+  va_end (ap_copy);
+  *out = buf;
+  return len;
+}
+
+#define LOGPB_ASPRINTF logpb_asprintf
+#define LOGPB_ASPRINTF_FREE(p) shmem_heap_free (p)
+#else
+#define LOGPB_ASPRINTF asprintf
+#define LOGPB_ASPRINTF_FREE(p) free (p)
+#endif
+
 static bool
 logpb_remote_ask_user_before_delete_volumes (THREAD_ENTRY * thread_p, const char *volpath)
 {
@@ -11818,10 +11893,12 @@ logpb_remote_ask_user_before_delete_volumes (THREAD_ENTRY * thread_p, const char
   char user_response[FILEIO_MAX_USER_RESPONSE_SIZE];
   bool r;
 
-  if (asprintf (&ptr1, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_STARTS)) < 0
-      || asprintf (&ptr2, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_DELETE_BKVOLS), volpath) < 0
-      || asprintf (&ptr3, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_ENTER_Y2_CONFIRM)) < 0
-      || asprintf (&fullmsg, "%s%s%s%s", ptr1, ptr2, ptr3, ptr1) < 0)
+  if (LOGPB_ASPRINTF (&ptr1, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_STARTS)) < 0
+      || LOGPB_ASPRINTF (&ptr2, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_DELETE_BKVOLS),
+			 volpath) < 0
+      || LOGPB_ASPRINTF (&ptr3, "%s",
+			 msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_ENTER_Y2_CONFIRM)) < 0
+      || LOGPB_ASPRINTF (&fullmsg, "%s%s%s%s", ptr1, ptr2, ptr3, ptr1) < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       r = false;
@@ -11841,19 +11918,19 @@ logpb_remote_ask_user_before_delete_volumes (THREAD_ENTRY * thread_p, const char
 end:
   if (ptr1 != NULL)
     {
-      free (ptr1);
+      LOGPB_ASPRINTF_FREE (ptr1);
     }
   if (ptr2 != NULL)
     {
-      free (ptr2);
+      LOGPB_ASPRINTF_FREE (ptr2);
     }
   if (ptr3 != NULL)
     {
-      free (ptr3);
+      LOGPB_ASPRINTF_FREE (ptr3);
     }
   if (fullmsg != NULL)
     {
-      free (fullmsg);
+      LOGPB_ASPRINTF_FREE (fullmsg);
     }
 
   return r;
@@ -11916,7 +11993,8 @@ logpb_initialize_flush_info (void)
 
   flush_info->max_toflush = log_Pb.num_buffers - 1;
   flush_info->num_toflush = 0;
-  flush_info->toflush = (LOG_PAGE **) calloc (log_Pb.num_buffers, sizeof (flush_info->toflush));
+  flush_info->toflush =
+    (LOG_PAGE **) shmem_calloc_unlimited (SHMEM_ID_LOG_MGR, log_Pb.num_buffers, sizeof (flush_info->toflush));
   if (flush_info->toflush == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -11947,7 +12025,7 @@ logpb_finalize_flush_info (void)
   if (flush_info->toflush != NULL)
     {
       rv = pthread_mutex_lock (&flush_info->flush_mutex);
-      free_and_init (flush_info->toflush);
+      shmem_free_and_init (flush_info->toflush);
 
       flush_info->max_toflush = 0;
       flush_info->num_toflush = 0;
@@ -11982,7 +12060,7 @@ logpb_finalize_writer_info (void)
       while (entry)
 	{
 	  next_entry = entry->next;
-	  free (entry);
+	  shmem_free (entry);
 	  entry = next_entry;
 	}
       writer_info->writer_list = NULL;

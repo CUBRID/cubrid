@@ -29,6 +29,8 @@
 #include "thread_manager.hpp"
 
 #include <cassert>
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -177,15 +179,15 @@ mvcctable::mvcctable ()
 
 mvcctable::~mvcctable ()
 {
-  delete [] m_transaction_lowest_visible_mvccids;
-  delete [] m_trans_status_history;
+  shmem_delete_array (SHMEM_ID_MVCC, m_transaction_lowest_visible_mvccids);
+  shmem_delete_array (SHMEM_ID_MVCC, m_trans_status_history);
 }
 
 void
 mvcctable::initialize ()
 {
   m_current_trans_status.initialize ();
-  m_trans_status_history = new mvcc_trans_status[HISTORY_MAX_SIZE];
+  m_trans_status_history = shmem_new_array_unlimited (SHMEM_ID_MVCC, mvcc_trans_status, HISTORY_MAX_SIZE);
   for (size_t idx = 0; idx < HISTORY_MAX_SIZE; idx++)
     {
       m_trans_status_history[idx].initialize ();
@@ -193,20 +195,38 @@ mvcctable::initialize ()
   m_trans_status_history_position = 0;
   m_current_status_lowest_active_mvccid = MVCCID_FIRST;
 
-  alloc_transaction_lowest_active ();
+  if (alloc_transaction_lowest_active () != NO_ERROR)
+    {
+      /* Fatal at boot: surface OOM as bad_alloc instead of leaving the array null. */
+      throw std::bad_alloc ();
+    }
 }
 
-void
+int
 mvcctable::alloc_transaction_lowest_active ()
 {
-  if (m_transaction_lowest_visible_mvccids_size != (size_t) logtb_get_number_of_total_tran_indices ())
+  size_t new_size = (size_t) logtb_get_number_of_total_tran_indices ();
+  if (m_transaction_lowest_visible_mvccids_size != new_size)
     {
       // either first time or transaction table size has changed
-      delete [] m_transaction_lowest_visible_mvccids;
-      m_transaction_lowest_visible_mvccids_size = logtb_get_number_of_total_tran_indices ();
-      m_transaction_lowest_visible_mvccids = new lowest_active_mvccid_type[m_transaction_lowest_visible_mvccids_size] ();
+      lowest_active_mvccid_type *new_arr = NULL;
+#if defined (SERVER_MODE)
+      new_arr = cubmem::alloc_new_array<lowest_active_mvccid_type> (shmem_get_heap_id_unlimited (SHMEM_ID_MVCC), new_size);
+#else
+      new_arr = new lowest_active_mvccid_type[new_size] ();
+#endif
+      if (new_arr == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  new_size * sizeof (lowest_active_mvccid_type));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
+      shmem_delete_array (SHMEM_ID_MVCC, m_transaction_lowest_visible_mvccids);
+      m_transaction_lowest_visible_mvccids = new_arr;
+      m_transaction_lowest_visible_mvccids_size = new_size;
       // all are 0 = MVCCID_NULL
     }
+  return NO_ERROR;
 }
 
 // the smallest room for long transactions among the arrays reserve_long_transactions () grows; 0 before initialize ()
@@ -256,10 +276,10 @@ mvcctable::finalize ()
 {
   m_current_trans_status.finalize ();
 
-  delete [] m_trans_status_history;
+  shmem_delete_array (SHMEM_ID_MVCC, m_trans_status_history);
   m_trans_status_history = NULL;
 
-  delete [] m_transaction_lowest_visible_mvccids;
+  shmem_delete_array (SHMEM_ID_MVCC, m_transaction_lowest_visible_mvccids);
   m_transaction_lowest_visible_mvccids = NULL;
   m_transaction_lowest_visible_mvccids_size = 0;
 }

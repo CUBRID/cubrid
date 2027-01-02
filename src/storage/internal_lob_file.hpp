@@ -25,6 +25,7 @@
 
 #include "dbtype_def.h"
 #include "internal_lob_marker.h"
+#include "memory_private_allocator.hpp"
 #include "oos_file.hpp"
 #include "object_domain.h"
 #include "oid.h"
@@ -47,12 +48,24 @@ using INTERNAL_LOB_LOCATOR = struct internal_lob_locator;
  */
 struct internal_lob_reverse_writer
 {
-  VFID lob_vfid;
-  char *unit_buffer = NULL;		/* the unit being received */
+  /* A writer that a session keeps outlives its request, and another thread can free it: its buffers are shared memory.
+   * One that lives in a single call gives the heap of the request (cubmem::req_heap_id ()). */
+  internal_lob_reverse_writer ()
+    : internal_lob_reverse_writer (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
+  {
+  }
+  explicit internal_lob_reverse_writer (cubmem::heap_id heap_id)
+    : unit_buffer (heap_id)
+    , encoded (heap_id)
+  {
+  }
+
+  VFID lob_vfid {};
+  cubmem::string unit_buffer;		/* the unit being received */
   int unit_capacity = 0;		/* plain bytes of a full unit */
   int chunk_payload = 0;		/* payload bytes of one OOS chunk */
   bool compress = false;		/* enable_string_compression when the value began */
-  std::vector<char> encoded;		/* the unit as stored: header, stored bytes */
+  cubmem::string encoded;		/* the unit as stored: header, stored bytes */
   DB_BIGINT total_bytes = 0;
   DB_BIGINT logical_length = 0;
   DB_BIGINT expected_offset = 0;
@@ -61,8 +74,8 @@ struct internal_lob_reverse_writer
   DB_BIGINT unit_received = 0;		/* its bytes received so far */
   int unit_index = 0;			/* its place from the head unit (0), which gives its chunk indexes */
   DB_TYPE lob_type = DB_TYPE_NULL;
-  OOS_CHAIN_WRITER chain;
-  INTERNAL_LOB_LOCATOR locator;
+  OOS_CHAIN_WRITER chain {};
+  INTERNAL_LOB_LOCATOR locator {};
   bool initialized = false;
   bool finished = false;
 };
@@ -70,13 +83,24 @@ using INTERNAL_LOB_REVERSE_WRITER = struct internal_lob_reverse_writer;
 
 struct internal_lob_reader
 {
-  OOS_READER oos_reader;       /* streaming reader over the value's single OOS chunk chain */
+  /* the heap: as for internal_lob_reverse_writer */
+  internal_lob_reader ()
+    : internal_lob_reader (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
+  {
+  }
+  explicit internal_lob_reader (cubmem::heap_id heap_id)
+    : unit_plain (heap_id)
+    , unit_stored (heap_id)
+  {
+  }
+
+  OOS_READER oos_reader {};       /* streaming reader over the value's single OOS chunk chain */
   DB_BIGINT logical_length = 0;
   DB_BIGINT total_bytes = 0;   /* physical payload bytes to expose */
   DB_BIGINT total_read = 0;
   bool opened = false;
-  std::vector<char> unit_plain;	/* the unit being handed out, decoded */
-  std::vector<char> unit_stored;	/* its stored bytes while they are decoded */
+  cubmem::string unit_plain;	/* the unit being handed out, decoded */
+  cubmem::string unit_stored;	/* its stored bytes while they are decoded */
   int unit_length = 0;
   int unit_position = 0;
 };

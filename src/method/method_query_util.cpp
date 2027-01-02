@@ -37,7 +37,7 @@ namespace cubmethod
 #define STK_SIZE 100
 
   void
-  str_trim (std::string &str)
+  str_trim (pl_str &str)
   {
     str.erase (0, str.find_first_not_of ("\t\n\r "));
     str.erase (str.find_last_not_of ("\t\n\r ") + 1);
@@ -446,7 +446,7 @@ namespace cubmethod
   }
 
   int
-  str_like (std::string src, std::string pattern, char esc_char)
+  str_like (pl_str src, pl_str pattern, char esc_char)
   {
     int result;
 
@@ -459,7 +459,7 @@ namespace cubmethod
     return result;
   }
 
-  std::string convert_db_value_to_string (DB_VALUE *value, DB_VALUE *value_string)
+  pl_str convert_db_value_to_string (DB_VALUE *value, DB_VALUE *value_string)
   {
     const char *val_str = NULL;
     int err;
@@ -469,12 +469,12 @@ namespace cubmethod
 	val_str = db_get_char (value_string);
       }
 
-    return std::string (val_str);
+    return pl_str (pl_heap_id (), val_str);
   }
 
 #if !defined(SERVER_MODE)
   int
-  get_stmt_type (std::string sql)
+  get_stmt_type (pl_str sql)
   {
     char *stmt = sql.data ();
     if (strncasecmp (stmt, "insert", 6) == 0)
@@ -505,7 +505,7 @@ namespace cubmethod
 #endif /* !SERVER_MODE */
 
   int
-  consume_tokens (const std::string &sql, int index, STATEMENT_STATUS stmt_status)
+  consume_tokens (const pl_str &sql, int index, STATEMENT_STATUS stmt_status)
   {
     int sql_len = sql.size ();
     if (stmt_status == SQL_STYLE_COMMENT || stmt_status == CPP_STYLE_COMMENT)
@@ -539,7 +539,7 @@ namespace cubmethod
    *   first meaningful character. The input string is not modified.
    */
   std::size_t
-  skip_leading_whitespace_and_comment (const std::string &sql, std::size_t index)
+  skip_leading_whitespace_and_comment (const pl_str &sql, std::size_t index)
   {
     std::size_t len = sql.size ();
 
@@ -577,30 +577,30 @@ namespace cubmethod
   }
 
 #if !defined(SERVER_MODE)
-  std::string
+  pl_str
   get_column_default_as_string (DB_ATTRIBUTE *attr)
   {
     int error = NO_ERROR;
 
-    std::string result_default_value_string;
+    pl_str result_default_value_string (pl_heap_id ());
     char *default_value_string = NULL;
 
     /* Get default value string */
     DB_VALUE *def = db_attribute_default (attr);
     if (def == NULL)
       {
-	return "";
+	return pl_str (pl_heap_id ());
       }
 
     if (DB_HAS_DEFAULT_EXPR (&attr->default_value.default_expr))
       {
 	/* an expression DEFAULT is reported as its original text, like ;schema */
-	return std::string (attr->default_value.default_expr.default_expr_text);
+	return pl_str (pl_heap_id (), attr->default_value.default_expr.default_expr_text);
       }
 
     if (db_value_is_null (def))
       {
-	return "NULL";
+	return pl_str (pl_heap_id (), "NULL");
       }
 
     /* default value case */
@@ -648,7 +648,7 @@ namespace cubmethod
   }
 
   void
-  serialize_collection_as_string (DB_VALUE *col, std::string &out)
+  serialize_collection_as_string (DB_VALUE *col, pl_str &out)
   {
     out.clear ();
 
@@ -673,7 +673,7 @@ namespace cubmethod
 	    return;
 	  }
 
-	std::string single_value = convert_db_value_to_string (&value, &value_string);
+	pl_str single_value = convert_db_value_to_string (&value, &value_string);
 	out.append (single_value);
 	if (i != size - 1)
 	  {

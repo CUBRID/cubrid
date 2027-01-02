@@ -33,6 +33,7 @@
 #include "object_primitive.h"
 #include "error_manager.h"
 #include "dbtype.h"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -106,7 +107,9 @@ qfile_type_list_alloc (QFILE_TUPLE_VALUE_TYPE_LIST * type_list, int type_cnt, in
 
   if (type_cnt > 0)
     {
-      type_list->domp = (TP_DOMAIN **) malloc (type_cnt * (sizeof (TP_DOMAIN *) + sizeof (QFILE_COL_LAYOUT)));
+      type_list->domp =
+	(TP_DOMAIN **) shmem_alloc_unlimited (SHMEM_ID_LIST_CACHE,
+					      type_cnt * (sizeof (TP_DOMAIN *) + sizeof (QFILE_COL_LAYOUT)));
       if (type_list->domp == NULL)
 	{
 	  return ER_FAILED;
@@ -244,7 +247,8 @@ qfile_type_list_check (const QFILE_TUPLE_VALUE_TYPE_LIST * type_list)
       return false;
     }
 
-  column_layout_array = (QFILE_COL_LAYOUT *) malloc (type_list->type_cnt * sizeof (QFILE_COL_LAYOUT));
+  column_layout_array =
+    (QFILE_COL_LAYOUT *) shmem_alloc_unlimited (SHMEM_ID_LIST_CACHE, type_list->type_cnt * sizeof (QFILE_COL_LAYOUT));
   if (column_layout_array == NULL)
     {
       return true;		/* cannot check; do not fail the caller for that */
@@ -264,7 +268,7 @@ qfile_type_list_check (const QFILE_TUPLE_VALUE_TYPE_LIST * type_list)
      && max_fixed_length_col_cnt == type_list->max_fixed_length_col_cnt && data_offset[0] == type_list->data_offset[0]
      && data_offset[1] == type_list->data_offset[1] && bitmap_size == type_list->bitmap_size);
 
-  free (column_layout_array);
+  shmem_free (column_layout_array);
   return ok;
 }
 #endif /* !NDEBUG */

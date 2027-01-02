@@ -8542,6 +8542,17 @@ pt_session_stored_domain (const TP_DOMAIN * domain)
 			    TP_IS_CHAR_TYPE (type) ? TP_DOMAIN_COLLATION (domain) : LANG_SYS_COLLATION);
 }
 
+/* The compiler asks the session for the value of a variable only for its type, and takes an undefined one as a NULL. A
+ * value that gets no memory is not that: the statement ends, or it would be compiled as if the variable were NULL. */
+static void
+pt_check_session_variable_memory (PARSER_CONTEXT * parser, const PT_NODE * node)
+{
+  if (er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+    {
+      PT_ERRORc (parser, node, er_msg ());
+    }
+}
+
 /* CBRD-27583: the session's type of a session variable - its stored value's domain, a NULL of a variable that
  * had a value carrying its type - asked once by the name a read or an assignment carries (the value SET and the row
  * send); NULL for a variable without one or not defined */
@@ -8556,6 +8567,10 @@ pt_session_start_domain (PARSER_CONTEXT * parser, PT_NODE * expr)
     {
       const TP_DOMAIN *start = domain_value_domain (&value);
       domain = start != NULL && TP_DOMAIN_TYPE (start) != DB_TYPE_NULL ? (TP_DOMAIN *) start : NULL;
+    }
+  else
+    {
+      pt_check_session_variable_memory (parser, expr);
     }
   er_stack_pop ();
   pr_clear_value (&value);
@@ -8636,7 +8651,8 @@ pt_session_variable_type_conflict (PARSER_CONTEXT * parser, PT_NODE * define, co
  *   NUMERIC), else the session's - the domain of the variable's value (the last SET VARIABLE's or assignment's type; a
  *   NULL keeps the type), asked once per variable - else none (the NULL type). A string variable the statement
  *   assigns takes its variable-length string (a fixed-length value or another collation converts at the read).
- *   return: NO_ERROR, or an error where two assignments of the statement give a variable two types
+ *   return: NO_ERROR, or an error where two assignments of the statement give a variable two types, or where the value
+ *	     of a variable gets no memory
  */
 int
 pt_type_session_variables (PARSER_CONTEXT * parser, PT_NODE * statement)
@@ -8662,6 +8678,10 @@ pt_type_session_variables (PARSER_CONTEXT * parser, PT_NODE * statement)
       return NO_ERROR;
     }
   (void) parser_walk_tree (parser, statement, pt_collect_session_variables, defines, NULL, NULL);
+  if (pt_has_error (parser))
+    {
+      return ER_FAILED;
+    }
   /* the first assignment that gives a type types its variable: passes until no type changes, the last of them over
    * the final types, where another assignment of another type is the error */
   bool changed = true;
@@ -8836,7 +8856,8 @@ pt_merge_branch_collations (REGU_VARIABLE * const *branch, int n_branches, const
  *   any other operand, its type
  */
 static DB_TYPE
-pt_session_read_value_type (const REGU_VARIABLE * operand, DOMAIN_CTX context, int opcode, int arg_index, DB_TYPE type)
+pt_session_read_value_type (PARSER_CONTEXT * parser, const PT_NODE * node, const REGU_VARIABLE * operand,
+			    DOMAIN_CTX context, int opcode, int arg_index, DB_TYPE type)
 {
   const ARITH_TYPE *read = operand->type == TYPE_INARITH ? operand->value.arithptr : NULL;
   if (read == NULL || read->opcode != T_EVALUATE_VARIABLE || read->rightptr == NULL
@@ -8848,9 +8869,15 @@ pt_session_read_value_type (const REGU_VARIABLE * operand, DOMAIN_CTX context, i
   DB_VALUE value;
   db_make_null (&value);
   er_stack_push ();
-  const DB_TYPE value_type =
-    db_get_variable ((DB_VALUE *) & read->rightptr->value.dbval, &value) == NO_ERROR && !DB_IS_NULL (&value)
-    ? domain_classify_value (context, opcode, arg_index, &value) : type;
+  DB_TYPE value_type = type;
+  if (db_get_variable ((DB_VALUE *) & read->rightptr->value.dbval, &value) != NO_ERROR)
+    {
+      pt_check_session_variable_memory (parser, node);
+    }
+  else if (!DB_IS_NULL (&value))
+    {
+      value_type = domain_classify_value (context, opcode, arg_index, &value);
+    }
   er_stack_pop ();
   pr_clear_value (&value);
   return value_type;
@@ -8866,7 +8893,7 @@ pt_session_read_value_type (const REGU_VARIABLE * operand, DOMAIN_CTX context, i
  *   at the row
  */
 static void
-pt_decide_node_domain (REGU_VARIABLE * regu, const PT_NODE * node)
+pt_decide_node_domain (PARSER_CONTEXT * parser, REGU_VARIABLE * regu, const PT_NODE * node)
 {
   ARITH_TYPE *arith = regu->value.arithptr;
   /* CONNECT_BY_ROOT and QPRIOR carry their block in the third operand */
@@ -8904,7 +8931,7 @@ pt_decide_node_domain (REGU_VARIABLE * regu, const PT_NODE * node)
       const DB_TYPE type = TP_DOMAIN_TYPE (domain);
       operands[n] = DOMAIN_OPERAND
       {
-      domain, pt_session_read_value_type (operand[i], context, arith->opcode, n, type),
+      domain, pt_session_read_value_type (parser, node, operand[i], context, arith->opcode, n, type),
 	  TP_IS_CHAR_TYPE (type) ? domain->collation_id : -1, false};
       n++;
     }
@@ -14078,7 +14105,7 @@ pt_to_regu_variable (PARSER_CONTEXT * parser, PT_NODE * node, UNBOX unbox)
 	      if (regu != NULL && regu->type == TYPE_INARITH)
 		{
 		  pt_read_retyped_strings (regu, node);
-		  pt_decide_node_domain (regu, node);
+		  pt_decide_node_domain (parser, regu, node);
 		  pt_check_nvl_null_domain (parser, regu, node);
 		  pt_check_cast_wrap_domain (parser, regu, node);
 		  pt_decide_branch_casts (regu->value.arithptr);

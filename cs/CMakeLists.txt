@@ -119,7 +119,7 @@ set(BASE_SOURCES
   ${BASE_DIR}/process_util.c
   ${BASE_DIR}/release_string.c
   ${BASE_DIR}/resource_tracker.cpp
-  ${BASE_DIR}/runtime_memory.c
+  ${BASE_DIR}/memory_segment.c
   ${BASE_DIR}/sha1.c
   ${BASE_DIR}/stack_dump.c
   ${BASE_DIR}/string_buffer.cpp

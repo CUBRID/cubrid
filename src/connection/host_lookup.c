@@ -45,6 +45,8 @@
 #include "system_parameter.h"
 #include "environment_variable.h"
 #include "message_catalog.h"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -60,11 +62,11 @@
 #define NUM_DIGIT(VAL)              (size_t)(log10 (VAL) + 1)
 
 #if !defined (MALLOC)
-#define MALLOC(SIZE)            malloc(SIZE)
+#define MALLOC(SIZE)            shmem_alloc_unlimited (SHMEM_ID_CONN_TABLE, (SIZE))
 #define FREE_MEM(PTR)           \
         do {                    \
           if (PTR) {            \
-            free(PTR);          \
+            shmem_free (PTR); \
             PTR = 0;            \
           }                     \
         } while (0)
@@ -109,9 +111,10 @@ typedef enum
 static struct hostent *hostent_Cache[MAX_NUM_HOSTS];
 
 
-// *INDENT-OFF*
-static std::unordered_map <std::string, int> user_host_Map;
-// *INDENT-ON*
+static
+  cubmem::unordered_map <
+cubmem::string, int >
+user_host_Map (shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
 
 static struct hostent *hostent_alloc (const char *ipaddr, const char *hostname);
 static int load_hosts_file (void);
@@ -150,7 +153,12 @@ hostent_alloc (const char *ipaddr, const char *hostname)
       goto return_phase;
     }
 
-  hp->h_name = strdup (hostname);
+  hp->h_name = shmem_strdup_unlimited (SHMEM_ID_CONN_TABLE, hostname);
+  if (hp->h_name == NULL)
+    {
+      FREE_MEM (hp);
+      goto return_phase;
+    }
   hp->h_aliases = NULL;
 
   if ((hp->h_addr_list = (char **) MALLOC (sizeof (char *) * MAX_NUM_IPADDR_PER_HOST)) == NULL)
@@ -228,13 +236,22 @@ host_lookup_internal (const char *hostname, struct sockaddr *saddr, LOOKUP_TYPE 
 
   /* Look up in the user_host_Map */
   /* The case which is looking up the IP addr and checking the hostname or IP addr in the hash map */
-  if ((lookup_type == HOSTNAME_TO_IPADDR) && (user_host_Map.find (hostname_u) != user_host_Map.end ()))
+  const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE);
+  if (lookup_type == HOSTNAME_TO_IPADDR)
     {
-      return hostent_Cache[user_host_Map.find (hostname_u)->second];
+      auto it = user_host_Map.find (cubmem::string (hid, hostname_u));
+      if (it != user_host_Map.end ())
+	{
+	  return hostent_Cache[it->second];
+	}
     }
-  else if ((lookup_type == IPADDR_TO_HOSTNAME) && (user_host_Map.find (addr_trans_ch_buf) != user_host_Map.end ()))
+  else if (lookup_type == IPADDR_TO_HOSTNAME)
     {
-      return hostent_Cache[user_host_Map.find (addr_trans_ch_buf)->second];
+      auto it = user_host_Map.find (cubmem::string (hid, addr_trans_ch_buf));
+      if (it != user_host_Map.end ())
+	{
+	  return hostent_Cache[it->second];
+	}
     }
 
   /*Hostname and IP addr cannot be found */
@@ -446,7 +463,7 @@ getaddrinfo_uhost (char *node, char *service, struct addrinfo *hints, struct add
     }
 
   memset (addrp, 0, sizeof (addrinfo));
-  if ((addrp->ai_canonname = strdup (hp->h_name)) == NULL)
+  if ((addrp->ai_canonname = shmem_strdup_unlimited (SHMEM_ID_CONN_TABLE, hp->h_name)) == NULL)
     {
       freeaddrinfo_uhost (addrp);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (struct sockaddr));
@@ -818,14 +835,18 @@ end:
 static int
 add_user_host_map (const char *ipaddr, const char *hostname, int cache_idx)
 {
+  const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE);
+  cubmem::string host_key (hid, hostname);
+  cubmem::string ip_key (hid, ipaddr);
+
   /*not duplicated hostname, IP address or not duplicated hostname and duplicated IP address */
-  if (user_host_Map.find (hostname) != user_host_Map.end () || user_host_Map.find (ipaddr) != user_host_Map.end ())
+  if (user_host_Map.find (host_key) != user_host_Map.end () || user_host_Map.find (ip_key) != user_host_Map.end ())
     {
       return DUPLICATE_ENTRY;
     }
 
-  user_host_Map[hostname] = cache_idx;
-  user_host_Map[ipaddr] = cache_idx;
+  user_host_Map.emplace (std::move (host_key), cache_idx);
+  user_host_Map.emplace (std::move (ip_key), cache_idx);
 
   if ((hostent_Cache[cache_idx] = hostent_alloc (ipaddr, hostname)) == NULL)
     {

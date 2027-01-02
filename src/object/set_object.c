@@ -53,6 +53,7 @@
 #include "parser.h"
 #else /* !SERVER_MODE */
 #endif
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -165,7 +166,9 @@ set_area_init (void)
 
   if (Set_Ref_Area == NULL)
     {
-      Set_Ref_Area = area_create ("Set references", sizeof (DB_COLLECTION), SET_AREA_COUNT);
+      Set_Ref_Area =
+	area_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_VALUE_AREA), "Set references", sizeof (DB_COLLECTION),
+			     SET_AREA_COUNT);
       if (Set_Ref_Area == NULL)
 	{
 	  goto error;
@@ -174,7 +177,9 @@ set_area_init (void)
 
   if (Set_Obj_Area == NULL)
     {
-      Set_Obj_Area = area_create ("Set objects", sizeof (COL), SET_AREA_COUNT);
+      Set_Obj_Area =
+	area_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_VALUE_AREA), "Set objects", sizeof (COL),
+			     SET_AREA_COUNT);
       if (Set_Obj_Area == NULL)
 	{
 	  goto error;
@@ -2609,6 +2614,9 @@ set_get_element (DB_COLLECTION * set, int index, DB_VALUE * value)
  *  Note :
  *    Hack to optimize iteration over the property list sets used for
  *    the storage of index and constraint information.
+ *    The returned DB_VALUE is a borrowed peek: ownership flags are cleared,
+ *    and callers must never pass it to pr_clear_value () (SET/MULTISET/SEQUENCE/
+ *    VOBJ call set_free () unconditionally without checking need_clear).
  */
 
 int
@@ -2623,6 +2631,15 @@ set_get_element_nocopy (DB_COLLECTION * set, int index, DB_VALUE * value)
   if (!error)
     {
       *value = *valptr;
+      value->need_clear = false;
+      if (!DB_IS_NULL (value))
+	{
+	  DB_TYPE type = DB_VALUE_DOMAIN_TYPE (value);
+	  if (TP_IS_CHAR_TYPE (type) || type == DB_TYPE_CLOB)
+	    {
+	      value->data.ch.info.compressed_need_clear = false;
+	    }
+	}
     }
 
   return error;

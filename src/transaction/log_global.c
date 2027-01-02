@@ -36,6 +36,8 @@
 #include <limits.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -74,7 +76,7 @@ log_global::log_global ()
 #endif /* SERVER_MODE */
      }
   , group_commit_info LOG_GROUP_COMMIT_INFO_INITIALIZER
-  , writer_info (new logwr_info ())
+  , writer_info (shmem_new_unlimited (SHMEM_ID_LOG_MGR, logwr_info))
   , bg_archive_info ()
   , mvcc_table ()
   , unique_stats_table GLOBAL_UNIQUE_STATS_TABLE_INITIALIZER
@@ -100,6 +102,6 @@ char log_Name_removed_archive[PATH_MAX];
 // *INDENT-OFF*
 log_global::~log_global ()
 {
-  delete writer_info;
+  shmem_delete (SHMEM_ID_LOG_MGR, writer_info);
 }
 // *INDENT-ON*

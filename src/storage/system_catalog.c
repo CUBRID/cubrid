@@ -45,6 +45,7 @@
 #include "object_representation.h"
 #include "thread_lockfree_hash_map.hpp"
 #include "thread_manager.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -990,7 +991,7 @@ catalog_free_key_list (CATALOG_CLASS_ID_LIST * class_id_list)
 static void *
 catalog_entry_alloc (void)
 {
-  return malloc (sizeof (CATALOG_ENTRY));
+  return shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, sizeof (CATALOG_ENTRY));
 }
 
 /*
@@ -1001,7 +1002,7 @@ catalog_entry_alloc (void)
 static int
 catalog_entry_free (void *ent)
 {
-  free (ent);
+  shmem_free (ent);
   return NO_ERROR;
 }
 
@@ -4383,7 +4384,7 @@ catalog_get_representation_directory (THREAD_ENTRY * thread_p, OID * class_id_p,
 
   *repr_count_p = item_count;
   buf_size = *repr_count_p * sizeof (REPR_ID);
-  *repr_id_set_p = (REPR_ID *) malloc (buf_size);
+  *repr_id_set_p = (REPR_ID *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, buf_size);
   if (*repr_id_set_p == NULL)
     {
       pgbuf_unfix_and_init (thread_p, page_p);
@@ -5226,7 +5227,7 @@ catalog_dump (THREAD_ENTRY * thread_p, FILE * fp, int dump_flag)
 
       if (repr_id_set != NULL)
 	{
-	  free_and_init (repr_id_set);
+	  shmem_free_and_init (repr_id_set);
 	}
 
       heap_classrepr_dump_all (thread_p, fp, &class_oid);
@@ -6125,7 +6126,7 @@ catalog_end_access_with_dir_oid (THREAD_ENTRY * thread_p, CATALOG_ACCESS_INFO * 
 
   if (catalog_access_info->class_name != NULL && catalog_access_info->need_free_class_name == true)
     {
-      free_and_init (catalog_access_info->class_name);
+      shmem_free_and_init (catalog_access_info->class_name);
     }
   catalog_access_info->need_free_class_name = false;
 

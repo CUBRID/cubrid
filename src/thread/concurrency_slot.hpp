@@ -28,10 +28,14 @@
 
 #include "thread_entry.hpp"
 #include "thread_daemon.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 #include <atomic>
+#include <cstddef>
 #include <map>
 #include <chrono>
+#include <new>
 #include <vector>
 #include <list>
 #include <queue>
@@ -48,6 +52,15 @@ namespace cubthread
   //    over all active subscribers.
   //
   class concurrency_slot_publisher;
+
+  template <typename T>
+  using thr_sh_vec = cubmem::vector<T>;
+  template <typename T>
+  using thr_sh_list = cubmem::list<T>;
+  template <typename T>
+  using thr_sh_deque = cubmem::deque<T>;
+  template <typename T>
+  using thr_sh_queue = cubmem::queue<T>;
 
   class concurrency_slot_subscriber
   {
@@ -78,7 +91,8 @@ namespace cubthread
       void subscribe (void *identifier, concurrency_slot_subscriber *sub);
       void unsubscribe (void *identifier, concurrency_slot_subscriber *sub);
 
-      std::map<void *, std::vector<concurrency_slot_subscriber *>> m_subscribers;
+      using sub_vec = thr_sh_vec<concurrency_slot_subscriber *>;
+      cubmem::map<void *, sub_vec> m_subscribers { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       std::mutex m_mutex;
   };
 
@@ -92,9 +106,30 @@ namespace cubthread
   class concurrency_slot
   {
       friend class concurrency_slot_pool;
+      template <typename T, typename... Args>
+      friend T *cubmem::alloc_new (HL_HEAPID heap_id, Args &&... args);
 
     public:
       ~concurrency_slot ();
+
+      static void operator delete (void *ptr) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+      static void operator delete (void *ptr, std::size_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+#if __cpp_aligned_new
+      static void operator delete (void *ptr, std::align_val_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+      static void operator delete (void *ptr, std::size_t, std::align_val_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+#endif
 
       void reset ();
 
@@ -116,6 +151,7 @@ namespace cubthread
 
       concurrency_slot_pool *const m_owner_pool;
       concurrency_slot_pool *m_holder_pool;
+      concurrency_slot *m_next_free;
 
       bool m_wait; // soft wait
       bool m_steal_on_demand; // the wait gives the slot up only while a core of the worker pool needs one
@@ -153,7 +189,7 @@ namespace cubthread
       // ends a slot of this pool when the pool has more than its target, and returns any other slot
       std::unique_ptr<concurrency_slot> drop_surplus_slot (std::unique_ptr<concurrency_slot> slot);
 
-      std::vector<std::unique_ptr<concurrency_slot>>
+      thr_sh_vec<std::unique_ptr<concurrency_slot>>
 	  borrow_surplus_slots (const std::chrono::time_point<std::chrono::steady_clock> &now);
 
       std::size_t slot_demand ();
@@ -183,7 +219,68 @@ namespace cubthread
 
       const void *m_parent;
 
-      std::queue<std::unique_ptr<concurrency_slot>> m_available_slots;
+      class available_slot_queue
+      {
+	public:
+	  available_slot_queue () noexcept = default;
+	  available_slot_queue (const available_slot_queue &) = delete;
+	  available_slot_queue &operator= (const available_slot_queue &) = delete;
+	  ~available_slot_queue ()
+	  {
+	    while (!empty ())
+	      {
+		(void) pop ();
+	      }
+	  }
+
+	  void push (std::unique_ptr<concurrency_slot> slot) noexcept
+	  {
+	    assert (slot && slot->m_next_free == nullptr);
+	    concurrency_slot *raw = slot.release ();
+	    raw->m_next_free = nullptr;
+	    if (m_tail != nullptr)
+	      {
+		m_tail->m_next_free = raw;
+	      }
+	    else
+	      {
+		m_head = raw;
+	      }
+	    m_tail = raw;
+	    ++m_size;
+	  }
+
+	  std::unique_ptr<concurrency_slot> pop () noexcept
+	  {
+	    assert (m_head != nullptr);
+	    concurrency_slot *raw = m_head;
+	    m_head = raw->m_next_free;
+	    if (m_head == nullptr)
+	      {
+		m_tail = nullptr;
+	      }
+	    raw->m_next_free = nullptr;
+	    --m_size;
+	    return std::unique_ptr<concurrency_slot> (raw);
+	  }
+
+	  bool empty () const noexcept
+	  {
+	    return m_head == nullptr;
+	  }
+
+	  std::size_t size () const noexcept
+	  {
+	    return m_size;
+	  }
+
+	private:
+	  concurrency_slot *m_head = nullptr;
+	  concurrency_slot *m_tail = nullptr;
+	  std::size_t m_size = 0;
+      };
+
+      available_slot_queue m_available_slots;
 
       bool m_surplus;
       std::chrono::time_point<std::chrono::steady_clock> m_surplus_since;
@@ -191,7 +288,7 @@ namespace cubthread
       std::size_t m_slot_count;
       std::size_t m_target_count;
 
-      std::list<entry *> m_wait_queue; // list of entries waiting to acquire a slot
+      thr_sh_list<entry *> m_wait_queue; // list of entries waiting to acquire a slot
 
       // changed under the lock of the waiting entry, not the core mutex
       std::atomic<std::size_t> m_slotless_wait_count;

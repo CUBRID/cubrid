@@ -17,10 +17,9 @@
 
 project (test_memory_wrapper)
 
-# The macro new of memory_wrapper.hpp exists in the server only. The global operator new and delete that go with it are
-# in memory_wrapper.cpp, so build both into the test and leave the server library out.
+# The global operator new and delete of libcubrid are kept local by memory_wrapper.map, so build memory_wrapper.cpp
+# directly into the test executable and link cubrid for memseg/shmem.
 set (TEST_MEMORY_WRAPPER_SOURCES
-  ${BASE_DIR}/memory_monitor_sr.cpp
   ${BASE_DIR}/memory_wrapper.cpp
   test_memory_wrapper.cpp
   )
@@ -39,15 +38,22 @@ target_compile_definitions(test_memory_wrapper PRIVATE
   SERVER_MODE
   )
 
-# memory_monitor_sr.hpp uses a container of TBB
 target_include_directories(test_memory_wrapper PRIVATE
   ${TEST_INCLUDES}
   ${TBB_INCLUDES}
   )
 
-target_link_libraries(test_memory_wrapper LINK_PRIVATE
-  ${TBB_LIBS}
-  )
+if(UNIX)
+  target_link_libraries(test_memory_wrapper LINK_PRIVATE
+    cubrid
+    ${TBB_LIBS}
+    )
+elseif(WIN32)
+  target_link_libraries(test_memory_wrapper LINK_PRIVATE
+    cubrid-win-lib
+    ${TBB_LIBS}
+    )
+endif()
 
 add_dependencies(test_memory_wrapper
   ${CATCH2_TARGET}

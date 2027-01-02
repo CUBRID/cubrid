@@ -19,12 +19,14 @@
 #include <iostream>
 #include <sstream>
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 #include "tsc_timer.h"
 #include "memoize.hpp"
 #include "porting.h"
 #include "query_dump.h"
 #include "thread_manager.hpp"
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -70,21 +72,31 @@ extern "C" {
       "CTE_PROC"
     };
 
-    std::ostringstream oss;
-    std::function<bool (XASL_NODE *)> dump_with_id = [xasl_type_string, &oss] (XASL_NODE* node) -> bool
+    cubmem::string oss (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    std::function<bool (XASL_NODE *)> dump_with_id = [xasl_type_string, &oss] (XASL_NODE * node) -> bool
     {
+      char buf[128];
       if (XASL_IS_FLAGED (node, XASL_TOP_MOST_XASL))
 	{
-	  oss << "QUERY : " << node->query_alias << std::endl;
+	  oss.append ("QUERY : ");
+	  if (node->query_alias != NULL)
+	    {
+	      oss.append (node->query_alias);
+	    }
+	  oss.push_back ('\n');
 	}
-      oss << "XASL : " << node << " id: " << node->header.id << " type: " << xasl_type_string[node->type] << std::endl;
+      int n = snprintf (buf, sizeof (buf), "XASL : %p id: %d type: %s\n", (void *) node, (int) node->header.id,
+			xasl_type_string[node->type]);
+      if (n > 0)
+	{
+	  oss.append (buf, static_cast<size_t> (n < (int) sizeof (buf) ? n : (int) sizeof (buf) - 1));
+	}
       return true;
     };
-    cubxasl::iterate_xasl_tree<bool> (xasl,dump_with_id,true);
+    cubxasl::iterate_xasl_tree<bool> (xasl, dump_with_id, true);
 
-    std::string result = oss.str();
     // the dump holds the query text, which can carry printf conversions such as %n: never pass it as the format
-    _er_log_debug (ARG_FILE_LINE, "%s", result.c_str());
+    _er_log_debug (ARG_FILE_LINE, "%s", oss.c_str ());
   }
 
   /* like the scan's own figures: the longest clone's time, the clones' page counts added */
@@ -183,7 +195,7 @@ extern "C" {
 	  {
 	    cnt++;
 	  }
-	dst_part = (PARTITION_SPEC_TYPE *) calloc (cnt, sizeof (PARTITION_SPEC_TYPE));
+	dst_part = (PARTITION_SPEC_TYPE *) shmem_calloc_unlimited (SHMEM_ID_PARTITION_CACHE, cnt, sizeof (PARTITION_SPEC_TYPE));
 	if (dst_part == nullptr)
 	  {
 	    /* statistics only: the query goes on without them */
@@ -236,17 +248,17 @@ extern "C" {
       }
     for (const SCAN_AGL *agl = src->agl; agl != nullptr; agl = agl->next)
       {
-	SCAN_AGL *copy = (SCAN_AGL *) malloc (sizeof (SCAN_AGL));
+	SCAN_AGL *copy = (SCAN_AGL *) shmem_alloc_unlimited (SHMEM_ID_PERFMON, sizeof (SCAN_AGL));
 
 	if (copy == nullptr)
 	  {
 	    return;
 	  }
 	copy->next = nullptr;
-	copy->agg_index_name = strdup (agl->agg_index_name);
+	copy->agg_index_name = shmem_strdup_unlimited (SHMEM_ID_PERFMON, agl->agg_index_name);
 	if (copy->agg_index_name == nullptr)
 	  {
-	    free (copy);
+	    shmem_free (copy);
 	    return;
 	  }
 	*tail = copy;
@@ -263,7 +275,7 @@ extern "C" {
       }
     for (; src != nullptr; src = src->next)
       {
-	ANALYTIC_STATS *copy = (ANALYTIC_STATS *) malloc (sizeof (ANALYTIC_STATS));
+	ANALYTIC_STATS *copy = (ANALYTIC_STATS *) shmem_alloc_unlimited (SHMEM_ID_PERFMON, sizeof (ANALYTIC_STATS));
 
 	if (copy == nullptr)
 	  {
@@ -412,7 +424,7 @@ extern "C" {
       {
 	std::swap (dst->px_expr_compile_dump, buf);
       }
-    free (buf);
+    port_free_memstream (buf);
 #endif /* SERVER_MODE */
   }
 

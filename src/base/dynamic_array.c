@@ -25,13 +25,39 @@
 
 #include "error_code.h"
 #include "dynamic_array.h"
+#include "memory_segment.h"
+
+static inline void *
+da_malloc (size_t sz)
+{
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void *
+da_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
+}
+
+static inline void *
+da_realloc (void *p, size_t sz)
+{
+  return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
+}
+
+static inline void
+da_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 dynamic_array *
 da_create (int count, size_t len)
 {
-  dynamic_array *da = (dynamic_array *) malloc (sizeof (dynamic_array));
+  dynamic_array *da = (dynamic_array *) da_malloc (sizeof (dynamic_array));
   if (da == NULL)
     {
       return NULL;
@@ -45,10 +71,10 @@ da_create (int count, size_t len)
   da->max = -1;
   da->len = (int) len;
   da->count = count;
-  da->array = (unsigned char *) calloc (len, count);
+  da->array = (unsigned char *) da_calloc (len, count);
   if (da->array == NULL)
     {
-      free (da);
+      da_free (da);
       return NULL;
     }
 
@@ -66,7 +92,7 @@ da_expand (dynamic_array * da, int max)
       count *= 2;
     }
 
-  da->array = (unsigned char *) realloc (da->array, da->len * count);
+  da->array = (unsigned char *) da_realloc (da->array, da->len * count);
   if (da->array == NULL)
     {
       return ER_FAILED;
@@ -134,9 +160,9 @@ da_destroy (dynamic_array * da)
     {
       if (da->array)
 	{
-	  free (da->array);
+	  da_free (da->array);
 	}
-      free (da);
+      da_free (da);
     }
 
   return NO_ERROR;

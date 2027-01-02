@@ -67,6 +67,7 @@
 #include "fault_injection.h"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
 #include "partition_sr.h"
+#include "memory_segment.h"
 #include "alloc_error.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -3135,7 +3136,7 @@ file_print_name_of_class (THREAD_ENTRY * thread_p, FILE * fp, const OID * class_
 	       class_name_p != NULL ? class_name_p : "*UNKNOWN-CLASS*");
       if (class_name_p != NULL)
 	{
-	  free_and_init (class_name_p);
+	  shmem_free_and_init (class_name_p);
 	}
     }
 }
@@ -9153,7 +9154,7 @@ file_temp_alloc (THREAD_ENTRY * thread_p, PAGE_PTR page_fhead, FILE_ALLOC_TYPE a
 	      error_code = ER_FAILED;
 	    }
 	  else if (error_code != ER_INTERRUPTED && error_code != ER_BO_MAXTEMP_SPACE_HAS_BEEN_EXCEEDED
-		   && !PGBUF_IS_LATCH_REFUSED_ERROR (error_code))
+		   && error_code != ER_OUT_OF_VIRTUAL_MEMORY && !PGBUF_IS_LATCH_REFUSED_ERROR (error_code))
 	    {
 	      assert_release (false);
 	    }
@@ -9640,7 +9641,7 @@ file_tempcache_init (void)
 
   /* allocate transaction temporary files lists */
   memsize = ntrans * sizeof (FILE_TEMPCACHE_TRAN_ENTRY);
-  file_Tempcache.tran_files = (FILE_TEMPCACHE_TRAN_ENTRY *) malloc (memsize);
+  file_Tempcache.tran_files = (FILE_TEMPCACHE_TRAN_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_FILE_MGR, memsize);
   if (file_Tempcache.tran_files == NULL)
     {
       pthread_mutex_destroy (&file_Tempcache.mutex);
@@ -9689,7 +9690,8 @@ file_tempcache_expand (int total_indices)
     }
 
   memsize = ntrans * sizeof (FILE_TEMPCACHE_TRAN_ENTRY);
-  new_tran_files = (FILE_TEMPCACHE_TRAN_ENTRY *) realloc (file_Tempcache.tran_files, memsize);
+  new_tran_files =
+    (FILE_TEMPCACHE_TRAN_ENTRY *) shmem_realloc_unlimited (SHMEM_ID_FILE_MGR, file_Tempcache.tran_files, memsize);
   if (new_tran_files == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, memsize);
@@ -9757,7 +9759,7 @@ file_tempcache_final (void)
       file_tempcache_unlock_tran_entry (&file_Tempcache.tran_files[tran]);
       pthread_mutex_destroy (&file_Tempcache.tran_files[tran].mutex);
     }
-  free_and_init (file_Tempcache.tran_files);
+  shmem_free_and_init (file_Tempcache.tran_files);
   file_Tempcache.ntran_files = 0;
 
   /* temporary volumes are removed, we don't have to destroy files */
@@ -9788,7 +9790,7 @@ file_tempcache_free_entry_list (FILE_TEMPCACHE_ENTRY ** list)
   for (entry = *list; entry != NULL; entry = next)
     {
       next = entry->next;
-      free (entry);
+      shmem_free (entry);
     }
   *list = NULL;
 }
@@ -9814,7 +9816,7 @@ file_tempcache_alloc_entry (FILE_TEMPCACHE_ENTRY ** entry)
     }
   else
     {
-      *entry = (FILE_TEMPCACHE_ENTRY *) malloc (sizeof (FILE_TEMPCACHE_ENTRY));
+      *entry = (FILE_TEMPCACHE_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_FILE_MGR, sizeof (FILE_TEMPCACHE_ENTRY));
       if (*entry == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (FILE_TEMPCACHE_ENTRY));
@@ -9849,7 +9851,7 @@ file_tempcache_retire_entry (FILE_TEMPCACHE_ENTRY * entry)
     }
   else
     {
-      free (entry);
+      shmem_free (entry);
     }
 
   file_tempcache_unlock ();
@@ -11913,7 +11915,7 @@ file_tracker_item_bad_alloc_fi (THREAD_ENTRY * thread_p)
  */
 // *INDENT-OFF*
 static int
-file_tracker_item_add_oid (THREAD_ENTRY * thread_p, std::unordered_set<OID> *oids, const OID *oid)
+file_tracker_item_add_oid (THREAD_ENTRY * thread_p, cubmem::unordered_set<OID> *oids, const OID *oid)
 {
   return cubmem::catch_alloc_error ([&]
     {
@@ -11946,8 +11948,9 @@ file_tracker_item_dump_file (THREAD_ENTRY * thread_p, PAGE_PTR page_of_item, FIL
   void **params = static_cast<void **> (args);
   FILE *fp = static_cast<FILE *> (params[0]);
   bool invalid_only = *static_cast<bool *> (params[1]);
-  std::unordered_set<OID> *valid_oids = static_cast<std::unordered_set<OID> *> (params[2]);
-  std::unordered_set<OID> *invalid_oids = static_cast<std::unordered_set<OID> *> (params[3]);
+  using oid_req_set_t = cubmem::unordered_set<OID>;
+  oid_req_set_t *valid_oids = static_cast<oid_req_set_t *> (params[2]);
+  oid_req_set_t *invalid_oids = static_cast<oid_req_set_t *> (params[3]);
 // *INDENT-ON*
   int error_code = NO_ERROR;
 
@@ -12087,8 +12090,8 @@ xfile_tracker_dump_file_list (THREAD_ENTRY * thread_p, FILE * outfp, bool invali
   int error_code = NO_ERROR;
   void *args[4];
 // *INDENT-OFF*
-  std::unordered_set<OID> valid_oids;
-  std::unordered_set<OID> invalid_oids;
+  cubmem::unordered_set<OID> valid_oids (cubmem::req_heap_id (SHMEM_ID_FILE_MGR));
+  cubmem::unordered_set<OID> invalid_oids (cubmem::req_heap_id (SHMEM_ID_FILE_MGR));
 // *INDENT-ON*
 
   if (outfp == NULL)
@@ -12155,9 +12158,11 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
   int error_code = NO_ERROR;
 // *INDENT-OFF*
   void **params = static_cast<void **> (args);
-  std::unordered_set<OID> *valid_oids = static_cast<std::unordered_set<OID> *> (params[0]);
-  std::unordered_set<OID> *invalid_oids = static_cast<std::unordered_set<OID> *> (params[1]);
-  std::unordered_map<VFID, FILE_TYPE> *invalid_files = static_cast<std::unordered_map<VFID, FILE_TYPE> *> (params[2]);
+  using oid_req_set_t = cubmem::unordered_set<OID>;
+  using vfid_req_map_t = cubmem::unordered_map<VFID, FILE_TYPE>;
+  oid_req_set_t *valid_oids = static_cast<oid_req_set_t *> (params[0]);
+  oid_req_set_t *invalid_oids = static_cast<oid_req_set_t *> (params[1]);
+  vfid_req_map_t *invalid_files = static_cast<vfid_req_map_t *> (params[2]);
 // *INDENT-ON*
 
   item = (FILE_TRACK_ITEM *) file_extdata_at (extdata, index_item);
@@ -12284,7 +12289,7 @@ file_tracker_item_collect_invalid_file (THREAD_ENTRY * thread_p, PAGE_PTR page_o
 // *INDENT-OFF*
 int
 file_delete_invalid_file (THREAD_ENTRY * thread_p,
-			  const std::unordered_map<VFID, FILE_TYPE> &invalid_files,
+			  const cubmem::unordered_map<VFID, FILE_TYPE> &invalid_files,
 			  int *heap, int *heap_ovf, int *btree, int *btree_ovf)
 // *INDENT-ON*
 {
@@ -12383,9 +12388,9 @@ xfile_tracker_clean_invalid_file (THREAD_ENTRY * thread_p, int *heap, int *heap_
   void *args[3];
   int error_code = NO_ERROR;
 // *INDENT-OFF*
-  std::unordered_set<OID> valid_oids;
-  std::unordered_set<OID> invalid_oids;
-  std::unordered_map<VFID, FILE_TYPE> invalid_files;
+  cubmem::unordered_set<OID> valid_oids (cubmem::req_heap_id (SHMEM_ID_FILE_MGR));
+  cubmem::unordered_set<OID> invalid_oids (cubmem::req_heap_id (SHMEM_ID_FILE_MGR));
+  cubmem::unordered_map<VFID, FILE_TYPE> invalid_files (cubmem::req_heap_id (SHMEM_ID_FILE_MGR));
 
   args[0] = static_cast<void *> (&valid_oids);
   args[1] = static_cast<void *> (&invalid_oids);

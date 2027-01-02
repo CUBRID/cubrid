@@ -58,9 +58,11 @@ namespace cubthread
     , m_stats (*Looper_statistics.create_statset ())
     , m_wait_type (INF_WAITS)
   {
-    // infinite waits
-    m_setup_period = std::bind (&looper::setup_infinite_wait, std::ref (*this), std::placeholders::_1,
-				std::placeholders::_2);
+    // infinite waits (one-pointer lambda stays in std::function inline storage)
+    m_setup_period = [this] (bool &is_timed_wait, delta_time &period)
+    {
+      setup_infinite_wait (is_timed_wait, period);
+    };
   }
 
   looper::looper (const looper &other)
@@ -80,12 +82,16 @@ namespace cubthread
 	// already bound to looper::setup_infinite_wait
 	break;
       case FIXED_WAITS:
-	m_setup_period = std::bind (&looper::setup_fixed_waits, std::ref (*this), std::placeholders::_1,
-				    std::placeholders::_2);
+	m_setup_period = [this] (bool &is_timed_wait, delta_time &period)
+	{
+	  setup_fixed_waits (is_timed_wait, period);
+	};
 	break;
       case INCREASING_WAITS:
-	m_setup_period = std::bind (&looper::setup_increasing_waits, std::ref (*this), std::placeholders::_1,
-				    std::placeholders::_2);
+	m_setup_period = [this] (bool &is_timed_wait, delta_time &period)
+	{
+	  setup_increasing_waits (is_timed_wait, period);
+	};
 	break;
       case CUSTOM_WAITS:
 	m_setup_period = other.m_setup_period;    // just copy function
@@ -108,14 +114,16 @@ namespace cubthread
     : looper ()
   {
     m_periods[0] = fixed_period;
-    m_setup_period = std::bind (&looper::setup_fixed_waits, std::ref (*this), std::placeholders::_1,
-				std::placeholders::_2);
+    m_setup_period = [this] (bool &is_timed_wait, delta_time &period)
+    {
+      setup_fixed_waits (is_timed_wait, period);
+    };
     m_wait_type = FIXED_WAITS;
   }
 
   looper::~looper (void)
   {
-    delete &m_stats;
+    cubperf::statset_definition::destroy_statset (&m_stats);
   }
 
   void

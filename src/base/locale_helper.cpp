@@ -209,7 +209,7 @@ namespace cublocale
    *   to perform locale-aware functionality such as searching or replacing by the regular expression with <regex>
    *   It convert given string into utf8 string and then make wide string
    */
-  bool convert_utf8_to_wstring (std::wstring &out, const std::string &in)
+  bool convert_utf8_to_wstring (std::wstring &out, std::string_view in)
   {
     bool is_success = false;
 
@@ -228,7 +228,8 @@ namespace cublocale
 	converted.resize (nLen);
 	MultiByteToWideChar (CP_UTF8, 0, in.data (), in.size (), &converted[0], nLen);
 #else
-	std::wstring converted = std::wstring_convert<std::codecvt_utf8<wchar_t>, wchar_t> {} .from_bytes (in);
+	std::wstring converted = std::wstring_convert<std::codecvt_utf8<wchar_t>, wchar_t> {} .from_bytes (in.data (),
+				 in.data () + in.size ());
 #endif
 	out.assign (std::move (converted));
 	is_success = true;

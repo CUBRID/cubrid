@@ -101,7 +101,7 @@ struct xasl_state
 {
   VAL_DESCR vd;			/* Value Descriptor */
   QUERY_ID query_id;		/* Query associated with XASL */
-  struct rtmem_query_ctx *qctx;	/* the context of query_id, alive as long as the state; NULL when it has none */
+  struct workmem_query_ctx *qctx;	/* the context of query_id, alive as long as the state; NULL when it has none */
   int qp_xasl_line;		/* Error line */
   xasl_node *xasl;		/* the root of the XASL tree run under this state, whose CTEs a parallel scan's workers
 				 * read (parallel_scan::pre_execution_info::capture_cte_lists ()) */

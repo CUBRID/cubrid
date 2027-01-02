@@ -189,7 +189,7 @@ LOG_PRIOR_NODE *prior_lsa_alloc_and_copy_crumbs (THREAD_ENTRY *thread_p, LOG_REC
     LOG_DATA_ADDR *addr, const int num_ucrumbs, const LOG_CRUMB *ucrumbs, const int num_rcrumbs,
     const LOG_CRUMB *rcrumbs, MVCCID explicit_mvccid = MVCCID_NULL,
     log_prior_no_memory no_memory = LOG_PRIOR_WAIT_OR_STOP);
-int log_prior_reserve_record (THREAD_ENTRY *thread_p, int length);
+int log_prior_reserve_record (THREAD_ENTRY *thread_p, int length, bool bypass_limit = false);
 LOG_LSA prior_lsa_next_record (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, log_tdes *tdes);
 LOG_LSA prior_lsa_next_record_with_lock (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *node, log_tdes *tdes);
 void prior_lsa_next_record_list (THREAD_ENTRY *thread_p, LOG_PRIOR_NODE *list, log_tdes *tdes);

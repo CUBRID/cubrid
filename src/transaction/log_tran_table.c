@@ -64,7 +64,7 @@
 #include "query_manager.h"
 #include "query_monitoring.hpp"
 #include "partition_sr.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "btree_load.h"
 #include "serial.h"
 #include "show_scan.h"
@@ -114,6 +114,7 @@
 static const int LOG_MAX_NUM_CONTIGUOUS_TDES = INT_MAX / sizeof (LOG_TDES);
 static const float LOG_EXPAND_TRANTABLE_RATIO = 0.25;	/* Increase table by 25% */
 static const int LOG_TOPOPS_STACK_INCREMENT = 3;	/* No more than 3 nested top system operations */
+static const int LOG_TOPOPS_INITIAL_ENTRIES = 64;	/* Pre-allocated per tdes for critical undo/postpone */
 static BOOT_CLIENT_CREDENTIAL log_Client_credential;
 
 static const unsigned int LOGTB_RETRY_SLAM_MAX_TIMES = 10;
@@ -126,7 +127,8 @@ static int logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
 static int logtb_allocate_tran_index (THREAD_ENTRY * thread_p, TRANID trid, TRAN_STATE state,
 				      const BOOT_CLIENT_CREDENTIAL * client_credential, TRAN_STATE * current_state,
 				      int wait_msecs, TRAN_ISOLATION isolation);
-static LOG_ADDR_TDESAREA *logtb_allocate_tdes_area (int num_indices);
+static LOG_ADDR_TDESAREA *logtb_allocate_tdes_area (THREAD_ENTRY * thread_p, int num_indices);
+static void logtb_rollback_tdes_area (THREAD_ENTRY * thread_p, LOG_ADDR_TDESAREA * area, int start_index, int count);
 static void logtb_initialize_trantable (TRANTABLE * trantable_p);
 static int logtb_initialize_system_tdes (THREAD_ENTRY * thread_p);
 static void logtb_set_number_of_assigned_tran_indices (int num_trans);
@@ -169,6 +171,28 @@ static bool logtb_is_listed_tran (const LOG_TDES * tdes);
 static void logtb_find_thread_entry_mapfunc (THREAD_ENTRY & thread_ref, bool & stop_mapper, int tran_index,
 					     bool except_me, REFPTR (THREAD_ENTRY, found_ptr));
 
+static void
+logtb_reset_topops_stack (LOG_TDES * tdes)
+{
+  tdes->topops.last = -1;
+  if (tdes->topops.stack == NULL || tdes->topops.max == 0)
+    {
+      return;
+    }
+  if (tdes->topops.max > LOG_TOPOPS_INITIAL_ENTRIES)
+    {
+      size_t size = (size_t) LOG_TOPOPS_INITIAL_ENTRIES * sizeof (*tdes->topops.stack);
+      LOG_TOPOPS_ADDRESSES *shrunk =
+	(LOG_TOPOPS_ADDRESSES *) shmem_realloc_unlimited (SHMEM_ID_TRAN_TABLE, tdes->topops.stack, size);
+      if (shrunk != NULL)
+	{
+	  tdes->topops.stack = shrunk;
+	  tdes->topops.max = LOG_TOPOPS_INITIAL_ENTRIES;
+	}
+    }
+  memset (tdes->topops.stack, 0, (size_t) tdes->topops.max * sizeof (*tdes->topops.stack));
+}
+
 /*
  * logtb_realloc_topops_stack - realloc stack of top system operations
  *
@@ -194,7 +218,7 @@ logtb_realloc_topops_stack (LOG_TDES * tdes, int num_elms)
   size = tdes->topops.max + num_elms;
   size = size * sizeof (*tdes->topops.stack);
 
-  newptr = (LOG_TOPOPS_ADDRESSES *) realloc (tdes->topops.stack, size);
+  newptr = (LOG_TOPOPS_ADDRESSES *) shmem_realloc_unlimited (SHMEM_ID_TRAN_TABLE, tdes->topops.stack, size);
   if (newptr != NULL)
     {
       tdes->topops.stack = (LOG_TOPOPS_ADDRESSES *) newptr;
@@ -224,8 +248,31 @@ logtb_realloc_topops_stack (LOG_TDES * tdes, int num_elms)
  *
  * Note:
  */
+static void
+logtb_rollback_tdes_area (THREAD_ENTRY * thread_p, LOG_ADDR_TDESAREA * area, int start_index, int count)
+{
+  if (area == NULL)
+    {
+      return;
+    }
+  if (area->tdesarea != NULL)
+    {
+      for (int j = 0; j < count; j++)
+	{
+	  logtb_finalize_tdes (thread_p, &area->tdesarea[j]);
+	  log_Gl.trantable.all_tdes[start_index + j] = NULL;
+	}
+#if defined (SERVER_MODE)
+      cubmem::alloc_delete_array (shmem_get_heap_id_unlimited (SHMEM_ID_TRAN_TABLE), area->tdesarea);
+#else
+      delete[]area->tdesarea;
+#endif
+    }
+  shmem_free_and_init (area);
+}
+
 static LOG_ADDR_TDESAREA *
-logtb_allocate_tdes_area (int num_indices)
+logtb_allocate_tdes_area (THREAD_ENTRY * thread_p, int num_indices)
 {
   LOG_ADDR_TDESAREA *area;	/* Contiguous area for new transaction indices */
   LOG_TDES *tdes;		/* Transaction descriptor */
@@ -236,16 +283,22 @@ logtb_allocate_tdes_area (int num_indices)
    * each transaction descriptor, and keep the address of the area for
    * deallocation purposes at shutdown time.
    */
-  area = (LOG_ADDR_TDESAREA *) malloc (sizeof (LOG_ADDR_TDESAREA));
+  area = (LOG_ADDR_TDESAREA *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, sizeof (LOG_ADDR_TDESAREA));
   if (area == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_ADDR_TDESAREA));
       return NULL;
     }
 
+#if defined (SERVER_MODE)
+  area->tdesarea =
+    cubmem::alloc_new_array < LOG_TDES > (shmem_get_heap_id_unlimited (SHMEM_ID_TRAN_TABLE), (size_t) num_indices);
+#else
   area->tdesarea = new LOG_TDES[num_indices];
+#endif
   if (area->tdesarea == NULL)
     {
+      shmem_free_and_init (area);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_indices * sizeof (LOG_TDES));
       return NULL;
     }
@@ -260,6 +313,18 @@ logtb_allocate_tdes_area (int num_indices)
       /* the descriptor is named by its transaction index, not by its offset in this area.
        * The two only coincide for the first area, which starts at index zero. */
       logtb_initialize_tdes (tdes, tran_index);
+      tdes->topops.stack =
+	(LOG_TOPOPS_ADDRESSES *) shmem_calloc_unlimited (SHMEM_ID_TRAN_TABLE, (size_t) LOG_TOPOPS_INITIAL_ENTRIES,
+							 sizeof (*tdes->topops.stack));
+      if (tdes->topops.stack == NULL)
+	{
+	  logtb_rollback_tdes_area (thread_p, area, NUM_TOTAL_TRAN_INDICES, i + 1);
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) LOG_TOPOPS_INITIAL_ENTRIES * sizeof (*tdes->topops.stack));
+	  return NULL;
+	}
+      tdes->topops.max = LOG_TOPOPS_INITIAL_ENTRIES;
+      tdes->topops.last = -1;
     }
 
   return area;
@@ -285,6 +350,9 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
 {
   LOG_ADDR_TDESAREA *area;	/* Contiguous area for new transaction indices */
   int total_indices;		/* Total number of transaction indices */
+  int old_total_indices = NUM_TOTAL_TRAN_INDICES;
+  LOG_ADDR_TDESAREA *old_area = NULL;
+  int old_hint_free_index = 0;
   int i;
   int error_code = NO_ERROR;
 
@@ -329,7 +397,7 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
    * Nobody should have pointer to transaction table
    */
   i = total_indices * sizeof (*log_Gl.trantable.all_tdes);
-  log_Gl.trantable.all_tdes = (LOG_TDES **) realloc (log_Gl.trantable.all_tdes, i);
+  log_Gl.trantable.all_tdes = (LOG_TDES **) shmem_realloc_unlimited (SHMEM_ID_TRAN_TABLE, log_Gl.trantable.all_tdes, i);
   if (log_Gl.trantable.all_tdes == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) i);
@@ -337,7 +405,8 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
       goto error;
     }
 
-  area = logtb_allocate_tdes_area (num_new_indices);
+  old_total_indices = NUM_TOTAL_TRAN_INDICES;
+  area = logtb_allocate_tdes_area (thread_p, num_new_indices);
   if (area == NULL)
     {
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -349,10 +418,7 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
    */
   if (qmgr_allocate_tran_entries (thread_p, total_indices) != NO_ERROR)
     {
-      /* *INDENT-OFF* */
-      delete [] area->tdesarea;
-      /* *INDENT-ON* */
-      free_and_init (area);
+      logtb_rollback_tdes_area (thread_p, area, old_total_indices, num_new_indices);
       error_code = ER_FAILED;
       goto error;
     }
@@ -364,30 +430,21 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
   error_code = lock_expand_tran_lock_table (total_indices);
   if (error_code != NO_ERROR)
     {
-      /* *INDENT-OFF* */
-      delete [] area->tdesarea;
-      /* *INDENT-ON* */
-      free_and_init (area);
+      logtb_rollback_tdes_area (thread_p, area, old_total_indices, num_new_indices);
       goto error;
     }
 
   error_code = file_manager_expand_tran_entries (total_indices);
   if (error_code != NO_ERROR)
     {
-      /* *INDENT-OFF* */
-      delete [] area->tdesarea;
-      /* *INDENT-ON* */
-      free_and_init (area);
+      logtb_rollback_tdes_area (thread_p, area, old_total_indices, num_new_indices);
       goto error;
     }
 
   error_code = perfmon_expand_tran_stats (total_indices);
   if (error_code != NO_ERROR)
     {
-      /* *INDENT-OFF* */
-      delete [] area->tdesarea;
-      /* *INDENT-ON* */
-      free_and_init (area);
+      logtb_rollback_tdes_area (thread_p, area, old_total_indices, num_new_indices);
       goto error;
     }
 
@@ -401,19 +458,27 @@ logtb_expand_trantable (THREAD_ENTRY * thread_p, int num_new_indices)
     }
   if (error_code != NO_ERROR)
     {
-      /* *INDENT-OFF* */
-      delete [] area->tdesarea;
-      /* *INDENT-ON* */
-      free_and_init (area);
+      logtb_rollback_tdes_area (thread_p, area, old_total_indices, num_new_indices);
       goto error;
     }
 
+  old_area = log_Gl.trantable.area;
+  old_hint_free_index = log_Gl.trantable.hint_free_index;
+
   log_Gl.trantable.area = area;
-  log_Gl.trantable.hint_free_index = NUM_TOTAL_TRAN_INDICES;
+  log_Gl.trantable.hint_free_index = old_total_indices;
   logtb_set_number_of_total_tran_indices (total_indices);
 
   // make sure MVCC table resizes if necessary
-  log_Gl.mvcc_table.alloc_transaction_lowest_active ();
+  error_code = log_Gl.mvcc_table.alloc_transaction_lowest_active ();
+  if (error_code != NO_ERROR)
+    {
+      log_Gl.trantable.area = old_area;
+      log_Gl.trantable.hint_free_index = old_hint_free_index;
+      logtb_set_number_of_total_tran_indices (old_total_indices);
+      logtb_rollback_tdes_area (thread_p, area, old_total_indices, num_new_indices);
+      goto error;
+    }
 
 #if !defined (NDEBUG)
   {
@@ -735,7 +800,7 @@ logtb_undefine_trantable (THREAD_ENTRY * thread_p)
 
       if (log_Gl.trantable.all_tdes != NULL)
 	{
-	  free_and_init (log_Gl.trantable.all_tdes);
+	  shmem_free_and_init (log_Gl.trantable.all_tdes);
 	}
 
       area = log_Gl.trantable.area;
@@ -743,9 +808,9 @@ logtb_undefine_trantable (THREAD_ENTRY * thread_p)
 	{
 	  log_Gl.trantable.area = area->next;
 	  /* *INDENT-OFF* */
-	  delete[] area->tdesarea;
+	  shmem_delete_array (SHMEM_ID_TRAN_TABLE, area->tdesarea);
 	  /* *INDENT-ON* */
-	  free_and_init (area);
+	  shmem_free_and_init (area);
 	  area = log_Gl.trantable.area;
 	}
     }
@@ -1031,9 +1096,7 @@ logtb_set_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const BOOT_CLIENT_CRED
   tdes->isolation = isolation;
   tdes->isloose_end = false;
   tdes->interrupt = false;
-  tdes->topops.stack = NULL;
-  tdes->topops.max = 0;
-  tdes->topops.last = -1;
+  logtb_reset_topops_stack (tdes);
   tdes->m_modified_classes.clear ();
   tdes->m_written_serials.clear ();
   tdes->num_transient_classnames = 0;
@@ -1379,15 +1442,9 @@ logtb_release_tran_index (THREAD_ENTRY * thread_p, int tran_index)
       TR_TABLE_CS_ENTER (thread_p);
 
       /*
-       * Free the top system operation stack since the transaction entry may
-       * not be freed (i.e., left as loose end distributed transaction)
+       * Keep the pre-allocated top system operation stack while resetting active entries
        */
-      if (tdes->topops.max != 0)
-	{
-	  free_and_init (tdes->topops.stack);
-	  tdes->topops.max = 0;
-	  tdes->topops.last = -1;
-	}
+      logtb_reset_topops_stack (tdes);
 
       if (LOG_ISTRAN_2PC_PREPARE (tdes))
 	{
@@ -1463,15 +1520,10 @@ logtb_free_tran_index (THREAD_ENTRY * thread_p, int tran_index)
   logtb_clear_tdes (thread_p, tdes);
   if (tdes->repl_records)
     {
-      free_and_init (tdes->repl_records);
+      shmem_free_and_init (tdes->repl_records);
     }
   tdes->num_repl_records = 0;
-  if (tdes->topops.max != 0)
-    {
-      free_and_init (tdes->topops.stack);
-      tdes->topops.max = 0;
-      tdes->topops.last = -1;
-    }
+  logtb_reset_topops_stack (tdes);
 
   if (tran_index != LOG_SYSTEM_TRAN_INDEX)
     {
@@ -1764,7 +1816,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
       tdes->gtrinfo.info_data = NULL;
       tdes->gtrinfo.info_length = 0;
       log_2pc_gtrinfo_unlock ();
-      free_and_init (gtrinfo_data);
+      shmem_free_and_init (gtrinfo_data);
     }
   tdes->gtrinfo.info_length = 0;
   if (tdes->coord != NULL)
@@ -1793,15 +1845,15 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
     {
       if (tdes->bind_history[i] != NULL)
 	{
-	  free_and_init (tdes->bind_history[i]);
+	  shmem_free_and_init (tdes->bind_history[i]);
 	}
     }
   tdes->bind_bytes = 0;
 #if defined (SERVER_MODE)
   if (tdes->bind_account != NULL)
     {
-      rtmem_account_add_external_untunable (tdes->bind_account, -tdes->bind_bytes_counted);
-      rtmem_account_unref (tdes->bind_account);
+      workmem_account_add_external_untunable (tdes->bind_account, -tdes->bind_bytes_counted);
+      workmem_account_unref (tdes->bind_account);
       tdes->bind_account = NULL;
       tdes->bind_bytes_counted = 0;
     }
@@ -1829,7 +1881,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
   tdes->suppress_replication = 0;
   tdes->wset_fallback = false;
   tdes->wset_fallback_reason = WSET_FALLBACK_TRANSACTION_LIMIT;
-  std::vector < LOG_WSET_ENTRY > ().swap (tdes->wset_entries);
+  decltype (tdes->wset_entries) (tdes->wset_entries.get_heap_id ()).swap (tdes->wset_entries);
   LSA_SET_NULL (&tdes->wset_dependency_lsa);
   LSA_SET_NULL (&tdes->wset_gap_lsa);
   tdes->m_log_postpone_cache.reset ();
@@ -1846,7 +1898,7 @@ logtb_clear_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 
       if (old_text != NULL)
 	{
-	  free_and_init (old_text);
+	  shmem_free_and_init (old_text);
 	}
     }
   tdes->ddl_start_time = 0;
@@ -1940,7 +1992,7 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->suppress_replication = 0;
   tdes->wset_fallback = false;
   tdes->wset_fallback_reason = WSET_FALLBACK_TRANSACTION_LIMIT;
-  std::vector < LOG_WSET_ENTRY > ().swap (tdes->wset_entries);
+  decltype (tdes->wset_entries) (tdes->wset_entries.get_heap_id ()).swap (tdes->wset_entries);
   LSA_SET_NULL (&tdes->wset_dependency_lsa);
   LSA_SET_NULL (&tdes->wset_gap_lsa);
   tdes->lob_locator_root.init ();
@@ -1986,8 +2038,11 @@ logtb_initialize_tdes (LOG_TDES * tdes, int tran_index)
   tdes->log_upd_stats.unique_stats_hash = NULL;
 
   tdes->log_upd_stats.unique_stats_hash =
-    mht_create ("Tran_unique_stats", 101, logtb_tran_btid_hash_func, logtb_tran_btid_hash_cmp_func);
-  tdes->log_upd_stats.classes_cos_hash = mht_create ("Tran_classes_cos", 101, oid_hash, oid_compare_equals);
+    mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE), "Tran_unique_stats", 101,
+			logtb_tran_btid_hash_func, logtb_tran_btid_hash_cmp_func);
+  tdes->log_upd_stats.classes_cos_hash =
+    mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE), "Tran_classes_cos", 101, oid_hash,
+			oid_compare_equals);
 
   tdes->block_global_oldest_active_until_commit = false;
   tdes->is_user_active = false;
@@ -2026,7 +2081,7 @@ logtb_finalize_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes)
 
   if (tdes->topops.max != 0)
     {
-      free_and_init (tdes->topops.stack);
+      shmem_free_and_init (tdes->topops.stack);
       tdes->topops.max = 0;
       tdes->topops.last = -1;
     }
@@ -2567,13 +2622,15 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
 #if defined(SERVER_MODE)
   if (include_query_exec_info)
     {
-      query_exec_info = (TRAN_QUERY_EXEC_INFO *) calloc (num_total_indices, sizeof (TRAN_QUERY_EXEC_INFO));
+      query_exec_info =
+	(TRAN_QUERY_EXEC_INFO *) db_private_alloc (thread_p, num_total_indices * sizeof (TRAN_QUERY_EXEC_INFO));
 
       if (query_exec_info == NULL)
 	{
 	  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
 	  goto error;
 	}
+      memset (query_exec_info, 0, num_total_indices * sizeof (TRAN_QUERY_EXEC_INFO));
 
       current_msec = log_get_clock_msec ();
     }
@@ -2640,7 +2697,7 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
 			}
 
 		      /* copy query string */
-		      query_exec_info[i].query_stmt = strdup (sql);
+		      query_exec_info[i].query_stmt = db_private_strdup (thread_p, sql);
 		      if (query_exec_info[i].query_stmt == NULL)
 			{
 			  error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -2660,7 +2717,7 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
 
 	      if (tdes->query_start_time > 0 && tdes->ddl_sql_user_text)
 		{
-		  query_exec_info[i].query_stmt = strdup (tdes->ddl_sql_user_text);
+		  query_exec_info[i].query_stmt = db_private_strdup (thread_p, tdes->ddl_sql_user_text);
 		}
 	      else
 		{
@@ -2678,7 +2735,11 @@ xlogtb_get_pack_tran_table (THREAD_ENTRY * thread_p, char **buffer_p, int *size_
     }
 
   /* Now allocate the area and pack the information */
+#if defined (SERVER_MODE)
+  buffer = (char *) db_private_alloc (thread_p, size);
+#else
   buffer = (char *) malloc (size);
+#endif
   if (buffer == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
@@ -2740,18 +2801,18 @@ error:
 	{
 	  if (query_exec_info[i].wait_for_tran_index_string)
 	    {
-	      free_and_init (query_exec_info[i].wait_for_tran_index_string);
+	      db_private_free_and_init (thread_p, query_exec_info[i].wait_for_tran_index_string);
 	    }
 	  if (query_exec_info[i].query_stmt)
 	    {
-	      free_and_init (query_exec_info[i].query_stmt);
+	      db_private_free_and_init (thread_p, query_exec_info[i].query_stmt);
 	    }
 	  if (query_exec_info[i].sql_id)
 	    {
-	      free_and_init (query_exec_info[i].sql_id);
+	      shmem_free_and_init (query_exec_info[i].sql_id);
 	    }
 	}
-      free_and_init (query_exec_info);
+      db_private_free_and_init (thread_p, query_exec_info);
     }
 
   if (ent != NULL)
@@ -3193,6 +3254,196 @@ logtb_interrupt_session_sleepers (THREAD_ENTRY * caller_thread, SESSION_ID sessi
 #endif /* SERVER_MODE */
 
 /*
+ * logtb_set_tran_index_interrupt_internal - set or clear the interrupt flag for tran_index
+ *
+ * When expected_client_id >= 0 (SERVER_MODE), verify tdes->client_id matches expected_client_id
+ * under TR_TABLE_CS and wake SLEEP() workers only while still serving that client.
+ * When expected_client_id < 0, keep legacy killtran / KILL QUERY behavior unchanged.
+ */
+static bool
+logtb_set_tran_index_interrupt_internal (THREAD_ENTRY * thread_p, int tran_index, int expected_client_id, bool set)
+{
+  LOG_TDES *tdes;		/* Transaction descriptor */
+  bool matched = false;
+#if defined (SERVER_MODE)
+  int tran_client_id = -1;
+#endif /* SERVER_MODE */
+
+#if defined (SERVER_MODE)
+  if (expected_client_id >= 0)
+    {
+      if (tran_index <= 0 || tran_index == LOG_SYSTEM_TRAN_INDEX || log_Gl.trantable.area == NULL)
+	{
+	  return false;
+	}
+
+#if defined (HAVE_ATOMIC_BUILTINS)
+      TR_TABLE_CS_ENTER_READ_MODE (thread_p);
+#else
+      TR_TABLE_CS_ENTER (thread_p);
+#endif
+
+      tdes = LOG_FIND_TDES (tran_index);
+      if (tdes != NULL && tdes->trid != NULL_TRANID && tdes->client_id == expected_client_id)
+	{
+	  matched = true;
+	  tran_client_id = expected_client_id;
+#if defined (HAVE_ATOMIC_BUILTINS)
+	  sig_atomic_t prev = __atomic_exchange_n (&tdes->interrupt, (sig_atomic_t) set, __ATOMIC_ACQ_REL);
+	  if (prev != (sig_atomic_t) set)
+	    {
+	      ATOMIC_INC_32 (&log_Gl.trantable.num_interrupts, set ? 1 : -1);
+	    }
+#else
+	  if (tdes->interrupt != (int) set)
+	    {
+	      tdes->interrupt = set;
+	      if (set == true)
+		{
+		  log_Gl.trantable.num_interrupts++;
+		}
+	      else
+		{
+		  log_Gl.trantable.num_interrupts--;
+		}
+	    }
+#endif
+	}
+
+      TR_TABLE_CS_EXIT (thread_p);
+    }
+  else
+#endif /* SERVER_MODE */
+    {
+      if (tran_index == LOG_SYSTEM_TRAN_INDEX)
+	{
+#if defined (SERVER_MODE)
+	  assert (false);
+#endif // SERVER_MODE
+	  return false;
+	}
+
+      /* get thread by tran_index, if thread_p is NULL */
+      if (!thread_p)
+	{
+	  thread_p = logtb_find_thread_by_tran_index (tran_index);
+	}
+
+      if (log_Gl.trantable.area != NULL)
+	{
+	  tdes = LOG_FIND_TDES (tran_index);
+	  if (tdes != NULL && tdes->trid != NULL_TRANID)
+	    {
+	      matched = true;
+#if defined (SERVER_MODE)
+	      /* read once too: the transaction may end once its worker is woken, and tdes may then serve another client */
+	      tran_client_id = tdes->client_id;
+#endif /* SERVER_MODE */
+	      if (tdes->interrupt != (int) set)
+		{
+#if defined (HAVE_ATOMIC_BUILTINS)
+		  tdes->interrupt = (int) set;
+		  if (set == true)
+		    {
+		      ATOMIC_INC_32 (&log_Gl.trantable.num_interrupts, 1);
+		    }
+		  else
+		    {
+		      ATOMIC_INC_32 (&log_Gl.trantable.num_interrupts, -1);
+		    }
+#else
+		  TR_TABLE_CS_ENTER (thread_p);
+
+		  tdes->interrupt = set;
+		  if (set == true)
+		    {
+		      log_Gl.trantable.num_interrupts++;
+		    }
+		  else
+		    {
+		      log_Gl.trantable.num_interrupts--;
+		    }
+
+		  TR_TABLE_CS_EXIT (thread_p);
+#endif
+		}
+	    }
+	}
+    }
+
+  if (!matched)
+    {
+      return false;
+    }
+
+  if (set == true)
+    {
+      pgbuf_force_to_check_for_interrupts ();
+      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTING, 1, tran_index);
+
+      /* collect stat, if thread_p is not NULL */
+      if (thread_p != NULL)
+	{
+	  perfmon_inc_stat (thread_p, PSTAT_TRAN_NUM_INTERRUPTS);
+	}
+
+      // Only TT_WORKER threads use pl_session; keep this scoped to the legacy -1 caller
+      if (expected_client_id < 0 && thread_p != NULL && thread_p->type == TT_WORKER)
+	{
+	  cubpl::session * session = cubpl::get_session_if_exists ();
+	  if (session)
+	    {
+	      session->set_interrupt (ER_INTERRUPTED);
+	    }
+	}
+
+#if defined (SERVER_MODE)
+      /* Wake workers suspended inside the SLEEP() built-in so this cancel reaches them. */
+      THREAD_ENTRY *tran_worker = logtb_find_thread_by_tran_index_except_me (tran_index);
+      if (tran_worker != NULL)
+	{
+	  /* that worker clears its conn_entry when it ends its request, with no lock this thread holds, and the
+	   * entry then goes back to the pool for another client: read it once, with its session, before waking
+	   * the worker, which may then end its request */
+	  CSS_CONN_ENTRY *tran_conn = tran_worker->conn_entry;
+	  SESSION_ID tran_session = DB_EMPTY_SESSION;
+	  bool same_client = false;
+
+	  if (tran_conn != NULL)
+	    {
+	      tran_session = tran_conn->session_id;
+	      /* the client may close the connection at any time, its worker then ends the request by itself, and
+	       * the entry may already serve another client. A new client takes its client_id
+	       * (css_initialize_conn ()) before it opens its session: read the client_id after the session, and
+	       * take the session only while the entry still serves the client of this transaction */
+	      std::atomic_thread_fence (std::memory_order_acquire);
+	      same_client = (tran_conn->client_id == tran_client_id);
+	      if (!same_client)
+		{
+		  tran_session = DB_EMPTY_SESSION;
+		}
+	    }
+
+	  if (expected_client_id < 0 || same_client)
+	    {
+	      /* single regular SQL: wake this transaction's own suspended worker */
+	      thread_check_suspend_reason_and_wakeup (tran_worker, THREAD_RESUME_DUE_TO_INTERRUPT,
+						      THREAD_SLEEP_FUNC_SUSPENDED);
+	      if (tran_session != DB_EMPTY_SESSION)
+		{
+		  /* parallel sibling workers, or nested SLEEP() in a PL/CSQL procedure:
+		   * wake all suspended workers of the same session */
+		  logtb_interrupt_session_sleepers (thread_p, tran_session, tran_client_id);
+		}
+	    }
+	}
+#endif /* SERVER_MODE */
+    }
+
+  return true;
+}
+
+/*
  * logtb_set_tran_index_interrupt - indicate interrupt to a future caller for an
  *                               specific transaction index
  *
@@ -3208,125 +3459,24 @@ logtb_interrupt_session_sleepers (THREAD_ENTRY * caller_thread, SESSION_ID sessi
 bool
 logtb_set_tran_index_interrupt (THREAD_ENTRY * thread_p, int tran_index, bool set)
 {
-  LOG_TDES *tdes;		/* Transaction descriptor */
+  return logtb_set_tran_index_interrupt_internal (thread_p, tran_index, -1, set);
+}
 
-  if (tran_index == LOG_SYSTEM_TRAN_INDEX)
-    {
 #if defined (SERVER_MODE)
-      assert (false);
-#endif // SERVER_MODE
+/*
+ * logtb_set_tran_index_interrupt_for_client - set the interrupt flag only if tran_index still belongs to client_id
+ */
+bool
+logtb_set_tran_index_interrupt_for_client (THREAD_ENTRY * thread_p, int tran_index, int client_id, bool set)
+{
+  if (client_id < 0)
+    {
       return false;
     }
 
-  /* get thread by tran_index, if thread_p is NULL */
-  if (!thread_p)
-    {
-      thread_p = logtb_find_thread_by_tran_index (tran_index);
-    }
-
-  if (log_Gl.trantable.area != NULL)
-    {
-      tdes = LOG_FIND_TDES (tran_index);
-      if (tdes != NULL && tdes->trid != NULL_TRANID)
-	{
-	  if (tdes->interrupt != (int) set)
-	    {
-#if defined (HAVE_ATOMIC_BUILTINS)
-	      tdes->interrupt = (int) set;
-	      if (set == true)
-		{
-		  ATOMIC_INC_32 (&log_Gl.trantable.num_interrupts, 1);
-		}
-	      else
-		{
-		  ATOMIC_INC_32 (&log_Gl.trantable.num_interrupts, -1);
-		}
-#else
-	      TR_TABLE_CS_ENTER (thread_p);
-
-	      tdes->interrupt = set;
-	      if (set == true)
-		{
-		  log_Gl.trantable.num_interrupts++;
-		}
-	      else
-		{
-		  log_Gl.trantable.num_interrupts--;
-		}
-
-	      TR_TABLE_CS_EXIT (thread_p);
-#endif
-	    }
-
-	  if (set == true)
-	    {
-	      pgbuf_force_to_check_for_interrupts ();
-	      er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTING, 1, tran_index);
-
-	      /* collect stat, if thread_p is not NULL */
-	      if (thread_p)
-		{
-		  perfmon_inc_stat (thread_p, PSTAT_TRAN_NUM_INTERRUPTS);
-		}
-
-	      // Only TT_WORKER threads use pl_session
-	      if (thread_p && thread_p->type == TT_WORKER)
-		{
-		  cubpl::session * session = cubpl::get_session ();
-		  if (session)
-		    {
-		      session->set_interrupt (ER_INTERRUPTED);
-		    }
-		}
-
-#if defined (SERVER_MODE)
-	      /* Wake workers suspended inside the SLEEP() built-in so this cancel reaches them. */
-	      {
-		THREAD_ENTRY *tran_worker = logtb_find_thread_by_tran_index_except_me (tran_index);
-		if (tran_worker != NULL)
-		  {
-		    /* that worker clears its conn_entry when it ends its request, with no lock this thread holds, and the
-		     * entry then goes back to the pool for another client: read it once, with its session, before waking
-		     * the worker, which may then end its request */
-		    CSS_CONN_ENTRY *tran_conn = tran_worker->conn_entry;
-		    SESSION_ID tran_session = DB_EMPTY_SESSION;
-		    /* read once too: the transaction may end once its worker is woken, and tdes may then serve another client */
-		    const int tran_client_id = tdes->client_id;
-
-		    if (tran_conn != NULL)
-		      {
-			tran_session = tran_conn->session_id;
-			/* the client may close the connection at any time, its worker then ends the request by itself, and
-			 * the entry may already serve another client. A new client takes its client_id
-			 * (css_initialize_conn ()) before it opens its session: read the client_id after the session, and
-			 * take the session only while the entry still serves the client of this transaction */
-			std::atomic_thread_fence (std::memory_order_acquire);
-			if (tran_conn->client_id != tran_client_id)
-			  {
-			    tran_session = DB_EMPTY_SESSION;
-			  }
-		      }
-
-		    /* single regular SQL: wake this transaction's own suspended worker */
-		    thread_check_suspend_reason_and_wakeup (tran_worker, THREAD_RESUME_DUE_TO_INTERRUPT,
-							    THREAD_SLEEP_FUNC_SUSPENDED);
-		    if (tran_session != DB_EMPTY_SESSION)
-		      {
-			/* parallel sibling workers, or nested SLEEP() in a PL/CSQL procedure:
-			 * wake all suspended workers of the same session */
-			logtb_interrupt_session_sleepers (thread_p, tran_session, tran_client_id);
-		      }
-		  }
-	      }
-#endif /* SERVER_MODE */
-	    }
-
-	  return true;
-	}
-    }
-
-  return false;
+  return logtb_set_tran_index_interrupt_internal (thread_p, tran_index, client_id, set);
 }
+#endif /* SERVER_MODE */
 
 /*
  * logtb_is_query_deadline_passed - find if the query of the transaction passed its deadline
@@ -3395,7 +3545,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 	  *continue_checking = false;
 	}
     }
-  else if (interrupt == false && thread_p != NULL && rtmem_heap_is_aborted_fast (thread_p->private_heap_id, clear))
+  else if (interrupt == false && thread_p != NULL && workmem_heap_is_aborted_fast (thread_p->private_heap_id, clear))
     {
       interrupt = true;
     }
@@ -3430,7 +3580,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
 #endif
 	}
 
-      cubpl::session * session = cubpl::get_session ();
+      cubpl::session * session = cubpl::get_session_if_exists ();
       if (session)
 	{
 	  session->set_interrupt (ER_INTERRUPTED);
@@ -3446,7 +3596,7 @@ logtb_is_interrupted_tdes (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool clear,
       /* a stored procedure waiting for the PL server ends by the session interrupt as on cancel */
       if (tdes->tran_index == LOG_FIND_THREAD_TRAN_INDEX (thread_p))
 	{
-	  cubpl::session * session = cubpl::get_session ();
+	  cubpl::session * session = cubpl::get_session_if_exists ();
 	  if (session && session->is_sp_running ())
 	    {
 	      session->set_interrupt (ER_INTERRUPTED);
@@ -3528,7 +3678,7 @@ logtb_is_interrupted_tran (THREAD_ENTRY * thread_p, bool clear, bool * continue_
 
 /*
  * logtb_is_stop_requested () - whether the statement of the thread is to stop: interrupted, over its time, or chosen for
- *				runtime_memory_limit
+ *				work_memory_limit
  *
  * Note: Only a look, for a thread that sleeps and then goes on to a check that ends the statement. After
  *	 logtb_is_interrupted_tran () the statement counts as one that ends, but the limit may no longer ask for it when that
@@ -3541,7 +3691,7 @@ logtb_is_stop_requested (THREAD_ENTRY * thread_p)
   INT64 now;
 
   return tdes != NULL && (tdes->interrupt || logtb_is_query_deadline_passed (tdes, &now)
-			  || rtmem_account_is_aborted (rtmem_heap_get_account (thread_p->private_heap_id)));
+			  || workmem_account_is_aborted (workmem_heap_get_account (thread_p->private_heap_id)));
 }
 
 /*
@@ -3843,7 +3993,7 @@ logtb_tran_free_update_stats (LOG_TRAN_UPDATE_STATS * log_upd_stats)
       for (; cos_chunk != NULL; cos_chunk = next_cos_chunk)
 	{
 	  next_cos_chunk = cos_chunk->next_chunk;
-	  free (cos_chunk);
+	  shmem_free (cos_chunk);
 	}
       log_upd_stats->cos_first_chunk = NULL;
       log_upd_stats->cos_current_chunk = NULL;
@@ -3862,7 +4012,7 @@ logtb_tran_free_update_stats (LOG_TRAN_UPDATE_STATS * log_upd_stats)
       for (; stats_chunk != NULL; stats_chunk = next_stats_chunk)
 	{
 	  next_stats_chunk = stats_chunk->next_chunk;
-	  free (stats_chunk);
+	  shmem_free (stats_chunk);
 	}
       log_upd_stats->stats_first_chunk = NULL;
       log_upd_stats->stats_current_chunk = NULL;
@@ -3966,7 +4116,7 @@ logtb_tran_create_btid_unique_stats (THREAD_ENTRY * thread_p, LOG_TDES * tdes, c
 	  int size =
 	    sizeof (LOG_TRAN_BTID_UNIQUE_STATS_CHUNK) + (TRAN_UNIQUE_STATS_CHUNK_SIZE -
 							 1) * sizeof (LOG_TRAN_BTID_UNIQUE_STATS);
-	  chunk = (LOG_TRAN_BTID_UNIQUE_STATS_CHUNK *) malloc (size);
+	  chunk = (LOG_TRAN_BTID_UNIQUE_STATS_CHUNK *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, size);
 
 	  if (chunk == NULL)
 	    {
@@ -4038,7 +4188,7 @@ logtb_tran_create_class_cos (THREAD_ENTRY * thread_p, const OID * class_oid)
 	{
 	  /* if the entire allocated space was exhausted then alloc a new chunk */
 	  int size = sizeof (LOG_TRAN_CLASS_COS_CHUNK) + (COS_CLASSES_CHUNK_SIZE - 1) * sizeof (LOG_TRAN_CLASS_COS);
-	  chunk = (LOG_TRAN_CLASS_COS_CHUNK *) malloc (size);
+	  chunk = (LOG_TRAN_CLASS_COS_CHUNK *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, size);
 
 	  if (chunk == NULL)
 	    {
@@ -6028,7 +6178,7 @@ logtb_global_unique_stat_alloc (void)
 {
   GLOBAL_UNIQUE_STATS *unique_stat;
 
-  unique_stat = (GLOBAL_UNIQUE_STATS *) malloc (sizeof (GLOBAL_UNIQUE_STATS));
+  unique_stat = (GLOBAL_UNIQUE_STATS *) shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, sizeof (GLOBAL_UNIQUE_STATS));
   if (unique_stat == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (GLOBAL_UNIQUE_STATS));
@@ -6051,7 +6201,7 @@ logtb_global_unique_stat_free (void *unique_stat)
   if (unique_stat != NULL)
     {
       pthread_mutex_destroy (&((GLOBAL_UNIQUE_STATS *) unique_stat)->mutex);
-      free (unique_stat);
+      shmem_free (unique_stat);
       return NO_ERROR;
     }
   else
@@ -7556,7 +7706,7 @@ log_tdes::lock_topop ()
 #if 1
       if (rmutex_topop.owner != thread_id_t ())
       {
-        cubpl::session *session = cubpl::get_session();
+        cubpl::session *session = cubpl::get_session_if_exists();
       if (session
         && session->is_thread_involved (rmutex_topop.owner))
         {
@@ -7580,7 +7730,7 @@ log_tdes::unlock_topop ()
 #if 1
       if (rmutex_topop.owner != thread_id_t ())
       {
-        cubpl::session *session = cubpl::get_session();
+        cubpl::session *session = cubpl::get_session_if_exists();
       if (session
         && session->is_thread_involved (rmutex_topop.owner))
         {

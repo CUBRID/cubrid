@@ -1450,7 +1450,7 @@ TEST_F (OosSqlDeferredWrite, LoaderQueueRetainsClearedInputsAndRollsBackBulkFail
   const std::string payload (50000, static_cast<char> (0xab));
   for (int attempt = 0; attempt < 2; ++attempt)
     {
-      std::vector<heap_pending_record> rows;
+      cubmem::vector<heap_pending_record> rows (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
       HEAP_CACHE_ATTRINFO attrs;
       ASSERT_EQ (heap_attrinfo_start (thread_p, &class_oid, -1, nullptr, &attrs), NO_ERROR);
       for (int id = 0; id < 64; ++id)

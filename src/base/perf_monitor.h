@@ -689,6 +689,9 @@ typedef enum
   PSTAT_REGU_NUM_IOREADS,
   PSTAT_REGU_NUM_CALL_EVALS,
 
+  /* Shared memory eviction wait statistics */
+  PSTAT_SHMEM_EVICT_WAIT,
+
   /* Complex statistics */
   PSTAT_PBX_FIX_COUNTERS,
   PSTAT_PBX_PROMOTE_COUNTERS,
@@ -876,7 +879,9 @@ extern int perfmon_expand_tran_stats (int num_trans);
 extern void perfmon_finalize (void);
 extern int perfmon_get_number_of_statistic_values (void);
 extern UINT64 *perfmon_allocate_values (void);
+extern void perfmon_free_values (UINT64 * vals);
 extern char *perfmon_allocate_packed_values_buffer (void);
+extern void perfmon_free_packed_values_buffer (char *buf);
 extern void perfmon_copy_values (UINT64 * src, UINT64 * dest);
 
 #if defined (SERVER_MODE) || defined (SA_MODE)

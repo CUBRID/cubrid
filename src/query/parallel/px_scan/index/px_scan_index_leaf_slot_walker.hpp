@@ -25,6 +25,7 @@
 #include "btree.h"
 #include "dbtype.h"
 #include "query_evaluator.h"
+#include "memory_segment.h"
 #include "scan_manager.h"
 #include "storage_common.h"
 
@@ -237,7 +238,7 @@ namespace parallel_index_scan
       bool m_key_values_ready;                        /* the scan values hold this key record's covered key. */
 
       /* keys of m_page evaluated ahead, in lookup order: [m_ahead_head, size); emptied (capacity kept) once drained. */
-      std::vector<ahead_key> m_ahead;
+      cubmem::vector<ahead_key> m_ahead;
       size_t m_ahead_head;
       key_read m_ahead_last;                          /* the last key's value when it has an overflow chain. */
       int m_ahead_slot;                               /* the slot after the last key of m_ahead, or where it stopped. */
@@ -245,7 +246,7 @@ namespace parallel_index_scan
       int m_ahead_skipped_keys;                       /* read_keys of the slots skipped before that stop. */
       bool m_ahead_interrupted;                       /* evaluate_ahead took the query's interrupt. */
       /* read_leaf: the leaf's keys are in m_ahead (all of them, [m_ahead_head, size) to hand out) and m_chains */
-      std::vector<chain_key> m_chains;
+      cubmem::vector<chain_key> m_chains;
       size_t m_chain_head;
       bool m_unit_open;                               /* the leaf was read and let go; keys of it are left. */
       VPID m_unit_vpid;                               /* that leaf ... */

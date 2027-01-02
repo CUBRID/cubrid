@@ -37,6 +37,7 @@
 #include "resources.hpp"
 #include "system_parameter.h"
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
 
 // system includes
 #include <atomic>
@@ -110,6 +111,8 @@ namespace cubthread
   {
       // forward definition for nested core class
       friend class manager;
+      template <typename T, typename... Args>
+      friend T *cubmem::alloc_new (HL_HEAPID heap_id, Args &&... args);
 
     public:
       // forward definition
@@ -209,7 +212,7 @@ namespace cubthread
       static constexpr std::uint64_t SUBMISSION_COUNT_MASK = ~SUBMISSION_STOP_FLAG;
 
       // core variables
-      std::vector<std::unique_ptr<core>> m_cores;
+      cubmem::vector<std::unique_ptr<core>> m_cores { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
 
       // the number of workers
       std::size_t m_pool_size;
@@ -284,6 +287,8 @@ namespace cubthread
   class worker_pool_impl<Stats>::core_impl : public worker_pool::core
   {
       friend class worker_pool_impl;
+      template <typename T, typename... Args>
+      friend T *cubmem::alloc_new (HL_HEAPID heap_id, Args &&... args);
 
     protected:
       // forward definition
@@ -306,7 +311,7 @@ namespace cubthread
 
       // notify workers to stop; if any of core's workers are still running, returns true
       bool stop_execution (void) override;
-      virtual std::deque<wrapped_task> take_queued_tasks (void);
+      virtual std::optional<wrapped_task> pop_queued_task (void);
 
       // get a task or add worker to free active list (still running, but ready to execute another task)
       std::optional<wrapped_task> get_task_or_become_available (worker &worker_arg);
@@ -338,8 +343,8 @@ namespace cubthread
       virtual void initialize_persistent_worker (worker *w);
 
       // snapshot
-      std::vector<worker *> fix_workers_snapshot () const;
-      std::vector<worker *> fix_workers_snapshot (std::unique_lock<std::mutex> &ulock) const;
+      cubmem::vector<worker *> fix_workers_snapshot () const;
+      cubmem::vector<worker *> fix_workers_snapshot (std::unique_lock<std::mutex> &ulock) const;
       void release_workers_snapshot () const;
       bool has_workers_snapshot_readers () const;
 
@@ -348,12 +353,12 @@ namespace cubthread
       void try_execute_task (worker_impl *worker_p, wrapped_task &&task_ref);
 
       // support reading from snapshot
-      std::vector<std::unique_ptr<worker>> m_workers;
+      cubmem::vector<std::unique_ptr<worker>> m_workers { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       mutable std::size_t m_workers_readers;
       mutable std::condition_variable m_workers_readers_cv;
 
-      std::vector<worker *> m_available_workers;
-      std::deque<wrapped_task> m_task_queue;
+      cubmem::vector<worker *> m_available_workers { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
+      cubmem::deque<wrapped_task> m_task_queue { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
 
       // guards the members in core
       mutable std::mutex m_core_mutex;
@@ -380,11 +385,11 @@ namespace cubthread
       snapshot_guard (snapshot_guard &&) = delete;
       snapshot_guard &operator= (snapshot_guard &&) = delete;
 
-      const std::vector<worker *> &get_snapshot () const;
+      const cubmem::vector<worker *> &get_snapshot () const;
 
     private:
       const core_impl *m_core;
-      std::vector<worker *> m_snapshot;
+      cubmem::vector<worker *> m_snapshot { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
   };
 
   // worker_pool_impl<Stats>::core_impl::worker_impl
@@ -397,6 +402,8 @@ namespace cubthread
   class worker_pool_impl<Stats>::core_impl::worker_impl : public worker_pool::core::worker
   {
       friend class core_impl;
+      template <typename T, typename... Args>
+      friend T *cubmem::alloc_new (HL_HEAPID heap_id, Args &&... args);
 
     public:
       virtual ~worker_impl (void);
@@ -651,10 +658,17 @@ namespace cubthread
 	return;
       }
 
+    struct submission_guard
+    {
+      worker_pool_impl *pool;
+      ~submission_guard ()
+      {
+	pool->end_task_submission ();
+      }
+    } guard { this };
+
     std::size_t core_index = get_next_core () % m_cores.size ();
     m_cores[core_index]->execute_task (work_arg, options);
-
-    end_task_submission ();
   }
 
   template <stats_t Stats>
@@ -670,10 +684,17 @@ namespace cubthread
 	return;
       }
 
+    struct submission_guard
+    {
+      worker_pool_impl *pool;
+      ~submission_guard ()
+      {
+	pool->end_task_submission ();
+      }
+    } guard { this };
+
     std::size_t core_index = get_core_index (core_hash);
     m_cores[core_index]->execute_task (work_arg, options);
-
-    end_task_submission ();
   }
 
   template <stats_t Stats>
@@ -782,19 +803,6 @@ namespace cubthread
 
     // all submissions admitted before the stop flag are now completely handed off or requeued. New submissions are
     // rejected before touching a core, so this is the only queue-drain pass required.
-    std::deque<wrapped_task> queued_tasks;
-    for (const auto &it : m_cores)
-      {
-	assert (dynamic_cast<core_impl *> (it.get ()));
-
-	std::deque<wrapped_task> core_tasks = static_cast<core_impl *> (it.get ())->take_queued_tasks ();
-	while (!core_tasks.empty ())
-	  {
-	    queued_tasks.push_back (std::move (core_tasks.front ()));
-	    core_tasks.pop_front ();
-	  }
-      }
-
     // publish worker stop requests before invoking arbitrary task retirement callbacks. slow callback must not delay
     // cancellation of currently running work; m_stopped already prevents every worker from dequeuing drained work.
     for (const auto &it : m_cores)
@@ -802,11 +810,16 @@ namespace cubthread
 	(void) it->stop_execution ();
       }
 
-    while (!queued_tasks.empty ())
+    // drain and retire one task at a time without allocating a temporary deque under a full limit.
+    for (const auto &it : m_cores)
       {
-	wrapped_task queued_task = std::move (queued_tasks.front ());
-	queued_tasks.pop_front ();
-	queued_task.retire ();
+	assert (dynamic_cast<core_impl *> (it.get ()));
+
+	core_impl *core = static_cast<core_impl *> (it.get ());
+	while (std::optional<wrapped_task> queued_task = core->pop_queued_task ())
+	  {
+	    queued_task->retire ();
+	  }
       }
 
 #if defined (NDEBUG)
@@ -889,21 +902,28 @@ namespace cubthread
   {
     if constexpr (Stats == stats_t::on)
       {
-	std::vector<cubperf::stat_value> statset (stats::get_count (), 0);
-	std::stringstream ss;
+	const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR);
+	cubmem::vector<cubperf::stat_value> statset (hid, stats::get_count (), 0);
+	cubmem::string msg (hid);
+	char num_buf[32];
 
 	std::memset (statset.data (), 0, stats::get_count () * sizeof (cubperf::stat_value));
 	get_stats (statset.data ());
 
-	ss << "Worker pool statistics: " << m_name << std::endl;
+	msg += "Worker pool statistics: ";
+	msg += m_name;
+	msg += "\n";
 
 	for (std::size_t index = 0; index < stats::get_count (); index++)
 	  {
-	    ss << "\t" << stats::get_name (index) << ": ";
-	    ss << statset[index] << std::endl;
+	    msg += "\t";
+	    msg += stats::get_name (index);
+	    msg += ": ";
+	    std::snprintf (num_buf, sizeof (num_buf), "%llu\n", static_cast<unsigned long long> (statset[index]));
+	    msg += num_buf;
 	  }
 
-	_er_log_debug (ARG_FILE_LINE, "%s", ss.str ().c_str ());
+	_er_log_debug (ARG_FILE_LINE, "%s", msg.c_str ());
       }
   }
 
@@ -947,7 +967,12 @@ namespace cubthread
   std::unique_ptr<typename worker_pool::core>
   worker_pool_impl<Stats>::allocate_core (bool pool_threads)
   {
-    return std::unique_ptr<core> (new core_impl (pool_threads));
+    core_impl *core_p = cubmem::alloc_new<core_impl> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), pool_threads);
+    if (core_p == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+    return std::unique_ptr<core> (core_p);
   }
 
   template <stats_t Stats>
@@ -1074,7 +1099,7 @@ namespace cubthread
   {
     if (this != &other)
       {
-	delete statset;
+	cubperf::statset_definition::destroy_statset (statset);
 	statset = other.statset;
 	time = other.time;
 	other.statset = nullptr;
@@ -1207,28 +1232,56 @@ namespace cubthread
   worker_pool_impl<Stats>::core_impl::stop_execution (void)
   {
     bool has_running_workers = false;
+    std::unique_lock<std::mutex> ulock (m_core_mutex);
+    ++m_workers_readers;
 
-    snapshot_guard snapshot (this);
-
-    // tell all workers to stop
-    for (const auto &it : snapshot.get_snapshot ())
+    struct readers_guard
+    {
+      const core_impl *core;
+      std::unique_lock<std::mutex> &ulock;
+      ~readers_guard ()
       {
-	has_running_workers |= it->stop_execution ();
+	if (!ulock.owns_lock ())
+	  {
+	    ulock.lock ();
+	  }
+	assert (core->m_workers_readers > 0);
+	--core->m_workers_readers;
+	const bool notify = (core->m_workers_readers == 0);
+	ulock.unlock ();
+	if (notify)
+	  {
+	    core->m_workers_readers_cv.notify_all ();
+	  }
+      }
+    } guard { this, ulock };
+
+    // tell all workers to stop without allocating a snapshot vector
+    for (std::size_t idx = 0; idx < m_workers.size (); ++idx)
+      {
+	worker *w = m_workers[idx].get ();
+	ulock.unlock ();
+	has_running_workers |= w->stop_execution ();
+	ulock.lock ();
       }
 
     return has_running_workers;
   }
 
   template <stats_t Stats>
-  std::deque<typename worker_pool_impl<Stats>::wrapped_task>
-  worker_pool_impl<Stats>::core_impl::take_queued_tasks (void)
+  std::optional<typename worker_pool_impl<Stats>::wrapped_task>
+  worker_pool_impl<Stats>::core_impl::pop_queued_task (void)
   {
-    std::deque<wrapped_task> queued_tasks;
-
     std::lock_guard<std::mutex> lock (m_core_mutex);
 
-    queued_tasks.swap (m_task_queue);
-    return queued_tasks;
+    if (m_task_queue.empty ())
+      {
+	return std::nullopt;
+      }
+
+    wrapped_task queued_task = std::move (m_task_queue.front ());
+    m_task_queue.pop_front ();
+    return std::optional<wrapped_task> (std::in_place, std::move (queued_task));
   }
 
   template <stats_t Stats>
@@ -1319,7 +1372,12 @@ namespace cubthread
   std::unique_ptr<typename worker_pool::core::worker>
   worker_pool_impl<Stats>::core_impl::allocate_worker ()
   {
-    return std::unique_ptr<worker> (new worker_impl ());
+    worker_impl *worker_p = cubmem::alloc_new<worker_impl> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
+    if (worker_p == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+    return std::unique_ptr<worker> (worker_p);
   }
 
   template <stats_t Stats>
@@ -1384,7 +1442,7 @@ namespace cubthread
   }
 
   template <stats_t Stats>
-  std::vector<worker_pool::core::worker *>
+  cubmem::vector<worker_pool::core::worker *>
   worker_pool_impl<Stats>::core_impl::fix_workers_snapshot () const
   {
     std::unique_lock<std::mutex> ulock (m_core_mutex);
@@ -1393,12 +1451,12 @@ namespace cubthread
   }
 
   template <stats_t Stats>
-  std::vector<worker_pool::core::worker *>
+  cubmem::vector<worker_pool::core::worker *>
   worker_pool_impl<Stats>::core_impl::fix_workers_snapshot (std::unique_lock<std::mutex> &ulock) const
   {
     assert (ulock.owns_lock ());
 
-    std::vector<worker *> snapshot;
+    cubmem::vector<worker *> snapshot (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
 
     snapshot.reserve (m_workers.size ());
     // fix
@@ -1519,7 +1577,7 @@ namespace cubthread
   }
 
   template <stats_t Stats>
-  const std::vector<worker_pool::core::worker *> &
+  const cubmem::vector<worker_pool::core::worker *> &
   worker_pool_impl<Stats>::core_impl::snapshot_guard::get_snapshot () const
   {
     return m_snapshot;
@@ -1860,7 +1918,8 @@ namespace cubthread
 
     publish_running_context ();
 
-    // execute task
+    // execute task. a std::bad_alloc that leaves it ends the server here, before the stack unwinds: nobody else knows
+    // what the task left undone. a task that can report it or do its work later catches it itself.
     m_wrapped_task->execute (*m_context_p);
 
     // first, since the slot daemon reads the slot of a published context, which the next call takes away
@@ -1966,6 +2025,7 @@ namespace cubthread
   worker_pool_impl<Stats>::core_impl::worker_impl::wait_while_idle (std::unique_lock<std::mutex> &ulock, P is_woken_up)
   {
     const std::chrono::seconds trim_after (5);	// not between the requests of a busy session
+    const std::chrono::seconds workmem_interval (30);
     wait_seconds idle_timeout = m_persistent ? wait_seconds () : m_parent_core->get_parent_pool ()->get_idle_timeout ();
 
     if (idle_timeout.m_infinite || idle_timeout.m_duration > trim_after)
@@ -1979,7 +2039,29 @@ namespace cubthread
 	m_parent_core->get_entry_manager ().trim_idle_context (*m_context_p);
 	ulock.lock ();
 
-	idle_timeout.m_duration -= trim_after;	// of no meaning when infinite
+	if (!idle_timeout.m_infinite)
+	  {
+	    idle_timeout.m_duration -= trim_after;
+	  }
+      }
+
+    std::chrono::seconds next_workmem = workmem_interval - trim_after;
+    while (idle_timeout.m_infinite || idle_timeout.m_duration > next_workmem)
+      {
+	if (condvar_wait (m_task_cv, ulock, wait_seconds (next_workmem), is_woken_up))
+	  {
+	    return;
+	  }
+
+	ulock.unlock ();
+	m_parent_core->get_entry_manager ().trim_idle_workmem (*m_context_p);
+	ulock.lock ();
+
+	if (!idle_timeout.m_infinite)
+	  {
+	    idle_timeout.m_duration -= next_workmem;
+	  }
+	next_workmem = workmem_interval;
       }
     condvar_wait (m_task_cv, ulock, idle_timeout, is_woken_up);
   }
@@ -2199,7 +2281,7 @@ namespace cubthread
   {
     if constexpr (Stats == stats_t::on)
       {
-	delete base.statset;
+	cubperf::statset_definition::destroy_statset (base.statset);
 	base.statset = nullptr;
       }
   }

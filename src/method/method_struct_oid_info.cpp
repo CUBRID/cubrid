@@ -57,7 +57,7 @@ namespace cubmethod
     deserializator.unpack_int (num_attr_name);
     if (num_attr_name > 0)
       {
-	attr_names.resize (num_attr_name);
+	attr_names.resize (num_attr_name, pl_str (pl_heap_id ()));
 	for (int i = 0; i < (int) num_attr_name; i++)
 	  {
 	    deserializator.unpack_string (attr_names[i]);
@@ -123,7 +123,7 @@ namespace cubmethod
     deserializator.unpack_int (num_attr_name);
     if (num_attr_name > 0)
       {
-	attr_names.resize (num_attr_name);
+	attr_names.resize (num_attr_name, pl_str (pl_heap_id ()));
 	for (int i = 0; i < (int) num_attr_name; i++)
 	  {
 	    deserializator.unpack_string (attr_names[i]);
@@ -245,7 +245,7 @@ namespace cubmethod
     deserializator.unpack_int (num_attr_name);
     if (num_attr_name > 0)
       {
-	attr_names.resize (num_attr_name);
+	attr_names.resize (num_attr_name, pl_str (pl_heap_id ()));
 	db_values.resize (num_attr_name);
 	if (is_compatible_java)
 	  {

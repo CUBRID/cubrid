@@ -30,13 +30,16 @@
 #include "lock_free.h"
 #include "lockfree_transaction_system.hpp"
 #include "log_compress.h"
+#include "log_impl.h"
 #include "log_prior_inflight.hpp"
 #include "log_system_tran.hpp"
 #include "memory_alloc.h"
 #include "page_buffer.h"
 #include "resource_tracker.hpp"
 #if defined (SERVER_MODE)
+#include "alloc_error.hpp"
 #include "concurrency_slot.hpp"
+#include "memory_private_allocator.hpp"
 #include "server_support.h"
 #endif
 
@@ -47,6 +50,7 @@
 #if !defined (WINDOWS)
 #include <pthread.h>
 #endif // WINDOWS
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -96,7 +100,7 @@ namespace cubthread
     os << "         +--- request = " << (work.request != NULL ? work.request : "none") << ", thread = " << thread_p->index
        << ", tran_index = " << thread_p->tran_index << ", query_id = " << work.query_id << ", last error = "
        << (er_is_initialized () ? er_errid () : NO_ERROR)
-       << ", runtime_memory_limit = " << (work.memory_limit != NULL ? work.memory_limit : "did nothing") << std::endl;
+       << ", work_memory_limit = " << (work.memory_limit != NULL ? work.memory_limit : "did nothing") << std::endl;
     os << "         +--- sql = " << (work.sql[0] != '\0' ? work.sql : "none") << std::endl;
   }
 #endif // !NDEBUG && SERVER_MODE
@@ -104,6 +108,21 @@ namespace cubthread
   //////////////////////////////////////////////////////////////////////////
   // entry implementation
   //////////////////////////////////////////////////////////////////////////
+
+  namespace
+  {
+    template <typename T, typename... Args>
+    T *
+    alloc_thread_mgr_or_throw (Args &&... args)
+    {
+      T *p = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, T, std::forward<Args> (args)...);
+      if (p == nullptr)
+	{
+	  throw std::bad_alloc ();
+	}
+      return p;
+    }
+  }
 
   entry::entry ()
   // public:
@@ -153,6 +172,7 @@ namespace cubthread
     , log_unzip_undo (NULL)
     , log_data_ptr (NULL)
     , log_data_length (0)
+    , log_scratch_heap_id (0)
     , log_chunk_reserve (NULL)
     , log_chunk (NULL)
     , no_logging (false)
@@ -172,6 +192,12 @@ namespace cubthread
     , serial_restart (false)
     , serial_repl_apply (NULL)
     , is_cdc_daemon (false)
+    , request_heap_id (0)
+#if defined (SERVER_MODE)
+    , shared_tcache (NULL)
+    , workmem_conn_claim_ok (0)
+    , workmem_conn_claim_busy (0)
+#endif
 #if !defined (NDEBUG)
     , fi_test_array (NULL)
     , count_private_allocators (0)
@@ -198,13 +224,24 @@ namespace cubthread
     , m_id ()
     , m_error ()
     , m_cleared (false)
-    , m_alloc_tracker (*new cubbase::alloc_tracker (ALLOC_TRACK_NAME, ENABLE_TRACKERS, ALLOC_TRACK_MAX_ITEMS,
-		       ALLOC_TRACK_RES_NAME))
-    , m_element_tracker (*new cubbase::alloc_tracker ("Area Elements and Cache Fixes", ENABLE_TRACKERS,
-			 ALLOC_TRACK_MAX_ITEMS, ALLOC_TRACK_RES_NAME, ELEMENT_TRACK_MAX_AMOUNT))
-    , m_pgbuf_tracker (*new cubbase::pgbuf_tracker (PGBUF_TRACK_NAME, ENABLE_TRACKERS, PGBUF_TRACK_MAX_ITEMS,
-		       PGBUF_TRACK_RES_NAME, PGBUF_TRACK_MAX_AMOUNT))
-    , m_csect_tracker (*new cubsync::critical_section_tracker (ENABLE_TRACKERS))
+    , m_alloc_tracker (*alloc_thread_mgr_or_throw<cubbase::alloc_tracker> (
+			       ALLOC_TRACK_NAME, ENABLE_TRACKERS, ALLOC_TRACK_MAX_ITEMS, ALLOC_TRACK_RES_NAME))
+    , m_element_tracker (*alloc_thread_mgr_or_throw<cubbase::alloc_tracker> (
+				 "Area Elements and Cache Fixes", ENABLE_TRACKERS, ALLOC_TRACK_MAX_ITEMS, ALLOC_TRACK_RES_NAME,
+				 ELEMENT_TRACK_MAX_AMOUNT))
+    , m_pgbuf_tracker (*alloc_thread_mgr_or_throw<cubbase::pgbuf_tracker> (
+			       PGBUF_TRACK_NAME, ENABLE_TRACKERS, PGBUF_TRACK_MAX_ITEMS, PGBUF_TRACK_RES_NAME,
+			       PGBUF_TRACK_MAX_AMOUNT))
+    , m_csect_tracker (*alloc_thread_mgr_or_throw<cubsync::critical_section_tracker> (ENABLE_TRACKERS))
+    , m_csect_hold_count (0)
+#if defined (SERVER_MODE)
+    , m_in_rv_critical_path (0)
+    , m_in_rv_optional_insert (0)
+    , m_in_rv_reserve (0)
+#if !defined (NDEBUG)
+    , m_in_rv_debug_diag (0)
+#endif
+#endif
     , m_systdes (NULL)
     , m_lf_tran_index (lockfree::tran::INVALID_INDEX)
     , m_wait_start_nsecs (0)
@@ -237,6 +274,7 @@ namespace cubthread
 
     private_heap_id = db_create_private_heap ();
     own_heap_id = private_heap_id;
+    request_heap_id = private_heap_id;
 
     struct timeval t;
     gettimeofday (&t, NULL);
@@ -270,10 +308,10 @@ namespace cubthread
   {
     clear_resources ();
 
-    delete &m_alloc_tracker;
-    delete &m_element_tracker;
-    delete &m_pgbuf_tracker;
-    delete &m_csect_tracker;
+    shmem_delete (SHMEM_ID_THREAD_MGR, &m_alloc_tracker);
+    shmem_delete (SHMEM_ID_THREAD_MGR, &m_element_tracker);
+    shmem_delete (SHMEM_ID_THREAD_MGR, &m_pgbuf_tracker);
+    shmem_delete (SHMEM_ID_THREAD_MGR, &m_csect_tracker);
   }
 
   void
@@ -292,6 +330,65 @@ namespace cubthread
     tran_entries[THREAD_TS_FPCACHE] = lf_tran_request_entry (&fpcache_Ts);
     tran_entries[THREAD_TS_DWB_SLOTS] = lf_tran_request_entry (&dwb_slots_Ts);
     tran_entries[THREAD_TS_SERIAL_CACHE] = lf_tran_request_entry (&serial_Cache_Ts);
+  }
+
+  UINTPTR
+  entry::create_log_scratch_heap_slow (void)
+  {
+#if defined (SERVER_MODE)
+    UINTPTR hid = __atomic_load_n (&log_scratch_heap_id, __ATOMIC_RELAXED);
+    if (hid == 0)
+      {
+	hid = workmem_heap_create ();
+	__atomic_store_n (&log_scratch_heap_id, hid, __ATOMIC_RELEASE);
+      }
+    return hid;
+#else
+    return 0;
+#endif
+  }
+
+  void
+  entry::free_log_scratch_slow (void)
+  {
+    if (log_zip_undo != NULL)
+      {
+	log_zip_free ((LOG_ZIP *) log_zip_undo);
+	log_zip_undo = NULL;
+      }
+    if (log_zip_redo != NULL)
+      {
+	log_zip_free ((LOG_ZIP *) log_zip_redo);
+	log_zip_redo = NULL;
+      }
+    if (log_unzip_undo != NULL)
+      {
+	log_zip_free ((LOG_ZIP *) log_unzip_undo);
+	log_unzip_undo = NULL;
+      }
+    if (log_data_ptr != NULL)
+      {
+#if defined (SERVER_MODE)
+#if !defined (NDEBUG)
+	assert (workmem_thread_heap_owned_by_self (log_scratch_heap_id));
+#endif
+	memseg_free (log_scratch_heap_id, log_data_ptr);
+#else
+	shmem_free (log_data_ptr);
+#endif
+	log_data_ptr = NULL;
+	log_data_length = 0;
+      }
+#if defined (SERVER_MODE)
+    if (log_scratch_heap_id != 0)
+      {
+#if !defined (NDEBUG)
+	assert (workmem_thread_heap_owned_by_self (log_scratch_heap_id));
+#endif
+	/* Keep the empty descriptor valid for concurrent memmon snapshots until clear_resources (). */
+	workmem_heap_release_all (log_scratch_heap_id);
+      }
+#endif
   }
 
   void
@@ -325,22 +422,7 @@ namespace cubthread
 	assert (false);
       }
 
-    if (log_zip_undo != NULL)
-      {
-	log_zip_free ((LOG_ZIP *) log_zip_undo);
-      }
-    if (log_zip_redo != NULL)
-      {
-	log_zip_free ((LOG_ZIP *) log_zip_redo);
-      }
-    if (log_unzip_undo != NULL)
-      {
-	log_zip_free ((LOG_ZIP *) log_unzip_undo);
-      }
-    if (log_data_ptr != NULL)
-      {
-	free (log_data_ptr);
-      }
+    free_log_scratch ();
     log_prior_chunk_close (log_chunk);
     log_prior_release_reserve (this, false);
 
@@ -355,17 +437,31 @@ namespace cubthread
     is_cdc_daemon = false;
 
     assert (!m_pending_record_scratch.in_use);
-    free_and_init (m_pending_record_scratch.record_buf);
+    shmem_free_and_init (m_pending_record_scratch.record_buf);
     m_pending_record_scratch.record_cap = 0;
-    free_and_init (m_pending_record_scratch.payload_buf);
+    shmem_free_and_init (m_pending_record_scratch.payload_buf);
     m_pending_record_scratch.payload_cap = 0;
     m_pending_record_scratch.in_use = false;
 
     end_resource_tracks ();
 
-    assert (private_heap_id == own_heap_id);
+#if defined (SERVER_MODE)
+    // Mark cleared before destroying shared_tcache so late frees/allocs take the locked path.
+    m_cleared = true;
+    shmem_tcache_destroy (&shared_tcache);
+#endif
+    assert (private_heap_id == own_heap_id && request_heap_id == own_heap_id);
     db_destroy_private_heap (this, private_heap_id);
     own_heap_id = 0;
+    request_heap_id = 0;
+#if defined (SERVER_MODE)
+    if (log_scratch_heap_id != 0)
+      {
+	UINTPTR hid = log_scratch_heap_id;
+	__atomic_store_n (&log_scratch_heap_id, (UINTPTR) 0, __ATOMIC_RELEASE);
+	workmem_heap_destroy (hid);
+      }
+#endif
 
 #if !defined (NDEBUG)
     for (int i = 0; i < THREAD_TS_COUNT; i++)
@@ -378,10 +474,64 @@ namespace cubthread
     fi_thread_final (this);
 #endif // DEBUG
 
+    assert (m_csect_hold_count == 0);
     assert (m_systdes == NULL);
 
     m_cleared = true;
   }
+
+#if defined (SERVER_MODE)
+  static bool
+  thread_get_resource_holds (entry *thread_p, int &pg_holds, int &cs_holds, int &topop_last) noexcept
+  {
+    pg_holds = 0;
+    cs_holds = 0;
+    topop_last = -1;
+    if (thread_p == nullptr)
+      {
+	return false;
+      }
+    pg_holds = (thread_p->m_holder_anchor != nullptr) ? pgbuf_get_hold_count (thread_p) : 0;
+    cs_holds = thread_p->get_csect_hold_count ();
+    if (thread_p->get_system_tdes () != nullptr)
+      {
+	topop_last = thread_p->get_system_tdes ()->get_tdes ()->topops.last;
+      }
+    else if (thread_p->tran_index >= 0 && thread_p->tran_index < log_Gl.trantable.num_total_indices)
+      {
+	LOG_TDES *tdes = log_Gl.trantable.all_tdes[thread_p->tran_index];
+	if (tdes != NULL)
+	  {
+	    topop_last = tdes->topops.last;
+	  }
+      }
+    return (pg_holds > 0 || cs_holds > 0 || topop_last >= 0);
+  }
+
+  bool
+  thread_holds_unrecoverable_resource (void) noexcept
+  {
+    int pg_holds = 0;
+    int cs_holds = 0;
+    int topop_last = -1;
+    return thread_get_resource_holds (tl_Entry_p, pg_holds, cs_holds, topop_last);
+  }
+
+  void
+  on_bad_alloc_in_worker (entry *thread_p, const char *where) noexcept
+  {
+    (void) cubmem::ensure_out_of_memory_error ();
+    int pg_holds = 0;
+    int cs_holds = 0;
+    int topop_last = -1;
+    if (thread_get_resource_holds (thread_p, pg_holds, cs_holds, topop_last))
+      {
+	logpb_fatal_error_exit_immediately_wo_flush (thread_p, ARG_FILE_LINE,
+	    "std::bad_alloc in %s while holding resources (pgbuf=%d, csect=%d, topop=%d)",
+	    where, pg_holds, cs_holds, topop_last);
+      }
+  }
+#endif // SERVER_MODE
 
   thread_id_t
   entry::get_id ()
@@ -392,6 +542,9 @@ namespace cubthread
   pthread_t
   entry::get_posix_id ()
   {
+#if !defined (WINDOWS)
+    return m_posix_id;
+#else
     pthread_t thread_id = 0;
 
     if (m_id != thread_id_t ())
@@ -402,12 +555,16 @@ namespace cubthread
       }
 
     return thread_id;
+#endif
   }
 
   void
   entry::register_id ()
   {
     m_id = std::this_thread::get_id ();
+#if !defined (WINDOWS)
+    m_posix_id = pthread_self ();
+#endif
 
 #if defined (SERVER_MODE)
     // native thread identifier must be equal to identifier of std::this_thread
@@ -419,6 +576,9 @@ namespace cubthread
   entry::unregister_id ()
   {
     m_id = thread_id_t ();
+#if !defined (WINDOWS)
+    m_posix_id = 0;
+#endif
   }
 
   bool
@@ -511,14 +671,19 @@ namespace cubthread
   entry::claim_system_worker ()
   {
     assert (m_systdes == NULL);
-    m_systdes = new log_system_tdes ();
+    log_system_tdes *systdes = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, log_system_tdes);
+    if (systdes == NULL)
+      {
+	throw std::bad_alloc ();
+      }
+    m_systdes = systdes;
     tran_index = LOG_SYSTEM_TRAN_INDEX;
   }
 
   void
   entry::retire_system_worker ()
   {
-    delete m_systdes;
+    shmem_delete (SHMEM_ID_THREAD_MGR, m_systdes);
     m_systdes = NULL;
     tran_index = NULL_TRAN_INDEX;
   }

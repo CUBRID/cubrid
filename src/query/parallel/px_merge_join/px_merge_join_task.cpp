@@ -27,11 +27,15 @@
 #include "list_file.h"
 #include "memory_alloc.h"
 #include "object_representation.h"
+#include "page_buffer.h"
 #include "perf_monitor.h"
 #include "qfile_tuple_layout.h"
 #include "query_executor.h"
 #include "storage_common.h"
 
+#include "alloc_error.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -256,7 +260,7 @@ exit_on_stop:
     merge_task::retire ()
     {
       m_task_manager.end_task ();
-      delete this;
+      shmem_delete (SHMEM_ID_THREAD_MGR, this);
     }
 
     void
@@ -279,12 +283,25 @@ exit_on_stop:
 	  assert (thread_ref.m_px_stats == nullptr);
 	}
 
+      bool caught_bad_alloc = false;
       if (!m_task_manager.has_error () && !m_task_manager.check_interrupt (thread_ref))
 	{
-	  error = execute_range_merge (thread_ref, m_task_manager, m_manager, m_range_index, output);
+	  try
+	    {
+	      error = execute_range_merge (thread_ref, m_task_manager, m_manager, m_range_index, output);
+	    }
+	  catch (const std::bad_alloc &)
+	    {
+	      error = cubmem::ensure_out_of_memory_error ();
+	      caught_bad_alloc = true;
+	    }
 	}
 
       qfile_close_list (&thread_ref, output);
+      if (caught_bad_alloc)
+	{
+	  pgbuf_unfix_all (&thread_ref);
+	}
 
       thread_ref.m_px_stats = nullptr;
       thread_ref.m_uses_px_stats = false;

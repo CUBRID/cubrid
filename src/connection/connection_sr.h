@@ -156,8 +156,12 @@ extern CSS_CONN_ENTRY *css_find_conn_by_tran_index (int tran_index);
 extern CSS_CONN_ENTRY *css_find_conn_from_fd (SOCKET fd);
 extern int css_get_session_ids_for_active_connections (SESSION_ID ** ids, int *count);
 extern int css_shutdown_conn_by_tran_index (int tran_index, int wait_time);
-extern int css_shutdown_conn_for_rtmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index,
-					      int wait_time);
+extern int css_shutdown_conn_for_workmem_limit (THREAD_ENTRY * thread_p, SESSION_ID session_id, int fallback_tran_index,
+						int wait_time);
+extern bool css_try_claim_emergency_dba_slot (CSS_CONN_ENTRY * conn, int deadline_ms);
+extern void css_confirm_emergency_dba_slot (CSS_CONN_ENTRY * conn);
+extern void css_release_emergency_dba_slot (CSS_CONN_ENTRY * conn);
+extern void css_expire_emergency_dba_slot (THREAD_ENTRY * thread_p);
 
 extern int css_read_header (CSS_CONN_ENTRY * conn, const NET_HEADER * local_header);
 extern int css_receive_request (CSS_CONN_ENTRY * conn, unsigned short *rid, int *request, int *buffer_size);
@@ -204,5 +208,6 @@ extern char *css_get_exec_path (void);
 extern char **css_get_argv (void);
 extern void css_request_shutdown_conn (css_conn_entry * conn, uint8_t ignore, bool retry, int wait_time);
 extern void css_request_release_packet (css_conn_entry * conn, void *buffer);
+extern void css_sum_conn_workmem_stats (uint64_t * sum_out, uint64_t * largest_out);
 
 #endif /* _CONNECTION_SR_H_ */

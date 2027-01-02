@@ -26,13 +26,14 @@ namespace lockfree
 {
   namespace tran
   {
-    system::system (size_t max_tran_count)
+    system::system (size_t max_tran_count, std::uintptr_t heap_id)
       : m_max_tran_per_table (max_tran_count)
       , m_tran_idx_map ()
+      , m_heap_id (heap_id)
     {
       assert (m_max_tran_per_table > 0);
       m_tran_idx_map.init (bitmap::chunking_style::ONE_CHUNK, static_cast<int> (max_tran_count),
-			   bitmap::FULL_USAGE_RATIO);
+			   bitmap::FULL_USAGE_RATIO, heap_id);
     }
 
     index
@@ -62,6 +63,12 @@ namespace lockfree
     system::get_max_transaction_count () const
     {
       return m_max_tran_per_table;
+    }
+
+    std::uintptr_t
+    system::get_heap_id () const
+    {
+      return m_heap_id;
     }
   } // namespace tran
 } // namespace lockfree

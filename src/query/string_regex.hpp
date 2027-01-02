@@ -36,6 +36,8 @@
 #include "error_manager.h"
 #include "intl_support.h"
 #include "language_support.h"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 #include "string_regex_constants.hpp"
 
@@ -54,6 +56,9 @@ using cub_std_regex = std::basic_regex <wchar_t, cubregex::cub_reg_traits>;
 
 namespace cubregex
 {
+  using cubregex_pattern_string = cubmem::string;
+  using cubregex_string = cubmem::string;
+
   union compiled_regex_object
   {
     cub_std_regex *std_obj;
@@ -64,14 +69,14 @@ namespace cubregex
   {
     engine_type type;
     compiled_regex_object *compiled;
-    std::string pattern;
+    cubregex_pattern_string pattern;
     opt_flag_type flags;
     INTL_CODESET codeset;
 
     compiled_regex ()
       : type (LIB_NONE)
       , compiled {nullptr}
-      , pattern ()
+      , pattern (shmem_heap_id_unlimited (SHMEM_ID_XCACHE_META))
       , flags (0)
       , codeset (INTL_CODESET_NONE)
     {
@@ -89,16 +94,16 @@ namespace cubregex
   *   cr(in/out): Compiled regex object
   *   collation(in)
   */
-  int compile (REFPTR (compiled_regex, cr), const std::string &pattern_string, const std::string &opt_str,
+  int compile (REFPTR (compiled_regex, cr), const cubregex_string &pattern_string, const cubregex_string &opt_str,
 	       const LANG_COLLATION *collation);
-  int search (int &result, const compiled_regex &reg, const std::string &src);
-  int count (int &result, const compiled_regex &reg, const std::string &src, const int position);
-  int instr (int &result, const compiled_regex &reg, const std::string &src,
+  int search (int &result, const compiled_regex &reg, const cubregex_string &src);
+  int count (int &result, const compiled_regex &reg, const cubregex_string &src, const int position);
+  int instr (int &result, const compiled_regex &reg, const cubregex_string &src,
 	     const int position, const int occurrence, const int return_opt);
-  int replace (std::string &result, const compiled_regex &reg, const std::string &src,
-	       const std::string &repl, const int position,
+  int replace (cubregex_string &result, const compiled_regex &reg, const cubregex_string &src,
+	       const cubregex_string &repl, const int position,
 	       const int occurrence);
-  int substr (std::string &result, bool &is_matched, const compiled_regex &reg, const std::string &src,
+  int substr (cubregex_string &result, bool &is_matched, const compiled_regex &reg, const cubregex_string &src,
 	      const int position, const int occurrence);
 
   //***********************************************************************************************
@@ -136,14 +141,14 @@ namespace cubregex
   std::string std_parse_regex_exception (std::regex_error &e);
 
   int std_compile (REFPTR (compiled_regex, cr), const LANG_COLLATION *collation);
-  int std_search (int &result, const compiled_regex &reg, const std::string &src);
-  int std_count (int &result, const compiled_regex &reg, const std::string &src, const int position);
-  int std_instr (int &result, const compiled_regex &reg, const std::string &src,
+  int std_search (int &result, const compiled_regex &reg, const cubregex_string &src);
+  int std_count (int &result, const compiled_regex &reg, const cubregex_string &src, const int position);
+  int std_instr (int &result, const compiled_regex &reg, const cubregex_string &src,
 		 const int position, const int occurrence, const int return_opt);
-  int std_replace (std::string &result, const compiled_regex &reg, const std::string &src,
-		   const std::string &repl, const int position,
+  int std_replace (cubregex_string &result, const compiled_regex &reg, const cubregex_string &src,
+		   const cubregex_string &repl, const int position,
 		   const int occurrence);
-  int std_substr (std::string &result, bool &is_matched, const compiled_regex &reg, const std::string &src,
+  int std_substr (cubregex_string &result, bool &is_matched, const compiled_regex &reg, const cubregex_string &src,
 		  const int position, const int occurrence);
 
   //***********************************************************************************************
@@ -153,14 +158,14 @@ namespace cubregex
   RE2::Options re2_parse_match_type (const opt_flag_type &opt_type);
 
   int re2_compile (REFPTR (compiled_regex, cr));
-  int re2_search (int &result, const compiled_regex &reg, const std::string &src);
-  int re2_count (int &result, const compiled_regex &reg, const std::string &src, const int position);
-  int re2_instr (int &result, const compiled_regex &reg, const std::string &src,
+  int re2_search (int &result, const compiled_regex &reg, const cubregex_string &src);
+  int re2_count (int &result, const compiled_regex &reg, const cubregex_string &src, const int position);
+  int re2_instr (int &result, const compiled_regex &reg, const cubregex_string &src,
 		 const int position, const int occurrence, const int return_opt);
-  int re2_replace (std::string &result, const compiled_regex &reg, const std::string &src,
-		   const std::string &repl, const int position,
+  int re2_replace (cubregex_string &result, const compiled_regex &reg, const cubregex_string &src,
+		   const cubregex_string &repl, const int position,
 		   const int occurrence);
-  int re2_substr (std::string &result, bool &is_matched, const compiled_regex &reg, const std::string &src,
+  int re2_substr (cubregex_string &result, bool &is_matched, const compiled_regex &reg, const cubregex_string &src,
 		  const int position, const int occurrence);
 }
 

@@ -38,6 +38,7 @@ usage (const char *prog)
 int
 main (int argc, char **argv)
 {
+  cuberr::context er_context (true);
   size_t opt = 0;
   std::vector<std::string> option_map =
   {

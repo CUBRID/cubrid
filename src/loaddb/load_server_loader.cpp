@@ -42,9 +42,12 @@
 #include "thread_manager.hpp"
 #include "xserver_interface.h"
 #include "schema_system_catalog_constants.h"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 #include <cstring>
 #include <new>
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -151,7 +154,7 @@ namespace cubload
     cubthread::entry &thread_ref = cubthread::get_entry ();
     OID target_oid = OID_INITIALIZER;
     OID partition_oid = OID_INITIALIZER;
-    std::string partition_name;
+    load_str partition_name (load_heap_id ());
     LC_FIND_CLASSNAME found = locate_class_by_name (class_name, class_oid, NULL_LOCK);
 
     if (found == LC_CLASSNAME_EXIST)
@@ -168,7 +171,7 @@ namespace cubload
 		return LC_CLASSNAME_ERROR;
 	      }
 	    partition_name = name;
-	    free_and_init (name);
+	    shmem_free_and_init (name);
 	    COPY_OID (&partition_oid, &class_oid);
 	  }
       }
@@ -272,12 +275,12 @@ namespace cubload
    */
   int
   server_class_installer::locate_table_of_partition_name (const char *class_name, OID &target_oid,
-      std::string &partition_name)
+      load_str &partition_name)
   {
     static const char partition_infix[] = "__p__";
     const char *dot = strchr (class_name, '.');
     const char *name_start = (dot != NULL) ? dot + 1 : class_name;
-    std::string name (class_name);
+    load_str name (load_heap_id (), class_name);
 
     OID_SET_NULL (&target_oid);
     partition_name.clear ();
@@ -285,10 +288,10 @@ namespace cubload
     const std::size_t name_offset = (std::size_t) (name_start - class_name);
 
     // the longest part first: a table name may hold "__p__" itself
-    for (std::size_t pos = name.rfind (partition_infix); pos != std::string::npos && pos > name_offset;
+    for (std::size_t pos = name.rfind (partition_infix); pos != load_str::npos && pos > name_offset;
 	 pos = name.rfind (partition_infix, pos - 1))
       {
-	std::string table_name = name.substr (0, pos);
+	load_str table_name = name.substr (0, pos);
 	OID class_oid = OID_INITIALIZER;
 
 	LC_FIND_CLASSNAME found = locate_class_by_name (table_name.c_str (), class_oid, NULL_LOCK);
@@ -307,8 +310,8 @@ namespace cubload
 	  {
 	    return error_code;
 	  }
-	partition_name = std::string (found_name) + name.substr (pos);
-	free_and_init (found_name);
+	partition_name = load_str (load_heap_id (), found_name) + name.substr (pos);
+	shmem_free_and_init (found_name);
 
 	error_code = find_partition_root (class_oid, target_oid);
 	if (error_code != NO_ERROR)
@@ -334,11 +337,11 @@ namespace cubload
    *    is_listed(out): true when --repartitioning has no list, or lists the table or the partition name
    */
   int
-  server_class_installer::is_repartition_target (const OID &class_oid, const std::string &partition_name,
+  server_class_installer::is_repartition_target (const OID &class_oid, const load_str &partition_name,
       bool &is_listed)
   {
-    const std::vector<std::string> &tables = m_session.get_args ().repartition_tables;
-    const std::vector<std::string> &partitions = m_session.get_args ().repartition_partitions;
+    const load_vec<load_str> &tables = m_session.get_args ().repartition_tables;
+    const load_vec<load_str> &partitions = m_session.get_args ().repartition_partitions;
     char *class_name = NULL;
 
     is_listed = tables.empty () && partitions.empty ();
@@ -361,7 +364,7 @@ namespace cubload
 	return error_code;
       }
     is_listed = std::find (tables.begin (), tables.end (), class_name) != tables.end ();
-    free_and_init (class_name);
+    shmem_free_and_init (class_name);
 
     return NO_ERROR;
   }
@@ -605,11 +608,16 @@ namespace cubload
     const char *lower_case_class_name = eb.get_read_ptr ();
 
     // Check if we have to ignore this class.
+    cubmem::heap_id sess_hid = m_session.get_heap_id ();
     if (is_class_ignored (lower_case_class_name))
       {
-	std::string classname (lower_case_class_name);
+	load_str classname (sess_hid, lower_case_class_name);
 	m_session.append_log_msg (LOADDB_MSG_IGNORED_CLASS, class_name);
-	class_entry *cls_entry = new class_entry (classname, m_clsid, true);
+	class_entry *cls_entry = load_new (sess_hid, class_entry, classname, m_clsid, true, sess_hid);
+	if (cls_entry == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
 	m_session.get_class_registry ().register_ignored_class (cls_entry, m_clsid);
 	return;
       }
@@ -645,6 +653,15 @@ namespace cubload
 	m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
 	return;
       }
+    struct attrinfo_guard
+    {
+      cubthread::entry &t;
+      heap_cache_attrinfo &a;
+      ~attrinfo_guard ()
+      {
+	heap_attrinfo_end (&t, &a);
+      }
+    } attr_guard { thread_ref, attrinfo };
 
     // Load workers borrow the session transaction's locks. For a partitioned class, acquire BU locks on its
     // partitions here, after the BU lock on the class itself (locate_class), since finish_line () routes its rows to
@@ -669,18 +686,24 @@ namespace cubload
 	heap_clear_partition_info (&thread_ref, parts, count);
 	if (error_code != NO_ERROR)
 	  {
-	    heap_attrinfo_end (&thread_ref, &attrinfo);
 	    m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
 	    return;
 	  }
       }
 
     heap_scancache_quick_start_root_hfid (&thread_ref, &scancache);
+    struct scancache_guard
+    {
+      cubthread::entry &t;
+      heap_scancache &s;
+      ~scancache_guard ()
+      {
+	heap_scancache_end (&t, &s);
+      }
+    } scan_guard { thread_ref, scancache };
     SCAN_CODE scan_code = heap_get_class_record (&thread_ref, &class_oid, &recdes, &scancache, PEEK);
     if (scan_code != S_SUCCESS)
       {
-	heap_scancache_end (&thread_ref, &scancache);
-	heap_attrinfo_end (&thread_ref, &attrinfo);
 	m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
 	return;
       }
@@ -693,7 +716,7 @@ namespace cubload
     // sort attrib idxs by or_attrib.def_order
     // attrib_order[i] = the i-th element in or_attributes[:].def_order
     // or_attributes[:].def_order = [ 2, 0, 3, 10, 5] -> attrib_order = [ 1, 0, 2, 4, 3]
-    std::vector<int> attrib_order (n_attributes);
+    load_vec<int> attrib_order (load_heap_id (), n_attributes);
     for (size_t i = 0; i < attrib_order.size (); ++i)
       {
 	attrib_order[i] = i;
@@ -704,8 +727,24 @@ namespace cubload
     });
 
     // collect class attribute names
-    std::map<std::string, or_attribute *> attr_map;
-    std::vector<const attribute *> attributes;
+    load_map<load_str, or_attribute *> attr_map (load_heap_id ());
+    load_vec<const attribute *> attributes (load_heap_id ());
+    struct attributes_guard
+    {
+      cubmem::heap_id hid;
+      load_vec<const attribute *> &attrs;
+      bool owned = true;
+      ~attributes_guard ()
+      {
+	if (owned)
+	  {
+	    for (const attribute *a : attrs)
+	      {
+		load_delete (hid, const_cast<attribute *> (a));
+	      }
+	  }
+      }
+    } attrs_guard { sess_hid, attributes };
     attributes.reserve ((std::size_t) n_attributes);
 
     for (std::size_t attr_index = 0; attr_index < (std::size_t) n_attributes; ++attr_index)
@@ -719,30 +758,39 @@ namespace cubload
 	error_code = or_get_attrname (&recdes, attr_repr->id, &attr_name, &free_attr_name);
 	if (error_code != NO_ERROR)
 	  {
-	    heap_scancache_end (&thread_ref, &scancache);
-	    heap_attrinfo_end (&thread_ref, &attrinfo);
 	    m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
 	    return;
 	  }
+	struct attr_name_guard
+	{
+	  cubthread::entry &t;
+	  char *&p;
+	  int free_flag;
+	  ~attr_name_guard ()
+	  {
+	    if (p != NULL && free_flag == 1)
+	      {
+		db_private_free_and_init (&t, p);
+	      }
+	  }
+	} name_guard { thread_ref, attr_name, free_attr_name };
 
-	std::string attr_name_ (attr_name);
+	load_str attr_name_ (sess_hid, attr_name);
 	if (cmd_spec == NULL)
 	  {
 	    // if attr_list is NULL then register attributes in default order
 	    assert (attr_repr->domain != NULL);
-	    const attribute *attr = new attribute (attr_name_, attr_index, attr_repr);
+	    const attribute *attr = load_new (sess_hid, attribute, attr_name_, attr_index, attr_repr);
+	    if (attr == nullptr)
+	      {
+		throw std::bad_alloc ();
+	      }
 
 	    attributes.push_back (attr);
 	  }
 	else
 	  {
 	    attr_map.insert (std::make_pair (attr_name_, attr_repr));
-	  }
-
-	// free attr_name if it was allocated
-	if (attr_name != NULL && free_attr_name == 1)
-	  {
-	    db_private_free_and_init (&thread_ref, attr_name);
 	  }
       }
 
@@ -753,14 +801,12 @@ namespace cubload
       {
 	cubmem::extensible_block attr_eb;
 	to_lowercase_identifier (str_attr->val, attr_eb);
-	std::string attr_name_ (attr_eb.get_read_ptr ());
+	load_str attr_name_ (sess_hid, attr_eb.get_read_ptr ());
 
 	auto found = attr_map.find (attr_name_);
 	if (found == attr_map.end ())
 	  {
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SM_ATTRIBUTE_NOT_FOUND, 1, attr_name_.c_str ());
-	    heap_scancache_end (&thread_ref, &scancache);
-	    heap_attrinfo_end (&thread_ref, &attrinfo);
 	    m_error_handler.on_failure ();
 	    return;
 	  }
@@ -768,14 +814,18 @@ namespace cubload
 	or_attribute *attr_repr = found->second;
 
 	assert (attr_repr != NULL && attr_repr->domain != NULL);
-	const attribute *attr = new attribute (attr_name_, attr_index, attr_repr);
+	const attribute *attr = load_new (sess_hid, attribute, attr_name_, attr_index, attr_repr);
+	if (attr == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
 
 	attributes.push_back (attr);
 	attr_map.erase (attr_name_);
       }
 
     // check missing non null attributes
-    for (const std::pair<const std::string, or_attribute *> &attr : attr_map)
+    for (const std::pair<const load_str, or_attribute *> &attr : attr_map)
       {
 	if (attr.second->is_notnull)
 	  {
@@ -783,8 +833,6 @@ namespace cubload
 
 	    snprintf (class_attr, DB_MAX_IDENTIFIER_LENGTH * 2, "%s.%s", class_name, attr.first.c_str ());
 	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OBJ_ATTRIBUTE_CANT_BE_NULL, 1, class_attr);
-	    heap_scancache_end (&thread_ref, &scancache);
-	    heap_attrinfo_end (&thread_ref, &attrinfo);
 	    m_error_handler.on_failure ();
 	    return;
 	  }
@@ -797,23 +845,26 @@ namespace cubload
     // With --repartitioning the rows may be loaded into another class than the one of the name. Register the name of
     // that class: the client checks the authorization on it, and the messages name it.
     char *located_class_name = NULL;
+    struct shmem_str_guard
+    {
+      char *&p;
+      ~shmem_str_guard ()
+      {
+	if (p != NULL)
+	  {
+	    shmem_free_and_init (p);
+	  }
+      }
+    } located_name_guard { located_class_name };
     if (m_session.get_args ().repartitioning
 	&& heap_get_class_name (&thread_ref, &class_oid, &located_class_name) != NO_ERROR)
       {
-	heap_scancache_end (&thread_ref, &scancache);
-	heap_attrinfo_end (&thread_ref, &attrinfo);
 	m_error_handler.on_failure_with_line (LOADDB_MSG_LOAD_FAIL);
 	return;
       }
     m_session.get_class_registry ().register_class (located_class_name != NULL ? located_class_name :
 	lower_case_class_name, m_clsid, class_oid, attributes, first_partition_oid);
-    if (located_class_name != NULL)
-      {
-	free_and_init (located_class_name);
-      }
-
-    heap_scancache_end (&thread_ref, &scancache);
-    heap_attrinfo_end (&thread_ref, &attrinfo);
+    attrs_guard.owned = false;
   }
 
   void
@@ -853,14 +904,14 @@ namespace cubload
 	return true;
       }
 
-    const std::vector<std::string> &classes_ignored = m_session.get_args ().ignore_classes;
+    const load_vec<load_str> &classes_ignored = m_session.get_args ().ignore_classes;
     bool is_ignored;
     cubmem::extensible_block eb;
 
     // Make the classname lowercase
     to_lowercase_identifier (classname, eb);
 
-    std::string class_name (eb.get_ptr ());
+    load_str class_name (load_heap_id (), eb.get_ptr ());
 
     auto result = std::find (classes_ignored.begin (), classes_ignored.end (), class_name);
 
@@ -886,8 +937,8 @@ namespace cubload
     , m_class_entry (NULL)
     , m_attrinfo_started (false)
     , m_attrinfo ()
-    , m_db_values ()
-    , m_recdes_collected ()
+    , m_db_values (load_heap_id ())
+    , m_recdes_collected (load_heap_id ())
     , m_retained_bytes (0)
     , m_scancache_started (false)
     , m_scancache ()
@@ -897,7 +948,7 @@ namespace cubload
     , m_routes_internal_lobs (false)
     , m_has_internal_lobs (false)
     , m_first_partition_pos (-1)
-    , m_buckets ()
+    , m_buckets (load_heap_id ())
     , m_bucket_slots (0)
     , m_rows (0)
     , m_row_reported (false)
@@ -1274,7 +1325,7 @@ namespace cubload
 	else
 	  {
 	    const std::size_t record_bytes = record.retained_bytes ();
-	    std::vector<heap_pending_record> &queue =
+	    load_vec<heap_pending_record> &queue =
 		    m_is_partitioned_class ? m_buckets[partition_pos].records : m_recdes_collected;
 	    const std::size_t capacity_before = queue.capacity ();
 	    try
@@ -1409,7 +1460,7 @@ namespace cubload
 	      }
 	    // Free the array of the emptied bucket: kept, the arrays of the partitions that sorted input fills one after
 	    // another would add up past the limit (finish_line ()).
-	    std::vector<heap_pending_record> ().swap (bucket.records);
+	    load_vec<heap_pending_record> (load_heap_id ()).swap (bucket.records);
 	  }
 	m_bucket_slots = 0;
 
@@ -1435,7 +1486,7 @@ namespace cubload
    *    A failure that is not filtered fails the session, and leaves the records.
    */
   void
-  server_object_loader::insert_records (heap_scancache &scancache, std::vector<heap_pending_record> &records)
+  server_object_loader::insert_records (heap_scancache &scancache, load_vec<heap_pending_record> &records)
   {
     int force_count = 0;
     // The destination is fixed: the heap of the class of the scan cache. A partition is loaded as an ordinary class,

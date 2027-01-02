@@ -23,11 +23,12 @@
 #include "thread_entry_task.hpp"
 
 #include "error_manager.h"
+#include "log_compress.h"
 #include "log_impl.h"
 #include "log_prior_inflight.hpp"
 #include "perf_monitor.h"	/* pstat_Metadata, PSTAT_...*/
 #include "porting.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "tde.h"
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
@@ -83,10 +84,6 @@ namespace cubthread
     context.private_lru_index = -1;
     context.m_is_private_lru_enabled = false;
 #if defined (SERVER_MODE)
-    rtmem_heap_bind_account (context.private_heap_id, NULL);
-    rtmem_heap_trim_idle (context.private_heap_id);
-    log_prior_chunk_close (context.log_chunk);
-    log_prior_release_reserve (&context, false);
     context.m_status = entry::status::TS_FREE;
     context.resume_status = THREAD_RESUME_NONE;
     context.m_px_orig_thread_entry = NULL;
@@ -102,6 +99,7 @@ namespace cubthread
   {
     er_clear ();    // clear errors
     assert (!context.m_pending_record_scratch.in_use);
+    assert (context.get_csect_hold_count () == 0);
     context.end_resource_tracks ();
     std::memset (&context.event_stats, 0, sizeof (context.event_stats));  // clear even stats
     context.tran_index = NULL_TRAN_INDEX;    // clear transaction ID
@@ -110,8 +108,19 @@ namespace cubthread
     context.wait_msecs_override = LK_WAIT_NOT_OVERRIDDEN;
     context.private_lru_index = -1;
 #if defined (SERVER_MODE)
-    rtmem_heap_clear (context.private_heap_id);
-    rtmem_heap_bind_account (context.private_heap_id, NULL);
+    static const int LOG_SCRATCH_KEEP_MAX = 32768;
+    if (__builtin_expect (context.log_data_length > LOG_SCRATCH_KEEP_MAX
+			  || (context.log_zip_undo != NULL && context.log_zip_undo->buf_size > LOG_SCRATCH_KEEP_MAX)
+			  || (context.log_zip_redo != NULL && context.log_zip_redo->buf_size > LOG_SCRATCH_KEEP_MAX)
+			  || (context.log_unzip_undo != NULL
+			      && context.log_unzip_undo->buf_size > LOG_SCRATCH_KEEP_MAX),
+			  0))
+      {
+	context.free_log_scratch ();
+      }
+    workmem_heap_clear (context.private_heap_id);
+    workmem_heap_bind_account (context.private_heap_id, NULL);
+    shmem_reset_vain_wait ();
     context.resume_status = THREAD_RESUME_NONE;
     context.shutdown = false;
     context.m_px_orig_thread_entry = NULL;
@@ -132,9 +141,20 @@ namespace cubthread
   entry_manager::trim_idle_context (entry &context)
   {
 #if defined (SERVER_MODE)
-    rtmem_heap_trim_idle (context.private_heap_id);
+    shmem_tcache_flush (context.shared_tcache);
     log_prior_chunk_close (context.log_chunk);
     log_prior_release_reserve (&context, false);
+#endif // SERVER_MODE
+  }
+
+  void
+  entry_manager::trim_idle_workmem (entry &context)
+  {
+#if defined (SERVER_MODE)
+    context.free_log_scratch ();
+    workmem_heap_trim_idle (context.private_heap_id);
+#else
+    (void) context;
 #endif // SERVER_MODE
   }
 
@@ -158,6 +178,7 @@ namespace cubthread
   {
 #if defined (SERVER_MODE)
     context.m_status = entry::status::TS_DEAD;
+    shmem_tcache_flush (context.shared_tcache);
 #endif // SERVER_MODE
 
     context.unregister_id ();  // unregister thread ID

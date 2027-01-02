@@ -22,6 +22,9 @@
 #ifndef _CONNECTION_POOL_HPP_
 #define _CONNECTION_POOL_HPP_
 
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
+
 #include <mutex>
 #include <cstring>
 #include <cstdint>
@@ -74,7 +77,7 @@ namespace cubconn::connection
       context *claim_context ();
       void retire_context (context *ctx);
 
-      std::vector<std::unique_ptr<worker>> &get_workers ();
+      cubmem::vector<std::unique_ptr<worker>> &get_workers ();
 
     private:
       /* the members in connection pool can be managed entirely by other threads. */
@@ -85,7 +88,7 @@ namespace cubconn::connection
 #endif
 
       /* components */
-      std::vector<std::unique_ptr<worker>> m_workers;
+      cubmem::vector<std::unique_ptr<worker>> m_workers { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
       std::shared_ptr<coordinator> m_coordinator;
 
       std::shared_ptr<thread_watcher> m_watcher;

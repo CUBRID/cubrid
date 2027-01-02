@@ -24,10 +24,14 @@
 #define _LOCKFREE_CIRCULAR_QUEUE_HPP_
 
 #include "base_flag.hpp"
+#if defined (SERVER_MODE)
+#include "memory_private_allocator.hpp"
+#endif
 
 #include <atomic>
 #include <cassert>
 #include <climits>
+#include <new>
 #include <cstddef>
 #include <cstdint>
 #include <thread>
@@ -51,7 +55,7 @@ namespace lockfree
       using data_type = T;
       using atomic_flag_type = atomic_cursor_type;
 
-      circular_queue (std::size_t size);
+      circular_queue (std::size_t size, std::uintptr_t heap_id = 0);
       ~circular_queue ();
 
       inline bool is_empty () const;              // is query empty? use it for early outs but don't rely on the answer
@@ -63,6 +67,8 @@ namespace lockfree
       // IMPORTANT!
       //   Element argument may change even if consume fails.
       //   Using its value after failed consumption is not safe.
+      inline bool peek (T &element);                  // read the next element but leave it in the queue; returns false
+      // when there is none. Only while no other thread consumes: the next consume () takes the same element.
       inline bool produce (const T &element);         // produce an element to queue; returns false on fail
       inline void force_produce (const T &element);   // force produce (loop until successful)
 
@@ -108,6 +114,7 @@ namespace lockfree
       atomic_cursor_type m_consume_cursor;  // cursor for consume position
       std::size_t m_capacity;                    // queue capacity
       std::size_t m_index_mask;                  // mask used to compute a cursor's index in queue
+      std::uintptr_t m_heap_id;
 
 #if defined (DEBUG_LFCQ)
     private:
@@ -205,15 +212,24 @@ namespace lockfree
 
   template<class T>
   inline
-  circular_queue<T>::circular_queue (std::size_t size) :
+  circular_queue<T>::circular_queue (std::size_t size, std::uintptr_t heap_id) :
     m_produce_cursor (0),
-    m_consume_cursor (0)
+    m_consume_cursor (0),
+    m_heap_id (heap_id)
   {
     m_capacity = next_pow2 (size);
     m_index_mask = m_capacity - 1;
     assert ((m_capacity & m_index_mask) == 0);
 
+#if defined (SERVER_MODE)
+    m_data = cubmem::alloc_new_array<data_type> ((HL_HEAPID) m_heap_id, m_capacity);
+    if (m_data == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+#else
     m_data = new data_type[m_capacity];
+#endif
     init_blocked_cursors ();
   }
 
@@ -221,8 +237,13 @@ namespace lockfree
   inline
   circular_queue<T>::~circular_queue ()
   {
+#if defined (SERVER_MODE)
+    cubmem::alloc_delete_array ((HL_HEAPID) m_heap_id, m_data);
+    cubmem::alloc_delete_array ((HL_HEAPID) m_heap_id, m_blocked_cursors);
+#else
     delete [] m_data;
     delete [] m_blocked_cursors;
+#endif
   }
 
   template<class T>
@@ -311,6 +332,21 @@ namespace lockfree
   circular_queue<T>::get_consumer_cursor ()
   {
     return m_consume_cursor;
+  }
+
+  template<class T>
+  inline bool
+  circular_queue<T>::peek (T &element)
+  {
+    cursor_type cc = load_cursor (m_consume_cursor);
+
+    if (test_empty_cursors (load_cursor (m_produce_cursor), cc) || is_blocked (cc))
+      {
+	return false;
+      }
+
+    element = load_data (cc);
+    return true;
   }
 
   template<class T>
@@ -498,7 +534,17 @@ namespace lockfree
   inline void
   circular_queue<T>::init_blocked_cursors (void)
   {
+#if defined (SERVER_MODE)
+    m_blocked_cursors = cubmem::alloc_new_array<atomic_flag_type> ((HL_HEAPID) m_heap_id, m_capacity);
+    if (m_blocked_cursors == nullptr)
+      {
+	cubmem::alloc_delete_array ((HL_HEAPID) m_heap_id, m_data);
+	m_data = nullptr;
+	throw std::bad_alloc ();
+      }
+#else
     m_blocked_cursors = new atomic_flag_type [m_capacity];
+#endif
     for (cursor_type cursor = 0; cursor < m_capacity; cursor++)
       {
 	// set expected cursor values in first generation (matches index)

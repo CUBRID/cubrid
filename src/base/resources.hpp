@@ -22,13 +22,13 @@
 #ifndef _BASE_RESOURCES_HPP_
 #define _BASE_RESOURCES_HPP_
 
-#include <set>
-#include <string>
-#include <vector>
 #include <limits>
 #include <optional>
+#include <tuple>
 #include <utility>
 #include <sched.h>
+
+#include "memory_private_allocator.hpp"
 
 namespace os::resources
 {
@@ -103,14 +103,14 @@ namespace os::resources
       } affinity;
 
       double max;
-      std::optional<std::set<std::size_t>> effective;
+      std::optional<cubmem::set<std::size_t>> effective;
 
       std::size_t adjusted_max;
-      std::optional<std::vector<std::size_t>> adjusted_effective;
+      std::optional<cubmem::vector<std::size_t>> adjusted_effective;
     };
 
-    std::optional<std::tuple<std::set<std::size_t>, cpu_set_t *, std::size_t>> affinity_cpuset ();
-    std::optional<std::set<std::size_t>> online_cpuset ();
+    std::optional<std::tuple<cubmem::set<std::size_t>, cpu_set_t *, std::size_t>> affinity_cpuset ();
+    std::optional<cubmem::set<std::size_t>> online_cpuset ();
 
     void setaffinity (std::size_t core);
     void clearaffinity ();
@@ -120,8 +120,8 @@ namespace os::resources
 
   namespace net
   {
-    bool set_nic_channels (std::string &ifname, unsigned int combined, bool *permission_error = nullptr);
-    void map_nic_to_index (std::vector<std::size_t> &index);
+    bool set_nic_channels (const char *ifname, unsigned int combined, bool *permission_error = nullptr);
+    void map_nic_to_index (const cubmem::vector<std::size_t> &index);
   }
 }
 

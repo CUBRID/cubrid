@@ -27,6 +27,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <new>
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -34,19 +37,23 @@ namespace cubload
 {
 
   semantic_helper::semantic_helper ()
-    : m_in_instance_line (true)
+    : m_heap_id (0)
+    , m_in_instance_line (true)
     , m_string_pool_idx (0)
     , m_string_pool {}
-    , m_string_list ()
+    , m_string_list (cubmem::heap_id (0))
     , m_copy_buf_pool_idx (0)
     , m_copy_buf_pool {}
     , m_constant_pool_idx (0)
     , m_constant_pool {}
-    , m_constant_list ()
+    , m_constant_list (cubmem::heap_id (0))
+    , m_monetary_list (cubmem::heap_id (0))
     , m_use_qstr_buf (false)
-    , m_qstr_buf (cubmem::EXPONENTIAL_STANDARD_BLOCK_ALLOCATOR)
+    , m_qstr_buf (nullptr)
+    , m_qstr_buf_cap (0)
     , m_qstr_buf_ptr (NULL)
     , m_qstr_buf_idx (0)
+    , m_qstr_buf_pool {}
     , m_qstr_buf_pool_idx (0)
   {
     //
@@ -54,7 +61,48 @@ namespace cubload
 
   semantic_helper::~semantic_helper ()
   {
+    release_buffers ();
+  }
+
+  void
+  semantic_helper::bind_heap (cubmem::heap_id heap_id)
+  {
+    assert (m_string_list.empty () && m_constant_list.empty () && m_monetary_list.empty ());
+    m_heap_id = heap_id;
+    m_string_list = cubmem::forward_list<string_type *> (heap_id);
+    m_constant_list = cubmem::forward_list<constant_type *> (heap_id);
+    m_monetary_list = cubmem::forward_list<monetary_type *> (heap_id);
+  }
+
+  void
+  semantic_helper::release_buffers ()
+  {
     clear ();
+
+    for (std::size_t i = 0; i < QUOTED_STR_BUF_POOL_SIZE; ++i)
+      {
+	if (m_qstr_buf_pool[i] != nullptr)
+	  {
+	    load_free (m_heap_id, m_qstr_buf_pool[i]);
+	    m_qstr_buf_pool[i] = nullptr;
+	  }
+      }
+    if (m_qstr_buf != nullptr)
+      {
+	load_free (m_heap_id, m_qstr_buf);
+	m_qstr_buf = nullptr;
+	m_qstr_buf_cap = 0;
+      }
+
+    m_in_instance_line = true;
+    m_string_pool_idx = 0;
+    m_copy_buf_pool_idx = 0;
+    m_constant_pool_idx = 0;
+    m_qstr_buf_ptr = NULL;
+    m_use_qstr_buf = false;
+    m_qstr_buf_idx = 0;
+    m_qstr_buf_pool_idx = 0;
+    m_heap_id = cubmem::heap_id (0);
   }
 
   void
@@ -100,7 +148,17 @@ namespace cubload
   {
     if (m_qstr_buf_pool_idx < QUOTED_STR_BUF_POOL_SIZE)
       {
-	m_qstr_buf_ptr = &m_qstr_buf_pool[m_qstr_buf_pool_idx++][0];
+	char *&slot = m_qstr_buf_pool[m_qstr_buf_pool_idx++];
+	if (slot == nullptr)
+	  {
+	    slot = static_cast<char *> (load_alloc (m_heap_id, MAX_QUOTED_STR_BUF_SIZE));
+	    if (slot == nullptr)
+	      {
+		m_qstr_buf_pool_idx--;
+		throw std::bad_alloc ();
+	      }
+	  }
+	m_qstr_buf_ptr = slot;
 	m_use_qstr_buf = false;
       }
     else
@@ -185,7 +243,11 @@ namespace cubload
       }
     else
       {
-	con = new constant_type ((data_type) type, val);
+	con = load_new (m_heap_id, constant_type, (data_type) type, val);
+	if (con == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
 
 	// collect allocated constants in order to free the memory later
 	m_constant_list.push_front (con);
@@ -219,7 +281,11 @@ namespace cubload
   constant_type *
   semantic_helper::make_monetary_constant (int currency_type, string_type *amount)
   {
-    monetary_type *mon = new monetary_type (amount, currency_type);
+    monetary_type *mon = load_new (m_heap_id, monetary_type, amount, currency_type);
+    if (mon == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
 
     // collect it in order to free the memory later, the same way strings and constants are collected.
     m_monetary_list.push_front (mon);
@@ -275,7 +341,11 @@ namespace cubload
       }
     else
       {
-	str = new string_type (val, size, need_free_val);
+	str = load_new (m_heap_id, string_type, val, size, need_free_val);
+	if (str == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
 
 	// collect allocated string types in order to free the memory later
 	m_string_list.push_front (str);
@@ -314,7 +384,12 @@ namespace cubload
     else
       {
 	// +1 for string null terminator
-	str = make_string (new char[str_size + 1], str_size, true);
+	char *buf = load_new_array (m_heap_id, char, str_size + 1);
+	if (buf == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
+	str = make_string (buf, str_size, true);
       }
 
     return str;
@@ -334,9 +409,18 @@ namespace cubload
   void
   semantic_helper::extend_quoted_string_buffer (size_t new_size)
   {
-    m_qstr_buf.extend_to (new_size);
-    // make sure that quoted string buffer points to new memory location
-    m_qstr_buf_ptr = m_qstr_buf.get_ptr ();
+    if (new_size > m_qstr_buf_cap)
+      {
+	std::size_t next_cap = (m_qstr_buf_cap == 0) ? new_size : std::max (new_size, m_qstr_buf_cap * 2);
+	char *np = static_cast<char *> (load_realloc (m_heap_id, m_qstr_buf, next_cap));
+	if (np == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
+	m_qstr_buf = np;
+	m_qstr_buf_cap = next_cap;
+      }
+    m_qstr_buf_ptr = m_qstr_buf;
   }
 
   bool
@@ -366,24 +450,24 @@ namespace cubload
     for (size_t i = 0; i < string_pool_end; ++i)
       {
 	// might be that some of the str.val within from m_string_pool where dynamically allocated
-	m_string_pool[i].destroy ();
+	m_string_pool[i].destroy (m_heap_id);
       }
 
     for (string_type *str : m_string_list)
       {
-	delete str;
+	load_delete (m_heap_id, str);
       }
     m_string_list.clear ();
 
     for (constant_type *con : m_constant_list)
       {
-	delete con;
+	load_delete (m_heap_id, con);
       }
     m_constant_list.clear ();
 
     for (monetary_type *mon : m_monetary_list)
       {
-	delete mon;
+	load_delete (m_heap_id, mon);
       }
     m_monetary_list.clear ();
   }

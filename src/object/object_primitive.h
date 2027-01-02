@@ -315,7 +315,19 @@ extern int pr_clone_value (const DB_VALUE * src, DB_VALUE * dest);
 extern int pr_clear_value (DB_VALUE * var);
 extern void pr_clear_value_array (DB_VALUE * values, int count);
 /* *INDENT-OFF* */
+#if !defined (SERVER_MODE)
 void pr_clear_value_vector (std::vector<DB_VALUE> &value_vector);
+#endif
+template <typename Alloc>
+inline void
+pr_clear_value_vector (std::vector<DB_VALUE, Alloc> &value_vector)
+{
+  if (!value_vector.empty ())
+    {
+      pr_clear_value_array (value_vector.data (), (int) value_vector.size ());
+      value_vector.clear ();
+    }
+}
 /* *INDENT-ON* */
 
 extern int pr_free_value (DB_VALUE * var);

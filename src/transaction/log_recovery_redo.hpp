@@ -26,6 +26,7 @@
 #include "log_reader.hpp"
 #include "log_record.hpp"
 #include "log_recovery.h"
+#include "memory_segment.h"
 #include "page_buffer.h"
 #include "perf_monitor_trackers.hpp"
 #include "scope_exit.hpp"
@@ -574,10 +575,10 @@ class vpid_lsa_consistency_check
 
   private:
     using vpid_key_t = std::pair<short, int32_t>;
-    using vpid_log_lsa_map_t = std::map<vpid_key_t, struct log_lsa>;
+    using vpid_log_lsa_map_t = cubmem::map<vpid_key_t, struct log_lsa>;
 
     std::mutex mtx;
-    vpid_log_lsa_map_t consistency_check_map;
+    vpid_log_lsa_map_t consistency_check_map = vpid_log_lsa_map_t (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY));
 };
 #endif
 
@@ -670,7 +671,9 @@ void log_rv_redo_record_sync (THREAD_ENTRY *thread_p, log_rv_redo_context &redo_
        */
       perfmon_counter_timer_raii_tracker perfmon { PSTAT_LOG_REDO_FUNC_EXEC };
 
+      memseg_rv_critical_enter ();
       const int err_func = redofunc (thread_p, &rcv);
+      memseg_rv_critical_leave ();
       if (err_func != NO_ERROR)
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE,

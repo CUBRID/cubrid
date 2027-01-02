@@ -47,6 +47,7 @@
 #include "subquery_cache.h"
 #include "query_hash_join.h"
 #include "memoize.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -2369,7 +2370,8 @@ qdump_find_check_node_for (XASL_NODE * xasl_p, QDUMP_XASL_CHECK_NODE * chk_nodes
   if (!check_node_p)
     {
       /* forward reference */
-      check_node_p = (QDUMP_XASL_CHECK_NODE *) malloc (sizeof (QDUMP_XASL_CHECK_NODE));
+      check_node_p =
+	(QDUMP_XASL_CHECK_NODE *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, sizeof (QDUMP_XASL_CHECK_NODE));
       if (check_node_p == NULL)
 	{
 	  return NULL;
@@ -2525,7 +2527,7 @@ qdump_print_inconsistencies (QDUMP_XASL_CHECK_NODE * chk_nodes[HASH_NUMBER])
 	{
 	  tmp_node_p = check_node_p;
 	  check_node_p = check_node_p->next;
-	  free_and_init (tmp_node_p);
+	  shmem_free_and_init (tmp_node_p);
 	}
     }
 
@@ -3309,7 +3311,8 @@ qdump_print_xasl (xasl_node * xasl_p)
 /* a hash build and the scan that probes it show one number in a trace: the builds of the dump under way, in the
  * order they were first printed (as a build or through its probe scan) */
 /* *INDENT-OFF* */
-static thread_local std::vector<const xasl_node *> qdump_Stats_hash_builds;
+/* its thread keeps the memory, so not in SHMEM_ID_QUERY_MGR (qmgr_allocate_query_entry ()) */
+static thread_local cubmem::vector<const xasl_node *> qdump_Stats_hash_builds (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE));
 /* *INDENT-ON* */
 
 /*
@@ -3333,7 +3336,15 @@ qdump_hash_build_number (const xasl_node * build_xasl)
 	  return (int) i + 1;
 	}
     }
-  qdump_Stats_hash_builds.push_back (build_xasl);
+  try
+  {
+    qdump_Stats_hash_builds.push_back (build_xasl);
+  }
+  catch (const std::bad_alloc &)
+  {
+    /* Keep trace dumping from unwinding plain-C callers that hold private buffers. */
+    return (int) i + 1;
+  }
   return (int) i + 1;
 }
 
@@ -3471,12 +3482,12 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 
 	  if (class_name != NULL)
 	    {
-	      free_and_init (class_name);
+	      shmem_free_and_init (class_name);
 	    }
 
 	  if (index_name != NULL)
 	    {
-	      free_and_init (index_name);
+	      shmem_free_and_init (index_name);
 	    }
 
 	  if ((spec->parts != NULL) && (spec->s_id.scan_stats.agl == NULL))
@@ -3574,12 +3585,12 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 
 		  if (class_name != NULL)
 		    {
-		      free_and_init (class_name);
+		      shmem_free_and_init (class_name);
 		    }
 
 		  if (index_name != NULL)
 		    {
-		      free_and_init (index_name);
+		      shmem_free_and_init (index_name);
 		    }
 		}
 
@@ -3686,9 +3697,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 		{
 		  spec->s_id.s.phsid.trace_storage->dump_stats_json (scan, class_name);
 		}
-	      spec->s_id.s.phsid.trace_storage->~accumulative_trace_storage ();
-	      free (spec->s_id.s.phsid.trace_storage);
-	      spec->s_id.s.phsid.trace_storage = NULL;
+	      parallel_scan::accumulative_trace_storage::destroy (spec->s_id.s.phsid.trace_storage);
 	    }
 	}
       else if (spec->s_id.type == S_PARALLEL_LIST_SCAN)
@@ -3699,9 +3708,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 		{
 		  spec->s_id.s.pllsid_parallel.trace_storage->dump_stats_json (scan, class_name);
 		}
-	      spec->s_id.s.pllsid_parallel.trace_storage->~accumulative_trace_storage ();
-	      free (spec->s_id.s.pllsid_parallel.trace_storage);
-	      spec->s_id.s.pllsid_parallel.trace_storage = NULL;
+	      parallel_scan::accumulative_trace_storage::destroy (spec->s_id.s.pllsid_parallel.trace_storage);
 	    }
 	}
       else if (spec->s_id.type == S_PARALLEL_INDEX_SCAN || spec->s_id.type == S_INDX_SCAN)
@@ -3713,9 +3720,7 @@ qdump_print_access_spec_stats_json (ACCESS_SPEC_TYPE * spec_list_p)
 		{
 		  spec->s_id.s.pisid.trace_storage->dump_stats_json (scan, class_name);
 		}
-	      spec->s_id.s.pisid.trace_storage->~accumulative_trace_storage ();
-	      free (spec->s_id.s.pisid.trace_storage);
-	      spec->s_id.s.pisid.trace_storage = NULL;
+	      parallel_scan::accumulative_trace_storage::destroy (spec->s_id.s.pisid.trace_storage);
 	    }
 	}
 #endif
@@ -4281,9 +4286,7 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 		    {
 		      spec->s_id.s.phsid.trace_storage->dump_stats_text (fp, multi_spec_indent, class_name);
 		    }
-		  spec->s_id.s.phsid.trace_storage->~accumulative_trace_storage ();
-		  free (spec->s_id.s.phsid.trace_storage);
-		  spec->s_id.s.phsid.trace_storage = NULL;
+		  parallel_scan::accumulative_trace_storage::destroy (spec->s_id.s.phsid.trace_storage);
 		}
 	    }
 	  else if (spec->s_id.type == S_PARALLEL_INDEX_SCAN || spec->s_id.type == S_INDX_SCAN)
@@ -4303,9 +4306,7 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 		      scan_print_bitmap_heap_stats_text (fp, &spec->s_id);
 		      spec->s_id.s.pisid.trace_storage->dump_bitmap_heap_stats_text (fp, multi_spec_indent + 2);
 		    }
-		  spec->s_id.s.pisid.trace_storage->~accumulative_trace_storage ();
-		  free (spec->s_id.s.pisid.trace_storage);
-		  spec->s_id.s.pisid.trace_storage = NULL;
+		  parallel_scan::accumulative_trace_storage::destroy (spec->s_id.s.pisid.trace_storage);
 		}
 	      else if (spec->s_id.scan_stats.bitmap_heap != 0)
 		{
@@ -4318,12 +4319,12 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 #endif
 	  if (class_name != NULL)
 	    {
-	      free_and_init (class_name);
+	      shmem_free_and_init (class_name);
 	    }
 
 	  if (index_name != NULL)
 	    {
-	      free_and_init (index_name);
+	      shmem_free_and_init (index_name);
 	    }
 
 	  if ((spec->parts != NULL) && (spec->s_id.scan_stats.agl == NULL))
@@ -4422,12 +4423,12 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 
 		  if (class_name != NULL)
 		    {
-		      free_and_init (class_name);
+		      shmem_free_and_init (class_name);
 		    }
 
 		  if (index_name != NULL)
 		    {
-		      free_and_init (index_name);
+		      shmem_free_and_init (index_name);
 		    }
 		}
 
@@ -4489,9 +4490,7 @@ qdump_print_access_spec_stats_text (FILE * fp, ACCESS_SPEC_TYPE * spec_list_p, i
 		    {
 		      spec->s_id.s.pllsid_parallel.trace_storage->dump_stats_text (fp, multi_spec_indent, class_name);
 		    }
-		  spec->s_id.s.pllsid_parallel.trace_storage->~accumulative_trace_storage ();
-		  free (spec->s_id.s.pllsid_parallel.trace_storage);
-		  spec->s_id.s.pllsid_parallel.trace_storage = NULL;
+		  parallel_scan::accumulative_trace_storage::destroy (spec->s_id.s.pllsid_parallel.trace_storage);
 		}
 	    }
 #endif
@@ -4848,11 +4847,11 @@ qdump_print_plan_detail_spec_text (FILE * fp, ACCESS_SPEC_TYPE * spec, int inden
 	}
       if (class_name != NULL)
 	{
-	  free_and_init (class_name);
+	  shmem_free_and_init (class_name);
 	}
       if (index_name != NULL)
 	{
-	  free_and_init (index_name);
+	  shmem_free_and_init (index_name);
 	}
     }
   else if (spec->type == TARGET_LIST)
@@ -4993,7 +4992,8 @@ qdump_print_plan_detail_text (FILE * fp, xasl_node * xasl_p, int indent)
 	    }
 	  fputs (body, fp);
 	}
-      free_and_init (body);
+      port_free_memstream (body);
+      body = NULL;
     }
 }
 

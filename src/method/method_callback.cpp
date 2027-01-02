@@ -870,9 +870,10 @@ send:
     int i = -1;
     int error = NO_ERROR;
 
-    std::vector<sql_semantics> semantics_vec;
-    for (const std::string &s : request.sqls)
+    pl_vec<sql_semantics> semantics_vec (pl_heap_id ());
+    for (const pl_str &s_pl : request.sqls)
       {
+	std::string s (s_pl.data (), s_pl.size ());
 	i++;
 	query_handler *handler = new_query_handler ();
 	if (handler == nullptr)
@@ -929,7 +930,7 @@ send:
 	      {
 		for (int i = 0; i < db_session->parser->external_into_label_cnt; i++)
 		  {
-		    semantics.into_vars.push_back (external_into_label[i]);
+		    semantics.into_vars.emplace_back (pl_heap_id (), external_into_label[i]);
 		    free (external_into_label[i]);
 		  }
 		free (external_into_label);
@@ -1386,7 +1387,7 @@ send:
     int save;
     char uniq_name[DB_MAX_IDENTIFIER_LENGTH];
     char uniq_name_1[DB_MAX_USER_LENGTH + 1 + DB_MAX_IDENTIFIER_LENGTH];  // <user> + '.' + name
-    std::string &name = question.name;
+    std::string name (question.name.c_str ());
     bool wants_function = (question.type == GSQT_FUNCTION);
     MOP routine_mop = NULL;
 
@@ -1579,8 +1580,14 @@ send:
 	      goto exit;
 	    }
 
-	  get_string_attr (routine_mop, SP_ATTR_TARGET_CLASS, res.target_class);
-	  get_string_attr (routine_mop, SP_ATTR_UNIQUE_NAME, res.unique_name);
+	  {
+	    std::string tmp;
+	    get_string_attr (routine_mop, SP_ATTR_TARGET_CLASS, tmp);
+	    res.target_class = tmp.c_str ();
+	    tmp.clear ();
+	    get_string_attr (routine_mop, SP_ATTR_UNIQUE_NAME, tmp);
+	    res.unique_name = tmp.c_str ();
+	  }
 	}
     }
 
@@ -1604,7 +1611,7 @@ exit:
     MOP serial_class_mop, serial_mop;
     DB_IDENTIFIER serial_obj_id;
 
-    if (!user_specified_name_fits (question.name))
+    if (!user_specified_name_fits (question.name.c_str ()))
       {
 	res.err_id = ER_FAILED;
 	res.err_msg = TOO_LONG_NAME_MSG;
@@ -1689,14 +1696,14 @@ exit:
     std::string qualifier;
     std::string id;
 
-    if (!identifier_fits (question.name))
+    if (!identifier_fits (question.name.c_str ()))
       {
 	err = res.err_id = ER_FAILED;
 	res.err_msg = TOO_LONG_NAME_MSG;
 	return err;
       }
 
-    err = normalize_id (question.name, qualifier, id);
+    err = normalize_id (question.name.c_str (), qualifier, id);
     if (err != NO_ERROR)
       {
 	res.err_id = ER_FAILED;
@@ -1718,7 +1725,7 @@ exit:
 	int attr_err = er_errid ();
 	if (attr_err == ER_AU_SELECT_FAILURE || attr_err == ER_AU_AUTHORIZATION_FAILURE)
 	  {
-	    auth_err_msg = "'" + question.name + "': " + er_msg ();
+	    auth_err_msg = std::string ("'") + question.name.c_str () + "': " + er_msg ();
 	  }
       }
 

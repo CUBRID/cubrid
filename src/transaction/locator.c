@@ -42,6 +42,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -63,6 +64,8 @@ static int rv;
 
 #define LOCATOR_CACHED_COPYAREA_SIZE_LIMIT \
   (IO_MAX_PAGE_SIZE * 2 + sizeof (LC_COPYAREA))
+/* a larger packed area, lock set or lock hint is not kept: nothing pushes it out at shared_memory_limit */
+#define LOCATOR_KEPT_AREA_SIZE_LIMIT (IO_MAX_PAGE_SIZE * 2)
 
 typedef struct locator_global LOCATOR_GLOBAL;
 struct locator_global
@@ -215,30 +218,30 @@ locator_free_areas (void)
 
   for (i = 0; i < locator_Keep.copy_areas.number; i++)
     {
-      free_and_init (locator_Keep.copy_areas.areas[i]);
+      shmem_free_and_init (locator_Keep.copy_areas.areas[i]);
     }
 
   for (i = 0; i < locator_Keep.lockset_areas.number; i++)
     {
       if (locator_Keep.lockset_areas.areas[i]->packed)
 	{
-	  free_and_init (locator_Keep.lockset_areas.areas[i]->packed);
+	  shmem_free_and_init (locator_Keep.lockset_areas.areas[i]->packed);
 	}
-      free_and_init (locator_Keep.lockset_areas.areas[i]);
+      shmem_free_and_init (locator_Keep.lockset_areas.areas[i]);
     }
 
   for (i = 0; i < locator_Keep.lockhint_areas.number; i++)
     {
       if (locator_Keep.lockhint_areas.areas[i]->packed)
 	{
-	  free_and_init (locator_Keep.lockhint_areas.areas[i]->packed);
+	  shmem_free_and_init (locator_Keep.lockhint_areas.areas[i]->packed);
 	}
-      free_and_init (locator_Keep.lockhint_areas.areas[i]);
+      shmem_free_and_init (locator_Keep.lockhint_areas.areas[i]);
     }
 
   for (i = 0; i < locator_Keep.packed_areas.number; i++)
     {
-      free_and_init (locator_Keep.packed_areas.areas[i]->mem);
+      shmem_free_and_init (locator_Keep.packed_areas.areas[i]->mem);
     }
 
   locator_Keep.copy_areas.number = 0;
@@ -311,7 +314,7 @@ locator_allocate_packed (int packed_size)
 
   if (packed_area == NULL)
     {
-      packed_area = (char *) malloc (packed_size);
+      packed_area = (char *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, packed_size);
     }
 
   return packed_area;
@@ -330,7 +333,7 @@ locator_allocate_packed (int packed_size)
 static char *
 locator_reallocate_packed (char *packed, int packed_size)
 {
-  return (char *) realloc (packed, packed_size);
+  return (char *) shmem_realloc_unlimited (SHMEM_ID_COMM_BUF, packed, packed_size);
 }
 
 /*
@@ -353,7 +356,7 @@ locator_free_packed (char *packed_area, int packed_size)
 
   rv = pthread_mutex_lock (&locator_Keep.packed_areas.lock);
 
-  if (locator_Keep.packed_areas.number < LOCATOR_NKEEP_LIMIT)
+  if (locator_Keep.packed_areas.number < LOCATOR_NKEEP_LIMIT && packed_size <= LOCATOR_KEPT_AREA_SIZE_LIMIT)
     {
       tail = locator_Keep.packed_areas.number;
 
@@ -369,7 +372,7 @@ locator_free_packed (char *packed_area, int packed_size)
     }
   else
     {
-      free_and_init (packed_area);
+      shmem_free_and_init (packed_area);
     }
 
   pthread_mutex_unlock (&locator_Keep.packed_areas.lock);
@@ -447,7 +450,7 @@ locator_allocate_copy_area_by_length (int min_length)
 
   if (copyarea == NULL)
     {
-      copyarea = (LC_COPYAREA *) malloc (min_length + sizeof (*copyarea));
+      copyarea = (LC_COPYAREA *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, min_length + sizeof (*copyarea));
       if (copyarea == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -538,7 +541,7 @@ locator_free_copy_area (LC_COPYAREA * copyarea)
 
   if (LOCATOR_CACHED_COPYAREA_SIZE_LIMIT < (size_t) copyarea->length)
     {
-      free_and_init (copyarea);
+      shmem_free_and_init (copyarea);
       return;
     }
 
@@ -555,7 +558,7 @@ locator_free_copy_area (LC_COPYAREA * copyarea)
     {
       pthread_mutex_unlock (&locator_Keep.copy_areas.lock);
 
-      free_and_init (copyarea);
+      shmem_free_and_init (copyarea);
     }
 }
 
@@ -687,7 +690,7 @@ locator_send_copy_area (LC_COPYAREA * copyarea, char **contents_ptr, int *conten
   *desc_length = DB_ALIGN (LC_AREA_ONEOBJ_PACKED_SIZE, MAX_ALIGNMENT) * mobjs->num_objs;
   if (encode_endian)
     {
-      *desc_ptr = (char *) malloc (*desc_length);
+      *desc_ptr = (char *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, *desc_length);
       if (*desc_ptr == NULL)
 	{
 	  *desc_length = 0;
@@ -1023,7 +1026,7 @@ locator_allocate_lockset (int max_reqobjs, LOCK reqobj_inst_lock, LOCK reqobj_cl
 
   if (lockset == NULL)
     {
-      lockset = (LC_LOCKSET *) malloc (length);
+      lockset = (LC_LOCKSET *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, length);
     }
   if (lockset == NULL)
     {
@@ -1129,7 +1132,7 @@ locator_reallocate_lockset (LC_LOCKSET * lockset, int max_reqobjs)
 
   if (lockset->length < length)
     {
-      lockset = (LC_LOCKSET *) realloc (lockset, length);
+      lockset = (LC_LOCKSET *) shmem_realloc_unlimited (SHMEM_ID_COMM_BUF, lockset, length);
       if (lockset == NULL)
 	{
 	  return NULL;
@@ -1183,7 +1186,7 @@ locator_free_lockset (LC_LOCKSET * lockset)
 
   rv = pthread_mutex_lock (&locator_Keep.lockset_areas.lock);
 
-  if (locator_Keep.lockset_areas.number < LOCATOR_NKEEP_LIMIT)
+  if (locator_Keep.lockset_areas.number < LOCATOR_NKEEP_LIMIT && lockset->length <= LOCATOR_KEPT_AREA_SIZE_LIMIT)
     {
       /*
        * Scramble the memory, so that the developer detects invalid references
@@ -1195,7 +1198,7 @@ locator_free_lockset (LC_LOCKSET * lockset)
     }
   else
     {
-      free_and_init (lockset);
+      shmem_free_and_init (lockset);
     }
 
   pthread_mutex_unlock (&locator_Keep.lockset_areas.lock);
@@ -1696,7 +1699,7 @@ locator_allocate_lockhint (int max_classes, bool quit_on_errors)
 
   if (lockhint == NULL)
     {
-      lockhint = (LC_LOCKHINT *) malloc (length);
+      lockhint = (LC_LOCKHINT *) shmem_alloc_unlimited (SHMEM_ID_COMM_BUF, length);
     }
   if (lockhint == NULL)
     {
@@ -1767,7 +1770,7 @@ locator_reallocate_lockhint (LC_LOCKHINT * lockhint, int max_classes)
 
   if (lockhint->length < length)
     {
-      lockhint = (LC_LOCKHINT *) realloc (lockhint, length);
+      lockhint = (LC_LOCKHINT *) shmem_realloc_unlimited (SHMEM_ID_COMM_BUF, lockhint, length);
       if (lockhint == NULL)
 	{
 	  return NULL;
@@ -1808,7 +1811,7 @@ locator_free_lockhint (LC_LOCKHINT * lockhint)
 
   rv = pthread_mutex_lock (&locator_Keep.lockhint_areas.lock);
 
-  if (locator_Keep.lockhint_areas.number < LOCATOR_NKEEP_LIMIT)
+  if (locator_Keep.lockhint_areas.number < LOCATOR_NKEEP_LIMIT && lockhint->length <= LOCATOR_KEPT_AREA_SIZE_LIMIT)
     {
       /*
        * Scramble the memory, so that the developer detects invalid references
@@ -1819,7 +1822,7 @@ locator_free_lockhint (LC_LOCKHINT * lockhint)
     }
   else
     {
-      free_and_init (lockhint);
+      shmem_free_and_init (lockhint);
     }
 
   pthread_mutex_unlock (&locator_Keep.lockhint_areas.lock);

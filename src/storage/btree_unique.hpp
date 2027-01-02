@@ -23,6 +23,8 @@
 #ifndef _BTREE_UNIQUE_HPP_
 #define _BTREE_UNIQUE_HPP_
 
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 #include "storage_common.h"
 
 #include <cstdint>
@@ -84,7 +86,7 @@ class multi_index_unique_stats
     multi_index_unique_stats () = default;
     ~multi_index_unique_stats () = default;
 
-    using container_type = std::map<BTID, btree_unique_stats, btid_comparator>;
+    using container_type = cubmem::map<BTID, btree_unique_stats, btid_comparator>;
 
     void construct ();
     void destruct ();
@@ -106,7 +108,7 @@ class multi_index_unique_stats
     void copy_to (multi_index_unique_stats &dest) const;
 
   private:
-    container_type m_stats_map;
+    container_type m_stats_map { shmem_heap_id_unlimited (SHMEM_ID_HEAP_CACHE) };
 };
 
 #endif // !_BTREE_UNIQUE_HPP_

@@ -31,6 +31,7 @@
 #include "json_builder.h"
 #include "px_scan_result_type.hpp"
 #include "px_scan_type_enum.hpp"
+#include "memory_segment.h"
 
 namespace parallel_scan
 {
@@ -88,7 +89,12 @@ namespace parallel_scan
   class trace_handler
   {
     public:
-      trace_handler() = default;
+      explicit trace_handler (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
+	: m_heap_id (heap_id)
+	, m_stats (heap_id)
+	, m_expr_compile_dump (heap_id)
+      {
+      }
       ~trace_handler();
 
       void add_trace (UINT64 fetches, UINT64 ioreads, UINT64 fetch_time, const OOS_READ_STATS &oos_reads,
@@ -112,13 +118,15 @@ namespace parallel_scan
       {
 	return m_topnsort_used.load (std::memory_order_relaxed);
       }
-      std::vector<child_stats> m_stats;
+      cubmem::heap_id m_heap_id;
+      cubmem::vector<child_stats> m_stats;
       std::mutex m_stats_mutex;
       /* guarded by m_stats_mutex */
       UINT64 *m_px_stats = nullptr;	/* the workers' statistics, summed */
       bool m_merged = false;
       trace_storage_for_sibling_xasl m_trace_storage_for_sibling_xasl;
-      std::string m_expr_compile_dump;	/* guarded by m_stats_mutex */
+      using trace_string = cubmem::string;
+      trace_string m_expr_compile_dump;	/* guarded by m_stats_mutex */
       bool m_expr_compile_dump_paged = false;	/* its worker took a page: guarded by m_stats_mutex */
     private:
       std::atomic<bool> m_topnsort_used {false};
@@ -127,12 +135,38 @@ namespace parallel_scan
   class accumulative_trace_storage
   {
     public:
-      accumulative_trace_storage (RESULT_TYPE result_type, SCAN_TYPE scan_type)
-	: m_result_type (result_type)
+      accumulative_trace_storage (cubmem::heap_id heap_id, RESULT_TYPE result_type, SCAN_TYPE scan_type)
+	: m_heap_id (heap_id)
+	, m_stats (heap_id)
+	, m_result_type (result_type)
 	, m_scan_type (scan_type)
 	, m_is_initialized (false)
+	, m_expr_compile_dump (heap_id)
       {}
       ~accumulative_trace_storage() = default;
+
+      static accumulative_trace_storage *create (cubmem::heap_id heap_id, RESULT_TYPE result_type, SCAN_TYPE scan_type)
+      {
+#if defined (SERVER_MODE)
+	return cubmem::alloc_new<accumulative_trace_storage> (heap_id, heap_id, result_type, scan_type);
+#else
+	return new accumulative_trace_storage (heap_id, result_type, scan_type);
+#endif
+      }
+
+      static void destroy (accumulative_trace_storage *&ptr) noexcept
+      {
+	if (ptr != nullptr)
+	  {
+#if defined (SERVER_MODE)
+	    cubmem::heap_id hid = ptr->m_heap_id;
+	    cubmem::alloc_delete (hid, ptr);
+#else
+	    delete ptr;
+#endif
+	    ptr = nullptr;
+	  }
+      }
 
       void add_stats (trace_handler &trace_handler);
       void dump_stats_text (FILE *fp, int indent, char *class_name);
@@ -140,7 +174,7 @@ namespace parallel_scan
       void dump_stats_json (trace_json_t *scan, char *class_name);
       void set_last_partition_stats (SCAN_STATS *partition_stats);
       /* the workers' EXPR_COMPILE listing for the trace's plan section, or an empty string */
-      const std::string &get_expr_compile_dump () const
+      const cubmem::string &get_expr_compile_dump () const
       {
 	return m_expr_compile_dump;
       }
@@ -155,13 +189,14 @@ namespace parallel_scan
       };
       void batch_ranges (batch_range &r) const;
       void dump_batch_text (FILE *fp);
-      std::vector<child_stats> m_stats;
+      cubmem::heap_id m_heap_id;
+      cubmem::vector<child_stats> m_stats;
       child_stats m_stats_last = {};
       RESULT_TYPE m_result_type;
       SCAN_TYPE m_scan_type;
       bool m_is_initialized;
       bool m_topnsort_used = false;
-      std::string m_expr_compile_dump;	/* one worker's EXPR_COMPILE listing, see trace_handler */
+      cubmem::string m_expr_compile_dump;	/* one worker's EXPR_COMPILE listing, see trace_handler */
       bool m_expr_compile_dump_paged = false;
   };
 }

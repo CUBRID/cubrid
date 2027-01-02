@@ -38,6 +38,7 @@
 #include "porting.h"
 #include "message_catalog.h"
 #include "log_common_impl.h"
+#include "memory_segment.h"
 #include "log_writer.h"
 #include "mprec.h"
 #include "system_parameter.h"
@@ -963,20 +964,20 @@ util_free_ha_conf (HA_CONF * ha_conf)
     {
       if (nc[i].node_name)
 	{
-	  free_and_init (nc[i].node_name);
+	  shmem_free_and_init (nc[i].node_name);
 	}
 
       if (nc[i].copy_log_base)
 	{
-	  free_and_init (nc[i].copy_log_base);
+	  shmem_free_and_init (nc[i].copy_log_base);
 	}
 
       if (nc[i].copy_sync_mode)
 	{
-	  free_and_init (nc[i].copy_sync_mode);
+	  shmem_free_and_init (nc[i].copy_sync_mode);
 	}
     }
-  free_and_init (ha_conf->node_conf);
+  shmem_free_and_init (ha_conf->node_conf);
   ha_conf->num_node_conf = 0;
   ha_conf->node_conf = NULL;
 
@@ -1041,7 +1042,8 @@ util_make_ha_conf (HA_CONF * ha_conf)
     }
   num_ha_nodes = i;
 
-  ha_conf->node_conf = (HA_NODE_CONF *) malloc (sizeof (HA_NODE_CONF) * num_ha_nodes);
+  ha_conf->node_conf =
+    (HA_NODE_CONF *) shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sizeof (HA_NODE_CONF) * num_ha_nodes);
   if (ha_conf->node_conf == NULL)
     {
       const char *message = utility_get_generic_message (MSGCAT_UTIL_GENERIC_NO_MEM);
@@ -1059,7 +1061,7 @@ util_make_ha_conf (HA_CONF * ha_conf)
     {
       for (i = 0; i < num_ha_nodes; i++)
 	{
-	  ha_conf->node_conf[i].copy_sync_mode = strdup ("async");
+	  ha_conf->node_conf[i].copy_sync_mode = shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, "async");
 	  if (ha_conf->node_conf[i].copy_sync_mode == NULL)
 	    {
 	      const char *message = utility_get_generic_message (MSGCAT_UTIL_GENERIC_NO_MEM);
@@ -1076,7 +1078,7 @@ util_make_ha_conf (HA_CONF * ha_conf)
 	{
 	  for (i = 0; i < num_ha_nodes; i++)
 	    {
-	      ha_conf->node_conf[i].copy_sync_mode = strdup ("sync");
+	      ha_conf->node_conf[i].copy_sync_mode = shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, "sync");
 	      if (ha_conf->node_conf[i].copy_sync_mode == NULL)
 		{
 		  const char *message = utility_get_generic_message (MSGCAT_UTIL_GENERIC_NO_MEM);
@@ -1115,7 +1117,7 @@ util_make_ha_conf (HA_CONF * ha_conf)
 		  goto ret;
 		}
 
-	      ha_conf->node_conf[i].copy_sync_mode = strdup (ha_sync_mode_pp[i]);
+	      ha_conf->node_conf[i].copy_sync_mode = shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, ha_sync_mode_pp[i]);
 	      if (ha_conf->node_conf[i].copy_sync_mode == NULL)
 		{
 		  const char *message = utility_get_generic_message (MSGCAT_UTIL_GENERIC_NO_MEM);
@@ -1132,8 +1134,8 @@ util_make_ha_conf (HA_CONF * ha_conf)
     {
       assert_release (ha_node_list_pp[i] != NULL);
 
-      ha_conf->node_conf[i].node_name = strdup (ha_node_list_pp[i]);
-      ha_conf->node_conf[i].copy_log_base = strdup (ha_copy_log_base_p);
+      ha_conf->node_conf[i].node_name = shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, ha_node_list_pp[i]);
+      ha_conf->node_conf[i].copy_log_base = shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, ha_copy_log_base_p);
       ha_conf->node_conf[i].apply_max_mem_size = ha_max_mem_size;
 
       if (ha_conf->node_conf[i].node_name == NULL || ha_conf->node_conf[i].copy_log_base == NULL)

@@ -47,8 +47,10 @@ template <typename T, typename OverflowAllocator = std::allocator<T>>
 class vacuum_block_data_queue
 {
   public:
-    explicit vacuum_block_data_queue (std::size_t ring_capacity)
-      : m_ring (ring_capacity)
+    explicit vacuum_block_data_queue (std::size_t ring_capacity, std::uintptr_t ring_heap_id = 0,
+				      const OverflowAllocator &alloc = OverflowAllocator ())
+      : m_ring (ring_capacity, ring_heap_id),
+	m_overflow (alloc)
     {
     }
 

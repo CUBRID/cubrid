@@ -33,6 +33,7 @@
 #include "thread_compat.hpp"
 #endif
 
+#include "memory_alloc.h"
 #include "storage_common.h"
 #include "object_domain.h"
 
@@ -454,6 +455,8 @@ struct qfile_tuple_descriptor
   QFILE_TUPLE_COL_SRC *col_src;	/* owned by the list; grown on demand by qfile_tpl_descr_col_src () */
   int col_src_cap;
   int col_src_cnt;
+
+  HL_HEAPID heap_id;		/* owner heap of f_valp and col_src (qctx in SERVER_MODE, 0 otherwise) */
 };
 
 /*
@@ -581,6 +584,7 @@ struct qfile_list_id
       (list_id)->tpl_descr.col_src = NULL; \
       (list_id)->tpl_descr.col_src_cap = 0; \
       (list_id)->tpl_descr.col_src_cnt = 0; \
+      (list_id)->tpl_descr.heap_id = 0; \
       (list_id)->is_result_cached = false; \
       (list_id)->dependent_list_id = NULL; \
     } \

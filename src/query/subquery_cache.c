@@ -35,7 +35,7 @@
 #include "object_representation.h"
 #include "system_parameter.h"
 #include "memory_alloc.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "work_memory.h"
 #include "thread_manager.hpp"
 #include "list_file.h"
@@ -221,7 +221,7 @@ sq_cache_initialize (XASL_NODE * xasl)
 {
   UINT64 max_subquery_cache_size = (UINT64) prm_get_bigint_value (PRM_ID_MAX_SUBQUERY_CACHE_SIZE);
   THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
-  workmem_query_account_t *acc = (thread_p != NULL) ? rtmem_heap_get_account (thread_p->private_heap_id) : NULL;
+  workmem_query_account_t *acc = (thread_p != NULL) ? workmem_heap_get_account (thread_p->private_heap_id) : NULL;
   size_t grant_bytes;
   int sq_hm_entries;
   int actual_entries;

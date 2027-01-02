@@ -66,7 +66,7 @@ wset_history_initialize (void)
   pthread_rwlock_init (&wset_History.history_lock, NULL);
   pthread_mutex_init (&wset_History.seq_lock, NULL);
 
-  wset_History.map.clear ();
+  wset_History.map.init ();
   LSA_SET_NULL (&wset_History.history_start);
   LSA_SET_NULL (&wset_History.prev_commit_lsa);
   wset_Publish_reserved.store (0, std::memory_order_relaxed);
@@ -88,7 +88,7 @@ wset_history_finalize (void)
       return;
     }
 
-  wset_History.map.clear ();
+  wset_History.map.destroy ();
   LSA_SET_NULL (&wset_History.history_start);
   LSA_SET_NULL (&wset_History.prev_commit_lsa);
 

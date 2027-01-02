@@ -47,6 +47,38 @@
 #include <netinet/in.h>
 #endif /* !WINDOWS */
 #include "locale_support.h"
+#include "memory_segment.h"
+
+static inline void *
+loc_rt_malloc (size_t sz)
+{
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void *
+loc_rt_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
+}
+
+static inline void *
+loc_rt_realloc (void *p, size_t sz)
+{
+  return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
+}
+
+static inline char *
+loc_rt_strdup (const char *s)
+{
+  return shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, s);
+}
+
+static inline void
+loc_rt_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1882,7 +1914,7 @@ start_one_collation (void *data, const char **attr)
   locale_coll->tail_coll.uca_opt.sett_strength = TAILOR_QUATERNARY;
   locale_coll->tail_coll.uca_opt.sett_caseFirst = 1;
 
-  locale_coll->tail_coll.ldml_context.ldml_file = strdup (ld->ldml_context.ldml_file);
+  locale_coll->tail_coll.ldml_context.ldml_file = loc_rt_strdup (ld->ldml_context.ldml_file);
   locale_coll->tail_coll.ldml_context.line_no = XML_GetCurrentLineNumber (pd->xml_parser);
 
   PRINT_DEBUG_START (data, attr, "", 0);
@@ -2543,7 +2575,7 @@ handle_data_collation_rule (void *data, const char *s, int len)
   assert (len >= 0);
 
   t_rule = &(curr_coll_tail->rules[curr_coll_tail->count_rules]);
-  char *const realloc_t_buf = (char *) realloc (t_rule->t_buf, t_rule->t_buf_size + len);
+  char *const realloc_t_buf = (char *) loc_rt_realloc (t_rule->t_buf, t_rule->t_buf_size + len);
   if (realloc_t_buf == NULL)
     {
       pd->xml_error = XML_CUB_OUT_OF_MEMORY;
@@ -2777,7 +2809,7 @@ end_collation_x_rule (void *data, const char *el_name)
 
   assert (strlen (ld->data_buffer) == ld->data_buf_count);
 
-  char *const realloc_t_buf = (char *) realloc (t_rule->t_buf, t_rule->t_buf_size + ld->data_buf_count);
+  char *const realloc_t_buf = (char *) loc_rt_realloc (t_rule->t_buf, t_rule->t_buf_size + ld->data_buf_count);
   if (realloc_t_buf == NULL)
     {
       pd->xml_error = XML_CUB_OUT_OF_MEMORY;
@@ -2856,7 +2888,7 @@ end_collation_x_extend (void *data, const char *el_name)
   assert (t_rule->r_buf != NULL);
   assert (ld->data_buf_count > 0);
 
-  char *const realloc_r_buf = (char *) realloc (t_rule->r_buf, t_rule->r_buf_size + ld->data_buf_count);
+  char *const realloc_r_buf = (char *) loc_rt_realloc (t_rule->r_buf, t_rule->r_buf_size + ld->data_buf_count);
   if (realloc_r_buf == NULL)
     {
       pd->xml_error = XML_CUB_OUT_OF_MEMORY;
@@ -2914,7 +2946,7 @@ end_collation_x_context (void *data, const char *el_name)
 
   if (t_rule->t_buf_size < ld->data_buf_count)
     {
-      char *const realloc_t_buf = (char *) realloc (t_rule->t_buf, ld->data_buf_count);
+      char *const realloc_t_buf = (char *) loc_rt_realloc (t_rule->t_buf, ld->data_buf_count);
       if (realloc_t_buf == NULL)
 	{
 	  pd->xml_error = XML_CUB_OUT_OF_MEMORY;
@@ -3104,7 +3136,7 @@ start_one_alphabet (void *data, const char **attr)
 	}
     }
 
-  ld->alpha_tailoring.ldml_context.ldml_file = strdup (ld->ldml_context.ldml_file);
+  ld->alpha_tailoring.ldml_context.ldml_file = loc_rt_strdup (ld->ldml_context.ldml_file);
   ld->alpha_tailoring.ldml_context.line_no = XML_GetCurrentLineNumber (pd->xml_parser);
 
   PRINT_DEBUG_START (data, attr, "", 0);
@@ -3255,7 +3287,7 @@ end_transform_buffer (void *data, const char *el_name)
       goto error_exit;
     }
 
-  tf_buf = (char *) malloc (ld->data_buf_count);
+  tf_buf = (char *) loc_rt_malloc (ld->data_buf_count);
   if (tf_buf == NULL)
     {
       pd->xml_error = XML_CUB_OUT_OF_MEMORY;
@@ -3505,7 +3537,7 @@ new_locale_collation (LOCALE_DATA * ld)
 
   /* check number of rules, increase array if necessary */
   LOCALE_COLLATION *const realloc_collations
-    = (LOCALE_COLLATION *) realloc (ld->collations, sizeof (LOCALE_COLLATION) * (ld->coll_cnt + 1));
+    = (LOCALE_COLLATION *) loc_rt_realloc (ld->collations, sizeof (LOCALE_COLLATION) * (ld->coll_cnt + 1));
   if (realloc_collations == NULL)
     {
       return NULL;
@@ -3543,9 +3575,10 @@ new_collation_rule (LOCALE_DATA * ld)
   /* check number of rules, increase array if necessary */
   if (curr_coll_tail->count_rules + 1 >= curr_coll_tail->max_rules)
     {
-      TAILOR_RULE *const realloc_rules = (TAILOR_RULE *) realloc (curr_coll_tail->rules,
-								  sizeof (TAILOR_RULE) * (curr_coll_tail->max_rules +
-											  LOC_DATA_TAILOR_RULES_COUNT_GROW));
+      TAILOR_RULE *const realloc_rules = (TAILOR_RULE *) loc_rt_realloc (curr_coll_tail->rules,
+									 sizeof (TAILOR_RULE) *
+									 (curr_coll_tail->max_rules +
+									  LOC_DATA_TAILOR_RULES_COUNT_GROW));
       if (realloc_rules == NULL)
 	{
 	  return NULL;
@@ -3581,10 +3614,10 @@ new_transform_rule (LOCALE_DATA * ld)
   /* check number of rules, increase array if necessary */
   if (ld->alpha_tailoring.count_rules + 1 >= ld->alpha_tailoring.max_rules)
     {
-      TRANSFORM_RULE *const realloc_alpha_tailoring_rules = (TRANSFORM_RULE *) realloc (ld->alpha_tailoring.rules,
-											sizeof (TRANSFORM_RULE) *
-											(ld->alpha_tailoring.max_rules +
-											 LOC_DATA_TAILOR_RULES_COUNT_GROW));
+      TRANSFORM_RULE *const realloc_alpha_tailoring_rules =
+	(TRANSFORM_RULE *) loc_rt_realloc (ld->alpha_tailoring.rules,
+					   sizeof (TRANSFORM_RULE) * (ld->alpha_tailoring.max_rules +
+								      LOC_DATA_TAILOR_RULES_COUNT_GROW));
       if (realloc_alpha_tailoring_rules == NULL)
 	{
 	  return NULL;
@@ -3622,10 +3655,10 @@ new_collation_cubrid_rule (LOCALE_DATA * ld)
   /* check number of absolute rules, increase array if necessary */
   if (curr_coll_tail->cub_count_rules + 1 >= curr_coll_tail->cub_max_rules)
     {
-      CUBRID_TAILOR_RULE *const realloc_cub_rules = (CUBRID_TAILOR_RULE *) realloc (curr_coll_tail->cub_rules,
-										    sizeof (CUBRID_TAILOR_RULE) *
-										    (curr_coll_tail->max_rules +
-										     LOC_DATA_COLL_CUBRID_TAILOR_COUNT_GROW));
+      CUBRID_TAILOR_RULE *const realloc_cub_rules = (CUBRID_TAILOR_RULE *) loc_rt_realloc (curr_coll_tail->cub_rules,
+											   sizeof (CUBRID_TAILOR_RULE) *
+											   (curr_coll_tail->max_rules +
+											    LOC_DATA_COLL_CUBRID_TAILOR_COUNT_GROW));
       if (realloc_cub_rules == NULL)
 	{
 	  return NULL;
@@ -4050,10 +4083,10 @@ load_console_conv_data (LOCALE_DATA * ld, bool is_verbose)
 
       if (txt_conv_count_items >= txt_conv_max_items)
 	{
-	  TXT_CONV_ITEM *const realloc_txt_conv_array = (TXT_CONV_ITEM *) realloc (txt_conv_array,
-										   sizeof (TXT_CONV_ITEM) *
-										   (txt_conv_max_items +
-										    TXT_CONV_ITEM_GROW_COUNT));
+	  TXT_CONV_ITEM *const realloc_txt_conv_array = (TXT_CONV_ITEM *) loc_rt_realloc (txt_conv_array,
+											  sizeof (TXT_CONV_ITEM) *
+											  (txt_conv_max_items +
+											   TXT_CONV_ITEM_GROW_COUNT));
 	  if (realloc_txt_conv_array == NULL)
 	    {
 	      LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -4103,14 +4136,14 @@ load_console_conv_data (LOCALE_DATA * ld, bool is_verbose)
     }
 
   ld->txt_conv.text_to_utf8 =
-    (CONV_CP_TO_BYTES *) malloc (sizeof (CONV_CP_TO_BYTES) *
-				 (ld->txt_conv.text_last_cp - ld->txt_conv.text_first_cp + 1));
+    (CONV_CP_TO_BYTES *) loc_rt_malloc (sizeof (CONV_CP_TO_BYTES) *
+					(ld->txt_conv.text_last_cp - ld->txt_conv.text_first_cp + 1));
   memset (ld->txt_conv.text_to_utf8, 0,
 	  sizeof (CONV_CP_TO_BYTES) * (ld->txt_conv.text_last_cp - ld->txt_conv.text_first_cp + 1));
 
   ld->txt_conv.utf8_to_text =
-    (CONV_CP_TO_BYTES *) malloc (sizeof (CONV_CP_TO_BYTES) *
-				 (ld->txt_conv.utf8_last_cp - ld->txt_conv.utf8_first_cp + 1));
+    (CONV_CP_TO_BYTES *) loc_rt_malloc (sizeof (CONV_CP_TO_BYTES) *
+					(ld->txt_conv.utf8_last_cp - ld->txt_conv.utf8_first_cp + 1));
   memset (ld->txt_conv.utf8_to_text, 0,
 	  sizeof (CONV_CP_TO_BYTES) * (ld->txt_conv.utf8_last_cp - ld->txt_conv.utf8_first_cp + 1));
 
@@ -4166,11 +4199,11 @@ load_console_conv_data (LOCALE_DATA * ld, bool is_verbose)
   fclose (fp);
 
   assert (txt_conv_array != NULL);
-  free (txt_conv_array);
+  loc_rt_free (txt_conv_array);
 
   ld->txt_conv.conv_type = ld->txt_conv_prm.conv_type;
-  ld->txt_conv.win_codepages = strdup (ld->txt_conv_prm.win_codepages);
-  ld->txt_conv.nl_lang_str = strdup (ld->txt_conv_prm.nl_lang_str);
+  ld->txt_conv.win_codepages = loc_rt_strdup (ld->txt_conv_prm.win_codepages);
+  ld->txt_conv.nl_lang_str = loc_rt_strdup (ld->txt_conv_prm.nl_lang_str);
   if (ld->txt_conv.nl_lang_str == NULL)
     {
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -4189,7 +4222,7 @@ error:
 
   if (txt_conv_array != NULL)
     {
-      free (txt_conv_array);
+      loc_rt_free (txt_conv_array);
     }
 
   return status;
@@ -4319,7 +4352,7 @@ locale_destroy_data (LOCALE_DATA * ld)
       locale_destroy_collation_tailorings (&(ld->collations[i].tail_coll));
     }
 
-  free (ld->collations);
+  loc_rt_free (ld->collations);
   ld->collations = NULL;
   ld->coll_cnt = 0;
 
@@ -4337,7 +4370,7 @@ locale_destroy_data (LOCALE_DATA * ld)
   /* ldml context file path */
   if (ld->ldml_context.ldml_file != NULL)
     {
-      free (ld->ldml_context.ldml_file);
+      loc_rt_free (ld->ldml_context.ldml_file);
     }
 }
 
@@ -4355,12 +4388,12 @@ locale_destroy_alphabet_data (const ALPHABET_DATA * a)
 
   if (a->lower_cp != NULL)
     {
-      free (a->lower_cp);
+      loc_rt_free (a->lower_cp);
     }
 
   if (a->upper_cp != NULL)
     {
-      free (a->upper_cp);
+      loc_rt_free (a->upper_cp);
     }
 
   memset ((void *) a, 0, sizeof (ALPHABET_DATA));
@@ -4390,13 +4423,13 @@ locale_destroy_collation_tailorings (const COLL_TAILORING * ct)
       if (t_rule->t_buf != NULL)
 	{
 	  assert (t_rule->t_buf_size > 0);
-	  free (t_rule->t_buf);
+	  loc_rt_free (t_rule->t_buf);
 	}
 
       if (t_rule->r_buf != NULL)
 	{
 	  assert (t_rule->r_buf_size > 0);
-	  free (t_rule->r_buf);
+	  loc_rt_free (t_rule->r_buf);
 	}
 
       memset (t_rule, 0, sizeof (TAILOR_RULE));
@@ -4405,18 +4438,18 @@ locale_destroy_collation_tailorings (const COLL_TAILORING * ct)
   if (ct->rules != NULL)
     {
       assert (ct->max_rules > 0);
-      free (ct->rules);
+      loc_rt_free (ct->rules);
     }
 
   if (ct->cub_rules != NULL)
     {
       assert (ct->cub_max_rules > 0);
-      free (ct->cub_rules);
+      loc_rt_free (ct->cub_rules);
     }
 
   if (ct->ldml_context.ldml_file != NULL)
     {
-      free (ct->ldml_context.ldml_file);
+      loc_rt_free (ct->ldml_context.ldml_file);
     }
 
   memset ((void *) ct, 0, sizeof (COLL_TAILORING));
@@ -4435,38 +4468,38 @@ locale_destroy_collation_data (const COLL_DATA * cd)
   /* collation data */
   if (cd->weights != NULL)
     {
-      free (cd->weights);
+      loc_rt_free (cd->weights);
     }
 
   if (cd->next_cp != NULL)
     {
-      free (cd->next_cp);
+      loc_rt_free (cd->next_cp);
     }
 
   /* contractions */
   if (cd->uca_num != NULL)
     {
-      free (cd->uca_num);
+      loc_rt_free (cd->uca_num);
     }
 
   if (cd->uca_w_l13 != NULL)
     {
-      free (cd->uca_w_l13);
+      loc_rt_free (cd->uca_w_l13);
     }
 
   if (cd->uca_w_l4 != NULL)
     {
-      free (cd->uca_w_l4);
+      loc_rt_free (cd->uca_w_l4);
     }
 
   if (cd->cp_first_contr_array != NULL)
     {
-      free (cd->cp_first_contr_array);
+      loc_rt_free (cd->cp_first_contr_array);
     }
 
   if (cd->contr_list != NULL)
     {
-      free (cd->contr_list);
+      loc_rt_free (cd->contr_list);
     }
 
   memset ((void *) cd, 0, sizeof (COLL_DATA));
@@ -4496,13 +4529,13 @@ locale_destroy_alphabet_tailoring (const ALPHABET_TAILORING * at)
       if (tf_rule->src != NULL)
 	{
 	  assert (tf_rule->src_size > 0);
-	  free (tf_rule->src);
+	  loc_rt_free (tf_rule->src);
 	}
 
       if (tf_rule->dest != NULL)
 	{
 	  assert (tf_rule->dest_size > 0);
-	  free (tf_rule->dest);
+	  loc_rt_free (tf_rule->dest);
 	}
 
       memset (tf_rule, 0, sizeof (TRANSFORM_RULE));
@@ -4511,12 +4544,12 @@ locale_destroy_alphabet_tailoring (const ALPHABET_TAILORING * at)
   if (at->rules != NULL)
     {
       assert (at->max_rules > 0);
-      free (at->rules);
+      loc_rt_free (at->rules);
     }
 
   if (at->ldml_context.ldml_file != NULL)
     {
-      free (at->ldml_context.ldml_file);
+      loc_rt_free (at->ldml_context.ldml_file);
     }
 
   memset ((void *) at, 0, sizeof (ALPHABET_TAILORING));
@@ -4535,22 +4568,22 @@ locale_destroy_console_conversion (const TEXT_CONVERSION * tc)
   /* console conversion */
   if (tc->nl_lang_str != NULL)
     {
-      free (tc->nl_lang_str);
+      loc_rt_free (tc->nl_lang_str);
     }
 
   if (tc->win_codepages != NULL)
     {
-      free (tc->win_codepages);
+      loc_rt_free (tc->win_codepages);
     }
 
   if (tc->text_to_utf8 != NULL)
     {
-      free (tc->text_to_utf8);
+      loc_rt_free (tc->text_to_utf8);
     }
 
   if (tc->utf8_to_text != NULL)
     {
-      free (tc->utf8_to_text);
+      loc_rt_free (tc->utf8_to_text);
     }
 
   memset ((void *) tc, 0, sizeof (TEXT_CONVERSION));
@@ -4585,7 +4618,7 @@ locale_compile_locale (LOCALE_FILE * lf, LOCALE_DATA * ld, bool is_verbose)
   ldml_parser.ud = ld;
   ldml_parser.verbose = is_verbose;
 
-  ld->ldml_context.ldml_file = strdup (lf->ldml_file);
+  ld->ldml_context.ldml_file = loc_rt_strdup (lf->ldml_file);
   ld->ldml_context.line_no = 1;
 
   ldml_parser.xml_parser =
@@ -6057,7 +6090,7 @@ dump_locale_collation (COLL_DATA * coll, int dl_settings, int start_value, int e
       printf ("\n");
       printf ("* Collation info (weight order) *\n");
       coll_key_list_cnt = cp_count + coll->count_contr;
-      coll_key_list = (unsigned int *) malloc (coll_key_list_cnt * sizeof (unsigned int));
+      coll_key_list = (unsigned int *) loc_rt_malloc (coll_key_list_cnt * sizeof (unsigned int));
       if (coll_key_list == NULL)
 	{
 	  err_status = ER_LOC_INIT;
@@ -6137,7 +6170,7 @@ dump_locale_collation (COLL_DATA * coll, int dl_settings, int start_value, int e
 exit:
   if (coll_key_list != NULL)
     {
-      free (coll_key_list);
+      loc_rt_free (coll_key_list);
     }
 
   return err_status;
@@ -6751,10 +6784,10 @@ locale_check_and_set_shared_data (const LOC_SHARED_DATA_TYPE lsd_type, const cha
   /* set new shared data */
   if (alloced_shared_data <= count_shared_data)
     {
-      LOC_SHARED_DATA *const realloc_shared_data = (LOC_SHARED_DATA *) realloc (shared_data,
-										sizeof (LOC_SHARED_DATA) *
-										(alloced_shared_data +
-										 SHARED_DATA_INCR_SIZE));
+      LOC_SHARED_DATA *const realloc_shared_data = (LOC_SHARED_DATA *) loc_rt_realloc (shared_data,
+										       sizeof (LOC_SHARED_DATA) *
+										       (alloced_shared_data +
+											SHARED_DATA_INCR_SIZE));
       if (realloc_shared_data == NULL)
 	{
 	  LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -6775,7 +6808,7 @@ locale_check_and_set_shared_data (const LOC_SHARED_DATA_TYPE lsd_type, const cha
 
   if (data != NULL)
     {
-      shared_data[count_shared_data].data = strdup ((const char *) data);
+      shared_data[count_shared_data].data = loc_rt_strdup ((const char *) data);
       if (shared_data[count_shared_data].data == NULL)
 	{
 	  LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -6786,7 +6819,7 @@ locale_check_and_set_shared_data (const LOC_SHARED_DATA_TYPE lsd_type, const cha
 
   if (ldml_context != NULL)
     {
-      shared_data[count_shared_data].ldml_context.ldml_file = strdup (ldml_context->ldml_file);
+      shared_data[count_shared_data].ldml_context.ldml_file = loc_rt_strdup (ldml_context->ldml_file);
       if (shared_data[count_shared_data].ldml_context.ldml_file == NULL)
 	{
 	  LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -6822,17 +6855,17 @@ locale_free_shared_data (void)
 	{
 	  if (shared_data[i].data != NULL)
 	    {
-	      free (shared_data[i].data);
+	      loc_rt_free (shared_data[i].data);
 	      shared_data[i].data = NULL;
 	    }
 	  if (shared_data[i].ldml_context.ldml_file != NULL)
 	    {
-	      free (shared_data[i].ldml_context.ldml_file);
+	      loc_rt_free (shared_data[i].ldml_context.ldml_file);
 	      shared_data[i].ldml_context.ldml_file = NULL;
 	    }
 	}
 
-      free (shared_data);
+      loc_rt_free (shared_data);
       shared_data = NULL;
     }
 
@@ -6897,19 +6930,19 @@ locale_destroy_normalization_data (UNICODE_NORMALIZATION * norm)
     }
   if (norm->unicode_mappings != NULL)
     {
-      free (norm->unicode_mappings);
+      loc_rt_free (norm->unicode_mappings);
       norm->unicode_mappings = NULL;
     }
 
   if (norm->list_full_decomp != NULL)
     {
-      free (norm->list_full_decomp);
+      loc_rt_free (norm->list_full_decomp);
       norm->list_full_decomp = NULL;
     }
 
   if (norm->unicode_mapping_index != NULL)
     {
-      free (norm->unicode_mapping_index);
+      loc_rt_free (norm->unicode_mapping_index);
       norm->unicode_mapping_index = NULL;
     }
 }
@@ -7354,7 +7387,7 @@ locale_compute_coll_checksum (COLL_DATA * cd)
   input_size += sizeof (UCA_OPTIONS);
 
   /* build buffer */
-  input_buf = (char *) malloc (input_size);
+  input_buf = (char *) loc_rt_malloc (input_size);
   if (input_buf == NULL)
     {
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -7451,7 +7484,7 @@ locale_compute_coll_checksum (COLL_DATA * cd)
   if (buf_pos - input_buf != input_size)
     {
       LOG_LOCALE_ERROR ("Error on collation checksum", ER_LOC_GEN, true);
-      free (input_buf);
+      loc_rt_free (input_buf);
       return ER_LOC_GEN;
     }
   assert (buf_pos - input_buf == input_size);
@@ -7459,7 +7492,7 @@ locale_compute_coll_checksum (COLL_DATA * cd)
   memset (cd->checksum, 0, sizeof (cd->checksum));
   error_code = crypt_md5_buffer_hex (input_buf, input_size, cd->checksum);
 
-  free (input_buf);
+  loc_rt_free (input_buf);
   return error_code;
 }
 
@@ -7588,7 +7621,7 @@ locale_compute_locale_checksum (LOCALE_DATA * ld)
     }
 
   /* build buffer */
-  input_buf = (char *) malloc (input_size);
+  input_buf = (char *) loc_rt_malloc (input_size);
   if (input_buf == NULL)
     {
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -7722,7 +7755,7 @@ locale_compute_locale_checksum (LOCALE_DATA * ld)
   if (buf_pos - input_buf != input_size)
     {
       LOG_LOCALE_ERROR ("Error on locale checksum", ER_LOC_GEN, true);
-      free (input_buf);
+      loc_rt_free (input_buf);
       return ER_LOC_GEN;
     }
   assert (buf_pos - input_buf == input_size);
@@ -7730,7 +7763,7 @@ locale_compute_locale_checksum (LOCALE_DATA * ld)
   memset (ld->checksum, 0, sizeof (ld->checksum));
   error_code = crypt_md5_buffer_hex (input_buf, input_size, ld->checksum);
 
-  free (input_buf);
+  loc_rt_free (input_buf);
   return error_code;
 }
 
@@ -7841,7 +7874,7 @@ common_collation_start_rule (void *data, const char **attr, LOCALE_DATA * ld, TA
   assert (ref_buf_size > 0);
   assert (ref_buf_p != NULL);
 
-  t_rule->r_buf = (char *) malloc (ref_buf_size);
+  t_rule->r_buf = (char *) loc_rt_malloc (ref_buf_size);
   if (t_rule->r_buf == NULL)
     {
       pd->xml_error = XML_CUB_OUT_OF_MEMORY;
@@ -7920,7 +7953,7 @@ start_include_collation (void *data, const char **attr)
   context = &(ld->ldml_context);
   prev_ldml_file = context->ldml_file;
   prev_line_no = context->line_no;
-  context->ldml_file = strdup (include_file_path);
+  context->ldml_file = loc_rt_strdup (include_file_path);
   context->line_no = 0;
 
   xml_parser_exec (new_pd);
@@ -7957,13 +7990,13 @@ start_include_collation (void *data, const char **attr)
 
       return -1;
     }
-  free (context->ldml_file);
+  loc_rt_free (context->ldml_file);
   context->ldml_file = prev_ldml_file;
   context->line_no = prev_line_no;
 
   pd->next = new_pd->next;
   xml_destroy_parser_data (new_pd);
-  free (new_pd);
+  loc_rt_free (new_pd);
 
   return 0;
 }
@@ -8006,7 +8039,7 @@ str_pop_token (char *str_p, char **token_p, char **next_p)
   length = (int) (end - p);
   if (length > 0)
     {
-      token = (char *) malloc (length + 1);
+      token = (char *) loc_rt_malloc (length + 1);
       if (token == NULL)
 	{
 	  LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_INIT, true);
@@ -8077,7 +8110,7 @@ locale_get_cfg_locales (LOCALE_FILE ** p_locale_files, int *p_num_locales, bool 
   locale_files = NULL;
   num_locales = 0;
 
-  locale_files = (LOCALE_FILE *) malloc (max_locales * sizeof (LOCALE_FILE));
+  locale_files = (LOCALE_FILE *) loc_rt_malloc (max_locales * sizeof (LOCALE_FILE));
   if (locale_files == NULL)
     {
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_INIT, true);
@@ -8101,7 +8134,7 @@ locale_get_cfg_locales (LOCALE_FILE ** p_locale_files, int *p_num_locales, bool 
 	{
 	  max_locales *= 2;
 	  LOCALE_FILE *const realloc_locale_files
-	    = (LOCALE_FILE *) realloc (locale_files, max_locales * sizeof (LOCALE_FILE));
+	    = (LOCALE_FILE *) loc_rt_realloc (locale_files, max_locales * sizeof (LOCALE_FILE));
 	  if (realloc_locale_files == NULL)
 	    {
 	      LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_INIT, true);
@@ -8200,10 +8233,10 @@ locale_check_and_set_default_files (LOCALE_FILE * lf, bool is_lang_init)
 
       if (lf->ldml_file != NULL)
 	{
-	  free (lf->ldml_file);
+	  loc_rt_free (lf->ldml_file);
 	}
 
-      lf->ldml_file = (char *) malloc (PATH_MAX + 1);
+      lf->ldml_file = (char *) loc_rt_malloc (PATH_MAX + 1);
       if (lf->ldml_file == NULL)
 	{
 	  er_status = is_lang_init ? ER_LOC_INIT : ER_LOC_GEN;
@@ -8225,10 +8258,10 @@ locale_check_and_set_default_files (LOCALE_FILE * lf, bool is_lang_init)
 
       if (lf->lib_file != NULL)
 	{
-	  free (lf->lib_file);
+	  loc_rt_free (lf->lib_file);
 	}
 
-      lf->lib_file = (char *) malloc (PATH_MAX + 1);
+      lf->lib_file = (char *) loc_rt_malloc (PATH_MAX + 1);
       if (lf->lib_file == NULL)
 	{
 	  er_status = is_lang_init ? ER_LOC_INIT : ER_LOC_GEN;
@@ -8267,13 +8300,13 @@ error:
 
   if (is_alloc_ldml_file)
     {
-      free (lf->ldml_file);
+      loc_rt_free (lf->ldml_file);
       lf->ldml_file = NULL;
     }
 
   if (is_alloc_lib_file)
     {
-      free (lf->lib_file);
+      loc_rt_free (lf->lib_file);
       lf->lib_file = NULL;
     }
   return er_status;

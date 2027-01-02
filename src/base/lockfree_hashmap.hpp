@@ -29,6 +29,9 @@
 #include "lockfree_address_marker.hpp"
 #include "lockfree_freelist.hpp"
 #include "lockfree_transaction_reclaimable.hpp"
+#if defined (SERVER_MODE)
+#include "memory_private_allocator.hpp"
+#endif
 #include "monitor_collect.hpp"
 #include "porting.h"
 
@@ -49,7 +52,7 @@ namespace lockfree
       ~hashmap ();
 
       int init (tran::system &transys, size_t hash_size, size_t freelist_block_size, size_t freelist_block_count,
-		lf_entry_descriptor &edesc);
+		lf_entry_descriptor &edesc, std::uintptr_t heap_id = 0);
       void destroy ();
 
       T *find (tran::index tran_index, Key &key);
@@ -123,6 +126,7 @@ namespace lockfree
       ct_stat_type m_stat_claim;
       ct_stat_type m_stat_retire;
       bool m_active_stats;
+      std::uintptr_t m_heap_id;
 
       void *volatile *get_ref (T *p, size_t offset);
       void *get_ptr (T *p, size_t offset);
@@ -226,6 +230,7 @@ namespace lockfree
     , m_stat_claim ()
     , m_stat_retire ()
     , m_active_stats ()
+    , m_heap_id (0)
   {
   }
 
@@ -256,6 +261,15 @@ namespace lockfree
 	  }
       }
 
+#if defined (SERVER_MODE)
+    cubmem::alloc_delete_array ((HL_HEAPID) m_heap_id, m_buckets);
+    m_buckets = NULL;
+    cubmem::alloc_delete_array ((HL_HEAPID) m_heap_id, m_backbuffer);
+    m_backbuffer = NULL;
+
+    cubmem::alloc_delete ((HL_HEAPID) m_heap_id, m_freelist);
+    m_freelist = NULL;
+#else
     delete [] m_buckets;
     m_buckets = NULL;
     delete [] m_backbuffer;
@@ -263,15 +277,33 @@ namespace lockfree
 
     delete m_freelist;
     m_freelist = NULL;
+#endif
   }
 
   template <class Key, class T>
   int
   hashmap<Key, T>::init (tran::system &transys, size_t hash_size, size_t freelist_block_size,
-			 size_t freelist_block_count, lf_entry_descriptor &edesc)
+			 size_t freelist_block_count, lf_entry_descriptor &edesc, std::uintptr_t heap_id)
   {
+    m_heap_id = (heap_id != 0) ? heap_id : transys.get_heap_id ();
     // answer ER_OUT_OF_VIRTUAL_MEMORY as lf_hash_init () does: a bad_alloc would unwind through C callers -
     // xcache_initialize (), spage_boot (), catalog_initialize () - and end in std::terminate
+#if defined (SERVER_MODE)
+    try
+      {
+	m_freelist = cubmem::alloc_new<freelist_type> ((HL_HEAPID) m_heap_id, transys, freelist_block_size,
+		     freelist_block_count, entry_uninit { &edesc }, m_heap_id);
+      }
+    catch (const std::bad_alloc &)
+      {
+	m_freelist = NULL;
+      }
+    if (m_freelist == NULL)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) sizeof (freelist_type));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+#else
     try
       {
 	m_freelist = new freelist_type (transys, freelist_block_size, freelist_block_count, entry_uninit { &edesc });
@@ -281,12 +313,17 @@ namespace lockfree
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) sizeof (freelist_type));
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
+#endif
     // lf_freelist_init () fails when an initial block cannot be allocated, and the boot stops there
     if (m_freelist->get_alloc_count () < freelist_block_size * freelist_block_count)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 		(size_t) (sizeof (free_node_type) * freelist_block_size));
+#if defined (SERVER_MODE)
+	cubmem::alloc_delete ((HL_HEAPID) m_heap_id, m_freelist);
+#else
 	delete m_freelist;
+#endif
 	m_freelist = NULL;
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
@@ -297,6 +334,22 @@ namespace lockfree
     m_edesc = &edesc;
     m_size = hash_size;
 
+#if defined (SERVER_MODE)
+    m_buckets = cubmem::alloc_new_array<T *> ((HL_HEAPID) m_heap_id, m_size);
+    m_backbuffer = cubmem::alloc_new_array<T *> ((HL_HEAPID) m_heap_id, m_size);
+    if (m_buckets == NULL || m_backbuffer == NULL)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (sizeof (T *) * m_size));
+	cubmem::alloc_delete_array ((HL_HEAPID) m_heap_id, m_buckets);
+	m_buckets = NULL;
+	cubmem::alloc_delete_array ((HL_HEAPID) m_heap_id, m_backbuffer);
+	m_backbuffer = NULL;
+	cubmem::alloc_delete ((HL_HEAPID) m_heap_id, m_freelist);
+	m_freelist = NULL;
+	m_size = 0;
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+#else
     m_buckets = new (std::nothrow) T *[m_size] ();
     m_backbuffer = new (std::nothrow) T *[m_size] ();
     if (m_buckets == NULL || m_backbuffer == NULL)
@@ -311,6 +364,7 @@ namespace lockfree
 	m_size = 0;
 	return ER_OUT_OF_VIRTUAL_MEMORY;
       }
+#endif
 
     for (size_t i = 0; i < m_size; i++)
       {

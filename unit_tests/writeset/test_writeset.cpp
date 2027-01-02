@@ -30,6 +30,7 @@
 
 #include "intl_support.h"
 #include "language_support.h"
+#include "memory_segment.h"
 #include "numeric_opfunc.h"
 #include "resource_tracker.hpp"
 #include "thread_manager.hpp"
@@ -1241,8 +1242,8 @@ TEST_CASE ("a string key under an expansion collation hashes like its compare", 
 		same_compare = (compare (texts[i], texts[j], ignore == 1) == 0);
 		INFO ("'" << texts[i] << "' vs '" << texts[j] << "' ignore_trailing_space=" << ignore);
 		REQUIRE (same_key == same_compare);
-		free_and_init (key_i);
-		free_and_init (key_j);
+		shmem_free_and_init (key_i);
+		shmem_free_and_init (key_j);
 	      }
 	  }
       }
@@ -1364,7 +1365,7 @@ TEST_CASE ("a string key under an expansion collation hashes like its compare", 
 		  }
 		if (key != NULL)
 		  {
-		    free_and_init (key);
+		    shmem_free_and_init (key);
 		  }
 		streamed_ok = lang_uca_weight_key_fnv1a (lc, (const unsigned char *) text.data (), (int) text.size (),
 			      ignore == 1, &streamed);

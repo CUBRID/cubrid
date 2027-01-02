@@ -32,12 +32,20 @@
 #include "memory_wrapper.hpp"
 namespace cubpl
 {
-  execution_stack::execution_stack (cubthread::entry *thread_p, session *sess)
-    : m_id ((std::uint64_t) this)
+  execution_stack::execution_stack (cubmem::heap_id heap_id, cubthread::entry *thread_p, session *sess)
+    : m_heap_id (heap_id)
+    , m_id ((std::uint64_t) this)
     , m_thread_p (thread_p)
     , m_connection {nullptr}
+    , m_stack_handler_id (m_heap_id)
+    , m_stack_cursor_id (m_heap_id)
+    , m_stack_cursor_map (m_heap_id)
+    , m_handler_cursors (m_heap_id)
+    , m_error_message (m_heap_id)
+    , m_data_queue (m_heap_id)
     , m_client_header (-1,  METHOD_REQUEST_CALLBACK /* default */)
     , m_java_header (-1,  SP_CODE_INTERNAL_JDBC /* default */)
+    , m_client_auth (m_heap_id)
   {
     m_tid = logtb_find_current_tranid (thread_p);
     m_is_running = false;
@@ -46,6 +54,7 @@ namespace cubpl
      * while it runs a job inline, so "set and not me" is exactly "I am a px worker". */
     m_is_px_worker = (thread_p != nullptr && thread_p->m_px_orig_thread_entry != nullptr
 		      && thread_p->m_px_orig_thread_entry != thread_p);
+    m_is_registered = false;
     m_client_header.id = sess->get_id ();
     m_java_header.id = sess->get_id ();
   }
@@ -64,13 +73,10 @@ namespace cubpl
      * is waiting for a reply to this very request, so replying keeps the protocol in sync and the
      * SP sees a plain SQLException; what it does with that exception is its own business. */
     cubmem::block blk = pack_data_block (METHOD_RESPONSE_ERROR, ER_SP_PARALLEL_ENABLE_NO_SQL,
-					 std::string ("cannot execute SQL on the server-side connection: the stored procedure is"
+					 pl_str (m_heap_id, "cannot execute SQL on the server-side connection: the stored procedure is"
 					     " declared PARALLEL_ENABLE or is running in a parallel query worker"),
 					 ARG_FILE_LINE);
-    int error = send_data_to_java (blk);
-    blk.freemem ();
-
-    return error;
+    return send_block_to_java (std::move (blk));
   }
 
   execution_stack::~execution_stack ()
@@ -81,8 +87,18 @@ namespace cubpl
      * scope, so the stack cannot outlive the frame or cross a thread. */
     assert (!is_px_worker_stack () || m_thread_p == thread_get_thread_entry_info ());
 
+    while (!m_data_queue.empty ())
+      {
+	m_data_queue.pop ();
+      }
+
+    if (!m_is_registered)
+      {
+	return;
+      }
+
     // use local variable
-    session *sess = get_session ();
+    session *sess = get_session_if_exists ();
     if (sess)
       {
 	destory_all_cursors (sess);
@@ -122,7 +138,7 @@ namespace cubpl
       }
 
     set_cs_command (METHOD_REQUEST_END);
-    std::vector<int> handler_vec (m_stack_handler_id.begin (), m_stack_handler_id.end ());
+    pl_vec<int> handler_vec (m_heap_id, m_stack_handler_id.begin (), m_stack_handler_id.end ());
     int error = send_request_end (handler_vec);
     m_stack_handler_id.clear ();
 
@@ -133,10 +149,10 @@ namespace cubpl
 
   // does for the given handlers what the end of the stack does for all of them
   int
-  execution_stack::release_query_handlers (const std::vector<int> &handler_ids)
+  execution_stack::release_query_handlers (const pl_vec<int> &handler_ids)
   {
     session *sess = get_session ();
-    std::vector<int> released;
+    pl_vec<int> released (m_heap_id);
 
     for (int handler_id : handler_ids)
       {
@@ -147,21 +163,25 @@ namespace cubpl
 	  }
 	released.push_back (handler_id);
 
-	for (std::uint64_t query_id : m_handler_cursors[handler_id])
+	auto hc_it = m_handler_cursors.find (handler_id);
+	if (hc_it != m_handler_cursors.end ())
 	  {
-	    auto it = m_stack_cursor_map.find (query_id);
-	    if (it == m_stack_cursor_map.end () || it->second != handler_id)
+	    for (std::uint64_t query_id : hc_it->second)
 	      {
-		// the query ID was given to another statement since
-		continue;
+		auto it = m_stack_cursor_map.find (query_id);
+		if (it == m_stack_cursor_map.end () || it->second != handler_id)
+		  {
+		    // the query ID was given to another statement since
+		    continue;
+		  }
+		m_stack_cursor_map.erase (it);
+		if (m_stack_cursor_id.erase (query_id) > 0 && sess != nullptr)
+		  {
+		    sess->destroy_cursor (m_thread_p, query_id);
+		  }
 	      }
-	    m_stack_cursor_map.erase (it);
-	    if (m_stack_cursor_id.erase (query_id) > 0 && sess != nullptr)
-	      {
-		sess->destroy_cursor (m_thread_p, query_id);
-	      }
+	    m_handler_cursors.erase (hc_it);
 	  }
-	m_handler_cursors.erase (handler_id);
       }
 
     if (released.empty ())
@@ -186,7 +206,8 @@ namespace cubpl
 
     m_stack_cursor_id.insert (query_id);
     m_stack_cursor_map[query_id] = handler_id;
-    m_handler_cursors[handler_id].push_back (query_id);
+    auto hc_res = m_handler_cursors.emplace (handler_id, pl_vec<std::uint64_t> (m_heap_id));
+    hc_res.first->second.push_back (query_id);
 
     query_cursor *cursor = nullptr;
     session *sess = get_session ();
@@ -299,13 +320,13 @@ namespace cubpl
   }
 
 
-  const std::unordered_set <int> *
+  const pl_uset <int> *
   execution_stack::get_stack_query_handler () const
   {
     return &m_stack_handler_id;
   }
 
-  const std::unordered_set <std::uint64_t> *
+  const pl_uset <std::uint64_t> *
   execution_stack::get_stack_cursor () const
   {
     return &m_stack_cursor_id;
@@ -320,7 +341,7 @@ namespace cubpl
     m_data_queue.emplace (std::move (payload_blk));
   }
 
-  std::queue<cubmem::block> &
+  pl_queue<cubmem::block> &
   execution_stack::get_data_queue ()
   {
     return m_data_queue;
@@ -370,7 +391,10 @@ namespace cubpl
 
     if (interrupted)
       {
-	m_connection->invalidate ();
+	if (m_connection != nullptr)
+	  {
+	    m_connection->invalidate ();
+	  }
 	if (sess)
 	  {
 	    sess->set_local_error_for_interrupt ();

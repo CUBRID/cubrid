@@ -25,8 +25,8 @@
 
 #include "load_common.hpp"
 #include "mem_block.hpp"
-
-#include <forward_list>
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 
 namespace cubload
 {
@@ -89,16 +89,19 @@ namespace cubload
 
       void reset_after_line ();
       void reset_after_batch ();
+      void bind_heap (cubmem::heap_id heap_id);
+      void release_buffers ();
 
       bool in_instance_line ();
       void set_in_instance_line (bool in_instance_line);
 
     private:
+      cubmem::heap_id m_heap_id;
       bool m_in_instance_line;
 
       std::size_t m_string_pool_idx;
       string_type m_string_pool[STRING_POOL_SIZE];
-      std::forward_list<string_type *> m_string_list;
+      cubmem::forward_list<string_type *> m_string_list;
 
       // buffer pool for copying yytext and qstr_buffer
       std::size_t m_copy_buf_pool_idx;
@@ -107,22 +110,22 @@ namespace cubload
       // constant pool
       std::size_t m_constant_pool_idx;
       constant_type m_constant_pool[CONSTANT_POOL_SIZE];
-      std::forward_list<constant_type *> m_constant_list;
+      cubmem::forward_list<constant_type *> m_constant_list;
 
       // A monetary value is the one constant whose payload does not fit in a string_type,
       // so it is allocated on its own.
-      std::forward_list<monetary_type *> m_monetary_list;
+      cubmem::forward_list<monetary_type *> m_monetary_list;
 
       // quoted string buffer pool
       bool m_use_qstr_buf;
 
-      cubmem::extensible_block m_qstr_buf; // using when pool overflow
+      char *m_qstr_buf; // allocated lazily when pool overflows
+      std::size_t m_qstr_buf_cap;
       char *m_qstr_buf_ptr;
       std::size_t m_qstr_buf_idx;
 
-      /* not initialized: these 16 MB per driver would all become resident, and a row uses as many of them as it has
-       * quoted strings */
-      char m_qstr_buf_pool[QUOTED_STR_BUF_POOL_SIZE][MAX_QUOTED_STR_BUF_SIZE];
+      /* allocated lazily on the bound load session heap and reused within one batch */
+      char *m_qstr_buf_pool[QUOTED_STR_BUF_POOL_SIZE];
       std::size_t m_qstr_buf_pool_idx;
 
       /* private functions */

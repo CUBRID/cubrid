@@ -34,6 +34,7 @@
 #include "pl_session.hpp"
 #include "network_callback_sr.hpp"
 #include "log_impl.h"
+#include "alloc_error.hpp"
 
 #if defined (SA_MODE)
 #include "query_method.hpp"
@@ -91,7 +92,7 @@ namespace cubmethod
   }
 
   int
-  method_invoke_group::prepare (std::vector<std::reference_wrapper<DB_VALUE>> &arg_base)
+  method_invoke_group::prepare (pl_vec<std::reference_wrapper<DB_VALUE>> &arg_base)
   {
     int error = NO_ERROR;
 
@@ -112,7 +113,7 @@ namespace cubmethod
     return error;
   }
 
-  int method_invoke_group::execute (std::vector<std::reference_wrapper<DB_VALUE>> &arg_base)
+  int method_invoke_group::execute (pl_vec<std::reference_wrapper<DB_VALUE>> &arg_base)
   {
     int error = NO_ERROR;
     SESSION_ID s_id;
@@ -131,7 +132,11 @@ namespace cubmethod
     s_id =  pl_session->get_id ();
 
     // prepare args
-    error = prepare (arg_base);
+    /* as in cubpl::executor::execute (): the callers are C code, and a large argument or value can be refused */
+    error = cubmem::catch_alloc_error ([&] ()
+    {
+      return prepare (arg_base);
+    });
     if (error != NO_ERROR)
       {
 	goto exit;
@@ -165,8 +170,11 @@ namespace cubmethod
 
 	// invoke and get_return
 	cubmethod::header header (s_id, METHOD_REQUEST_INVOKE /* default */);
-	error = xs_callback_send_and_receive (m_stack->get_thread_entry (), get_method_result, header, m_id,
-					      m_sig_array->sigs[i]);
+	error = cubmem::catch_alloc_error ([&] ()
+	{
+	  return xs_callback_send_and_receive (m_stack->get_thread_entry (), get_method_result, header, m_id,
+					       m_sig_array->sigs[i]);
+	});
 	if (error != NO_ERROR)
 	  {
 	    break;
@@ -189,8 +197,11 @@ namespace cubmethod
 
 exit:
     /* also when prepare () fails: the session keeps a pointer to the stack until it is deleted */
-    delete m_stack;
-    m_stack = nullptr;
+    if (m_stack != nullptr)
+      {
+	cubmem::alloc_delete (m_stack->get_heap_id (), m_stack);
+	m_stack = nullptr;
+      }
 
     /* as in cubpl::executor::execute (): a method that ignored a deadlock error of its SQL */
     if (error == NO_ERROR)
@@ -237,14 +248,14 @@ exit:
     return m_sig_array->num_sigs;
   }
 
-  std::string
+  pl_str
   method_invoke_group::get_error_msg ()
   {
     return m_err_msg;
   }
 
   void
-  method_invoke_group::set_error_msg (const std::string &msg)
+  method_invoke_group::set_error_msg (const pl_str &msg)
   {
     m_err_msg = msg;
   }

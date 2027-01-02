@@ -79,8 +79,26 @@
 
 #include <cassert>
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+extern void memseg_debug_rv_guard_suspend (void);
+extern void memseg_debug_rv_guard_resume (void);
+#endif
+
 namespace cubbase
 {
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  struct restrack_rv_diag_guard
+  {
+    restrack_rv_diag_guard () noexcept
+    {
+      memseg_debug_rv_guard_suspend ();
+    }
+    ~restrack_rv_diag_guard () noexcept
+    {
+      memseg_debug_rv_guard_resume ();
+    }
+  };
+#endif
   //
   // resource_tracker_item - helper structure used by resource tracker to store information one resource.
   //
@@ -296,6 +314,9 @@ namespace cubbase
     std::pair<typename map_type::iterator, bool> inserted;
     try
       {
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+	restrack_rv_diag_guard rv_guard;
+#endif
 	inserted = map.emplace (std::piecewise_construct, std::forward_as_tuple (res),
 				std::forward_as_tuple (origin, size, kind, sequence, use_count));
       }
@@ -419,6 +440,9 @@ namespace cubbase
     bool is_added = false;
     try
       {
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+	restrack_rv_diag_guard rv_guard;
+#endif
 	is_added = map.emplace (to, item).second;
       }
     catch (const std::bad_alloc &)
@@ -499,6 +523,9 @@ namespace cubbase
   {
     m_is_aborted = true;
 #if !defined (NDEBUG)
+#if defined (SERVER_MODE)
+    restrack_rv_diag_guard rv_guard;
+#endif
     std::stringstream out;
     out << std::endl << "   +--- " << m_name << ": more than " << m_max_resources
 	<< " resources, no longer tracked until this work ends; its leaks are not looked for" << std::endl;
@@ -512,6 +539,9 @@ namespace cubbase
   resource_tracker<Res>::dump (void) const
   {
 #if !defined (NDEBUG)
+#if defined (SERVER_MODE)
+    restrack_rv_diag_guard rv_guard;
+#endif
     std::stringstream out;
 
     out << std::endl;
@@ -601,6 +631,9 @@ namespace cubbase
       {
 	try
 	  {
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+	    restrack_rv_diag_guard rv_guard;
+#endif
 	    m_tracked_stack.emplace_front ();
 	    return;
 	  }

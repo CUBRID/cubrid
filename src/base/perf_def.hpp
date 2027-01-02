@@ -59,6 +59,7 @@ namespace cubperf
       time_point m_timept;                // internal time point; used as default starting time point for time and
       // time_and_increment functions
 
+      generic_statset (std::size_t value_count);    // construct with value count
       ~generic_statset (void);      // destroy
 
     private:
@@ -67,7 +68,6 @@ namespace cubperf
       friend class statset_definition;
 
       generic_statset (void) = delete;              // no default constructor
-      generic_statset (std::size_t value_count);    // construct with value count. it is private and statset_definition
       // behaves like a factory for stat sets
   };
   using statset = generic_statset<false>;           // non-atomic set of statistics values

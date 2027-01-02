@@ -37,6 +37,8 @@
 
 #if defined(WINDOWS)
 #include <io.h>
+#else
+#include <pthread.h>
 #endif /* WINDOWS */
 
 #if !defined(CS_MODE)
@@ -1233,7 +1235,69 @@ namespace
       EVP_CIPHER_CTX *m_ctx[SLOT_COUNT] = { NULL, };
   };
 
+#if defined (WINDOWS)
   thread_local tde_cipher_ctx_pool tde_Cipher_ctx_pool;
+
+  inline tde_cipher_ctx_pool *
+  get_tde_cipher_ctx_pool (bool create)
+  {
+    (void) create;
+    return &tde_Cipher_ctx_pool;
+  }
+#else
+  pthread_once_t tde_Cipher_ctx_once = PTHREAD_ONCE_INIT;
+  pthread_key_t tde_Cipher_ctx_key;
+  bool tde_Cipher_ctx_key_ready = false;
+
+  void
+  tde_cipher_ctx_pool_destroy (void *ptr)
+  {
+    tde_cipher_ctx_pool *pool = static_cast<tde_cipher_ctx_pool *> (ptr);
+    if (pool != NULL)
+      {
+	pool->~tde_cipher_ctx_pool ();
+	shmem_free (pool);
+      }
+  }
+
+  void
+  tde_cipher_ctx_key_init (void)
+  {
+    if (pthread_key_create (&tde_Cipher_ctx_key, tde_cipher_ctx_pool_destroy) == 0)
+      {
+	tde_Cipher_ctx_key_ready = true;
+      }
+  }
+
+  /* Use pthread_key_t instead of thread_local to avoid __cxa_thread_atexit () -> operator new () in cpp_runtime
+   * on first TDE page/log encrypt during recovery or rollback. */
+  tde_cipher_ctx_pool *
+  get_tde_cipher_ctx_pool (bool create)
+  {
+    pthread_once (&tde_Cipher_ctx_once, tde_cipher_ctx_key_init);
+    if (!tde_Cipher_ctx_key_ready)
+      {
+	return NULL;
+      }
+    tde_cipher_ctx_pool *pool = static_cast<tde_cipher_ctx_pool *> (pthread_getspecific (tde_Cipher_ctx_key));
+    if (pool == NULL && create)
+      {
+	pool = static_cast<tde_cipher_ctx_pool *> (shmem_calloc_unlimited (SHMEM_ID_LOG_MGR, 1, sizeof (tde_cipher_ctx_pool)));
+	if (pool == NULL)
+	  {
+	    return NULL;
+	  }
+	placement_new (pool);
+	if (pthread_setspecific (tde_Cipher_ctx_key, pool) != 0)
+	  {
+	    pool->~tde_cipher_ctx_pool ();
+	    shmem_free (pool);
+	    return NULL;
+	  }
+      }
+    return pool;
+  }
+#endif
 }
 // *INDENT-ON*
 
@@ -1246,7 +1310,11 @@ namespace
 void
 tde_free_thread_cipher_ctx (void)
 {
-  tde_Cipher_ctx_pool.clear ();
+  tde_cipher_ctx_pool *pool = get_tde_cipher_ctx_pool (false);
+  if (pool != NULL)
+    {
+      pool->clear ();
+    }
 }
 
 /*
@@ -1283,7 +1351,8 @@ tde_encrypt_internal (const unsigned char *plain_buffer, int length, TDE_ALGORIT
   if (reuse_ctx)
     {
       // Page paths: a per thread context, re-keyed every call.
-      ctx = tde_Cipher_ctx_pool.init (tde_algo, true, key, nonce);
+      tde_cipher_ctx_pool *pool = get_tde_cipher_ctx_pool (true);
+      ctx = (pool != NULL) ? pool->init (tde_algo, true, key, nonce) : NULL;
       if (ctx == NULL)
 	{
 	  goto exit;
@@ -1332,7 +1401,11 @@ cleanup:
       if (err != NO_ERROR)
 	{
 	  // Do not carry a failed state into the next call on this thread.
-	  tde_Cipher_ctx_pool.discard (tde_algo, true);
+	  tde_cipher_ctx_pool *pool = get_tde_cipher_ctx_pool (false);
+	  if (pool != NULL)
+	    {
+	      pool->discard (tde_algo, true);
+	    }
 	}
     }
   else
@@ -1382,7 +1455,8 @@ tde_decrypt_internal (const unsigned char *cipher_buffer, int length, TDE_ALGORI
   if (reuse_ctx)
     {
       // Page paths: a per thread context, re-keyed every call.
-      ctx = tde_Cipher_ctx_pool.init (tde_algo, false, key, nonce);
+      tde_cipher_ctx_pool *pool = get_tde_cipher_ctx_pool (true);
+      ctx = (pool != NULL) ? pool->init (tde_algo, false, key, nonce) : NULL;
       if (ctx == NULL)
 	{
 	  goto exit;
@@ -1429,7 +1503,11 @@ cleanup:
       if (err != NO_ERROR)
 	{
 	  // Do not carry a failed state into the next call on this thread.
-	  tde_Cipher_ctx_pool.discard (tde_algo, false);
+	  tde_cipher_ctx_pool *pool = get_tde_cipher_ctx_pool (false);
+	  if (pool != NULL)
+	    {
+	      pool->discard (tde_algo, false);
+	    }
 	}
     }
   else

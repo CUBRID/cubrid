@@ -25,11 +25,13 @@
 #ident "$Id$"
 
 #include "log_lsa.hpp"
+#include "memory_private_allocator.hpp"
 #include "writeset_types.hpp"
 
 #include "tbb/concurrent_hash_map.h"
 
 #include <cstddef>
+#include <optional>
 
 /* Per-key history entry, split into WRITE and REF commit slots. */
 typedef struct wset_slots LOG_WSET_SLOTS;
@@ -46,6 +48,8 @@ struct wset_slots
 class wset_history_map
 {
   public:
+    void init ();
+    void destroy ();
     bool probe (LOG_WSET_HASH hash, LOG_WSET_KIND kind, LOG_WSET_SLOTS &slots, LOG_LSA &candidate,
 		bool &candidate_is_ref) const;
     /* covered(in), when not NULL: called with the key held and its WRITE slot before this publish, so that the
@@ -57,8 +61,10 @@ class wset_history_map
     void swap (wset_history_map &other);
 
   private:
-    using map_type = tbb::concurrent_hash_map<LOG_WSET_HASH, LOG_WSET_SLOTS>;
-    map_type m_map;
+    using map_type = tbb::concurrent_hash_map<LOG_WSET_HASH, LOG_WSET_SLOTS, tbb::tbb_hash_compare<LOG_WSET_HASH>,
+	  cubmem::heap_allocator<std::pair<const LOG_WSET_HASH, LOG_WSET_SLOTS>>>;
+    /* Constructed lazily in init () so static wset_History never reads shmem_heap_id_unlimited before boot. */
+    std::optional<map_type> m_map;
 };
 
 #endif /* _WRITESET_HISTORY_MAP_HPP_ */

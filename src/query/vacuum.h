@@ -126,6 +126,8 @@ struct vacuum_worker
   LOG_PAGEID prefetch_last_pageid;	/* last prefetch log pageid */
 
   bool allocated_resources;
+  INT64 uncounted_bytes;	/* of scratch_heap_id, taken out of what work_memory_limit counts */
+  UINTPTR scratch_heap_id;	/* work-memory heap owned by the worker thread (SERVER_MODE) */
   int idx;			// -1 for vacuum_master;  Otherwise, the sequence number of vacuum_worker
 };
 
@@ -295,6 +297,7 @@ extern int vacuum_rv_check_at_undo (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, INT
 extern int vacuum_rv_es_nop (THREAD_ENTRY * thread_p, LOG_RCV * rcv);
 #if defined (SERVER_MODE)
 extern void vacuum_notify_es_deleted (THREAD_ENTRY * thread_p, const char *uri);
+extern void vacuum_sum_worker_workmem_stats (uint64_t * sum_out, uint64_t * largest_out);
 #endif /* SERVER_MODE */
 
 extern int vacuum_reset_data_after_copydb (THREAD_ENTRY * thread_p);

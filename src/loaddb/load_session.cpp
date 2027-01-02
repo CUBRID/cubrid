@@ -29,6 +29,7 @@
 #include "load_internal_lob.hpp"
 #include "load_server_loader.hpp"
 #include "load_worker_manager.hpp"
+#include "log_impl.h"
 #include "object_primitive.h"
 #include "resource_shared_pool.hpp"
 #include "session.h"
@@ -39,13 +40,16 @@
 #include <cstring>
 #include <new>
 #include <sstream>
+#include "alloc_error.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 namespace cubload
 {
 
-  void init_driver (driver *driver, session &session);
+  void init_driver (driver *driver, session &session, cubmem::heap_id heap_id = cubmem::heap_id (0));
 
   bool invoke_parser (driver *driver, const batch &batch_);
 
@@ -56,7 +60,7 @@ namespace cubload
 {
 
   void
-  init_driver (driver *driver, session &session)
+  init_driver (driver *driver, session &session, cubmem::heap_id heap_id)
   {
     if (driver == NULL)
       {
@@ -71,11 +75,39 @@ namespace cubload
 	return;
       }
 
-    error_handler *error_handler_ = new error_handler (session);
-    class_installer *cls_installer = new server_class_installer (session, *error_handler_);
-    object_loader *obj_loader = new server_object_loader (session, *error_handler_);
+    if (heap_id.value == 0)
+      {
+	heap_id = session.get_heap_id ();
+      }
+    driver->set_heap_id (heap_id);
+    try
+      {
+	error_handler *error_handler_ = load_new (heap_id, error_handler, session);
+	if (error_handler_ == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
+	class_installer *cls_installer = load_new (heap_id, server_class_installer, session, *error_handler_);
+	if (cls_installer == nullptr)
+	  {
+	    load_delete (heap_id, error_handler_);
+	    throw std::bad_alloc ();
+	  }
+	object_loader *obj_loader = load_new (heap_id, server_object_loader, session, *error_handler_);
+	if (obj_loader == nullptr)
+	  {
+	    load_delete (heap_id, cls_installer);
+	    load_delete (heap_id, error_handler_);
+	    throw std::bad_alloc ();
+	  }
 
-    driver->initialize (cls_installer, obj_loader, error_handler_);
+	driver->initialize (cls_installer, obj_loader, error_handler_, heap_id);
+      }
+    catch (...)
+      {
+	driver->clear ();
+	throw;
+      }
   }
 
   bool
@@ -89,9 +121,66 @@ namespace cubload
     driver->get_object_loader ().init (batch_.get_class_id ());
     driver->get_class_installer ().set_class_id (batch_.get_class_id ());
 
+    // Zero-copy stream over batch content; supports tellg () for scanner::binary_input_has ().
+    struct mem_streambuf : public std::streambuf
+    {
+      mem_streambuf (const char *data, std::size_t size)
+      {
+	char *p = const_cast<char *> (data);
+	setg (p, p, p + size);
+      }
+
+      pos_type seekoff (off_type off, std::ios_base::seekdir dir,
+			std::ios_base::openmode which = std::ios_base::in) override
+      {
+	if ((which & std::ios_base::in) == 0)
+	  {
+	    return pos_type (off_type (-1));
+	  }
+	char *base = eback ();
+	char *end = egptr ();
+	char *cur = gptr ();
+	off_type new_off = -1;
+	if (dir == std::ios_base::beg)
+	  {
+	    new_off = off;
+	  }
+	else if (dir == std::ios_base::cur)
+	  {
+	    new_off = (cur - base) + off;
+	  }
+	else if (dir == std::ios_base::end)
+	  {
+	    new_off = (end - base) + off;
+	  }
+	if (new_off < 0 || new_off > (end - base))
+	  {
+	    return pos_type (off_type (-1));
+	  }
+	setg (base, base + new_off, end);
+	return pos_type (new_off);
+      }
+
+      pos_type seekpos (pos_type sp, std::ios_base::openmode which = std::ios_base::in) override
+      {
+	return seekoff (off_type (sp), std::ios_base::beg, which);
+      }
+    };
+
     // parse doc says that 0 is returned if parsing succeeds
-    std::istringstream iss (batch_.get_content ());
-    int parser_result = driver->parse (iss, batch_.get_line_offset ());
+    const load_str &content = batch_.get_content ();
+    mem_streambuf buf (content.data (), content.size ());
+    std::istream iss (&buf);
+    int parser_result;
+    try
+      {
+	parser_result = driver->parse (iss, batch_.get_line_offset ());
+      }
+    catch (const std::bad_alloc &)
+      {
+	(void) cubmem::ensure_out_of_memory_error ();
+	parser_result = -1;
+      }
 
     driver->get_object_loader ().destroy ();
 
@@ -111,9 +200,14 @@ namespace cubload
 
   struct internal_lob_load_slot_table
   {
+    explicit internal_lob_load_slot_table (cubmem::heap_id heap_id)
+      : slots (heap_id)
+    {
+    }
+
     OID class_oid = OID_INITIALIZER;
     VFID lob_vfid = VFID_INITIALIZER;
-    std::vector<internal_lob_load_slot> slots;
+    load_vec<internal_lob_load_slot> slots;
   };
 
   /* Ring between the request threads and a batch worker: 256 page-sized slots, 4 MB at the default page size. */
@@ -147,8 +241,18 @@ namespace cubload
 	  {
 	    notify_done ();
 	  }
-	delete m_batch;
+	load_delete (m_session.get_heap_id (), m_batch);
       }
+
+#if defined (SERVER_MODE)
+      void retire () override
+      {
+	cubload::session &sess = m_session;
+	cubmem::heap_id hid = sess.get_heap_id ();
+	load_delete (hid, this);
+	sess.notify_task_retired ();
+      }
+#endif
 
       /* rows only: the batch text is already here */
       load_task (const batch &batch, session &session, css_conn_entry &conn_entry)
@@ -156,7 +260,7 @@ namespace cubload
 	, m_clsid (batch.get_class_id ())
 	, m_batch_id (batch.get_id ())
 	, m_lob_ring ()
-	, m_lob_slots ()
+	, m_lob_slots (session.get_heap_id ())
 	, m_lob_writer ()
 	, m_lob_writer_active (false)
 	, m_session (session)
@@ -173,7 +277,7 @@ namespace cubload
 	, m_clsid (clsid)
 	, m_batch_id (id)
 	, m_lob_ring (std::move (ring))
-	, m_lob_slots ()
+	, m_lob_slots (session.get_heap_id ())
 	, m_lob_writer ()
 	, m_lob_writer_active (false)
 	, m_session (session)
@@ -197,22 +301,54 @@ namespace cubload
 	  }
 
 	thread_ref.conn_entry = &m_conn_entry;
+	cubmem::heap_id sess_hid = m_session.get_heap_id ();
+#if defined (SERVER_MODE)
+	workmem_worker_guard worker_guard (thread_ref.private_heap_id, workmem_heap_get_account (sess_hid.value));
+#endif
 	driver *driver = thread_ref.m_loaddb_driver;
+	struct driver_clear_guard
+	{
+	  cubload::driver *d;
+	  ~driver_clear_guard ()
+	  {
+	    d->clear ();
+	  }
+	} driver_guard { driver };
 
 	assert (driver != NULL &&!driver->is_initialized ());
-	init_driver (driver, m_session);
+	cubmem::heap_id task_hid = (thread_ref.private_heap_id != 0) ? cubmem::heap_id (thread_ref.private_heap_id) : sess_hid;
+	try
+	  {
+	    init_driver (driver, m_session, task_hid);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    cubmem::ensure_out_of_memory_error ();
+	    m_session.fail ();
+	    m_session.wait_for_previous_batch (m_batch_id);
+	    notify_done ();
+	    return;
+	  }
 
 	bool is_syntax_check_only = m_session.get_args ().syntax_check;
 	const class_entry *cls_entry = m_session.get_class_registry ().get_class_entry (m_clsid);
 	if (cls_entry == NULL)
 	  {
-	    if (!is_syntax_check_only)
+	    try
 	      {
-		driver->get_error_handler ().on_failure_with_line (LOADDB_MSG_TABLE_IS_MISSING);
+		if (!is_syntax_check_only)
+		  {
+		    driver->get_error_handler ().on_failure_with_line (LOADDB_MSG_TABLE_IS_MISSING);
+		  }
+		else
+		  {
+		    driver->get_error_handler ().on_error_with_line (LOADDB_MSG_TABLE_IS_MISSING);
+		  }
 	      }
-	    else
+	    catch (const std::bad_alloc &)
 	      {
-		driver->get_error_handler ().on_error_with_line (LOADDB_MSG_TABLE_IS_MISSING);
+		cubmem::ensure_out_of_memory_error ();
+		m_session.fail ();
 	      }
 
 	    driver->clear ();
@@ -232,7 +368,19 @@ namespace cubload
 	logtb_assign_tran_index (&thread_ref, NULL_TRANID, TRAN_ACTIVE, &worker_credential, NULL, TRAN_LOCK_INFINITE_WAIT,
 				 TRAN_DEFAULT_ISOLATION_LEVEL ());
 	int tran_index = thread_ref.tran_index;
-	m_session.register_tran_start (tran_index);
+	try
+	  {
+	    m_session.register_tran_start (tran_index);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    cubmem::ensure_out_of_memory_error ();
+	    logtb_free_tran_index (&thread_ref, tran_index);
+	    m_session.fail ();
+	    m_session.wait_for_previous_batch (m_batch_id);
+	    notify_done ();
+	    return;
+	  }
 
 	int error_code = NO_ERROR;
 	bool parser_result = false;
@@ -240,93 +388,165 @@ namespace cubload
 	std::size_t rows_number = 0;
 
 	// Get the class name.
-	std::string class_name = cls_entry->get_class_name ();
+	load_str class_name (task_hid);
 
-	if (m_lob_ring != NULL)
+	try
 	  {
-	    /* payload phase: write every Internal LOB value of the batch, then take the batch text */
-	    m_lob_slots.class_oid = cls_entry->get_class_oid ();
-	    error_code = receive_internal_lobs (thread_ref);
-	    m_lob_ring->close (error_code);
-	    if (error_code != NO_ERROR)
+	    class_name.assign (cls_entry->get_class_name ());
+
+	    if (m_lob_ring != NULL)
 	      {
-		report_failure ("LOB payload");
+		struct lob_ring_close_guard
+		{
+		  std::shared_ptr<internal_lob_load_ring> &ring;
+		  int &err;
+		  bool closed = false;
+		  ~lob_ring_close_guard ()
+		  {
+		    if (!closed && ring != NULL)
+		      {
+			ring->close (err != NO_ERROR ? err : ER_OUT_OF_VIRTUAL_MEMORY);
+		      }
+		  }
+		} ring_guard { m_lob_ring, error_code };
+
+		/* payload phase: write every Internal LOB value of the batch, then take the batch text */
+		m_lob_slots.class_oid = cls_entry->get_class_oid ();
+		error_code = receive_internal_lobs (thread_ref);
+		m_lob_ring->close (error_code);
+		ring_guard.closed = true;
+		if (error_code != NO_ERROR)
+		  {
+		    report_failure ("LOB payload");
+		  }
+	      }
+
+	    if (error_code == NO_ERROR)
+	      {
+		assert (m_batch != NULL);
+
+		struct lob_slot_unreg_guard
+		{
+		  session &sess;
+		  int tidx;
+		  ~lob_slot_unreg_guard ()
+		  {
+		    sess.internal_lob_unregister_slot_table (tidx);
+		  }
+		};
+		m_session.internal_lob_register_slot_table (tran_index, &m_lob_slots);
+		{
+		  lob_slot_unreg_guard slot_guard { m_session, tran_index };
+		  parser_result = invoke_parser (driver, *m_batch);
+		}
+		if (!parser_result && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+		  {
+		    /* the rest of the batch was not read, so a check-only run cannot pass it either */
+		    error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+		    report_failure ("Batch");
+		  }
+
+		// We need this to update the stats.
+		line_no = driver->get_scanner ().lineno ();
+
+		// Get the inserted lines
+		rows_number = driver->get_object_loader ().get_rows_number ();
+
+		if (parser_result && !er_has_error () && !m_session.is_failed ())
+		  {
+		    /* a payload no row took (a rejected row, a syntax-only run) must not survive the commit */
+		    error_code = delete_unadopted_internal_lobs (thread_ref);
+		  }
 	      }
 	  }
-
-	if (error_code == NO_ERROR)
+	catch (const std::bad_alloc &)
 	  {
-	    assert (m_batch != NULL);
-
-	    m_session.internal_lob_register_slot_table (tran_index, &m_lob_slots);
-	    parser_result = invoke_parser (driver, *m_batch);
-	    m_session.internal_lob_unregister_slot_table (tran_index);
-
-	    // We need this to update the stats.
-	    line_no = driver->get_scanner ().lineno ();
-
-	    // Get the inserted lines
-	    rows_number = driver->get_object_loader ().get_rows_number ();
-
-	    if (parser_result && !er_has_error () && !m_session.is_failed ())
-	      {
-		/* a payload no row took (a rejected row, a syntax-only run) must not survive the commit */
-		error_code = delete_unadopted_internal_lobs (thread_ref);
-	      }
+	    error_code = cubmem::ensure_out_of_memory_error ();
+	    report_failure ("Batch");
+	    parser_result = false;
 	  }
 
 	// We don't need anything from the driver anymore.
 	driver->clear ();
 
-	if (m_session.is_failed () || error_code != NO_ERROR
-	    || (!is_syntax_check_only && (!parser_result || er_has_error ())))
+	bool did_commit = false;
+	try
 	  {
-	    // if a batch transaction was aborted and syntax only is not enabled then abort entire loaddb session
-	    m_session.fail ();
-
-	    xtran_server_abort (&thread_ref);
-	  }
-	else
-	  {
-	    bool is_done = true;
-
-	    // order batch commits, therefore wait until previous batch is committed
-	    if (!m_session.wait_for_previous_batch (m_batch_id))
+	    if (m_session.is_failed () || error_code != NO_ERROR
+		|| (!is_syntax_check_only && (!parser_result || er_has_error ())))
 	      {
-		/* the session failed before the turn of this batch: without the previous one it must not stay */
-		is_done = false;
-		xtran_server_abort (&thread_ref);
-	      }
-	    else if (is_syntax_check_only)
-	      {
-		/* a check-only batch stores no row, so the payload chains it wrote must not stay either */
-		xtran_server_abort (&thread_ref);
-	      }
-	    else if (xtran_server_commit (&thread_ref, false) != TRAN_UNACTIVE_COMMITTED)
-	      {
-		/* rolled back instead: the session fails, so the next batch does not commit */
-		is_done = false;
-		report_failure ("Commit");
+		// if a batch transaction was aborted and syntax only is not enabled then abort entire loaddb session
 		m_session.fail ();
+
+		xtran_server_abort (&thread_ref);
 	      }
-
-	    if (is_done)
+	    else
 	      {
-		// update load statistics after commit
-		m_session.stats_update_rows_committed (rows_number);
-		m_session.stats_update_last_committed_line (line_no + 1);
+		bool is_done = true;
 
-		MSGCAT_LOADDB_MSG msg_type;
-		if (m_session.get_args ().syntax_check)
+		// order batch commits, therefore wait until previous batch is committed
+		if (!m_session.wait_for_previous_batch (m_batch_id))
 		  {
-		    msg_type = LOADDB_MSG_INSTANCE_COUNT;
+		    /* the session failed before the turn of this batch: without the previous one it must not stay */
+		    is_done = false;
+		    xtran_server_abort (&thread_ref);
+		  }
+		else if (is_syntax_check_only)
+		  {
+		    /* a check-only batch stores no row, so the payload chains it wrote must not stay either */
+		    xtran_server_abort (&thread_ref);
+		  }
+		else if (xtran_server_commit (&thread_ref, false) == TRAN_UNACTIVE_COMMITTED)
+		  {
+		    did_commit = true;
 		  }
 		else
 		  {
-		    msg_type = LOADDB_MSG_COMMITTED_INSTANCES;
+		    /* rolled back instead: the session fails, so the next batch does not commit */
+		    is_done = false;
+		    report_failure ("Commit");
+		    m_session.fail ();
 		  }
 
-		m_session.append_log_msg (msg_type, class_name.c_str (), rows_number);
+		if (is_done)
+		  {
+		    // update load statistics after commit
+		    m_session.stats_update_rows_committed (rows_number);
+		    m_session.stats_update_last_committed_line (line_no + 1);
+
+		    MSGCAT_LOADDB_MSG msg_type;
+		    if (m_session.get_args ().syntax_check)
+		      {
+			msg_type = LOADDB_MSG_INSTANCE_COUNT;
+		      }
+		    else
+		      {
+			msg_type = LOADDB_MSG_COMMITTED_INSTANCES;
+		      }
+
+		    try
+		      {
+			m_session.append_log_msg (msg_type, class_name.c_str (), rows_number);
+		      }
+		    catch (const std::bad_alloc &)
+		      {
+			cubmem::ensure_out_of_memory_error ();
+			m_session.fail ();
+		      }
+		  }
+	      }
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    cubmem::ensure_out_of_memory_error ();
+	    m_session.fail ();
+	    if (!did_commit)
+	      {
+		report_failure ("Commit");
+		if (logtb_is_current_active (&thread_ref))
+		  {
+		    (void) xtran_server_abort (&thread_ref);
+		  }
 	      }
 	  }
 
@@ -514,15 +734,25 @@ namespace cubload
       /* the payload phase failed on this thread: the client only sees the session statistics */
       void report_failure (const char *what)
       {
-	const char *reason = er_msg ();
-	std::string msg = what;
+	try
+	  {
+	    const char *reason = er_msg ();
+	    load_str msg (m_session.get_heap_id (), what);
+	    char id_buf[32];
 
-	msg.append (" of batch ");
-	msg.append (std::to_string ((long long) m_batch_id));
-	msg.append (" failed: ");
-	msg.append (reason != NULL ? reason : "unknown error");
-	msg.push_back ('\n');
-	m_session.on_error (msg);
+	    snprintf (id_buf, sizeof (id_buf), "%lld", (long long) m_batch_id);
+	    msg.append (" of batch ");
+	    msg.append (id_buf);
+	    msg.append (" failed: ");
+	    msg.append (reason != NULL ? reason : "unknown error");
+	    msg.push_back ('\n');
+	    m_session.on_error (msg);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    cubmem::ensure_out_of_memory_error ();
+	    m_session.fail ();
+	  }
       }
 
       const batch *m_batch;
@@ -537,76 +767,117 @@ namespace cubload
       bool m_was_session_notified;
   };
 
-  session::session (load_args &args)
-    : m_mutex ()
+  session::session (load_args &args, cubmem::heap_id heap_id)
+    : m_heap_id (heap_id)
+    , m_mutex ()
     , m_cond_var ()
-    , m_tran_indexes ()
+    , m_tran_indexes (heap_id)
     , m_args (args)
     , m_last_batch_id {NULL_BATCH_ID}
     , m_max_batch_id {NULL_BATCH_ID}
     , m_active_task_count {0}
-    , m_class_registry ()
+    , m_unretired_task_count {0}
+    , m_class_registry (heap_id)
     , m_load_client_type (DB_CLIENT_TYPE_LOADDB_UTILITY)
     , m_stats ()
     , m_is_failed (false)
-    , m_collected_stats ()
+    , m_collected_stats (heap_id)
     , m_driver (NULL)
     , m_temp_task (NULL)
     , m_lob_ring ()
     , m_lob_batch_id (NULL_BATCH_ID)
     , m_lob_slot_count (0)
-    , m_lob_slot_tables ()
+    , m_lob_slot_tables (heap_id)
   {
+    m_driver = load_new (m_heap_id, driver);
+    if (m_driver == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+    try
+      {
+	init_driver (m_driver, *this);
+      }
+    catch (...)
+      {
+	load_delete (m_heap_id, m_driver);
+	m_driver = NULL;
+	throw;
+      }
     worker_manager_register_session (*this);
 
-    m_driver = new driver ();
-    init_driver (m_driver, *this);
-
-    if (!m_args.table_name.empty ())
+    try
       {
-	// just set class id to 1 since only one table can be specified as command line argument
-	cubthread::entry &thread_ref = cubthread::get_entry ();
+	if (!m_args.table_name.empty ())
+	  {
+	    // just set class id to 1 since only one table can be specified as command line argument
+	    cubthread::entry &thread_ref = cubthread::get_entry ();
 
-	{
-	  const char *dot = NULL;
-	  const char *class_name = NULL;
-	  int len = 0;
-
-	  class_name = m_args.table_name.c_str ();
-
-	  dot = strchr (class_name, '.');
-	  if (dot)
 	    {
-	      /* user specified name */
+	      const char *dot = NULL;
+	      const char *class_name = NULL;
+	      int len = 0;
 
-	      /* user name of user specified name */
-	      len = STATIC_CAST (int, dot - class_name);
-	      if (len >= DB_MAX_USER_LENGTH)
+	      class_name = m_args.table_name.c_str ();
+
+	      dot = strchr (class_name, '.');
+	      if (dot)
 		{
-		  m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_USER_LEN, DB_MAX_USER_LENGTH - 1);
+		  /* user specified name */
+
+		  /* user name of user specified name */
+		  len = STATIC_CAST (int, dot - class_name);
+		  if (len >= DB_MAX_USER_LENGTH)
+		    {
+		      m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_USER_LEN, DB_MAX_USER_LENGTH - 1);
+		      return;
+		    }
+		}
+
+	      /* class name, without the user name: it is stored in lower case, which can be longer than the name as typed */
+	      len = intl_identifier_lower_string_size (dot != NULL ? dot + 1 : class_name);
+	      if (len >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH)
+		{
+		  m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_LEN,
+		      DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH - 1);
 		  return;
 		}
 	    }
 
-	  /* class name, without the user name: it is stored in lower case, which can be longer than the name as typed */
-	  len = intl_identifier_lower_string_size (dot != NULL ? dot + 1 : class_name);
-	  if (len >= DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH)
+	    struct driver_bind_guard
 	    {
-	      m_driver->get_error_handler ().on_error (LOADDB_MSG_EXCEED_MAX_LEN, DB_MAX_IDENTIFIER_LENGTH - DB_MAX_USER_LENGTH - 1);
-	      return;
-	    }
-	}
-
-	thread_ref.m_loaddb_driver = m_driver;
-	m_driver->get_class_installer ().set_class_id (FIRST_CLASS_ID);
-	m_driver->get_class_installer ().install_class (m_args.table_name.c_str ());
-	thread_ref.m_loaddb_driver = NULL;
+	      cubthread::entry &t;
+	      driver *prev;
+	      ~driver_bind_guard ()
+	      {
+		t.m_loaddb_driver = prev;
+	      }
+	    } bind_guard { thread_ref, thread_ref.m_loaddb_driver };
+	    thread_ref.m_loaddb_driver = m_driver;
+	    m_driver->get_class_installer ().set_class_id (FIRST_CLASS_ID);
+	    m_driver->get_class_installer ().install_class (m_args.table_name.c_str ());
+	  }
+      }
+    catch (...)
+      {
+	worker_manager_unregister_session (*this);
+	load_delete (m_heap_id, m_driver);
+	m_driver = NULL;
+	throw;
       }
   }
 
   session::~session ()
   {
-    delete m_driver;
+    if (m_temp_task != NULL)
+      {
+	load_task *tmp = static_cast<load_task *> (m_temp_task);
+	tmp->discard_unaccepted ();
+	load_delete (m_heap_id, tmp);
+	m_temp_task = NULL;
+      }
+    load_delete (m_heap_id, m_driver);
+    m_driver = NULL;
 
     worker_manager_unregister_session (*this);
   }
@@ -637,27 +908,37 @@ namespace cubload
   {
     auto pred = [this] () -> bool
     {
-      // condition of finish and no active tasks
-      return (is_failed () || is_completed ()) && (m_active_task_count == 0);
+      // condition of finish, no active tasks, and every accepted task retired
+      return (is_failed () || is_completed ()) && (m_active_task_count == 0) && (m_unretired_task_count == 0);
     };
 
-    {
-      std::unique_lock<std::mutex> ulock (m_mutex);
-      if (m_lob_ring != NULL)
-	{
-	  /* the client left a batch's Internal LOB payload without its rows: that batch can never complete */
-	  fail (true);
-	  m_lob_ring.reset ();
-	}
-    }
+    std::unique_lock<std::mutex> ulock (m_mutex);
+    if (m_lob_ring != NULL)
+      {
+	/* the client left a batch's Internal LOB payload without its rows: that batch can never complete */
+	fail (true);
+	m_lob_ring.reset ();
+      }
 
     if (pred ())
       {
 	return;
       }
 
-    std::unique_lock<std::mutex> ulock (m_mutex);
     m_cond_var.wait (ulock, pred);
+  }
+
+  void
+  session::notify_task_retired ()
+  {
+    /* Notify while holding m_mutex so wait_for_completion () cannot destroy this session before notify_all () ends. */
+    std::lock_guard<std::mutex> lock (m_mutex);
+    assert (m_unretired_task_count > 0);
+    --m_unretired_task_count;
+    if (m_unretired_task_count == 0)
+      {
+	m_cond_var.notify_all ();
+      }
   }
 
   void
@@ -711,7 +992,7 @@ namespace cubload
   }
 
   void
-  session::on_error (std::string &err_msg)
+  session::on_error (load_str &err_msg)
   {
     std::unique_lock<std::mutex> ulock (m_mutex);
 
@@ -860,7 +1141,7 @@ namespace cubload
       size_t token_len, DB_TYPE expected_type, DB_BIGINT max_length,
       DB_VALUE *value)
   {
-    std::string token_string;
+    load_str token_string (load_heap_id ());
     char *endptr = NULL;
     long long parsed_slot;
     const class_entry *cls_entry = NULL;
@@ -955,7 +1236,7 @@ namespace cubload
   session::internal_lob_release_record_slots (cubthread::entry &thread_ref, const RECDES *recdes)
   {
     internal_lob_load_slot_table *table = internal_lob_find_slot_table (thread_ref.tran_index);
-    HEAP_OOS_REFERENCE_VECTOR refs;
+    HEAP_OOS_REFERENCE_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
     int error;
 
     if (table == NULL || recdes == NULL || !heap_recdes_contains_oos (recdes))
@@ -1041,7 +1322,14 @@ namespace cubload
 
 	  try
 	    {
-	      ring = std::make_shared<internal_lob_load_ring> (LOADDB_INTERNAL_LOB_RING_SLOTS, (std::size_t) DB_PAGESIZE);
+#if defined (SERVER_MODE)
+	      ring = std::allocate_shared<internal_lob_load_ring> (
+			     cubmem::alloc_of<internal_lob_load_ring> (m_heap_id),
+			     LOADDB_INTERNAL_LOB_RING_SLOTS, (std::size_t) DB_PAGESIZE, m_heap_id);
+#else
+	      ring = std::make_shared<internal_lob_load_ring> (LOADDB_INTERNAL_LOB_RING_SLOTS,
+		     (std::size_t) DB_PAGESIZE, m_heap_id);
+#endif
 	    }
 	  catch (const std::bad_alloc &)
 	    {
@@ -1050,7 +1338,7 @@ namespace cubload
 	      return ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
 
-	  load_task *task = new load_task (clsid, id, ring, *this, *thread_ref.conn_entry);
+	  load_task *task = load_new (m_heap_id, load_task, clsid, id, ring, *this, *thread_ref.conn_entry);
 	  if (task == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (load_task));
@@ -1058,12 +1346,24 @@ namespace cubload
 	    }
 
 	  // like load_batch: the pool may be full of other sessions' jobs, which never notify us, so poll
-	  while (!worker_manager_try_task (task))
+	  bool alloc_failed = false;
+	  for (;;)
 	    {
+	      auto try_status = worker_manager_try_task (task);
+	      if (try_status == cubthread::worker_pool_task_capper::try_task_status::ACCEPTED)
+		{
+		  break;
+		}
+	      if (try_status == cubthread::worker_pool_task_capper::try_task_status::ALLOC_FAILED)
+		{
+		  alloc_failed = true;
+		  break;
+		}
 	      if (is_failed ())
 		{
+		  ulock.unlock ();
 		  task->discard_unaccepted ();
-		  delete task;
+		  load_delete (m_heap_id, task);
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LDR_INVALID_STATE, 0);
 		  return ER_LDR_INVALID_STATE;
 		}
@@ -1071,8 +1371,17 @@ namespace cubload
 	      const std::chrono::milliseconds WAIT_MS { 10 };
 	      m_cond_var.wait_for (ulock, WAIT_MS);
 	    }
+	  if (alloc_failed)
+	    {
+	      ulock.unlock ();
+	      task->discard_unaccepted ();
+	      load_delete (m_heap_id, task);
+	      fail ();
+	      return cubmem::ensure_out_of_memory_error (sizeof (load_task));
+	    }
 
 	  ++m_active_task_count;
+	  ++m_unretired_task_count;
 	  update_atomic_value_with_max (m_max_batch_id, id);
 	  m_lob_ring = ring;
 	  m_lob_batch_id = id;
@@ -1101,7 +1410,7 @@ namespace cubload
 	return error;
       }
 
-    stream_out = new internal_lob_load_stream_session (ring, slot);
+    stream_out = shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, internal_lob_load_stream_session, ring, slot);
     if (stream_out == NULL)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1118,8 +1427,17 @@ namespace cubload
   }
 
   int
-  session::install_class (cubthread::entry &thread_ref, const batch &batch, bool &is_ignored, std::string &cls_name)
+  session::install_class (cubthread::entry &thread_ref, const batch &batch, bool &is_ignored, load_str &cls_name)
   {
+    struct driver_bind_guard
+    {
+      cubthread::entry &t;
+      driver *prev;
+      ~driver_bind_guard ()
+      {
+	t.m_loaddb_driver = prev;
+      }
+    } bind_guard { thread_ref, thread_ref.m_loaddb_driver };
     thread_ref.m_loaddb_driver = m_driver;
 
     int error_code = NO_ERROR;
@@ -1137,8 +1455,6 @@ namespace cubload
 
     if (is_ignored)
       {
-	thread_ref.m_loaddb_driver = NULL;
-
 	return NO_ERROR;
       }
 
@@ -1152,8 +1468,6 @@ namespace cubload
 	    error_code = ER_FAILED;
 	  }
       }
-
-    thread_ref.m_loaddb_driver = NULL;
 
     return error_code;
   }
@@ -1183,7 +1497,7 @@ namespace cubload
 	    {
 	      if (m_lob_batch_id != batch->get_id ())
 		{
-		  delete batch;
+		  load_delete (m_heap_id, batch);
 		  return stream_session_set_error ("batch text does not belong to the LOB payload batch");
 		}
 	      ring = m_lob_ring;
@@ -1201,7 +1515,7 @@ namespace cubload
 	    int error_code = ring->push (text, NULL);
 	    if (error_code != NO_ERROR)
 	      {
-		delete batch;
+		load_delete (m_heap_id, batch);
 		return error_code;
 	      }
 
@@ -1222,25 +1536,47 @@ namespace cubload
 	assert (m_temp_task == NULL && batch != NULL);
 	update_atomic_value_with_max (m_max_batch_id, batch->get_id ());
 
-	task = new load_task (*batch, *this, *thread_ref.conn_entry);
+	task = load_new (m_heap_id, load_task, *batch, *this, *thread_ref.conn_entry);
+	if (task == nullptr)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (load_task));
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
       }
 
+    bool alloc_failed = false;
     std::unique_lock<std::mutex> ulock (m_mutex);
     auto pred = [&] () -> bool
     {
-      is_batch_accepted = worker_manager_try_task (task);
-      if (is_batch_accepted)
+      auto try_status = worker_manager_try_task (task);
+      if (try_status == cubthread::worker_pool_task_capper::try_task_status::ACCEPTED)
 	{
+	  is_batch_accepted = true;
 	  ++m_active_task_count;
+	  ++m_unretired_task_count;
 	  if (use_temp_batch)
 	    {
 	      m_temp_task = NULL;
 	    }
 	}
-      else if (!use_temp_batch)
+      else if (try_status == cubthread::worker_pool_task_capper::try_task_status::ALLOC_FAILED)
 	{
-	  m_temp_task = task;
-	  use_temp_batch = true;
+	  alloc_failed = true;
+	  is_batch_accepted = false;
+	  if (use_temp_batch)
+	    {
+	      m_temp_task = NULL;
+	    }
+	  return true;
+	}
+      else
+	{
+	  is_batch_accepted = false;
+	  if (!use_temp_batch)
+	    {
+	      m_temp_task = task;
+	      use_temp_batch = true;
+	    }
 	}
 
       return !m_collected_stats.empty () || is_batch_accepted;
@@ -1259,6 +1595,15 @@ namespace cubload
 	// go back to waiting
       }
 
+    if (alloc_failed)
+      {
+	ulock.unlock ();
+	static_cast<load_task *> (task)->discard_unaccepted ();
+	load_delete (m_heap_id, static_cast<load_task *> (task));
+	fail ();
+	return cubmem::ensure_out_of_memory_error (sizeof (load_task));
+      }
+
     fetch_status (status, true);
 
     return NO_ERROR;
@@ -1267,7 +1612,15 @@ namespace cubload
   void
   session::collect_stats ()
   {
-    m_collected_stats.emplace_back (m_stats);
+    try
+      {
+	m_collected_stats.emplace_back (m_stats);
+      }
+    catch (const std::bad_alloc &)
+      {
+	cubmem::ensure_out_of_memory_error ();
+	fail (true);
+      }
 
     // since client periodically fetches the stats, clear error_message in order not to send twice same message
     // However, for syntax checking we do not clear the messages since we throw the errors at the end
@@ -1287,7 +1640,7 @@ namespace cubload
 	ulock.lock ();
       }
 
-    std::vector<stats> stats_;
+    load_vec<stats> stats_ (load_heap_id ());
     if (!m_collected_stats.empty ())
       {
 	stats_ = std::move (m_collected_stats);

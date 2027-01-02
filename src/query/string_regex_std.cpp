@@ -23,6 +23,10 @@
 
 #include "error_manager.h"
 #include "locale_helper.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
+
+#include <string_view>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -98,7 +102,8 @@ namespace cubregex
     int error_status = NO_ERROR;
 
     std::wstring pattern_wstring;
-    if (cublocale::convert_utf8_to_wstring (pattern_wstring, cr->pattern) == false)
+    std::string_view pattern_std (cr->pattern.data (), cr->pattern.size ());
+    if (cublocale::convert_utf8_to_wstring (pattern_wstring, pattern_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
 	return error_status;
@@ -118,7 +123,17 @@ namespace cubregex
 	    throw std::regex_error (std::regex_constants::error_collate);
 	  }
 #endif
+#if defined (SERVER_MODE)
+	REFPTR (cub_std_regex, reg) = cr->compiled->std_obj =
+					      cubmem::alloc_new<cub_std_regex> (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META));
+	if (reg == NULL)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cub_std_regex));
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
+#else
 	REFPTR (cub_std_regex, reg) = cr->compiled->std_obj = new cub_std_regex ();
+#endif
 	std::locale loc = cublocale::get_locale (std::string ("utf-8"), cublocale::get_lang_name (collation));
 	reg->imbue (loc);
 	reg->assign (pattern_wstring, std_parse_match_type (cr->flags));
@@ -134,13 +149,14 @@ namespace cubregex
     return error_status;
   }
 
-  int std_search (int &result, const compiled_regex &reg, const std::string &src)
+  int std_search (int &result, const compiled_regex &reg, const cubregex_string &src)
   {
     int error_status = NO_ERROR;
     bool is_matched = false;
 
     std::wstring src_wstring;
-    if (cublocale::convert_utf8_to_wstring (src_wstring, src) == false)
+    std::string_view src_std (src.data (), src.size ());
+    if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
 	result = V_FALSE;
@@ -184,14 +200,15 @@ namespace cubregex
     return error_status;
   }
 
-  int std_count (int &result, const compiled_regex &reg, const std::string &src, const int position)
+  int std_count (int &result, const compiled_regex &reg, const cubregex_string &src, const int position)
   {
     assert (position >= 0);
 
     int error_status = NO_ERROR;
 
     std::wstring src_wstring;
-    if (cublocale::convert_utf8_to_wstring (src_wstring, src) == false)
+    std::string_view src_std (src.data (), src.size ());
+    if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
 	return error_status;
@@ -249,7 +266,7 @@ namespace cubregex
     return error_status;
   }
 
-  int std_instr (int &result, const compiled_regex &reg, const std::string &src,
+  int std_instr (int &result, const compiled_regex &reg, const cubregex_string &src,
 		 const int position, const int occurrence, const int return_opt)
   {
     assert (position >= 0);
@@ -258,7 +275,8 @@ namespace cubregex
     int error_status = NO_ERROR;
 
     std::wstring src_wstring;
-    if (cublocale::convert_utf8_to_wstring (src_wstring, src) == false)
+    std::string_view src_std (src.data (), src.size ());
+    if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
 	return error_status;
@@ -348,8 +366,8 @@ namespace cubregex
   *  This code transforms source string into lowercase
   *  and perform searching regular expression pattern.
   */
-  int std_replace (std::string &result, const compiled_regex &reg, const std::string &src,
-		   const std::string &repl, const int position,
+  int std_replace (cubregex_string &result, const compiled_regex &reg, const cubregex_string &src,
+		   const cubregex_string &repl, const int position,
 		   const int occurrence)
   {
     assert (position >= 0);
@@ -358,14 +376,16 @@ namespace cubregex
     int error_status = NO_ERROR;
 
     std::wstring src_wstring;
-    if (cublocale::convert_utf8_to_wstring (src_wstring, src) == false)
+    std::string_view src_std (src.data (), src.size ());
+    if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
 	return error_status;
       }
 
     std::wstring repl_wstring;
-    if (cublocale::convert_utf8_to_wstring (repl_wstring, repl) == false)
+    std::string_view repl_std (repl.data (), repl.size ());
+    if (cublocale::convert_utf8_to_wstring (repl_wstring, repl_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
 	return error_status;
@@ -450,11 +470,13 @@ namespace cubregex
 	    out = std::copy (target.begin (), target.end (), out);
 	  }
 
-	if (cublocale::convert_wstring_to_utf8 (result, result_wstring) == false)
+	std::string result_std;
+	if (cublocale::convert_wstring_to_utf8 (result_std, result_wstring) == false)
 	  {
 	    error_status = ER_QSTR_BAD_SRC_CODESET;
 	    return error_status;
 	  }
+	result.assign (result_std.data (), result_std.size ());
       }
     catch (std::regex_error &e)
       {
@@ -468,8 +490,8 @@ namespace cubregex
     return error_status;
   }
 #else
-  int std_replace (std::string &result, const compiled_regex &reg, const std::string &src,
-		   const std::string &repl, const int position,
+  int std_replace (cubregex_string &result, const compiled_regex &reg, const cubregex_string &src,
+		   const cubregex_string &repl, const int position,
 		   const int occurrence)
   {
     assert (position >= 0);
@@ -478,14 +500,16 @@ namespace cubregex
     int error_status = NO_ERROR;
 
     std::wstring src_wstring;
-    if (cublocale::convert_utf8_to_wstring (src_wstring, src) == false)
+    std::string_view src_std (src.data (), src.size ());
+    if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
 	return error_status;
       }
 
     std::wstring repl_wstring;
-    if (cublocale::convert_utf8_to_wstring (repl_wstring, repl) == false)
+    std::string_view repl_std (repl.data (), repl.size ());
+    if (cublocale::convert_utf8_to_wstring (repl_wstring, repl_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
 	return error_status;
@@ -562,11 +586,13 @@ namespace cubregex
 	      }
 	  }
 
-	if (cublocale::convert_wstring_to_utf8 (result, result_wstring) == false)
+	std::string result_std;
+	if (cublocale::convert_wstring_to_utf8 (result_std, result_wstring) == false)
 	  {
 	    error_status = ER_QSTR_BAD_SRC_CODESET;
 	    return error_status;
 	  }
+	result.assign (result_std.data (), result_std.size ());
 
       }
     catch (std::regex_error &e)
@@ -582,7 +608,7 @@ namespace cubregex
   }
 #endif
 
-  int std_substr (std::string &result, bool &is_matched, const compiled_regex &reg, const std::string &src,
+  int std_substr (cubregex_string &result, bool &is_matched, const compiled_regex &reg, const cubregex_string &src,
 		  const int position, const int occurrence)
   {
     assert (position >= 0);
@@ -592,7 +618,8 @@ namespace cubregex
     is_matched = false;
 
     std::wstring src_wstring;
-    if (cublocale::convert_utf8_to_wstring (src_wstring, src) == false)
+    std::string_view src_std (src.data (), src.size ());
+    if (cublocale::convert_utf8_to_wstring (src_wstring, src_std) == false)
       {
 	error_status = ER_QSTR_BAD_SRC_CODESET;
 	return error_status;
@@ -660,11 +687,13 @@ namespace cubregex
 	    ++n;
 	  }
 
-	if (cublocale::convert_wstring_to_utf8 (result, result_wstring) == false)
+	std::string result_std;
+	if (cublocale::convert_wstring_to_utf8 (result_std, result_wstring) == false)
 	  {
 	    error_status = ER_QSTR_BAD_SRC_CODESET;
 	    return error_status;
 	  }
+	result.assign (result_std.data (), result_std.size ());
 
       }
     catch (std::regex_error &e)

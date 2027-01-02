@@ -30,9 +30,13 @@
 #ifndef _VACUUM_RETRY_SCHEDULE_HPP_
 #define _VACUUM_RETRY_SCHEDULE_HPP_
 
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <new>
 
@@ -200,7 +204,8 @@ class vacuum_retry_schedule
 	}
     }
 
-    std::map<blockid_type, block_state> m_blocks;
+    cubmem::map<blockid_type, block_state> m_blocks =
+	    cubmem::map<blockid_type, block_state> (shmem_heap_id_unlimited (SHMEM_ID_VACUUM));
     blockid_type m_untracked_blockid = NULL_BLOCKID;	/* the earliest block that on_interrupted could not record */
     clock::time_point m_untracked_next_run {};
 };

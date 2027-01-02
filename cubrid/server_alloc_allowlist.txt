@@ -1,0 +1,11 @@
+# Audited malloc-family allowlist for libcubrid.so (SERVER_MODE) object files.
+# operator new/delete are intercepted by memory_wrapper.cpp (local via memory_wrapper.map)
+# and are not listed here.
+# Format (tab-separated, exact relative object path, no wildcards/patterns):
+# <rel_obj>	<malloc|debug_malloc>	<max_size>	<reason>
+__/src/base/error_manager.c.o	malloc	<1 MiB transient	cub_sys_free for crash/error stack buffer
+__/src/base/memory_alloc.c.o	malloc	caller-bounded	MEMSEG_EMERGENCY_SYS_HEAP_ID (2)
+__/src/base/memory_wrapper.cpp.o	malloc	bounded by stat/debug count	mmon_untracked TBB cub_sys_malloc/free and global operator new/delete forwarding
+__/src/base/memory_segment.c.o	malloc	L2 + active sys blocks	memseg bootstrap, side-table L2, use_system_malloc=yes, qctx alloc_tracker, and non-memseg fallback
+__/src/base/stack_dump.c.o	malloc	<1 MiB transient	crash call stack dump and __cxa_demangle result
+__/src/base/work_memory.c.o	debug_malloc	!NDEBUG sys only	!NDEBUG use_system_malloc cub_sys_malloc/free

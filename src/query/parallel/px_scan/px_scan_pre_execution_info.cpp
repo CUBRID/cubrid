@@ -21,6 +21,7 @@
 
 #include "px_scan_pre_execution_info.hpp"
 
+#include "alloc_error.hpp"
 #include "error_manager.h"
 #include "list_file.h"
 #include "memoize.hpp"
@@ -37,11 +38,12 @@
 
 namespace parallel_scan
 {
-  pre_execution_info::pre_execution_info()
-    :  m_scan_infos ()
-    , m_precomp_vals ()
-    , m_precomp_lists ()
-    , m_cte_lists ()
+  pre_execution_info::pre_execution_info (cubmem::heap_id heap_id)
+    : m_heap_id (heap_id)
+    , m_scan_infos (heap_id)
+    , m_precomp_vals (heap_id)
+    , m_precomp_lists (heap_id)
+    , m_cte_lists (heap_id)
   {
   }
 
@@ -268,62 +270,70 @@ namespace parallel_scan
     return NO_ERROR;
   }
 
-  void pre_execution_info::capture_pre_execution_info (xasl_node *head)
+  int pre_execution_info::capture_pre_execution_info (xasl_node *head)
   {
     xasl_node *xptr = head;
     ACCESS_SPEC_TYPE *specp;
     scan_info scan_info;
-    for (; xptr; xptr = xptr->scan_ptr)
+    try
       {
-	memset (&scan_info, 0, sizeof (scan_info));
-	specp = xptr->curr_spec? xptr->curr_spec : xptr->spec_list;
-	if (specp == NULL)
+	for (; xptr; xptr = xptr->scan_ptr)
 	  {
-	    continue;
-	  }
-	if (specp->type == TARGET_HASH_PROBE)
-	  {
-	    scan_info.target_type = TARGET_HASH_PROBE;
+	    memset (&scan_info, 0, sizeof (scan_info));
+	    specp = xptr->curr_spec? xptr->curr_spec : xptr->spec_list;
+	    if (specp == NULL)
+	      {
+		continue;
+	      }
+	    if (specp->type == TARGET_HASH_PROBE)
+	      {
+		scan_info.target_type = TARGET_HASH_PROBE;
+		scan_info.access_method = specp->access;
+		scan_info.list_id = NULL;
+		scan_info.status = specp->s_id.status;
+		scan_info.qualified_block = specp->s_id.qualified_block;
+		m_scan_infos[xptr->header.id] = scan_info;
+		continue;
+	      }
+	    if (specp->curent != NULL)
+	      {
+		COPY_OID (&scan_info.oid, &specp->curent->oid);
+		HFID_COPY (&scan_info.hfid, &specp->curent->hfid);
+		if (specp->access == ACCESS_METHOD_INDEX)
+		  {
+		    BTID_COPY (&scan_info.btid, &specp->curent->btid);
+		  }
+	      }
+	    else
+	      {
+		COPY_OID (&scan_info.oid, &ACCESS_SPEC_CLS_OID (specp));
+		HFID_COPY (&scan_info.hfid, &ACCESS_SPEC_HFID (specp));
+		if (specp->access == ACCESS_METHOD_INDEX)
+		  {
+		    BTID_COPY (&scan_info.btid, &specp->btid);
+		  }
+	      }
+
+	    scan_info.target_type = specp->type;
 	    scan_info.access_method = specp->access;
-	    scan_info.list_id = NULL;
+	    if (specp->type == TARGET_LIST)
+	      {
+		scan_info.list_id = ACCESS_SPEC_LIST_ID (specp);
+	      }
+	    else
+	      {
+		scan_info.list_id = NULL;
+	      }
 	    scan_info.status = specp->s_id.status;
 	    scan_info.qualified_block = specp->s_id.qualified_block;
 	    m_scan_infos[xptr->header.id] = scan_info;
-	    continue;
 	  }
-	if (specp->curent != NULL)
-	  {
-	    COPY_OID (&scan_info.oid, &specp->curent->oid);
-	    HFID_COPY (&scan_info.hfid, &specp->curent->hfid);
-	    if (specp->access == ACCESS_METHOD_INDEX)
-	      {
-		BTID_COPY (&scan_info.btid, &specp->curent->btid);
-	      }
-	  }
-	else
-	  {
-	    COPY_OID (&scan_info.oid, &ACCESS_SPEC_CLS_OID (specp));
-	    HFID_COPY (&scan_info.hfid, &ACCESS_SPEC_HFID (specp));
-	    if (specp->access == ACCESS_METHOD_INDEX)
-	      {
-		BTID_COPY (&scan_info.btid, &specp->btid);
-	      }
-	  }
-
-	scan_info.target_type = specp->type;
-	scan_info.access_method = specp->access;
-	if (specp->type == TARGET_LIST)
-	  {
-	    scan_info.list_id = ACCESS_SPEC_LIST_ID (specp);
-	  }
-	else
-	  {
-	    scan_info.list_id = NULL;
-	  }
-	scan_info.status = specp->s_id.status;
-	scan_info.qualified_block = specp->s_id.qualified_block;
-	m_scan_infos[xptr->header.id] = scan_info;
       }
+    catch (const std::bad_alloc &)
+      {
+	return cubmem::ensure_out_of_memory_error ();
+      }
+    return NO_ERROR;
   }
 
   /* snapshot each executed uncorrelated subquery (precomp_owner_regu set, status == XASL_SUCCESS) in aptr lists of
@@ -331,47 +341,62 @@ namespace parallel_scan
    * HASHBUILD_PROC or MERGELIST_PROC inputs); main thread, before workers; idempotent. */
   int pre_execution_info::capture_precomp_vals (xasl_node *head)
   {
-    for (xasl_node *blk = head; blk != NULL; blk = blk->precomp_parent)
+    try
       {
-	for (xasl_node *xptr = blk; xptr != NULL; xptr = xptr->scan_ptr)
+	for (xasl_node *blk = head; blk != NULL; blk = blk->precomp_parent)
 	  {
-	    for (xasl_node *subq = xptr->aptr_list; subq != NULL; subq = subq->next)
+	    for (xasl_node *xptr = blk; xptr != NULL; xptr = xptr->scan_ptr)
 	      {
-		if (subq->precomp_owner_regu == NULL || subq->status != XASL_SUCCESS)
+		for (xasl_node *subq = xptr->aptr_list; subq != NULL; subq = subq->next)
 		  {
-		    continue;
-		  }
-		if (!subq->is_single_tuple)
-		  {
-		    if (subq->list_id != NULL)
+		    if (subq->precomp_owner_regu == NULL || subq->status != XASL_SUCCESS)
 		      {
-			m_precomp_lists.emplace (subq->header.id, subq->list_id);
+			continue;
 		      }
-		    continue;
-		  }
-		if (subq->single_tuple == NULL || subq->single_tuple->valp == NULL
-		    || subq->single_tuple->valp->val == NULL)
-		  {
-		    continue;
-		  }
-		if (m_precomp_vals.find (subq->header.id) == m_precomp_vals.end ())
-		  {
-		    DB_VALUE v;
-		    int error = pr_clone_value (subq->single_tuple->valp->val, &v);
-		    if (error != NO_ERROR)
+		    if (!subq->is_single_tuple)
 		      {
-			return error;
+			if (subq->list_id != NULL)
+			  {
+			    m_precomp_lists.emplace (subq->header.id, subq->list_id);
+			  }
+			continue;
 		      }
-		    m_precomp_vals.emplace (subq->header.id, v);
+		    if (subq->single_tuple == NULL || subq->single_tuple->valp == NULL
+			|| subq->single_tuple->valp->val == NULL)
+		      {
+			continue;
+		      }
+		    if (m_precomp_vals.find (subq->header.id) == m_precomp_vals.end ())
+		      {
+			DB_VALUE v;
+			int error = pr_clone_value (subq->single_tuple->valp->val, &v);
+			if (error != NO_ERROR)
+			  {
+			    return error;
+			  }
+			try
+			  {
+			    m_precomp_vals.emplace (subq->header.id, v);
+			  }
+			catch (const std::bad_alloc &)
+			  {
+			    pr_clear_value (&v);
+			    throw;
+			  }
+		      }
 		  }
 	      }
 	  }
+      }
+    catch (const std::bad_alloc &)
+      {
+	return cubmem::ensure_out_of_memory_error ();
       }
     return NO_ERROR;
   }
 
   int pre_execution_info::inject_precomp_into_clone (xasl_node *clone_block,
-      std::vector<injected_precomp> &out_injected) const
+      px_sh_vec<injected_precomp> &out_injected) const
   {
     for (xasl_node *blk = clone_block; blk != nullptr; blk = blk->precomp_parent)
       {
@@ -474,7 +499,7 @@ namespace parallel_scan
     return NO_ERROR;
   }
 
-  void pre_execution_info::restore_precomp_in_clone (std::vector<injected_precomp> &injected)
+  void pre_execution_info::restore_precomp_in_clone (px_sh_vec<injected_precomp> &injected)
   {
     for (const injected_precomp &entry : injected)
       {
@@ -517,7 +542,7 @@ namespace parallel_scan
     return &it->second;
   }
 
-  void collect_run_once_ctes (xasl_node *xasl, std::vector<xasl_node *> &ctes)
+  void collect_run_once_ctes (xasl_node *xasl, px_sh_vec<xasl_node *> &ctes)
   {
     for (xasl_node *xptr = xasl; xptr != NULL; xptr = xptr->scan_ptr)
       {
@@ -542,20 +567,28 @@ namespace parallel_scan
   /* main thread, before workers: a CTE that ran (XASL_SUCCESS) holds its result in its own list, which a WITH
    * clause's readers name, and in its non-recursive part's, which a shared view's readers name; the leader keeps both
    * until the end of the query; idempotent (emplace skips existing). */
-  void pre_execution_info::capture_cte_lists (xasl_node *root)
+  int pre_execution_info::capture_cte_lists (xasl_node *root)
   {
-    std::vector<xasl_node *> ctes;
+    px_sh_vec<xasl_node *> ctes (m_heap_id);
 
-    collect_run_once_ctes (root, ctes);
-    for (xasl_node *cte : ctes)
+    try
       {
-	xasl_node *part = cte->proc.cte.non_recursive_part;
-	if (cte->status == XASL_SUCCESS && part != NULL && cte->list_id != NULL && part->list_id != NULL)
+	collect_run_once_ctes (root, ctes);
+	for (xasl_node *cte : ctes)
 	  {
-	    m_cte_lists.emplace (cte->header.id, cte->list_id);
-	    m_cte_lists.emplace (part->header.id, part->list_id);
+	    xasl_node *part = cte->proc.cte.non_recursive_part;
+	    if (cte->status == XASL_SUCCESS && part != NULL && cte->list_id != NULL && part->list_id != NULL)
+	      {
+		m_cte_lists.emplace (cte->header.id, cte->list_id);
+		m_cte_lists.emplace (part->header.id, part->list_id);
+	      }
 	  }
       }
+    catch (const std::bad_alloc &)
+      {
+	return cubmem::ensure_out_of_memory_error ();
+      }
+    return NO_ERROR;
   }
 
   QFILE_LIST_ID *pre_execution_info::find_cte_list (XASL_NODE_ID xasl_id) const
@@ -568,13 +601,13 @@ namespace parallel_scan
     return it->second;
   }
 
-  int pre_execution_info::bind_cte_lists (xasl_node *clone_root, std::vector<borrowed_cte> &out_borrowed) const
+  int pre_execution_info::bind_cte_lists (xasl_node *clone_root, px_sh_vec<borrowed_cte> &out_borrowed) const
   {
     if (clone_root == nullptr || m_cte_lists.empty ())
       {
 	return NO_ERROR;
       }
-    std::vector<xasl_node *> ctes;
+    px_sh_vec<xasl_node *> ctes (m_heap_id);
     try
       {
 	collect_run_once_ctes (clone_root, ctes);
@@ -604,7 +637,7 @@ namespace parallel_scan
     return NO_ERROR;
   }
 
-  void pre_execution_info::restore_cte_lists (std::vector<borrowed_cte> &borrowed)
+  void pre_execution_info::restore_cte_lists (px_sh_vec<borrowed_cte> &borrowed)
   {
     for (borrowed_cte &entry : borrowed)
       {
@@ -615,7 +648,7 @@ namespace parallel_scan
 	entry.cte->status = entry.cte_status;
       }
     /* freed on this worker's heap, which made it */
-    std::vector<borrowed_cte> ().swap (borrowed);
+    px_sh_vec<borrowed_cte> (borrowed.get_heap_id ()).swap (borrowed);
   }
 
   QFILE_LIST_ID *pre_execution_info::find_precomp_list (XASL_NODE_ID subquery_id) const

@@ -40,7 +40,8 @@ namespace parallel_index_scan
   {
     public:
       leaf_page_dispatcher ()
-	: m_leaf_ended (true),
+	: m_heap_id (0),
+	  m_leaf_ended (true),
 	  m_descent_done (false),
 	  m_ranges (nullptr),
 	  m_current_range_idx (0),
@@ -61,9 +62,10 @@ namespace parallel_index_scan
 
       /* main-thread: rebinds backing range view and resets cursor. release: the workers let a leaf go once they have
        * read it, before its rows leave them (the block starts another scan or statement for a row). */
-      void init (key_range_list *ranges, bool release)
+      void init (key_range_list *ranges, bool release, HL_HEAPID heap_id = 0)
       {
 	clear_last_key ();
+	m_heap_id = (heap_id != 0) ? heap_id : shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
 	m_ranges = ranges;
 	m_release = release;
 	VPID_SET_NULL (&m_current_leaf_vpid);
@@ -115,6 +117,7 @@ namespace parallel_index_scan
       int resume_after_last_key (THREAD_ENTRY *thread_p, SCAN_ID *worker_scan_id, PAGE_PTR &out_page,
 				 INT16 *out_slot_hint);
 
+      HL_HEAPID m_heap_id;
       VPID m_current_leaf_vpid;         /* mutex-protected */
       bool m_leaf_ended;                /* mutex-protected; signal_chain_ended (past_upper) or chain-end VPID_ISNULL */
       bool m_descent_done;              /* mutex-protected; first-descent latch */

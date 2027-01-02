@@ -25,6 +25,9 @@
 #include <algorithm>
 #include <cassert>
 #include <iterator>
+#include <new>
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -32,7 +35,7 @@ namespace cubload
 {
 
   // attribute
-  attribute::attribute (const std::string &name, std::size_t index, const or_attribute *repr)
+  attribute::attribute (const load_str &name, std::size_t index, const or_attribute *repr)
     : attribute (name, index, repr->domain, repr->is_notnull != 0, repr->id)
   {
     //
@@ -42,7 +45,7 @@ namespace cubload
    * Keeping those instead of a representation pointer lets the same attribute serve both
    * the server side(or_attribute) and the standalone side (SM_ATTRIBUTE), which do not share a representation type.
    */
-  attribute::attribute (const std::string &name, std::size_t index, const tp_domain *domain, bool is_not_null,
+  attribute::attribute (const load_str &name, std::size_t index, const tp_domain *domain, bool is_not_null,
 			int repr_id)
     : m_name (name)
     , m_index (index)
@@ -88,23 +91,26 @@ namespace cubload
   }
 
   // class_entry
-  class_entry::class_entry (std::string &class_name, OID &class_oid, class_id clsid,
-			    std::vector<const attribute *> &attributes, const OID &first_partition_oid)
-    : m_clsid (clsid)
+  class_entry::class_entry (load_str &class_name, OID &class_oid, class_id clsid,
+			    load_vec<const attribute *> &attributes, const OID &first_partition_oid,
+			    cubmem::heap_id heap_id)
+    : m_heap_id (heap_id)
+    , m_clsid (clsid)
     , m_class_oid (class_oid)
     , m_first_partition_oid (first_partition_oid)
     , m_class_name (std::move (class_name))
-    , m_attributes (attributes.size ())
+    , m_attributes (heap_id, attributes.begin (), attributes.end ())
     , m_is_ignored (false)
   {
-    std::copy (attributes.begin (), attributes.end (), m_attributes.begin ());
   }
 
-  class_entry::class_entry (std::string &class_name, class_id clsid, bool is_ignored)
-    : m_clsid (clsid)
+  class_entry::class_entry (load_str &class_name, class_id clsid, bool is_ignored, cubmem::heap_id heap_id)
+    : m_heap_id (heap_id)
+    , m_clsid (clsid)
     , m_class_oid (OID_INITIALIZER)
     , m_first_partition_oid (OID_INITIALIZER)
     , m_class_name (class_name)
+    , m_attributes (heap_id)
     , m_is_ignored (is_ignored)
   {
     ; // Do nothing
@@ -114,7 +120,7 @@ namespace cubload
   {
     for (const attribute *attr : m_attributes)
       {
-	delete attr;
+	load_delete (m_heap_id, attr);
       }
     m_attributes.clear ();
   }
@@ -159,9 +165,10 @@ namespace cubload
   }
 
   // class_registry
-  class_registry::class_registry ()
-    : m_mutex ()
-    , m_class_by_id ()
+  class_registry::class_registry (cubmem::heap_id heap_id)
+    : m_heap_id (heap_id)
+    , m_mutex ()
+    , m_class_by_id (heap_id)
   {
     //
   }
@@ -170,14 +177,14 @@ namespace cubload
   {
     for (auto &it : m_class_by_id)
       {
-	delete it.second;
+	load_delete (m_heap_id, it.second);
       }
     m_class_by_id.clear ();
   }
 
   void
   class_registry::register_class (const char *class_name, class_id clsid, OID class_oid,
-				  std::vector<const attribute *> &attributes, const OID &first_partition_oid)
+				  load_vec<const attribute *> &attributes, const OID &first_partition_oid)
   {
     std::unique_lock<std::mutex> ulock (m_mutex);
 
@@ -188,8 +195,13 @@ namespace cubload
 	return;
       }
 
-    std::string c_name (class_name);
-    c_entry = new class_entry (c_name, class_oid, clsid, attributes, first_partition_oid);
+    load_str c_name (m_heap_id, class_name);
+    c_entry = load_new (m_heap_id, class_entry, c_name, class_oid, clsid, attributes,
+			first_partition_oid, m_heap_id);
+    if (c_entry == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
 
     m_class_by_id.insert (std::make_pair (clsid, c_entry));
   }
@@ -214,7 +226,7 @@ namespace cubload
   }
 
   void
-  class_registry::get_all_class_entries (std::vector<const class_entry *> &entries) const
+  class_registry::get_all_class_entries (load_vec<const class_entry *> &entries) const
   {
     std::transform (m_class_by_id.begin (), m_class_by_id.end (), std::back_inserter (entries),
 		    std::bind (&class_map::value_type::second, std::placeholders::_1));

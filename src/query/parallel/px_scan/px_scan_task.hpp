@@ -31,7 +31,7 @@
 #include "px_worker_manager.hpp"
 #include "px_scan_pre_execution_info.hpp"
 #include "px_scan_type.hpp"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "thread_manager.hpp"
 
 #include <vector>
@@ -53,11 +53,11 @@ namespace parallel_scan
 	    worker_manager *worker_manager, int xasl_id, HFID hfid, OID cls_oid, bool is_fixed, bool is_grouped,
 	    bool is_cached_scan, bool uses_xasl_clone, XASL_NODE *orig_xasl, pre_execution_info *pre_exec_info)
 	: m_parent_thread_p (parent_thread_p),
-	  m_rtmem_account ((query_entry != nullptr && query_entry->qctx != nullptr)
-			   ? rtmem_qctx_get_account (query_entry->qctx)
-			   : rtmem_heap_get_account ((thread_get_thread_entry_info () != nullptr)
-			       ? thread_get_thread_entry_info ()->private_heap_id
-			       : parent_thread_p->private_heap_id)),
+	  m_workmem_account ((query_entry != nullptr && query_entry->qctx != nullptr)
+			     ? workmem_qctx_get_account (query_entry->qctx)
+			     : workmem_heap_get_account ((thread_get_thread_entry_info () != nullptr)
+				 ? thread_get_thread_entry_info ()->private_heap_id
+				 : parent_thread_p->private_heap_id)),
 	  m_query_entry (query_entry),
 	  m_xasl_cache_entry (nullptr),
 	  m_xasl_clone ({nullptr, nullptr}),
@@ -83,8 +83,10 @@ namespace parallel_scan
       m_batch_rows (false),
       m_drain_stop (nullptr),
       m_pre_execution_info (pre_exec_info),
-      m_injected_precomps (),
-      m_borrowed_ctes (),
+      m_injected_precomps (pre_exec_info != nullptr ? pre_exec_info->heap_id ()
+			   : shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
+      m_borrowed_ctes (pre_exec_info != nullptr ? pre_exec_info->heap_id ()
+		       : shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
       m_is_fixed (is_fixed),
       m_is_grouped (is_grouped),
       m_is_cached_scan (is_cached_scan),
@@ -100,7 +102,7 @@ namespace parallel_scan
 
     private:
       THREAD_ENTRY *m_parent_thread_p;
-      rtmem_query_account_t *m_rtmem_account;
+      workmem_query_account_t *m_workmem_account;
       QMGR_QUERY_ENTRY *m_query_entry;
       XASL_CACHE_ENTRY *m_xasl_cache_entry;
       XASL_CLONE m_xasl_clone;
@@ -128,9 +130,9 @@ namespace parallel_scan
 				 * that call's frame, valid only inside its page batch block -- emit_row_body () is reached from
 				 * the expr_chunk_push () of that block alone, never from a rows node consumed elsewhere */
       pre_execution_info *m_pre_execution_info;
-      std::vector<pre_execution_info::injected_precomp> m_injected_precomps;
+      px_sh_vec<pre_execution_info::injected_precomp> m_injected_precomps;
       /* the clone's CTEs that read the leader's results (bind_cte_lists ()), given back before the clone is cleared */
-      std::vector<pre_execution_info::borrowed_cte> m_borrowed_ctes;
+      px_sh_vec<pre_execution_info::borrowed_cte> m_borrowed_ctes;
       bool m_is_fixed;
       bool m_is_grouped;
       bool m_is_cached_scan;	/* from manager, propagated to scan_open_heap_scan */

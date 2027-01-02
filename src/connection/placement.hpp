@@ -25,6 +25,9 @@
 #ifndef _PLACEMENT_HPP_
 #define _PLACEMENT_HPP_
 
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <unordered_map>
@@ -42,7 +45,9 @@ namespace cubconn::connection::placement
   };
 
   /* a worker's connections by id */
-  using connections = std::unordered_map<std::uint64_t, activity>;
+  using connections = cubmem::unordered_map<std::uint64_t, activity>;
+  using migrating_set = cubmem::unordered_set<std::uint64_t>;
+  using worker_connections_vec = cubmem::vector<connections>;
 
   /* rebalancing rounds in a row in which each rule's gap held */
   struct streaks
@@ -79,14 +84,14 @@ namespace cubconn::connection::placement
    * new connections spreads */
   std::uint64_t share (const activity &act);
 
-  load measure (const connections &conns, const std::unordered_set<std::uint64_t> &migrating);
+  load measure (const connections &conns, const migrating_set &migrating);
 
   /* the worker with the smallest (A, N), the lowest index on a tie */
-  std::size_t choose_worker (const std::vector<connections> &workers,
-			     const std::unordered_set<std::uint64_t> &migrating);
+  std::size_t choose_worker (const worker_connections_vec &workers,
+			     const migrating_set &migrating);
 
   /* at most one move a round: an active connection when the A gap holds, else an idle one when the N gap holds */
-  move rebalance (const std::vector<connections> &workers, const std::unordered_set<std::uint64_t> &migrating,
+  move rebalance (const worker_connections_vec &workers, const migrating_set &migrating,
 		  streaks &streaks);
 }
 

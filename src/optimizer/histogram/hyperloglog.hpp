@@ -37,7 +37,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if defined (SERVER_MODE)
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
+#else
 #include <vector>
+#endif
 
 namespace cubsampling
 {
@@ -48,8 +53,36 @@ namespace cubsampling
       static constexpr std::size_t M = (std::size_t) 1 << P;	/* 16384 registers */
 
       hyperloglog ()
+#if defined (SERVER_MODE)
+	: m_reg (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR), M, 0)
+#else
 	: m_reg (M, 0)
+#endif
       {
+      }
+
+      explicit hyperloglog (cubmem::heap_id hid)
+#if defined (SERVER_MODE)
+	: m_reg (hid, M, 0)
+#else
+	: m_reg (M, 0)
+#endif
+      {
+#if !defined (SERVER_MODE)
+	(void) hid;
+#endif
+      }
+
+      hyperloglog (cubmem::heap_id hid, const hyperloglog &other)
+#if defined (SERVER_MODE)
+	: m_reg (hid, other.m_reg)
+#else
+	: m_reg (other.m_reg)
+#endif
+      {
+#if !defined (SERVER_MODE)
+	(void) hid;
+#endif
       }
 
       /* feed one already-hashed value (64-bit, well-mixed) */
@@ -125,7 +158,11 @@ namespace cubsampling
 #endif
       }
 
+#if defined (SERVER_MODE)
+      cubmem::vector<std::uint8_t> m_reg;
+#else
       std::vector<std::uint8_t> m_reg;
+#endif
   };
 
   /* 64-bit avalanche finalizer (murmur3 fmix64) -- spreads integer/double bits across the word */

@@ -27,6 +27,9 @@
 #include "storage_common.h"
 
 #include <algorithm>
+#include "alloc_error.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -172,7 +175,7 @@ namespace cubscan
       return 1 + max_child_height;
     }
 
-    void
+    int
     scanner::init (cubxasl::json_table::spec_node &spec)
     {
       m_specp = &spec;
@@ -182,7 +185,13 @@ namespace cubscan
       m_tree_height = get_tree_height (*m_specp->m_root_node);
       m_scan_cursor_depth = 0;
 
-      m_scan_cursor = new cursor[m_tree_height];
+      m_scan_cursor = shmem_new_array_unlimited (SHMEM_ID_XCACHE_META, cursor, m_tree_height);
+      if (m_scan_cursor == NULL)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) m_tree_height * sizeof (cursor));
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
+	}
 
       // init cursor nodes to left-most branch
       json_table_node *t = m_specp->m_root_node;
@@ -193,6 +202,18 @@ namespace cubscan
 	}
 
       init_iterators (*m_specp->m_root_node);
+      return NO_ERROR;
+    }
+
+    void
+    scanner::free_init ()
+    {
+      if (m_scan_cursor != NULL)
+	{
+	  m_specp->m_root_node->clear_iterators (true);
+	  shmem_delete_array (SHMEM_ID_XCACHE_META, m_scan_cursor);
+	  m_scan_cursor = NULL;
+	}
     }
 
     void
@@ -224,7 +245,7 @@ namespace cubscan
 
 	  if (is_final_clear)
 	    {
-	      delete [] m_scan_cursor;
+	      shmem_delete_array (SHMEM_ID_XCACHE_META, m_scan_cursor);
 	      m_scan_cursor = NULL;
 	    }
 	}
@@ -304,56 +325,64 @@ namespace cubscan
       int error_code = NO_ERROR;
       DB_LOGICAL logical = V_FALSE;
 
-      if (sid.position == S_BEFORE)
+      try
 	{
-	  error_code = open (thread_p);
-	  if (error_code != NO_ERROR)
+	  if (sid.position == S_BEFORE)
 	    {
-	      sc = S_ERROR;
-	      return error_code;
+	      error_code = open (thread_p);
+	      if (error_code != NO_ERROR)
+		{
+		  sc = S_ERROR;
+		  return error_code;
+		}
+	      sid.position = S_ON;
+	      sid.status = S_STARTED;
 	    }
-	  sid.position = S_ON;
-	  sid.status = S_STARTED;
-	}
-      else if (sid.position != S_ON)
-	{
-	  assert (false);
-	  sc = S_END;
-	  return ER_FAILED;
-	}
-
-      while (true)
-	{
-	  error_code = scan_next_internal (thread_p, 0, has_row);
-	  if (error_code != NO_ERROR)
+	  else if (sid.position != S_ON)
 	    {
-	      ASSERT_ERROR ();
-	      sc = S_ERROR;
-	      return error_code;
-	    }
-	  if (!has_row)
-	    {
-	      sid.position = S_AFTER;
+	      assert (false);
 	      sc = S_END;
-	      return NO_ERROR;
+	      return ER_FAILED;
 	    }
 
-	  if (m_scan_predicate.pred_expr == NULL)
+	  while (true)
 	    {
-	      break;
-	    }
+	      error_code = scan_next_internal (thread_p, 0, has_row);
+	      if (error_code != NO_ERROR)
+		{
+		  ASSERT_ERROR ();
+		  sc = S_ERROR;
+		  return error_code;
+		}
+	      if (!has_row)
+		{
+		  sid.position = S_AFTER;
+		  sc = S_END;
+		  return NO_ERROR;
+		}
 
-	  logical = m_scan_predicate.pr_eval_fnc (thread_p, m_scan_predicate.pred_expr, sid.vd, NULL);
-	  if (logical == V_TRUE)
-	    {
-	      break;
+	      if (m_scan_predicate.pred_expr == NULL)
+		{
+		  break;
+		}
+
+	      logical = m_scan_predicate.pr_eval_fnc (thread_p, m_scan_predicate.pred_expr, sid.vd, NULL);
+	      if (logical == V_TRUE)
+		{
+		  break;
+		}
+	      if (logical == V_ERROR)
+		{
+		  ASSERT_ERROR_AND_SET (error_code);
+		  sc = S_ERROR;
+		  return error_code;
+		}
 	    }
-	  if (logical == V_ERROR)
-	    {
-	      ASSERT_ERROR_AND_SET (error_code);
-	      sc = S_ERROR;
-	      return error_code;
-	    }
+	}
+      catch (const std::bad_alloc &)
+	{
+	  sc = S_ERROR;
+	  return cubmem::ensure_out_of_memory_error ();
 	}
 
       sc = S_SUCCESS;
@@ -367,7 +396,8 @@ namespace cubscan
       cursor_arg.m_input_doc.clear ();
 
       // extract input document
-      error_code = db_json_extract_document_from_path (&document, node.m_path, cursor_arg.m_input_doc);
+      error_code = db_json_extract_document_from_path (&document,
+		   db_json_string (db_json_container_heap_id (), node.m_path), cursor_arg.m_input_doc);
       if (error_code != NO_ERROR)
 	{
 	  ASSERT_ERROR ();

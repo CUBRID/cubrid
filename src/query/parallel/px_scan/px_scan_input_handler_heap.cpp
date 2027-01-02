@@ -74,7 +74,7 @@ namespace parallel_scan
       {
 	/* the page bitmap the scan's open took after the statement's snapshot (scan_heap_scan_page_list ()), split
 	 * among the workers again at every open and rewind */
-	m_splited_ftab_set = ftab_set::split (page_list, parallelism);
+	m_splited_ftab_set = ftab_set::split (page_list, parallelism, cubmem::heap_id (m_heap_id));
 	m_splited_ftab_set_idx.store (0);
 	return NO_ERROR;
       }

@@ -55,6 +55,8 @@ namespace cubthread
   {
       // forward definition for nested core class
       friend class manager;
+      template <typename T, typename... Args>
+      friend T *cubmem::alloc_new (HL_HEAPID heap_id, Args &&... args);
 
     public:
       using worker = worker_pool::core::worker;
@@ -136,13 +138,13 @@ namespace cubthread
       // check_progress () and runtime parameter updates share controller state and always lock in pool-to-core order.
       std::mutex m_progress_mutex;
       std::chrono::steady_clock::time_point m_next_progress_check;
-      std::vector<progress_tracker> m_progress_trackers;
-      std::vector<std::size_t> m_stall_expansion_requests;
-      std::vector<std::size_t> m_queue_expansion_requests;
-      std::vector<std::size_t> m_worker_expansion_requests;
-      std::vector<std::size_t> m_slot_shrink_requests;
-      std::vector<std::size_t> m_worker_shrink_requests;
-      std::vector<std::uint64_t> m_observed_completed_task_counts;
+      cubmem::vector<progress_tracker> m_progress_trackers;
+      cubmem::vector<std::size_t> m_stall_expansion_requests;
+      cubmem::vector<std::size_t> m_queue_expansion_requests;
+      cubmem::vector<std::size_t> m_worker_expansion_requests;
+      cubmem::vector<std::size_t> m_slot_shrink_requests;
+      cubmem::vector<std::size_t> m_worker_shrink_requests;
+      cubmem::vector<std::uint64_t> m_observed_completed_task_counts;
       std::size_t m_next_urgent_core;
       std::size_t m_next_progress_core;
       std::size_t m_next_queue_core;
@@ -317,6 +319,8 @@ namespace cubthread
   class worker_pool_elastic<Stats>::core_elastic final : public worker_pool_impl<Stats>::core_impl
   {
       friend class worker_pool_elastic;
+      template <typename T, typename... Args>
+      friend T *cubmem::alloc_new (HL_HEAPID heap_id, Args &&... args);
 
     public:
       // forward declaration
@@ -349,7 +353,7 @@ namespace cubthread
       bool has_queued_task (std::unique_lock<std::mutex> &ulock);
 
       bool stop_execution (void) override;
-      std::deque<wrapped_task> take_queued_tasks (void) override;
+      std::optional<wrapped_task> pop_queued_task (void) override;
 
       // concurrency slot interface
       void release_slot (unique_slot slot);
@@ -405,7 +409,7 @@ namespace cubthread
       void enqueue_task (wrapped_task &&task_ref, bool front = false);
       wrapped_task dequeue_task (void);
       bool try_dispatch_lock_owner (wrapped_task &task_ref, std::unique_lock<std::mutex> &ulock);
-      void dispatch_queued_lock_owners (std::deque<wrapped_task> &queue, std::unique_lock<std::mutex> &ulock);
+      void dispatch_queued_lock_owners (cubmem::deque<wrapped_task> &queue, std::unique_lock<std::mutex> &ulock);
       bool try_dispatch_queued_task (std::unique_lock<std::mutex> &ulock,
 				     worker_reservation_mode reservation_mode,
 				     bool *reserved_new_worker = nullptr);
@@ -423,7 +427,7 @@ namespace cubthread
       concurrency_slot_pool m_slots;
       // FIFO is preserved within each class, except that a lock owner may leave from the middle; progress-critical
       // continuations are always selected before regular work.
-      std::deque<wrapped_task> m_blocking_continuation_queue;
+      cubmem::deque<wrapped_task> m_blocking_continuation_queue { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
 
       // per core
       std::size_t m_max_concurrency;
@@ -589,13 +593,13 @@ namespace cubthread
     , m_max_regular_worker (max_worker)
     , m_max_lock_owner_worker (0)
     , m_next_progress_check (progress_tracker::clock::now () + PROGRESS_CHECK_INTERVAL)
-    , m_progress_trackers (core_count)
-    , m_stall_expansion_requests (core_count, 0)
-    , m_queue_expansion_requests (core_count, 0)
-    , m_worker_expansion_requests (core_count, 0)
-    , m_slot_shrink_requests (core_count, 0)
-    , m_worker_shrink_requests (core_count, 0)
-    , m_observed_completed_task_counts (core_count, 0)
+    , m_progress_trackers (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count)
+    , m_stall_expansion_requests (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_queue_expansion_requests (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_worker_expansion_requests (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_slot_shrink_requests (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_worker_shrink_requests (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
+    , m_observed_completed_task_counts (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR), core_count, 0)
     , m_next_urgent_core (0)
     , m_next_progress_core (0)
     , m_next_queue_core (0)
@@ -826,8 +830,9 @@ namespace cubthread
 	return;
       }
 
-    auto apply_requests = [this, core_count] (std::vector<std::size_t> &requests, std::size_t next_core,
-			  std::size_t adjustment_limit, auto &&adjust) -> std::size_t
+    auto apply_requests = [this, core_count] (
+				  cubmem::vector<std::size_t> &requests, std::size_t next_core,
+				  std::size_t adjustment_limit, auto &&adjust) -> std::size_t
     {
       std::size_t adjustment_count = 0;
       bool made_adjustment = true;
@@ -1019,10 +1024,15 @@ namespace cubthread
   std::unique_ptr<typename worker_pool::core>
   worker_pool_elastic<Stats>::allocate_core (bool pool_threads)
   {
-    return std::unique_ptr<worker_pool::core> (
-		   new core_elastic (pool_threads, m_current_worker, m_current_regular_worker,
-				     m_current_lock_owner_worker, m_max_worker, m_max_regular_worker,
-				     m_max_lock_owner_worker));
+    core_elastic *core_p = cubmem::alloc_new<core_elastic> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR),
+			   pool_threads, m_current_worker, m_current_regular_worker,
+			   m_current_lock_owner_worker, m_max_worker, m_max_regular_worker,
+			   m_max_lock_owner_worker);
+    if (core_p == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+    return std::unique_ptr<worker_pool::core> (core_p);
   }
 
   //////////////////////////////////////////////////////////////////////////
@@ -1255,9 +1265,16 @@ namespace cubthread
     // blocking continuations are kept in their own FIFO. the capacity granted by their admission is therefore
     // consumed by a continuation itself, rather than by unrelated regular work that may block its caller.
     enqueue_task (std::move (task_ref));
-    if (!try_dispatch_queued_task (ulock, worker_reservation_mode::normal) && needs_worker_at_once_unlocked ())
+    try
       {
-	(void) try_expand_for_queued_task (ulock);
+	if (!try_dispatch_queued_task (ulock, worker_reservation_mode::normal) && needs_worker_at_once_unlocked ())
+	  {
+	    (void) try_expand_for_queued_task (ulock);
+	  }
+      }
+    catch (const std::bad_alloc &)
+      {
+	// task_ref is already queued; leave it for another dispatcher instead of letting callers retire it again
       }
   }
 
@@ -1338,20 +1355,24 @@ namespace cubthread
   }
 
   template <stats_t Stats>
-  std::deque<typename worker_pool_elastic<Stats>::wrapped_task>
-  worker_pool_elastic<Stats>::core_elastic::take_queued_tasks (void)
+  std::optional<typename worker_pool_elastic<Stats>::wrapped_task>
+  worker_pool_elastic<Stats>::core_elastic::pop_queued_task (void)
   {
-    std::deque<wrapped_task> queued_tasks;
-
     std::lock_guard<std::mutex> lock (this->m_core_mutex);
 
-    queued_tasks.swap (m_blocking_continuation_queue);
-    while (!this->m_task_queue.empty ())
+    if (!m_blocking_continuation_queue.empty ())
       {
-	queued_tasks.push_back (std::move (this->m_task_queue.front ()));
-	this->m_task_queue.pop_front ();
+	wrapped_task queued_task = std::move (m_blocking_continuation_queue.front ());
+	m_blocking_continuation_queue.pop_front ();
+	return std::optional<wrapped_task> (std::in_place, std::move (queued_task));
       }
-    return queued_tasks;
+    if (!this->m_task_queue.empty ())
+      {
+	wrapped_task queued_task = std::move (this->m_task_queue.front ());
+	this->m_task_queue.pop_front ();
+	return std::optional<wrapped_task> (std::in_place, std::move (queued_task));
+      }
+    return std::nullopt;
   }
 
   template <stats_t Stats>
@@ -1509,7 +1530,21 @@ namespace cubthread
   std::unique_ptr<typename worker_pool::core::worker>
   worker_pool_elastic<Stats>::core_elastic::allocate_worker ()
   {
-    return std::unique_ptr<worker> (new worker_elastic ());
+    void *p = (alignof (worker_elastic) > 16U)
+	      ? shmem_heap_alloc_aligned_unlimited (SHMEM_ID_THREAD_MGR, alignof (worker_elastic),
+		  sizeof (worker_elastic))
+	      : shmem_heap_alloc_unlimited (SHMEM_ID_THREAD_MGR, sizeof (worker_elastic));
+    worker_elastic *w = nullptr;
+    try
+      {
+	w = p ? ::new (p) worker_elastic () : nullptr;
+      }
+    catch (...)
+      {
+	shmem_heap_free (p);
+	throw;
+      }
+    return std::unique_ptr<worker> (w);
   }
 
   template <stats_t Stats>
@@ -1599,7 +1634,12 @@ namespace cubthread
   typename worker_pool_elastic<Stats>::core_elastic::worker_elastic *
   worker_pool_elastic<Stats>::core_elastic::make_worker (bool blocking_continuation_only, bool for_lock_owner)
   {
-    this->m_workers.push_back (this->allocate_worker ());
+    auto w = this->allocate_worker ();
+    if (w == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+    this->m_workers.push_back (std::move (w));
     worker_elastic *worker_p = static_cast<worker_elastic *> (this->m_workers.back ().get ());
     worker_p->set_parent_core (*this);
     worker_p->m_blocking_continuation_only = blocking_continuation_only;
@@ -1812,7 +1852,24 @@ namespace cubthread
     if (!worker_p && reserve_available_worker (admission, reservation_mode))
       {
 	// create a worker when none is available
-	worker_p = make_worker (admission == task_admission::blocking_continuation, false);
+	try
+	  {
+	    worker_p = make_worker (admission == task_admission::blocking_continuation, false);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    --m_reserved_worker_count;
+	    if (admission == task_admission::blocking_continuation)
+	      {
+		--m_blocking_continuation_worker_count;
+	      }
+	    else if (admission == task_admission::regular)
+	      {
+		m_current_regular_worker.fetch_sub (1);
+	      }
+	    m_current_worker.fetch_sub (1);
+	    return nullptr;
+	  }
 	if (reserved_new_worker != nullptr)
 	  {
 	    *reserved_new_worker = true;
@@ -1917,8 +1974,9 @@ namespace cubthread
   void
   worker_pool_elastic<Stats>::core_elastic::enqueue_task (wrapped_task &&task_ref, bool front)
   {
-    std::deque<wrapped_task> &queue = task_ref.get_admission () == task_admission::blocking_continuation
-				      ? m_blocking_continuation_queue : this->m_task_queue;
+    cubmem::deque<wrapped_task> &queue = task_ref.get_admission ()
+					 == task_admission::blocking_continuation
+					 ? m_blocking_continuation_queue : this->m_task_queue;
 
     if (front)
       {
@@ -1936,8 +1994,9 @@ namespace cubthread
   {
     assert (has_queued_task_unlocked ());
 
-    std::deque<wrapped_task> &queue = m_blocking_continuation_queue.empty () ? this->m_task_queue
-				      : m_blocking_continuation_queue;
+    cubmem::deque<wrapped_task> &queue =
+	    m_blocking_continuation_queue.empty () ? this->m_task_queue
+	    : m_blocking_continuation_queue;
     wrapped_task task_ref = std::move (queue.front ());
     queue.pop_front ();
     return task_ref;
@@ -2061,7 +2120,17 @@ namespace cubthread
 			       &reserved_new_worker);
     if (worker_p == nullptr && reserve_lock_owner_worker ())
       {
-	worker_p = make_worker (true, true);
+	try
+	  {
+	    worker_p = make_worker (true, true);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    --m_reserved_worker_count;
+	    --m_blocking_continuation_worker_count;
+	    m_current_lock_owner_worker.fetch_sub (1);
+	    return false;
+	  }
       }
     if (worker_p == nullptr)
       {
@@ -2072,6 +2141,20 @@ namespace cubthread
     if (!slot)
       {
 	slot = m_slots.acquire_temporary_slot (ulock);
+      }
+    if (!slot)
+      {
+	if (worker_p->m_blocking_continuation_only)
+	  {
+	    bool has_thread = request_worker_retirement (worker_p);
+	    assert (!has_thread);
+	    erase_worker (worker_p, ulock);
+	  }
+	else
+	  {
+	    this->m_available_workers.push_back (worker_p);
+	  }
+	return false;
       }
 
     if (try_execute_task_with_slot (worker_p, std::move (task_ref), std::move (slot), ulock)
@@ -2088,8 +2171,9 @@ namespace cubthread
   // order.
   template <stats_t Stats>
   void
-  worker_pool_elastic<Stats>::core_elastic::dispatch_queued_lock_owners (std::deque<wrapped_task> &queue,
-      std::unique_lock<std::mutex> &ulock)
+  worker_pool_elastic<Stats>::core_elastic::dispatch_queued_lock_owners (
+	  cubmem::deque<wrapped_task> &queue,
+	  std::unique_lock<std::mutex> &ulock)
   {
     bool can_start = std::any_of (queue.begin (), queue.end (), [] (const wrapped_task &task_ref)
     {

@@ -805,6 +805,7 @@ typedef enum
   MEMMON_MSG_CANNOT_USE_DISABLE_FORCE_WITH_OTHER_OPTION = 5,
   MEMMON_MSG_MEMORY_MONITOR_IS_DISABLED = 6,
   MEMMON_MSG_NOT_SUPPORTED_OS = 7,
+  MEMMON_MSG_BUSY = 8,
   MEMMON_MSG_USAGE = 60
 } MSGCAT_MEMMON_MSG;
 
@@ -1937,6 +1938,10 @@ typedef struct _ha_config
 #define MEMMON_DISABLE_FORCE_L      "disable-force"
 #define MEMMON_DBA_PASSWORD_S       'p'
 #define MEMMON_DBA_PASSWORD_L       "dba-password"
+#define MEMMON_TOP_S                'n'
+#define MEMMON_TOP_L                "top"
+#define MEMMON_BYTES_S              'b'
+#define MEMMON_BYTES_L              "bytes"
 
 /* upgradedb option list */
 #define UPGRADE_CHECK_S                         14200

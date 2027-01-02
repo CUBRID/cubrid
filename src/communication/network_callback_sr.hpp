@@ -26,6 +26,7 @@
 #include "thread_compat.hpp"
 #include "mem_block.hpp" /* cubmem::block */
 #include "packer.hpp" /* packing_packer */
+#include "scope_exit.hpp"
 
 //////////////////////////////////////////////////////////////////////////
 // Packing data
@@ -43,7 +44,7 @@ template <typename ... Args>
 cubmem::block pack_data_block (Args &&... args)
 {
   packing_packer packer;
-  cubmem::extensible_block eb;
+  cubmem::extensible_block eb (cubmem::PL_SERVER_BLOCK_ALLOCATOR);
   packer.set_buffer_and_pack_all (eb, std::forward<Args> (args)...);
   cubmem::block b (packer.get_current_size(), eb.release_ptr());
   return b;
@@ -85,12 +86,16 @@ int xs_callback_send_and_receive (cubthread::entry *thread_p, const xs_callback_
   int error_code;
 
   xs_callback_begin_wait (thread_p);
+  /* func can throw when it gets no memory */
+  auto end_wait = make_scope_exit ([thread_p] ()
+  {
+    xs_callback_end_wait (thread_p);
+  });
   error_code = xs_callback_send (thread_p, b);
   if (error_code == NO_ERROR)
     {
       error_code = xs_callback_receive (thread_p, func);
     }
-  xs_callback_end_wait (thread_p);
 
   return error_code;
 }

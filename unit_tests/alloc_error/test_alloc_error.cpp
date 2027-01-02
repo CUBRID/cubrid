@@ -45,7 +45,7 @@
 #include <string>
 #include <vector>
 
-/* the test's own er_set (): it records the last call instead of reporting it */
+/* the test's own er_set () and er_errid (): they record the last call instead of reporting it */
 namespace
 {
   struct er_set_call
@@ -84,6 +84,12 @@ er_set (int severity, const char *file_name, const int line_no, int err_id, int 
       last_er_set.size = va_arg (ap, size_t);
       va_end (ap);
     }
+}
+
+extern "C" int
+er_errid (void)
+{
+  return last_er_set.err_id;
 }
 
 namespace

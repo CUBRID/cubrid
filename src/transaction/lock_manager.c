@@ -78,6 +78,9 @@
 #include "xasl.h"
 
 #include <array>
+#include "memory_segment.h"
+#include "work_memory.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -168,7 +171,7 @@ struct lk_config
         { \
           if (wait_for == wait_for_buf) \
             { \
-              t = (int *) malloc (sizeof (int) * max_waits * 2); \
+              t = (int *) shmem_heap_alloc_unlimited (SHMEM_ID_LOCK_TABLE, sizeof (int) * max_waits * 2); \
               if (t != NULL) \
                 { \
                   memcpy (t, wait_for, sizeof (int) * max_waits); \
@@ -176,7 +179,7 @@ struct lk_config
             } \
           else \
             { \
-              t = (int *) realloc (wait_for, sizeof (int) * max_waits * 2); \
+              t = (int *) shmem_heap_realloc_unlimited (SHMEM_ID_LOCK_TABLE, wait_for, sizeof (int) * max_waits * 2); \
             } \
           if (t != NULL) \
             { \
@@ -315,6 +318,7 @@ struct lk_WFG_node
   int tran_edge_seq_num;
   bool checked_by_deadlock_detector;
   bool DL_victim;
+  bool is_waiting;
   int holder_waits;		/* waits behind this transaction as a lock holder, counted by the last detection */
 };
 
@@ -867,6 +871,7 @@ static void lock_deadlock_detect_daemon_destroy ();
 // *INDENT-ON*
 
 /* object lock entry */
+static void lock_set_no_entry_error (void);
 static void *lock_alloc_entry (void);
 static int lock_dealloc_entry (void *res);
 static int lock_init_entry (void *res);
@@ -991,16 +996,55 @@ lock_create_mvccid_search_key (MVCCID mvccid)
   return search_key;
 }
 
+/* lock_get_new_entry () gave no entry. A refusal by shared_memory_limit keeps its error, which names the limit. */
+static void
+lock_set_no_entry_error (void)
+{
+  if (!shmem_was_refused ())
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+    }
+}
+
+/* the next call of lock_alloc_entry () ends the block that lf_freelist_alloc_block () makes */
+static thread_local bool tl_Lock_entry_block_ends = false;
+
 static void *
 lock_alloc_entry (void)
 {
-  return malloc (sizeof (LK_ENTRY));
+  if (tl_Lock_entry_block_ends)
+    {
+      tl_Lock_entry_block_ends = false;
+      return NULL;
+    }
+
+  /* a DBA that comes to look needs a few locks. One that wants many is refused as any other user: it would keep the
+   * emergency slot from the first, and the entries that it brings never leave the lock table. */
+  const size_t MAX_LOCKS_OF_LOOKING_DBA = 256;
+  THREAD_ENTRY *thread_p = thread_get_thread_entry_info ();
+  int tran_index = (thread_p != NULL) ? thread_p->tran_index : NULL_TRAN_INDEX;
+  bool dba_may_take = false;
+
+  /* only for a DBA: for the others, a try that cannot help would push out plans */
+  if (tran_index > LOG_SYSTEM_TRAN_INDEX && tran_index < lk_Gl.num_tran_indices && thread_p->conn_entry != NULL
+      && __atomic_load_n (&thread_p->conn_entry->is_dba_admin, __ATOMIC_ACQUIRE))
+    {
+      const LK_TRAN_LOCK *tran_lock = &lk_Gl.tran_lock_table[tran_index];
+      size_t n_locks = (size_t) (tran_lock->inst_hold_count + tran_lock->class_hold_count);
+      dba_may_take = n_locks < MAX_LOCKS_OF_LOOKING_DBA;
+    }
+
+  void *entry = shmem_heap_alloc_limited_keep_room (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY), dba_may_take);
+  /* One entry a time for a DBA under a limit, not a block of a thousand: when the DBA has ended, others take up the
+   * entries, and after some tens of connections the room would be gone. */
+  tl_Lock_entry_block_ends = entry != NULL && dba_may_take && shmem_is_hard_limit ();
+  return entry;
 }
 
 static int
 lock_dealloc_entry (void *res)
 {
-  free (res);
+  shmem_free (res);
   return NO_ERROR;
 }
 
@@ -1053,7 +1097,8 @@ lk_res::~lk_res ()
 static void *
 lock_alloc_resource (void)
 {
-  LK_RES *res_ptr = (LK_RES *) malloc (sizeof (LK_RES));
+  /* Legacy lf_hash only (new_lfhash uses lockfree::freelist); row locks are refused at lock_alloc_entry (). */
+  LK_RES *res_ptr = (LK_RES *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, sizeof (LK_RES));
   if (res_ptr != NULL)
     {
       placement_new (res_ptr);
@@ -1068,7 +1113,7 @@ lock_dealloc_resource (void *res)
   if (res_ptr != NULL)
     {
       res_ptr->~lk_res ();
-      free (res_ptr);
+      shmem_free (res_ptr);
       return NO_ERROR;
     }
   else
@@ -1385,7 +1430,7 @@ lock_reset_transient_state (LK_TRAN_LOCK * tran_lock)
   tran_lock->transient.overlap_count = 0;
   if (tran_lock->transient.overlap != NULL)
     {
-      free_and_init (tran_lock->transient.overlap);
+      shmem_free_and_init (tran_lock->transient.overlap);
       tran_lock->transient.overlap_size = 0;
     }
 }
@@ -1406,7 +1451,8 @@ lock_initialize_tran_lock_table (void)
 
   /* allocate memory space for transaction lock table */
   lk_Gl.num_tran_indices = MAX_NTRAN_INDICES;
-  lk_Gl.tran_lock_table = (LK_TRAN_LOCK *) malloc (SIZEOF_LK_TRAN_LOCK * lk_Gl.num_tran_indices);
+  lk_Gl.tran_lock_table =
+    (LK_TRAN_LOCK *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_TRAN_LOCK * lk_Gl.num_tran_indices);
   if (lk_Gl.tran_lock_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1451,14 +1497,14 @@ lock_initialize_tran_lock_slot (LK_TRAN_LOCK * tran_lock, int tran_index)
 
   for (j = 0; j < lk_Gl.config.tran_local_pool_max_size; j++)
     {
-      entry = (LK_ENTRY *) malloc (sizeof (LK_ENTRY));
+      entry = (LK_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, sizeof (LK_ENTRY));
       if (entry == NULL)
 	{
 	  while (pool != NULL)
 	    {
 	      entry = pool;
 	      pool = pool->next;
-	      free_and_init (entry);
+	      shmem_free_and_init (entry);
 	    }
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (sizeof (LK_ENTRY)));
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1536,7 +1582,7 @@ lock_expand_tran_lock_slots (int total_indices)
   int i;			/* loop variable */
   int error_code;
 
-  new_table = (LK_TRAN_LOCK *) malloc (SIZEOF_LK_TRAN_LOCK * total_indices);
+  new_table = (LK_TRAN_LOCK *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_TRAN_LOCK * total_indices);
   if (new_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1548,7 +1594,7 @@ lock_expand_tran_lock_slots (int total_indices)
     {
       lock_move_tran_lock_slot (&new_table[i], &lk_Gl.tran_lock_table[i], i);
     }
-  free_and_init (lk_Gl.tran_lock_table);
+  shmem_free_and_init (lk_Gl.tran_lock_table);
   lk_Gl.tran_lock_table = new_table;
 
   for (i = lk_Gl.init_state.tran_lock_table_initialized_count; i < total_indices; i++)
@@ -1574,13 +1620,17 @@ static LK_CONFIG
 lock_make_default_config (void)
 {
   static const int DEFAULT_TRAN_LOCAL_POOL_MAX_SIZE = 10;
+  /* At a full shared_memory_limit a user gets no new entry. A login with a small statement takes 8 to 10, a look of the
+   * DBA at the catalog 13, at four views 32: they must not depend on what a transaction with many locks leaves. */
+  static const int TRAN_LOCAL_POOL_MAX_SIZE_AT_LIMIT = 32;
   LK_CONFIG config
   {
   };
 
   /* Transaction lock table sizing. */
   config.num_trans = MAX_NTRANS;
-  config.tran_local_pool_max_size = DEFAULT_TRAN_LOCAL_POOL_MAX_SIZE;
+  config.tran_local_pool_max_size =
+    workmem_has_shared_limit ()? TRAN_LOCAL_POOL_MAX_SIZE_AT_LIMIT : DEFAULT_TRAN_LOCAL_POOL_MAX_SIZE;
 
   /* Object lock hash table/freelist sizing. */
   config.initial_object_locks = 10000;
@@ -1630,6 +1680,7 @@ lock_make_runtime_config (void)
   const char *env_value;
 
   /* Derived sizing. */
+  runtime_config.mid_twfg_edge_count = MAX (1000, 4 * MAX_NTRAN_INDICES);
   runtime_config.max_twfg_edge_count = runtime_config.num_trans * MAX_NTRAN_INDICES;
   runtime_config.object_res_block_size =
     (int) MAX ((runtime_config.initial_object_locks * runtime_config.object_res_ratio) /
@@ -1731,7 +1782,8 @@ lock_initialize_deadlock_detection (void)
   gettimeofday (&lk_Gl.last_deadlock_run, NULL);
 
   /* allocate transaction WFG node table */
-  lk_Gl.TWFG_node = (LK_WFG_NODE *) malloc (SIZEOF_LK_WFG_NODE * lk_Gl.num_tran_indices);
+  lk_Gl.TWFG_node =
+    (LK_WFG_NODE *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_WFG_NODE * lk_Gl.num_tran_indices);
   if (lk_Gl.TWFG_node == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1747,22 +1799,25 @@ lock_initialize_deadlock_detection (void)
       lk_Gl.TWFG_node[i].holder_waits = 0;
     }
 
-  lk_Gl.TWFG_edge_storage = (LK_WFG_EDGE *) malloc (SIZEOF_LK_WFG_EDGE * lk_Gl.config.mid_twfg_edge_count);
+  lk_Gl.TWFG_edge_storage =
+    (LK_WFG_EDGE *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_WFG_EDGE * lk_Gl.config.mid_twfg_edge_count);
   if (lk_Gl.TWFG_edge_storage == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      (size_t) (SIZEOF_LK_WFG_EDGE * lk_Gl.config.mid_twfg_edge_count));
-      free_and_init (lk_Gl.TWFG_node);
+      shmem_free_and_init (lk_Gl.TWFG_node);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
-  lk_Gl.victims = (LK_DEADLOCK_VICTIM *) malloc (SIZEOF_LK_DEADLOCK_VICTIM * lk_Gl.config.max_deadlock_victims);
+  lk_Gl.victims =
+    (LK_DEADLOCK_VICTIM *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE,
+						  SIZEOF_LK_DEADLOCK_VICTIM * lk_Gl.config.max_deadlock_victims);
   if (lk_Gl.victims == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      (size_t) (SIZEOF_LK_DEADLOCK_VICTIM * lk_Gl.config.max_deadlock_victims));
-      free_and_init (lk_Gl.TWFG_edge_storage);
-      free_and_init (lk_Gl.TWFG_node);
+      shmem_free_and_init (lk_Gl.TWFG_edge_storage);
+      shmem_free_and_init (lk_Gl.TWFG_node);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
   memset (lk_Gl.victims, 0, SIZEOF_LK_DEADLOCK_VICTIM * lk_Gl.config.max_deadlock_victims);
@@ -1800,7 +1855,8 @@ lock_expand_twfg_node (int total_indices)
   LK_WFG_NODE *new_node;	/* grown node table */
   int i;			/* loop variable */
 
-  new_node = (LK_WFG_NODE *) realloc (lk_Gl.TWFG_node, SIZEOF_LK_WFG_NODE * total_indices);
+  new_node =
+    (LK_WFG_NODE *) shmem_realloc_unlimited (SHMEM_ID_LOCK_TABLE, lk_Gl.TWFG_node, SIZEOF_LK_WFG_NODE * total_indices);
   if (new_node == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2359,7 +2415,7 @@ lock_add_non2pl_lock (THREAD_ENTRY * thread_p, LK_RES * res_ptr, int tran_index,
 	}
       else
 	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+	  lock_set_no_entry_error ();
 	}
     }
   return non2pl;		/* it might be NULL */
@@ -2715,7 +2771,7 @@ lock_describe_resource (THREAD_ENTRY * thread_p, const LK_RES * res_ptr, const L
 
   if (is_classname_alloced)
     {
-      free_and_init (classname);
+      shmem_free_and_init (classname);
     }
 
   return true;
@@ -2756,7 +2812,7 @@ lock_describe_instance (THREAD_ENTRY * thread_p, const OID * oid, const OID * cl
     }
   snprintf (desc, desc_size, lock_res_desc_format (MSGCAT_LK_RES_DESC_INSTANCE), oid->volid, oid->pageid,
 	    oid->slotid, classname);
-  free_and_init (classname);
+  shmem_free_and_init (classname);
 }
 
 /*
@@ -2956,7 +3012,7 @@ lock_set_error_for_timeout (THREAD_ENTRY * thread_p, LK_ENTRY * entry_ptr)
 	}
     }
 
-  if (nwaits == 0 || (waitfor_client_users = (char *) malloc (unit_size * nwaits)) == NULL)
+  if (nwaits == 0 || (waitfor_client_users = (char *) db_private_alloc (thread_p, unit_size * nwaits)) == NULL)
     {
       waitfor_client_users = waitfor_client_users_default;
     }
@@ -2976,7 +3032,7 @@ set_error:
 
   if (wait_for != wait_for_buf)
     {
-      free_and_init (wait_for);
+      shmem_free_and_init (wait_for);
     }
 
   if (free_mutex_flag)
@@ -3008,7 +3064,7 @@ set_error:
 
   if (waitfor_client_users && waitfor_client_users != waitfor_client_users_default)
     {
-      free_and_init (waitfor_client_users);
+      db_private_free_and_init (thread_p, waitfor_client_users);
     }
 
   if (isdeadlock_timeout == false)
@@ -4869,8 +4925,13 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	  (void) lk_Gl.m_obj_hash_table.find_or_insert (thread_p, search_key, res_ptr);
 	  if (res_ptr == NULL)
 	    {
-	      assert (false);
-	      return ER_FAILED;
+	      if (er_errid () == NO_ERROR)
+		{
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock resource");
+		}
+	      ret_val = LK_NOTGRANTED_DUE_ERROR;
+	      state = LK_S_DONE;
+	      break;
 	    }
 	  /* Find or insert also locks the resource mutex. */
 	  is_res_mutex_locked = true;
@@ -4887,8 +4948,9 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	      if (entry_ptr == NULL)
 		{
 		  assert (is_res_mutex_locked);
-		  pthread_mutex_unlock (&res_ptr->res_mutex);
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+		  lock_set_no_entry_error ();
+		  /* nobody else has a lock on it */
+		  (void) lock_remove_resource (thread_p, res_ptr);
 		  ret_val = LK_NOTGRANTED_DUE_ERROR;
 		  state = LK_S_DONE;
 		  break;
@@ -4970,7 +5032,7 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	      if (entry_ptr == NULL)
 		{
 		  pthread_mutex_unlock (&res_ptr->res_mutex);
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+		  lock_set_no_entry_error ();
 
 		  ret_val = LK_NOTGRANTED_DUE_ERROR;
 		  state = LK_S_DONE;
@@ -5024,7 +5086,7 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 		      entry_ptr = lock_get_new_entry (tran_index, t_entry_ent, &lk_Gl.obj_free_entry_list);
 		      if (entry_ptr == NULL)
 			{
-			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+			  lock_set_no_entry_error ();
 			  ret_val = LK_NOTGRANTED_DUE_ERROR;
 			  state = LK_S_DONE;
 			  break;
@@ -5082,7 +5144,7 @@ lock_internal_perform_lock_object (THREAD_ENTRY * thread_p, int tran_index, LK_R
 	    {
 	      assert (is_res_mutex_locked);
 	      pthread_mutex_unlock (&res_ptr->res_mutex);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_ALLOC_RESOURCE, 1, "lock heap entry");
+	      lock_set_no_entry_error ();
 	      ret_val = LK_NOTGRANTED_DUE_ERROR;
 	      state = LK_S_DONE;
 	      break;
@@ -6203,7 +6265,6 @@ lock_add_WFG_edge (int from_tran_index, int to_tran_index, int holder_flag, INT6
   int prev, curr;
   int i;
   int alloc_idx;
-  char *temp_ptr;
 
   /* check if the transactions has been selected as victims */
   /* Note that the transactions might be old deadlock victims */
@@ -6279,16 +6340,19 @@ lock_add_WFG_edge (int from_tran_index, int to_tran_index, int holder_flag, INT6
 	}
       else if (lk_Gl.max_TWFG_edge == lk_Gl.config.mid_twfg_edge_count)
 	{
-	  temp_ptr = (char *) lk_Gl.TWFG_edge;
-	  lk_Gl.max_TWFG_edge = lk_Gl.config.max_twfg_edge_count;
-	  lk_Gl.TWFG_edge = (LK_WFG_EDGE *) malloc (SIZEOF_LK_WFG_EDGE * lk_Gl.max_TWFG_edge);
-	  if (lk_Gl.TWFG_edge == NULL)
+	  LK_WFG_EDGE *new_edge = (LK_WFG_EDGE *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE,
+									 SIZEOF_LK_WFG_EDGE *
+									 lk_Gl.config.max_twfg_edge_count);
+	  if (new_edge == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		      (size_t) (SIZEOF_LK_WFG_EDGE * lk_Gl.max_TWFG_edge));
-	      return ER_OUT_OF_VIRTUAL_MEMORY;	/* no method */
+		      (size_t) (SIZEOF_LK_WFG_EDGE * lk_Gl.config.max_twfg_edge_count));
+	      return ER_OUT_OF_VIRTUAL_MEMORY;	/* keep existing TWFG_edge intact */
 	    }
-	  (void) memcpy ((char *) lk_Gl.TWFG_edge, temp_ptr, (SIZEOF_LK_WFG_EDGE * lk_Gl.config.mid_twfg_edge_count));
+	  (void) memcpy ((char *) new_edge, (char *) lk_Gl.TWFG_edge,
+			 (SIZEOF_LK_WFG_EDGE * lk_Gl.config.mid_twfg_edge_count));
+	  lk_Gl.TWFG_edge = new_edge;
+	  lk_Gl.max_TWFG_edge = lk_Gl.config.max_twfg_edge_count;
 	  for (i = lk_Gl.config.mid_twfg_edge_count; i < lk_Gl.max_TWFG_edge; i++)
 	    {
 	      lk_Gl.TWFG_edge[i].to_tran_index = -1;
@@ -6552,7 +6616,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
   num_WFG_nodes = tot_WFG_nodes;
   if (num_WFG_nodes > 20)
     {
-      tran_index_set = (int *) malloc (sizeof (int) * num_WFG_nodes);
+      tran_index_set = (int *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, sizeof (int) * num_WFG_nodes);
       if (tran_index_set == NULL)
 	{
 	  num_WFG_nodes = 20;
@@ -6605,7 +6669,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
       num_tran_in_cycle++;
     }
 
-  cycle_info_string = (char *) malloc (unit_size * num_tran_in_cycle);
+  cycle_info_string = (char *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE, unit_size * num_tran_in_cycle);
 
   if (cycle_info_string != NULL)
     {
@@ -6631,7 +6695,7 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 
   if (cycle_info_string != NULL)
     {
-      free_and_init (cycle_info_string);
+      shmem_free_and_init (cycle_info_string);
     }
 
   for (v = s; v != t;)
@@ -6752,7 +6816,9 @@ lock_select_deadlock_victim (THREAD_ENTRY * thread_p, int s, int t)
 	}
 
       log_num_entries = 0;
-      log_entries = (LK_DEADLOCK_LOG_ENTRY *) malloc (sizeof (LK_DEADLOCK_LOG_ENTRY) * log_max_entries);
+      log_entries =
+	(LK_DEADLOCK_LOG_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_LOCK_TABLE,
+							 sizeof (LK_DEADLOCK_LOG_ENTRY) * log_max_entries);
 
       if (log_entries != NULL)
 	{
@@ -7024,7 +7090,7 @@ lock_dump_resource (THREAD_ENTRY * thread_p, FILE * outfp, LK_RES * res_ptr)
 	    {
 	      fprintf (outfp, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOCK, MSGCAT_LK_RES_CLASS_TYPE),
 		       classname);
-	      free_and_init (classname);
+	      shmem_free_and_init (classname);
 	    }
 	}
       break;
@@ -7061,7 +7127,7 @@ lock_dump_resource (THREAD_ENTRY * thread_p, FILE * outfp, LK_RES * res_ptr)
 	      fprintf (outfp, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOCK, MSGCAT_LK_RES_INSTANCE_TYPE),
 		       res_ptr->key.class_oid.volid, res_ptr->key.class_oid.pageid, res_ptr->key.class_oid.slotid,
 		       classname);
-	      free_and_init (classname);
+	      shmem_free_and_init (classname);
 	    }
 
 	  /* Dump MVCC info */
@@ -7446,20 +7512,20 @@ lock_finalize_tran_lock_table (void)
 	  (&tran_lock->group)->~lock_group ();
 	  if (tran_lock->transient.outer_total != NULL)
 	    {
-	      free_and_init (tran_lock->transient.outer_total);
+	      shmem_free_and_init (tran_lock->transient.outer_total);
 	    }
 	  if (tran_lock->transient.overlap != NULL)
 	    {
-	      free_and_init (tran_lock->transient.overlap);
+	      shmem_free_and_init (tran_lock->transient.overlap);
 	    }
 	  while (tran_lock->lk_entry_pool != NULL)
 	    {
 	      LK_ENTRY *entry = tran_lock->lk_entry_pool;
 	      tran_lock->lk_entry_pool = tran_lock->lk_entry_pool->next;
-	      free (entry);
+	      shmem_free (entry);
 	    }
 	}
-      free_and_init (lk_Gl.tran_lock_table);
+      shmem_free_and_init (lk_Gl.tran_lock_table);
     }
   lk_Gl.init_state.tran_lock_table_initialized = false;
   lk_Gl.init_state.tran_lock_table_initialized_count = 0;
@@ -7485,11 +7551,11 @@ lock_finalize_deadlock_detection (void)
 {
   if (lk_Gl.victims != NULL)
     {
-      free_and_init (lk_Gl.victims);
+      shmem_free_and_init (lk_Gl.victims);
     }
   if (lk_Gl.TWFG_edge != NULL && lk_Gl.TWFG_edge != lk_Gl.TWFG_edge_storage)
     {
-      free_and_init (lk_Gl.TWFG_edge);
+      shmem_free_and_init (lk_Gl.TWFG_edge);
     }
   else
     {
@@ -7497,12 +7563,12 @@ lock_finalize_deadlock_detection (void)
     }
   if (lk_Gl.TWFG_edge_storage != NULL)
     {
-      free_and_init (lk_Gl.TWFG_edge_storage);
+      shmem_free_and_init (lk_Gl.TWFG_edge_storage);
     }
   lk_Gl.TWFG_edge = NULL;
   if (lk_Gl.TWFG_node != NULL)
     {
-      free_and_init (lk_Gl.TWFG_node);
+      shmem_free_and_init (lk_Gl.TWFG_node);
     }
   if (lk_Gl.init_state.deadlock_detection_initialized)
     {
@@ -7599,7 +7665,7 @@ lock_deadlock_detect_daemon_init ()
   assert (lock_Deadlock_detect_daemon == NULL);
 
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (100));
-  cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (deadlock_detect_task_execute);
+  cubthread::entry_callable_task *daemon_task = shmem_new_unlimited (SHMEM_ID_LOCK_TABLE, cubthread::entry_callable_task, deadlock_detect_task_execute);
 
   // create deadlock detect daemon thread
   lock_Deadlock_detect_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "deadlock-detect");
@@ -8028,7 +8094,8 @@ lock_transient_scope_start (THREAD_ENTRY * thread_p)
   if (scope - 1 > tran_lock->transient.outer_size)
     {
       size = MAX (8, 2 * tran_lock->transient.outer_size);
-      grown = (int *) realloc (tran_lock->transient.outer_total, size * sizeof (int));
+      grown =
+	(int *) shmem_realloc_unlimited (SHMEM_ID_LOCK_TABLE, tran_lock->transient.outer_total, size * sizeof (int));
       if (grown == NULL)
 	{
 	  tran_lock->transient.uncounted_from = scope;
@@ -8251,7 +8318,9 @@ lock_count_transient (LK_TRAN_TRANSIENT * transient, LK_ENTRY * entry_ptr)
       if (transient->overlap_count == transient->overlap_size)
 	{
 	  size = MAX (8, 2 * transient->overlap_size);
-	  grown = (LK_TRANSIENT_OVERLAP *) realloc (transient->overlap, size * sizeof (LK_TRANSIENT_OVERLAP));
+	  grown =
+	    (LK_TRANSIENT_OVERLAP *) shmem_realloc_unlimited (SHMEM_ID_LOCK_TABLE, transient->overlap,
+							      size * sizeof (LK_TRANSIENT_OVERLAP));
 	  if (grown == NULL)
 	    {
 	      return;
@@ -11299,6 +11368,145 @@ lock_get_holder_waits (int tran_index)
  *
  *     Last, free WFG framework.
  */
+#if defined (SERVER_MODE)
+static uint64_t
+lock_splitmix64 (uint64_t * state)
+{
+  uint64_t z = (*state += 0x9e3779b97f4a7c15ULL);
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  return z ^ (z >> 31);
+}
+
+static void
+lock_degraded_sample_waiter (LK_RES * res_ptr, LK_ENTRY * w_entry, bool is_holder_waiter, uint64_t round)
+{
+  int w = w_entry->tran_index;
+  if (w <= 0 || w >= lk_Gl.num_tran_indices || lk_Gl.TWFG_node[w].first_edge != -1)
+    {
+      return;
+    }
+  uint64_t rng = (round * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t) (uint32_t) w * 0xbf58476d1ce4e5b9ULL);
+  LK_ENTRY *chosen = NULL;
+  bool chosen_holder = false;
+  uint64_t seen = 0ULL;
+
+  for (LK_ENTRY * t_entry = res_ptr->holder; t_entry != NULL; t_entry = t_entry->next)
+    {
+      int t = t_entry->tran_index;
+      if (t_entry == w_entry || t == w || t <= 0 || t >= lk_Gl.num_tran_indices || !lk_Gl.TWFG_node[t].is_waiting)
+	{
+	  continue;
+	}
+      LOCK_COMPATIBILITY c1 = lock_compat (w_entry->blocked_mode, t_entry->granted_mode);
+      LOCK_COMPATIBILITY c2 = lock_compat (w_entry->blocked_mode, t_entry->blocked_mode);
+      if (c1 == LOCK_COMPAT_NO || c2 == LOCK_COMPAT_NO)
+	{
+	  if ((lock_splitmix64 (&rng) % (seen + 1ULL)) == 0ULL)
+	    {
+	      chosen = t_entry;
+	      chosen_holder = true;
+	    }
+	  seen++;
+	}
+    }
+
+  if (!is_holder_waiter)
+    {
+      for (LK_ENTRY * t_entry = res_ptr->waiter; t_entry != NULL && t_entry != w_entry; t_entry = t_entry->next)
+	{
+	  int t = t_entry->tran_index;
+	  if (t == w || t <= 0 || t >= lk_Gl.num_tran_indices || !lk_Gl.TWFG_node[t].is_waiting)
+	    {
+	      continue;
+	    }
+	  if (lock_compat (w_entry->blocked_mode, t_entry->blocked_mode) == LOCK_COMPAT_NO)
+	    {
+	      if ((lock_splitmix64 (&rng) % (seen + 1ULL)) == 0ULL)
+		{
+		  chosen = t_entry;
+		  chosen_holder = false;
+		}
+	      seen++;
+	    }
+	}
+    }
+
+  if (chosen != NULL)
+    {
+      (void) lock_add_WFG_edge (w, chosen->tran_index, chosen_holder, w_entry->thrd_entry->lockwait_stime, chosen,
+				w_entry);
+    }
+}
+
+static void
+lock_build_degraded_WFG (THREAD_ENTRY * thread_p)
+{
+  static uint64_t dl_degraded_round = 0ULL;
+  uint64_t round = ++dl_degraded_round;
+
+  er_clear ();
+  for (int i = 1; i < lk_Gl.num_tran_indices; i++)
+    {
+      lk_Gl.TWFG_node[i].first_edge = -1;
+      lk_Gl.TWFG_node[i].is_waiting = false;
+      lk_Gl.TWFG_node[i].tran_edge_seq_num = 0;
+      lk_Gl.TWFG_node[i].checked_by_deadlock_detector = true;
+      lk_Gl.TWFG_node[i].holder_waits = 0;
+    }
+  for (int i = 0; i < lk_Gl.max_TWFG_edge; i++)
+    {
+      lk_Gl.TWFG_edge[i].to_tran_index = -1;
+      lk_Gl.TWFG_edge[i].next = (i + 1);
+    }
+  lk_Gl.TWFG_edge[lk_Gl.max_TWFG_edge - 1].next = -1;
+  lk_Gl.TWFG_free_edge_idx = 0;
+  lk_Gl.global_edge_seq_num = 0;
+
+  /* Pass A: mark waiting transactions (0 allocations). */
+  {
+    lk_hashmap_iterator it_a
+    {
+    thread_p, lk_Gl.m_obj_hash_table};
+    for (LK_RES * res_ptr = it_a.iterate (); res_ptr != NULL; res_ptr = it_a.iterate ())
+      {
+	for (LK_ENTRY * hi = res_ptr->holder; hi != NULL && hi->blocked_mode != NULL_LOCK; hi = hi->next)
+	  {
+	    if (hi->tran_index > 0 && hi->tran_index < lk_Gl.num_tran_indices)
+	      {
+		lk_Gl.TWFG_node[hi->tran_index].is_waiting = true;
+	      }
+	  }
+	for (LK_ENTRY * hj = res_ptr->waiter; hj != NULL; hj = hj->next)
+	  {
+	    if (hj->tran_index > 0 && hj->tran_index < lk_Gl.num_tran_indices)
+	      {
+		lk_Gl.TWFG_node[hj->tran_index].is_waiting = true;
+	      }
+	  }
+      }
+  }
+
+  /* Pass B: add at most 1 pseudo-random waiting edge per waiter (<= num_tran_indices <= mid_twfg_edge_count). */
+  {
+    lk_hashmap_iterator it_b
+    {
+    thread_p, lk_Gl.m_obj_hash_table};
+    for (LK_RES * res_ptr = it_b.iterate (); res_ptr != NULL; res_ptr = it_b.iterate ())
+      {
+	for (LK_ENTRY * hi = res_ptr->holder; hi != NULL && hi->blocked_mode != NULL_LOCK; hi = hi->next)
+	  {
+	    lock_degraded_sample_waiter (res_ptr, hi, true, round);
+	  }
+	for (LK_ENTRY * hj = res_ptr->waiter; hj != NULL; hj = hj->next)
+	  {
+	    lock_degraded_sample_waiter (res_ptr, hj, false, round);
+	  }
+      }
+  }
+}
+#endif /* SERVER_MODE */
+
 static void
 lock_detect_local_deadlock (THREAD_ENTRY * thread_p)
 {
@@ -11345,121 +11553,152 @@ lock_detect_local_deadlock (THREAD_ENTRY * thread_p)
   victim_count = 0;		/* used as index of victims array */
 
   /* hold the deadlock detection mutex */
+  bool wfg_overflow = false;
   rv = pthread_mutex_lock (&lk_Gl.DL_detection_mutex);
 
+  {
   // *INDENT-OFF*
   lk_hashmap_iterator iterator { thread_p, lk_Gl.m_obj_hash_table };
   // *INDENT-ON*
-  for (res_ptr = iterator.iterate (); res_ptr != NULL; res_ptr = iterator.iterate ())
-    {
-      /* holding resource mutex */
-      if (res_ptr->holder == NULL)
-	{
-	  for (hi = res_ptr->waiter; hi != NULL; hi = hi->next)
-	    {
-	      if (lock_entry_is_prequeued (hi))
-		{
-		  break;
-		}
-	    }
-	  if (res_ptr->waiter == NULL || hi != NULL)
-	    {
-	      /* no waiter; or the last holder left while an owner queued here is not asleep yet: it grants itself
-	       * (lock_ask_row_handoff ()) */
-	      continue;
-	    }
-	  else
-	    {
+    for (res_ptr = iterator.iterate (); res_ptr != NULL; res_ptr = iterator.iterate ())
+      {
+	/* holding resource mutex */
+	if (res_ptr->holder == NULL)
+	  {
+	    for (hi = res_ptr->waiter; hi != NULL; hi = hi->next)
+	      {
+		if (lock_entry_is_prequeued (hi))
+		  {
+		    break;
+		  }
+	      }
+	    if (res_ptr->waiter == NULL || hi != NULL)
+	      {
+		/* no waiter; or the last holder left while an owner queued here is not asleep yet: it grants itself
+		 * (lock_ask_row_handoff ()) */
+		continue;
+	      }
+	    else
+	      {
 #if defined(CUBRID_DEBUG)
-	      FILE *lk_fp;
-	      time_t cur_time;
-	      char time_val[CTIME_MAX];
+		FILE *lk_fp;
+		time_t cur_time;
+		char time_val[CTIME_MAX];
 
-	      lk_fp = fopen ("lock_waiter_only_info.log", "a");
-	      if (lk_fp != NULL)
-		{
-		  cur_time = time (NULL);
-		  (void) ctime_r (&cur_time, time_val);
-		  fprintf (lk_fp, "##########################################\n");
-		  fprintf (lk_fp, "# current time: %s\n", time_val);
-		  lock_dump_resource (lk_fp, res_ptr);
-		  fprintf (lk_fp, "##########################################\n");
-		  fclose (lk_fp);
-		}
+		lk_fp = fopen ("lock_waiter_only_info.log", "a");
+		if (lk_fp != NULL)
+		  {
+		    cur_time = time (NULL);
+		    (void) ctime_r (&cur_time, time_val);
+		    fprintf (lk_fp, "##########################################\n");
+		    fprintf (lk_fp, "# current time: %s\n", time_val);
+		    lock_dump_resource (lk_fp, res_ptr);
+		    fprintf (lk_fp, "##########################################\n");
+		    fclose (lk_fp);
+		  }
 #endif /* CUBRID_DEBUG */
-	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_LK_LOCK_WAITER_ONLY, 1, "lock_waiter_only_info.log");
+		er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_LK_LOCK_WAITER_ONLY, 1, "lock_waiter_only_info.log");
 
-	      if (res_ptr->total_holders_mode != NULL_LOCK)
-		{
-		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_TOTAL_HOLDERS_MODE, 1, res_ptr->total_holders_mode);
-		  res_ptr->total_holders_mode = NULL_LOCK;
-		}
-	      (void) lock_grant_blocked_waiter (thread_p, res_ptr);
-	    }
-	}
+		if (res_ptr->total_holders_mode != NULL_LOCK)
+		  {
+		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LK_TOTAL_HOLDERS_MODE, 1, res_ptr->total_holders_mode);
+		    res_ptr->total_holders_mode = NULL_LOCK;
+		  }
+		(void) lock_grant_blocked_waiter (thread_p, res_ptr);
+	      }
+	  }
 
-      /* among holders */
-      for (hi = res_ptr->holder; hi != NULL; hi = hi->next)
-	{
-	  if (hi->blocked_mode == NULL_LOCK)
-	    {
-	      break;
-	    }
-	  for (hj = hi->next; hj != NULL; hj = hj->next)
-	    {
-	      assert (hi->granted_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
-	      assert (hj->granted_mode >= NULL_LOCK && hj->blocked_mode >= NULL_LOCK);
+	/* among holders */
+	for (hi = res_ptr->holder; hi != NULL && !wfg_overflow; hi = hi->next)
+	  {
+	    if (hi->blocked_mode == NULL_LOCK)
+	      {
+		break;
+	      }
+	    for (hj = hi->next; hj != NULL && !wfg_overflow; hj = hj->next)
+	      {
+		assert (hi->granted_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
+		assert (hj->granted_mode >= NULL_LOCK && hj->blocked_mode >= NULL_LOCK);
 
-	      compat1 = lock_compat (hj->blocked_mode, hi->granted_mode);
-	      compat2 = lock_compat (hj->blocked_mode, hi->blocked_mode);
-	      if (compat1 == LOCK_COMPAT_NO || compat2 == LOCK_COMPAT_NO)
-		{
-		  (void) lock_add_WFG_edge (hj->tran_index, hi->tran_index, true, hj->thrd_entry->lockwait_stime, hi,
-					    hj);
-		}
+		compat1 = lock_compat (hj->blocked_mode, hi->granted_mode);
+		compat2 = lock_compat (hj->blocked_mode, hi->blocked_mode);
+		if (compat1 == LOCK_COMPAT_NO || compat2 == LOCK_COMPAT_NO)
+		  {
+		    if (lock_add_WFG_edge (hj->tran_index, hi->tran_index, true, hj->thrd_entry->lockwait_stime, hi,
+					   hj) != NO_ERROR)
+		      {
+			wfg_overflow = true;
+			break;
+		      }
+		  }
 
-	      compat1 = lock_compat (hi->blocked_mode, hj->granted_mode);
-	      if (compat1 == LOCK_COMPAT_NO)
-		{
-		  (void) lock_add_WFG_edge (hi->tran_index, hj->tran_index, true, hi->thrd_entry->lockwait_stime, hj,
-					    hi);
-		}
-	    }
-	}
+		compat1 = lock_compat (hi->blocked_mode, hj->granted_mode);
+		if (compat1 == LOCK_COMPAT_NO)
+		  {
+		    if (lock_add_WFG_edge (hi->tran_index, hj->tran_index, true, hi->thrd_entry->lockwait_stime, hj,
+					   hi) != NO_ERROR)
+		      {
+			wfg_overflow = true;
+			break;
+		      }
+		  }
+	      }
+	  }
 
-      /* from waiters in the waiter to holders */
-      for (hi = res_ptr->holder; hi != NULL; hi = hi->next)
-	{
-	  for (hj = res_ptr->waiter; hj != NULL; hj = hj->next)
-	    {
-	      assert (hi->granted_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
-	      assert (hj->granted_mode >= NULL_LOCK && hj->blocked_mode >= NULL_LOCK);
+	/* from waiters in the waiter to holders */
+	for (hi = res_ptr->holder; hi != NULL && !wfg_overflow; hi = hi->next)
+	  {
+	    for (hj = res_ptr->waiter; hj != NULL && !wfg_overflow; hj = hj->next)
+	      {
+		assert (hi->granted_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
+		assert (hj->granted_mode >= NULL_LOCK && hj->blocked_mode >= NULL_LOCK);
 
-	      compat1 = lock_compat (hj->blocked_mode, hi->granted_mode);
-	      compat2 = lock_compat (hj->blocked_mode, hi->blocked_mode);
-	      if (compat1 == LOCK_COMPAT_NO || compat2 == LOCK_COMPAT_NO)
-		{
-		  (void) lock_add_WFG_edge (hj->tran_index, hi->tran_index, true, hj->thrd_entry->lockwait_stime, hi,
-					    hj);
-		}
-	    }
-	}
+		compat1 = lock_compat (hj->blocked_mode, hi->granted_mode);
+		compat2 = lock_compat (hj->blocked_mode, hi->blocked_mode);
+		if (compat1 == LOCK_COMPAT_NO || compat2 == LOCK_COMPAT_NO)
+		  {
+		    if (lock_add_WFG_edge (hj->tran_index, hi->tran_index, true, hj->thrd_entry->lockwait_stime, hi,
+					   hj) != NO_ERROR)
+		      {
+			wfg_overflow = true;
+			break;
+		      }
+		  }
+	      }
+	  }
 
-      /* from waiters in the waiter to other waiters in the waiter */
-      for (hi = res_ptr->waiter; hi != NULL; hi = hi->next)
-	{
-	  for (hj = hi->next; hj != NULL; hj = hj->next)
-	    {
-	      assert (hj->blocked_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
+	/* from waiters in the waiter to other waiters in the waiter */
+	for (hi = res_ptr->waiter; hi != NULL && !wfg_overflow; hi = hi->next)
+	  {
+	    for (hj = hi->next; hj != NULL && !wfg_overflow; hj = hj->next)
+	      {
+		assert (hj->blocked_mode >= NULL_LOCK && hi->blocked_mode >= NULL_LOCK);
 
-	      compat1 = lock_compat (hj->blocked_mode, hi->blocked_mode);
-	      if (compat1 == LOCK_COMPAT_NO)
-		{
-		  (void) lock_add_WFG_edge (hj->tran_index, hi->tran_index, false, hj->thrd_entry->lockwait_stime, hi,
-					    hj);
-		}
-	    }
-	}
+		compat1 = lock_compat (hj->blocked_mode, hi->blocked_mode);
+		if (compat1 == LOCK_COMPAT_NO)
+		  {
+		    if (lock_add_WFG_edge (hj->tran_index, hi->tran_index, false, hj->thrd_entry->lockwait_stime, hi,
+					   hj) != NO_ERROR)
+		      {
+			wfg_overflow = true;
+			break;
+		      }
+		  }
+	      }
+	  }
+
+	if (wfg_overflow)
+	  {
+	    lk_Gl.m_obj_hash_table.unlock (thread_p, res_ptr);
+	    iterator.restart ();
+	    break;
+	  }
+      }
+  }
+
+  if (wfg_overflow)
+    {
+      lock_build_degraded_WFG (thread_p);
     }
 
   /* release DL detection mutex */
@@ -11587,7 +11826,7 @@ final_:
 
 	  if (ptr != NULL)
 	    {
-	      free (ptr);
+	      port_free_memstream (ptr);
 	    }
 	}
     }
@@ -11609,7 +11848,7 @@ final_:
 	  event_log_end (thread_p);
 	}
 
-      free_and_init (lk_Gl.victims[k].log_entries);
+      shmem_free_and_init (lk_Gl.victims[k].log_entries);
     }
 
   /* Now solve the deadlocks (cycles) by executing the cycle resolution function (e.g., aborting victim) */
@@ -11630,7 +11869,7 @@ final_:
   /* deallocate memory space used for deadlock detection */
   if (lk_Gl.TWFG_edge != lk_Gl.TWFG_edge_storage)
     {
-      free_and_init (lk_Gl.TWFG_edge);
+      shmem_free_and_init (lk_Gl.TWFG_edge);
     }
 
   if (victim_count == 0)
@@ -11764,7 +12003,7 @@ lock_copy_key_for_log (LK_RES_KEY * dest, const LK_RES_KEY * src)
  *     Note: This function must be called during the two phase commit
  *           protocol of a distributed transaction.
  */
-void
+int
 lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_LOCKS * acqlocks)
 {
 #if !defined (SERVER_MODE)
@@ -11774,6 +12013,7 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
       acqlocks->nlocks = 0;
       acqlocks->locks = NULL;
     }
+  return NO_ERROR;
 #else /* !SERVER_MODE */
   int tran_index;
   LK_TRAN_LOCK *tran_lock;
@@ -11810,15 +12050,23 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
 	  acqlocks->nlocks += 1;
 	}
 
+      if (acqlocks->nlocks == 0)
+	{
+	  acqlocks->locks = NULL;
+	  pthread_mutex_unlock (&tran_lock->hold_mutex);
+	  return NO_ERROR;
+	}
+
       /* allocate momory space for saving exclusive lock information */
-      acqlocks->locks = (LK_ACQ_LOCK *) malloc (SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks);
+      acqlocks->locks =
+	(LK_ACQ_LOCK *) shmem_alloc_limited (SHMEM_ID_LOCK_TABLE, SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks);
       if (acqlocks->locks == NULL)
 	{
+	  size_t req_bytes = SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks;
 	  pthread_mutex_unlock (&tran_lock->hold_mutex);
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-		  (size_t) (SIZEOF_LK_ACQ_LOCK * acqlocks->nlocks));
+	  shmem_set_alloc_error (ARG_FILE_LINE, req_bytes);
 	  acqlocks->nlocks = 0;
-	  return;
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
 
       /* This buffer is written verbatim into the 2PC prepare record. Zero it so the padding that follows each
@@ -11866,6 +12114,7 @@ lock_unlock_all_shared_get_all_exclusive (THREAD_ENTRY * thread_p, LK_ACQUIRED_L
       /* release transaction lock hold mutex */
       pthread_mutex_unlock (&tran_lock->hold_mutex);
     }
+  return NO_ERROR;
 #endif /* !SERVER_MODE */
 }
 
@@ -12561,7 +12810,7 @@ lock_get_lock_holder_tran_index (THREAD_ENTRY * thread_p, char **out_buf, int wa
     }
 
   buf_size = (holder_number + nowners) * HOLDER_ENTRY_LENGTH + 1;
-  buf = (char *) malloc (sizeof (char) * buf_size);
+  buf = (char *) db_private_alloc (thread_p, sizeof (char) * buf_size);
 
   if (buf == NULL)
     {
@@ -13082,7 +13331,7 @@ lock_event_log_lock_info (THREAD_ENTRY * thread_p, FILE * log_fp, LK_ENTRY * ent
 	  if (classname != NULL)
 	    {
 	      fprintf (log_fp, ", table=%s", classname);
-	      free_and_init (classname);
+	      shmem_free_and_init (classname);
 	    }
 	}
       break;
@@ -13177,7 +13426,7 @@ lock_event_log_table_name (THREAD_ENTRY * thread_p, FILE * log_fp, const OID * c
   if (classname != NULL)
     {
       fprintf (log_fp, ", table=%s", classname);
-      free_and_init (classname);
+      shmem_free_and_init (classname);
     }
 }
 
@@ -13378,6 +13627,7 @@ lock_get_new_entry (int tran_index, LF_TRAN_ENTRY * tran_entry, LF_FREELIST * fr
     }
 
   /* Claim from shared freelist. */
+  tl_Lock_entry_block_ends = false;
   return (LK_ENTRY *) lf_freelist_claim (tran_entry, freelist);
 }
 

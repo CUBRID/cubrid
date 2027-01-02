@@ -36,6 +36,28 @@
 #include "log_impl.h"
 #endif /* !SERVER_MODE */
 #include "memory_alloc.h"
+#include "memory_segment.h"
+
+static inline void *
+er_rt_malloc (size_t sz)
+{
+  return shmem_alloc_unlimited (SHMEM_ID_ERROR_MGR, sz);
+}
+
+static inline char *
+er_rt_strdup (const char *s)
+{
+  return shmem_strdup_unlimited (SHMEM_ID_ERROR_MGR, s);
+}
+
+static inline void
+er_rt_free (void *p)
+{
+  shmem_free (p);
+}
+
+#define er_rt_free_and_init(p) \
+  do { er_rt_free ((p)); (p) = NULL; } while (0)
 #include "message_catalog.h"
 #include "object_representation.h"
 #if !defined (WINDOWS)
@@ -288,6 +310,24 @@ static bool er_Is_cached_msg = false;
 static char er_Msglog_filename_buff[PATH_MAX];
 static const char *er_Msglog_filename = NULL;
 static FILE *er_Msglog_fh = NULL;
+static int g_er_msglog_fd = -1;
+
+static inline void
+er_update_msglog_fd (FILE * fp)
+{
+#if !defined (WINDOWS)
+  int fd = (fp != NULL) ? fileno (fp) : -1;
+#else
+  int fd = -1;
+#endif
+  __atomic_store_n (&g_er_msglog_fd, fd, __ATOMIC_RELEASE);
+}
+
+int
+er_get_msglog_fd (void)
+{
+  return __atomic_load_n (&g_er_msglog_fd, __ATOMIC_ACQUIRE);
+}
 
 /* Error log message file related */
 #define ER_ACCESS_LOG_FILE_SUFFIX ".access"
@@ -689,7 +729,13 @@ static int
 er_call_stack_init (void)
 {
 #if defined(LINUX)
+#if defined (SERVER_MODE)
+  fname_table =
+    mht_create_on_heap (shmem_get_heap_id_unlimited (SHMEM_ID_ERROR_MGR), 0, 100, mht_5strhash,
+			mht_compare_strings_are_equal);
+#else
   fname_table = mht_create (0, 100, mht_5strhash, mht_compare_strings_are_equal);
+#endif
   if (fname_table == NULL)
     {
       return ER_FAILED;
@@ -725,8 +771,8 @@ er_call_stack_final (void)
 static int
 er_fname_free (const void *key, void *data, void *args)
 {
-  free ((void *) key);
-  free (data);
+  cub_sys_free ((void *) key, "crash stack dump");
+  cub_sys_free (data, "crash stack dump");
 
   return NO_ERROR;
 }
@@ -818,7 +864,7 @@ er_init (const char *msglog_filename, int exit_ask)
     {
       if (er_Cached_msg[i] && er_Cached_msg[i] != er_Builtin_msg[i])
 	{
-	  free_and_init (er_Cached_msg[i]);
+	  er_rt_free_and_init (er_Cached_msg[i]);
 	}
       er_Cached_msg[i] = (char *) er_Builtin_msg[i];
     }
@@ -986,6 +1032,7 @@ er_init (const char *msglog_filename, int exit_ask)
 	{
 	  er_Msglog_fh = stderr;
 	}
+      er_update_msglog_fd (er_Msglog_fh);
 
       if (er_Accesslog_filename)
 	{
@@ -1067,7 +1114,7 @@ er_init (const char *msglog_filename, int exit_ask)
 	  msg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_INTERNAL, i);
 	  if (msg && *msg)
 	    {
-	      tmp = strdup (msg);
+	      tmp = er_rt_strdup (msg);
 	      if (tmp)
 		{
 		  er_Cached_msg[i] = tmp;
@@ -1132,6 +1179,17 @@ er_is_initialized (void)
 }
 
 /*
+ * er_has_error_context () - return if the calling thread has a registered error context.
+ *
+ * return : true if thread-local error context is registered, false otherwise.
+ */
+bool
+er_has_error_context (void)
+{
+  return context::has_thread_local_context ();
+}
+
+/*
  * er_set_print_property -
  *   return: void
  *   print_console(in):
@@ -1155,21 +1213,21 @@ er_file_open (const char *path)
 
   assert (path != NULL);
 
-  tpath = strdup (path);
+  tpath = er_rt_strdup (path);
   while (1)
     {
       if (cub_dirname_r (tpath, dir, PATH_MAX) > 0 && access (dir, F_OK) < 0)
 	{
 	  if (mkdir (dir, 0777) < 0 && errno == ENOENT)
 	    {
-	      free_and_init (tpath);
-	      tpath = strdup (dir);
+	      er_rt_free_and_init (tpath);
+	      tpath = er_rt_strdup (dir);
 	      continue;
 	    }
 	}
       break;
     }
-  free_and_init (tpath);
+  er_rt_free_and_init (tpath);
 
   /* note: in "a+" mode, output is always appended */
   fp = fopen (path, "r+");
@@ -1310,6 +1368,7 @@ er_final (ER_FINAL_CODE do_global_final)
 	    {
 	      fh = er_Msglog_fh;
 	      er_Msglog_fh = NULL;
+	      __atomic_store_n (&g_er_msglog_fd, -1, __ATOMIC_RELEASE);
 	      (void) fclose (fh);
 	    }
 	  er_Logfile_opened = false;
@@ -1333,7 +1392,7 @@ er_final (ER_FINAL_CODE do_global_final)
 	{
 	  if (er_Cached_msg[i] != er_Builtin_msg[i])
 	    {
-	      free_and_init (er_Cached_msg[i]);
+	      er_rt_free_and_init (er_Cached_msg[i]);
 	      er_Cached_msg[i] = (char *) er_Builtin_msg[i];
 	    }
 	}
@@ -1577,7 +1636,8 @@ er_log_call_stack (const char *entry_name, FILE * log_fh, long log_pos)
       fputs (call_stack, out);
       (void) fflush (out);
     }
-  free_and_init (call_stack);
+  cub_sys_free (call_stack, "crash stack dump");
+  call_stack = NULL;
 }
 
 /*
@@ -1904,6 +1964,11 @@ er_log (int err_id)
 
       if (!er_Isa_null_device)
 	{
+	  if (log_fh == &er_Msglog_fh)
+	    {
+	      /* the number of the closed file can go to another file at once */
+	      er_update_msglog_fd (NULL);
+	    }
 	  *log_fh = er_file_backup (*log_fh, log_file_name);
 
 	  if (*log_fh == NULL)
@@ -1917,6 +1982,10 @@ er_log (int err_id)
 	      er_file_create_link_to_current_log_file (log_file_name, log_file_suffix);
 	    }
 #endif /* !WINDOWS && SERVER_MODE */
+	  if (log_fh == &er_Msglog_fh)
+	    {
+	      er_update_msglog_fd (er_Msglog_fh);
+	    }
 	}
       else
 	{
@@ -2008,6 +2077,10 @@ er_log (int err_id)
   if ((access (log_file_name, F_OK) == -1) && *log_fh != stderr && *log_fh != stdout)
 #endif /* !WINDOWS */
     {
+      if (log_fh == &er_Msglog_fh)
+	{
+	  er_update_msglog_fd (NULL);
+	}
       (void) fclose (*log_fh);
       *log_fh = er_file_open (log_file_name);
 
@@ -2015,6 +2088,10 @@ er_log (int err_id)
 	{
 	  *log_fh = stderr;
 	  er_log_debug (ARG_FILE_LINE, er_Cached_msg[ER_LOG_MSGLOG_WARNING], log_file_name);
+	}
+      if (log_fh == &er_Msglog_fh)
+	{
+	  er_update_msglog_fd (er_Msglog_fh);
 	}
     }
 
@@ -2714,7 +2791,7 @@ er_stmt_fail_is_kept (void)
 static void
 er_stmt_fail_clear (void)
 {
-  free_and_init (er_Stmt_fail_mark.msg);
+  er_rt_free_and_init (er_Stmt_fail_mark.msg);
   er_Stmt_fail_mark.err_id = NO_ERROR;
   er_Stmt_fail_mark.severity = ER_WARNING_SEVERITY;
   er_Stmt_fail_mark.file_name = NULL;
@@ -2765,7 +2842,7 @@ er_stmt_fail_note (int err_id, int severity, const char *file_name, int line_no,
       size_t length = strlen (msg) + 1;
 
       /* without memory the error id is still marked; the message is then empty */
-      er_Stmt_fail_mark.msg = (char *) malloc (length);
+      er_Stmt_fail_mark.msg = (char *) er_rt_malloc (length);
       if (er_Stmt_fail_mark.msg != NULL)
 	{
 	  memcpy (er_Stmt_fail_mark.msg, msg, length);
@@ -2894,7 +2971,7 @@ er_stmt_fail_end (ER_STMT_FAIL_MARK * saved)
   if (er_Stmt_fail_scope_depth <= 0)
     {
       assert (false);
-      free_and_init (saved->msg);
+      er_rt_free_and_init (saved->msg);
       return;
     }
 
@@ -2906,7 +2983,7 @@ er_stmt_fail_end (ER_STMT_FAIL_MARK * saved)
 	{
 	  er_stmt_fail_clear ();
 	}
-      free_and_init (saved->msg);
+      er_rt_free_and_init (saved->msg);
       return;
     }
 
@@ -3370,7 +3447,7 @@ er_study_fmt (ER_FMT * fmt)
 		return;
 	      memcpy (new_spec, fmt->spec, fmt->spec_top * sizeof (ER_SPEC));
 	      if (fmt->spec != fmt->spec_buf)
-		free_and_init (fmt->spec);
+		er_rt_free_and_init (fmt->spec);
 	      fmt->spec = new_spec;
 	      fmt->spec_top = (n + 1);
 	    }
@@ -3634,7 +3711,7 @@ er_clear_fmt (ER_FMT * fmt)
 {
   if (fmt->fmt && fmt->must_free)
     {
-      free_and_init (fmt->fmt);
+      er_rt_free_and_init (fmt->fmt);
     }
   fmt->fmt = NULL;
   fmt->fmt_length = 0;
@@ -3642,7 +3719,7 @@ er_clear_fmt (ER_FMT * fmt)
 
   if (fmt->spec && fmt->spec != fmt->spec_buf)
     {
-      free_and_init (fmt->spec);
+      er_rt_free_and_init (fmt->spec);
     }
   fmt->spec = fmt->spec_buf;
   fmt->spec_top = DIM (fmt->spec_buf);
@@ -3679,7 +3756,7 @@ er_malloc_helper (std::size_t size, const char *file, int line)
 {
   void *mem;
 
-  mem = malloc (size);
+  mem = er_rt_malloc (size);
   if (mem == NULL)
     {
       er_emergency (file, line, er_Cached_msg[ER_ER_OUT_OF_MEMORY], size);
@@ -3841,7 +3918,7 @@ er_vsprintf (er_message * er_entry_p, ER_FMT * fmt, va_list * ap)
       er_entry_p->clear_args ();
 
       size = fmt->nspecs * sizeof (er_va_arg);
-      er_entry_p->args = (er_va_arg *) malloc (size);
+      er_entry_p->args = (er_va_arg *) er_rt_malloc (size);
       if (er_entry_p->args == NULL)
 	{
 	  /* no memory: the error keeps its code, with the text of its format */
@@ -4167,21 +4244,24 @@ er_print_crash_callstack (int sig)
     }
   fprintf (fp, "\n\n");
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  memseg_debug_rv_guard_suspend ();
+#endif
   if (!fname_table)
     {
-      if (er_call_stack_init () == ER_FAILED)
+      if (er_call_stack_init () != ER_FAILED)
 	{
-	  fclose (fp);
-	  chdir (cdir);
-	  return;
+	  er_dump_call_stack (fp);
+	  er_call_stack_final ();
 	}
-      er_dump_call_stack (fp);
-      er_call_stack_final ();
     }
   else
     {
       er_dump_call_stack (fp);
     }
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  memseg_debug_rv_guard_resume ();
+#endif
   fclose (fp);
 
   /* chdir orignal path */

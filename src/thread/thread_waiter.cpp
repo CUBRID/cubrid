@@ -70,7 +70,7 @@ namespace cubthread
 
   waiter::~waiter ()
   {
-    delete &m_stats;
+    cubperf::statset_definition::destroy_statset (&m_stats);
   }
 
   void

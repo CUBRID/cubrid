@@ -39,6 +39,7 @@
 #include "object_representation.h"
 #include "thread_entry.hpp"
 #include "system_parameter.h"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -491,7 +492,7 @@ end:
 
   if (class_name)
     {
-      free_and_init (class_name);
+      shmem_free_and_init (class_name);
     }
 
   thread_p->pop_resource_tracks ();
@@ -856,7 +857,7 @@ xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id_p, un
 
       if (class_name != NULL)
 	{
-	  free_and_init (class_name);
+	  shmem_free_and_init (class_name);
 	}
       goto exit_on_error;
     }
@@ -944,7 +945,7 @@ xstats_get_statistics_from_server (THREAD_ENTRY * thread_p, OID * class_id_p, un
 
   size += tot_key_info_size;	/* key_type, pkeys[] of BTREE_STATS */
 
-  start_p = buf_p = (char *) malloc (size);
+  start_p = buf_p = (char *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, size);
   if (buf_p == NULL)
     {
       goto exit_on_error;

@@ -58,7 +58,7 @@
 #include <vector>
 
 #include "memory_private_allocator.hpp"	/* cubmem::no_refusal */
-#include "runtime_memory.h"
+#include "memory_segment.h"
 
 // forward definitions
 struct indx_info;
@@ -985,7 +985,7 @@ constexpr int SCAN_BITMAP_COPY_MIN_ROWS = 4;	/* marked rows from which one copy 
 						 * each row, measured with 16 KB pages */
 
 /* The memory of a bitmap heap scan is on the query context (malloc without one): a worker grows what the leader frees.
- * Its containers cannot report a refusal for runtime_memory_limit, so they get none; the statement stops at its next
+ * Its containers cannot report a refusal for work_memory_limit, so they get none; the statement stops at its next
  * check instead. */
 template <typename T>
 class scan_bitmap_allocator
@@ -1001,7 +1001,7 @@ class scan_bitmap_allocator
     T *allocate (std::size_t n)
     {
       cubmem::no_refusal scope (n * sizeof (T));
-      void *p = rtmem_alloc (m_heap_id, n * sizeof (T));
+      void *p = memseg_alloc (m_heap_id, n * sizeof (T));
       if (p == nullptr)
 	{
 	  throw std::bad_alloc ();
@@ -1010,7 +1010,7 @@ class scan_bitmap_allocator
     }
     void deallocate (T *p, std::size_t) noexcept
     {
-      (void) rtmem_free (m_heap_id, p);
+      (void) memseg_free (m_heap_id, p);
     }
     HL_HEAPID get_heap_id () const noexcept
     {
@@ -1064,10 +1064,10 @@ scan_bitmap_copies_page (const std::uint64_t *words)
     }
   return false;
 }
-struct rtmem_query_ctx;
+struct workmem_query_ctx;
 struct scan_bitmap_table
 {
-  struct rtmem_query_ctx *qctx;
+  struct workmem_query_ctx *qctx;
   scan_bitmap_entry *e;
   std::uint16_t *b;       /* 0: empty, else the entry's place + 1 */
   int n;
@@ -1076,7 +1076,7 @@ struct scan_bitmap_table
   int shift;
   scan_bitmap_table () : qctx (nullptr), e (nullptr), b (nullptr), n (0), cap (0), nb (0), shift (0) {}
   ~scan_bitmap_table ();
-  int init (int entries, int buckets, struct rtmem_query_ctx *qctx_p = nullptr);
+  int init (int entries, int buckets, struct workmem_query_ctx *qctx_p = nullptr);
   void clear ();
   /* the page's entry, created when absent; nullptr when the table is full */
   inline scan_bitmap_entry *get (std::uint32_t page)
@@ -1296,7 +1296,7 @@ class scan_bitmap_marks
 
     bool m_bm_on = false;
     QUERY_ID m_bm_query_id = NULL_QUERY_ID;
-    struct rtmem_query_ctx *m_bm_qctx = nullptr;
+    struct workmem_query_ctx *m_bm_qctx = nullptr;
     /* the heap's sectors when the scan started, by volume and sector */
     scan_bitmap_vector<FILE_PARTIAL_SECTOR> m_bm_sectors;
     std::uint32_t m_bm_nparts = 1;	/* partitions */

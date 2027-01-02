@@ -26,6 +26,7 @@
 #include "btree.h"
 #include "dbtype.h"
 #include "scan_manager.h"
+#include "memory_segment.h"
 #include "storage_common.h"
 
 #include <vector>
@@ -40,7 +41,7 @@ namespace parallel_index_scan
       key_range_list ()
 	: m_indx_info (nullptr),
 	  m_use_desc_index (false),
-	  m_key_val_ranges (),
+	  m_key_val_ranges (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR)),
 	  m_part_key_desc (false)
       {
 	memset (&m_btid_int, 0, sizeof (m_btid_int));
@@ -83,7 +84,7 @@ namespace parallel_index_scan
       INDX_INFO *m_indx_info;
       bool m_use_desc_index;
       /* std::vector — alloc/dealloc thread-context-independent (any worker may finalize). */
-      std::vector<key_val_range> m_key_val_ranges;
+      cubmem::vector<key_val_range> m_key_val_ranges;
       bool m_part_key_desc;
   };
 }

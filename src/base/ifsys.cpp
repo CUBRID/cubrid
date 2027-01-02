@@ -19,64 +19,82 @@
  * ifsys.cpp
  */
 
-#include <vector>
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
-#include <fstream>
-#include <iostream>
-#include <string>
+#include <cstdio>
 #include <cstring>
+#include <climits>
 #include <dirent.h>
 #include <unistd.h>
 #include <sys/stat.h>
 
 #include "ifsys.hpp"
+#include "memory_segment.h"
+
+static inline void *
+ifsys_malloc (size_t sz)
+{
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void *
+ifsys_realloc (void *p, size_t sz)
+{
+  return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
+}
+
+static inline void
+ifsys_free (void *p)
+{
+  shmem_free (p);
+}
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 namespace cubbase
 {
-  bool ifsys::file_exists (const std::string &path)
+  bool ifsys::file_exists (const char *path)
   {
     struct stat st;
 
-    return ::stat (path.c_str (), &st) == 0;
+    return ::stat (path, &st) == 0;
   }
 
-  std::vector<std::string> ifsys::list_entries (const std::string &path)
+  cubmem::vector<cubmem::string> ifsys::list_entries (const char *path)
   {
-    std::vector<std::string> out;
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
+    cubmem::vector<cubmem::string> out (hid);
     struct dirent *e;
     DIR *dir;
-    std::string name;
 
-    if ((dir = opendir (path.c_str ())))
+    if ((dir = opendir (path)))
       {
 	while ((e = readdir (dir)))
 	  {
-	    name = e->d_name;
+	    std::string_view name (e->d_name);
 	    if (name == "." || name == "..")
 	      {
 		continue;
 	      }
-	    out.push_back (name);
+	    out.emplace_back (hid, name);
 	  }
 	closedir (dir);
       }
-    sort (out.begin (), out.end ());
+    std::sort (out.begin (), out.end ());
 
     return out;
   }
 
-  std::vector<std::string> ifsys::list_dirs_with_prefix (const std::string &path, const std::string &prefix)
+  cubmem::vector<cubmem::string> ifsys::list_dirs_with_prefix (const char *path, std::string_view prefix)
   {
-    std::vector<std::string> out;
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
+    cubmem::vector<cubmem::string> out (hid);
     struct dirent *e;
     DIR *dir;
-    std::string name;
 
-    if ((dir = opendir (path.c_str ())))
+    if ((dir = opendir (path)))
       {
 	while ((e = readdir (dir)))
 	  {
@@ -84,7 +102,7 @@ namespace cubbase
 	      {
 		continue;
 	      }
-	    name = e->d_name;
+	    std::string_view name (e->d_name);
 	    if (name == "." || name == "..")
 	      {
 		continue;
@@ -93,36 +111,50 @@ namespace cubbase
 	      {
 		continue;
 	      }
-	    out.push_back (name);
+	    out.emplace_back (hid, name);
 	  }
 	closedir (dir);
       }
-    sort (out.begin (), out.end ());
+    std::sort (out.begin (), out.end ());
 
     return out;
   }
 
-  std::string ifsys::read_one_line (const std::string &path)
+  cubmem::string ifsys::read_one_line (const char *path)
   {
-    std::ifstream file (path);
-    std::string s;
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
+    cubmem::string s (hid);
+    FILE *file = std::fopen (path, "r");
+    char buf[256];
 
-    if (file.good ())
+    if (file != nullptr)
       {
-	getline (file, s);
+	if (std::fgets (buf, sizeof (buf), file) != nullptr)
+	  {
+	    std::size_t len = std::strlen (buf);
+	    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+	      {
+		len--;
+	      }
+	    s.assign (buf, len);
+	  }
+	std::fclose (file);
       }
     return s;
   }
 
-  unsigned long long ifsys::read_u64 (const std::string &path)
+  unsigned long long ifsys::read_u64 (const char *path)
   {
-    std::ifstream file (path);
-    unsigned long long v;
+    FILE *file = std::fopen (path, "r");
+    unsigned long long v = 0;
 
-    v = 0;
-    if (file.good ())
+    if (file != nullptr)
       {
-	file >> v;
+	if (std::fscanf (file, "%llu", &v) != 1)
+	  {
+	    v = 0;
+	  }
+	std::fclose (file);
       }
     return v;
   }
@@ -181,7 +213,7 @@ namespace cubbase
 
     words = cpu / 32 + 1;
     cap = (size_t) words * 9 + 1;
-    buf = (char *) malloc (cap);
+    buf = (char *) ifsys_malloc (cap);
     if (!buf)
       {
 	return NULL;
@@ -202,7 +234,7 @@ namespace cubbase
     return buf;
   }
 
-  bool ifsys::name_blacklisted (const std::string &ifname)
+  bool ifsys::name_blacklisted (std::string_view ifname)
   {
     return ifname == "lo" ||
 	   ifname.rfind ("docker",0) == 0 ||
@@ -218,30 +250,37 @@ namespace cubbase
 	   ifname.rfind ("cilium",0) == 0;
   }
 
-  bool ifsys::is_physical_iface (const std::string &ifname)
+  bool ifsys::is_physical_iface (const char *ifname)
   {
-    return file_exists ("/sys/class/net/" + ifname + "/device");
+    char path[PATH_MAX];
+    std::snprintf (path, sizeof (path), "/sys/class/net/%s/device", ifname);
+    return file_exists (path);
   }
 
-  bool ifsys::is_up (const std::string &ifname)
+  bool ifsys::is_up (const char *ifname)
   {
-    std::string s;
-
-    s = read_one_line ("/sys/class/net/" + ifname + "/operstate");
+    char path[PATH_MAX];
+    std::snprintf (path, sizeof (path), "/sys/class/net/%s/operstate", ifname);
+    cubmem::string s = read_one_line (path);
     return (s == "up");
   }
 
-  int ifsys::rx_queue_count (const std::string &ifname)
+  int ifsys::rx_queue_count (const char *ifname)
   {
-    return list_dirs_with_prefix ("/sys/class/net/" + ifname + "/queues", "rx-").size ();
+    char path[PATH_MAX];
+    std::snprintf (path, sizeof (path), "/sys/class/net/%s/queues", ifname);
+    return static_cast<int> (list_dirs_with_prefix (path, "rx-").size ());
   }
 
-  unsigned long long ifsys::traffic_score (const std::string &ifname)
+  unsigned long long ifsys::traffic_score (const char *ifname)
   {
+    char path[PATH_MAX];
     unsigned long long rx, tx;
 
-    rx = read_u64 ("/sys/class/net/" + ifname + "/statistics/rx_packets");
-    tx = read_u64 ("/sys/class/net/" + ifname + "/statistics/tx_packets");
+    std::snprintf (path, sizeof (path), "/sys/class/net/%s/statistics/rx_packets", ifname);
+    rx = read_u64 (path);
+    std::snprintf (path, sizeof (path), "/sys/class/net/%s/statistics/tx_packets", ifname);
+    tx = read_u64 (path);
     return rx + tx;
   }
 
@@ -280,34 +319,35 @@ namespace cubbase
     return count;
   }
 
-  std::string ifsys::auto_select_primary_iface ()
+  cubmem::string ifsys::auto_select_primary_iface ()
   {
-    std::vector<std::string> ifs = list_entries ("/sys/class/net");
+    const cubmem::heap_id hid = shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG);
+    cubmem::vector<cubmem::string> ifs = list_entries ("/sys/class/net");
     unsigned long long best_score = 0;
     unsigned long long score;
-    std::string best;
+    cubmem::string best (hid);
 
     for (auto &ifname : ifs)
       {
-	if (name_blacklisted (ifname))
+	if (name_blacklisted (ifname.view ()))
 	  {
 	    continue;
 	  }
-	if (!is_physical_iface (ifname))
+	if (!is_physical_iface (ifname.c_str ()))
 	  {
 	    continue;
 	  }
-	if (!is_up (ifname))
+	if (!is_up (ifname.c_str ()))
 	  {
 	    continue;
 	  }
-	if (rx_queue_count (ifname) == 0)
+	if (rx_queue_count (ifname.c_str ()) == 0)
 	  {
 	    continue;
 	  }
 
 	/* TODO: use multiple NIC */
-	score = traffic_score (ifname);
+	score = traffic_score (ifname.c_str ());
 	if (score > best_score)
 	  {
 	    best = ifname;
@@ -315,19 +355,19 @@ namespace cubbase
 	  }
       }
 
-    if (best.empty())
+    if (best.empty ())
       {
 	for (auto &ifname : ifs)
 	  {
-	    if (name_blacklisted (ifname))
+	    if (name_blacklisted (ifname.view ()))
 	      {
 		continue;
 	      }
-	    if (!is_physical_iface (ifname))
+	    if (!is_physical_iface (ifname.c_str ()))
 	      {
 		continue;
 	      }
-	    if (!is_up (ifname))
+	    if (!is_up (ifname.c_str ()))
 	      {
 		continue;
 	      }
@@ -347,7 +387,7 @@ namespace cubbase
     if (a->n == a->cap)
       {
 	ncap = a->cap ? a->cap * 2 : 32;
-	nv = (struct qirq *) realloc (a->v, ncap * sizeof (*nv));
+	nv = (struct qirq *) ifsys_realloc (a->v, ncap * sizeof (*nv));
 	if (!nv)
 	  {
 	    return;
@@ -496,7 +536,7 @@ namespace cubbase
       }
     snprintf (path, sizeof (path), "/proc/irq/%d/smp_affinity", irq);
     success = write_text (path, mask);
-    free (mask);
+    ifsys_free (mask);
     return success;
   }
 
@@ -519,7 +559,7 @@ namespace cubbase
     if (write_text (p1, mask) != 0)
       {
 	int saved_errno = errno;
-	free (mask);
+	ifsys_free (mask);
 	errno = saved_errno;
 	return false;
       }
@@ -528,11 +568,11 @@ namespace cubbase
     if (write_text (p2, "0") != 0)
       {
 	int saved_errno = errno;
-	free (mask);
+	ifsys_free (mask);
 	errno = saved_errno;
 	return false;
       }
-    free (mask);
+    ifsys_free (mask);
 
     return true;
   }
@@ -552,11 +592,11 @@ namespace cubbase
     if (write_text (path, mask) != 0)
       {
 	int saved_errno = errno;
-	free (mask);
+	ifsys_free (mask);
 	errno = saved_errno;
 	return false;
       }
-    free (mask);
+    ifsys_free (mask);
     return true;
   }
 

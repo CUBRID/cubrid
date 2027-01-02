@@ -25,7 +25,7 @@
 #include <cstring>
 #include <iterator>
 #include <thread>
-#include <fstream>
+#include <string_view>
 #include <unistd.h>
 #include <net/if.h>
 #include <sys/socket.h>
@@ -38,6 +38,7 @@
 #include "ifsys.hpp"
 #include "cgroup.hpp"
 #include "error_manager.h"
+#include "memory_segment.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -69,9 +70,9 @@ namespace os::resources
 
   namespace cpu
   {
-    std::optional<std::tuple<std::set<std::size_t>, cpu_set_t *, std::size_t>> affinity_cpuset ()
+    std::optional<std::tuple<cubmem::set<std::size_t>, cpu_set_t *, std::size_t>> affinity_cpuset ()
     {
-      std::set<std::size_t> cpuset;
+      cubmem::set<std::size_t> cpuset (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
       cpu_set_t *bitmap;
       std::size_t size, bytes;
       std::size_t i, j;
@@ -119,25 +120,34 @@ namespace os::resources
       return std::nullopt;
     }
 
-    std::optional<std::set<std::size_t>> online_cpuset ()
+    std::optional<cubmem::set<std::size_t>> online_cpuset ()
     {
-      std::ifstream file (path::cpu_online);
-      std::set<std::size_t> cpuset;
-      std::string line;
+      FILE *file = std::fopen (path::cpu_online, "r");
+      char buf[4096];
 
-      if (!file)
+      if (file == nullptr)
 	{
 	  /* _er_log_debug (ARG_FILE_LINE, "failed to open %s: %s\n", path::cpu_online, strerror (errno)); */
 	  return std::nullopt;
 	}
 
-      file >> line;
-      if (line.empty ())
+      bool ok = (std::fgets (buf, sizeof (buf), file) != nullptr);
+      std::fclose (file);
+      if (!ok)
 	{
 	  /* _er_log_debug (ARG_FILE_LINE, "the file %s is empty.\n", path::cpu_online); */
 	  return std::nullopt;
 	}
-      return parser::range_set_to_set<std::size_t> (line);
+      std::size_t len = std::strlen (buf);
+      while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ' || buf[len - 1] == '\t'))
+	{
+	  len--;
+	}
+      if (len == 0)
+	{
+	  return std::nullopt;
+	}
+      return parser::range_set_to_set<std::size_t> (std::string_view (buf, len));
     }
 
     void setaffinity (std::size_t core)
@@ -193,8 +203,8 @@ namespace os::resources
     {
       static context ctx = []() -> context
       {
-	std::optional<std::set<std::size_t>> online;
-	std::set<std::size_t> affinity;
+	std::optional<cubmem::set<std::size_t>> online;
+	cubmem::set<std::size_t> affinity (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
 	cgroup::cpu::context cgroup;
 	cpu_set_t *bitmap;
 	int nprocessors;
@@ -270,10 +280,11 @@ namespace os::resources
 
 	if (ctx.effective && !ctx.effective->empty ())
 	  {
-	    ctx.adjusted_effective = std::vector<std::size_t> (
-					     ctx.effective->begin (),
-					     std::next (ctx.effective->begin (), std::min (ctx.effective->size (), ctx.adjusted_max))
-				     );
+	    ctx.adjusted_effective.emplace (
+		    shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG),
+		    ctx.effective->begin (),
+		    std::next (ctx.effective->begin (), std::min (ctx.effective->size (), ctx.adjusted_max))
+	    );
 	    if (ctx.adjusted_effective->size () < ctx.adjusted_max)
 	      {
 		ctx.adjusted_max = ctx.adjusted_effective->size ();
@@ -289,7 +300,7 @@ namespace os::resources
 
   namespace net
   {
-    bool set_nic_channels (std::string &ifname, unsigned int combined, bool *permission_error)
+    bool set_nic_channels (const char *ifname, unsigned int combined, bool *permission_error)
     {
       struct ethtool_channels channel;
       struct ifreq ifr;
@@ -315,7 +326,7 @@ namespace os::resources
       memset (&ifr, 0, sizeof (ifr));
       memset (&channel, 0, sizeof (channel));
 
-      strncpy (ifr.ifr_name, ifname.c_str (), IFNAMSIZ - 1);
+      strncpy (ifr.ifr_name, ifname, IFNAMSIZ - 1);
       ifr.ifr_data = reinterpret_cast<char *> (&channel);
 
       channel.cmd = ETHTOOL_GCHANNELS;
@@ -351,14 +362,14 @@ namespace os::resources
       return true;
     }
 
-    void map_nic_to_index (std::vector<std::size_t> &index)
+    void map_nic_to_index (const cubmem::vector<std::size_t> &index)
     {
       cubbase::ifsys::qirq_vec qs = { 0, 0, 0 };
       char qbase[256], rxdir[280], txdir[280];
       bool permission_guide_logged;
       bool permission_error;
       int rx_count, tx_count;
-      std::string ifname;
+      cubmem::string ifname (shmem_heap_id_unlimited (SHMEM_ID_BOOT_CONFIG));
       int saved_errno;
       int i, q;
 
@@ -374,7 +385,7 @@ namespace os::resources
 
       /* channel */
       permission_error = false;
-      if (!set_nic_channels (ifname, index.size (), &permission_error))
+      if (!set_nic_channels (ifname.c_str (), index.size (), &permission_error))
 	{
 	  _er_log_debug (__FILE__, __LINE__, "warning: NIC channel configuration failed: %s\n\n", strerror (errno));
 	  if (permission_error)
@@ -408,7 +419,7 @@ namespace os::resources
 	{
 	  _er_log_debug (__FILE__, __LINE__, "warning: no IRQ found for %s in /proc/interrupts.\n\n", ifname.c_str ());
 	}
-      free (qs.v);
+      shmem_free (qs.v);
 
       /* RPS/XPS */
       snprintf (qbase, sizeof (qbase), "/sys/class/net/%s/queues", ifname.c_str ());

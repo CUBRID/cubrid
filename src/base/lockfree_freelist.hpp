@@ -22,7 +22,11 @@
 #include "lockfree_transaction_def.hpp"
 #include "lockfree_transaction_descriptor.hpp"
 #include "lockfree_transaction_reclaimable.hpp"
+#include "lockfree_transaction_system.hpp"
 #include "lockfree_transaction_table.hpp"
+#if defined (SERVER_MODE)
+#include "memory_private_allocator.hpp"
+#endif
 
 #include <atomic>
 #include <cstddef>
@@ -64,7 +68,8 @@ namespace lockfree
 
 
       freelist () = delete;
-      freelist (tran::system &transys, size_t block_size, size_t initial_block_count = 1, R reclaim = R ());
+      freelist (tran::system &transys, size_t block_size, size_t initial_block_count = 1, R reclaim = R (),
+		std::uintptr_t heap_id = 0);
       ~freelist ();
 
       free_node *claim (tran::descriptor &tdes);
@@ -87,6 +92,7 @@ namespace lockfree
 
     private:
       tran::system &m_transys;
+      std::uintptr_t m_heap_id;
       tran::table *m_trantable;
       R m_node_reclaim;                               // see no_node_reclaim above: a member, never a virtual
 
@@ -149,9 +155,15 @@ namespace lockfree
   // freelist
   //
   template <class T, class R>
-  freelist<T, R>::freelist (tran::system &transys, size_t block_size, size_t initial_block_count, R reclaim)
+  freelist<T, R>::freelist (tran::system &transys, size_t block_size, size_t initial_block_count, R reclaim,
+			    std::uintptr_t heap_id)
     : m_transys (transys)
+    , m_heap_id ((heap_id != 0) ? heap_id : transys.get_heap_id ())
+#if defined (SERVER_MODE)
+    , m_trantable (cubmem::alloc_new<tran::table> ((HL_HEAPID) m_heap_id, transys, *this, m_heap_id))
+#else
     , m_trantable (new tran::table (transys, *this))
+#endif
     , m_node_reclaim (reclaim)
     , m_block_size (block_size)
     , m_available_list { NULL }
@@ -161,6 +173,10 @@ namespace lockfree
     , m_retired_count { 0 }
   {
     assert (m_block_size > 0);
+    if (m_trantable == NULL)
+      {
+	throw std::bad_alloc ();
+      }
 
     // initial_block_count blocks of block_size, as lf_freelist_init () allocates; lock_dump_resource () prints the
     // count, so any other number changes cubrid lockdb. hashmap::init () reports a shortfall, as lf_freelist_init ()
@@ -199,12 +215,20 @@ namespace lockfree
     head = tail = NULL;
     free_node *node;
     size_t allocated = 0;
+    if (m_trantable == NULL)
+      {
+	return 0;
+      }
     for (size_t i = 0; i < m_block_size; i++)
       {
 	// nothrow, and checked: lf_freelist_alloc_block () reported ER_OUT_OF_VIRTUAL_MEMORY and let the caller
 	// fail the statement. throwing from here would unwind through a started lock-free transaction that
 	// nothing ends, pinning the minimum active id and stopping reclamation for this table for good.
+#if defined (SERVER_MODE)
+	node = cubmem::alloc_new<free_node> ((HL_HEAPID) m_heap_id);
+#else
 	node = new (std::nothrow) free_node ();
+#endif
 	if (node == NULL)
 	  {
 	    break;
@@ -231,7 +255,11 @@ namespace lockfree
     for (free_node *node = head; node != NULL; node = save_next)
       {
 	save_next = node->get_freelist_next ();
+#if defined (SERVER_MODE)
+	cubmem::alloc_delete ((HL_HEAPID) m_heap_id, node);
+#else
 	delete node;
+#endif
 	++count;
       }
     return count;
@@ -242,7 +270,11 @@ namespace lockfree
   {
     // Safe from ~freelist ()'s body: reclamation reaches the entry through m_node_reclaim, a member, which
     // outlives this body. It used to reach it through a virtual, and a derived override was already gone.
+#if defined (SERVER_MODE)
+    cubmem::alloc_delete ((HL_HEAPID) m_heap_id, m_trantable);
+#else
     delete m_trantable;
+#endif
     m_trantable = NULL;
     clear_free_nodes ();
   }

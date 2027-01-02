@@ -27,6 +27,26 @@
 #include "ini_parser.h"
 #include "chartype.h"
 #include "error_manager.h"
+#include "memory_segment.h"
+
+static inline void *
+ini_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
+}
+
+static inline char *
+ini_strdup (const char *s)
+{
+  return shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, s);
+}
+
+static inline void
+ini_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -69,13 +89,13 @@ ini_dblalloc (void *p, int size)
 {
   void *newp;
 
-  newp = calloc (2 * size, 1);
+  newp = ini_calloc (2 * size, 1);
   if (newp == NULL)
     {
       return NULL;
     }
   memcpy (newp, p, size);
-  free (p);
+  ini_free (p);
 
   return newp;
 }
@@ -130,28 +150,28 @@ ini_table_new (int size)
       size = 128;
     }
 
-  ini = (INI_TABLE *) calloc (1, sizeof (INI_TABLE));
+  ini = (INI_TABLE *) ini_calloc (1, sizeof (INI_TABLE));
   if (ini == NULL)
     {
       return NULL;
     }
   ini->size = size;
-  ini->val = (char **) calloc (size, sizeof (char *));
+  ini->val = (char **) ini_calloc (size, sizeof (char *));
   if (ini->val == NULL)
     {
       goto error;
     }
-  ini->key = (char **) calloc (size, sizeof (char *));
+  ini->key = (char **) ini_calloc (size, sizeof (char *));
   if (ini->key == NULL)
     {
       goto error;
     }
-  ini->lineno = (int *) calloc (size, sizeof (int));
+  ini->lineno = (int *) ini_calloc (size, sizeof (int));
   if (ini->lineno == NULL)
     {
       goto error;
     }
-  ini->hash = (unsigned int *) calloc (size, sizeof (unsigned int));
+  ini->hash = (unsigned int *) ini_calloc (size, sizeof (unsigned int));
   if (ini->hash == NULL)
     {
       goto error;
@@ -162,23 +182,23 @@ ini_table_new (int size)
 error:
   if (ini->hash != NULL)
     {
-      free (ini->hash);
+      ini_free (ini->hash);
     }
   if (ini->lineno != NULL)
     {
-      free (ini->lineno);
+      ini_free (ini->lineno);
     }
   if (ini->key != NULL)
     {
-      free (ini->key);
+      ini_free (ini->key);
     }
   if (ini->val != NULL)
     {
-      free (ini->val);
+      ini_free (ini->val);
     }
   if (ini != NULL)
     {
-      free (ini);
+      ini_free (ini);
     }
   return NULL;
 }
@@ -203,22 +223,22 @@ ini_table_free (INI_TABLE * ini)
     {
       if (ini->key[i] != NULL)
 	{
-	  free (ini->key[i]);
+	  ini_free (ini->key[i]);
 	}
       if (ini->val[i] != NULL)
 	{
-	  free (ini->val[i]);
+	  ini_free (ini->val[i]);
 	}
     }
-  free (ini->val);
+  ini_free (ini->val);
   ini->val = NULL;
-  free (ini->key);
+  ini_free (ini->key);
   ini->key = NULL;
-  free (ini->lineno);
+  ini_free (ini->lineno);
   ini->lineno = NULL;
-  free (ini->hash);
+  ini_free (ini->hash);
   ini->hash = NULL;
-  free (ini);
+  ini_free (ini);
   ini = NULL;
   return;
 }
@@ -302,9 +322,9 @@ ini_table_set (INI_TABLE * ini, char *key, char *val, int lineno)
 		  /* Found a value: modify and return */
 		  if (ini->val[i] != NULL)
 		    {
-		      free (ini->val[i]);
+		      ini_free (ini->val[i]);
 		    }
-		  ini->val[i] = val ? strdup (val) : NULL;
+		  ini->val[i] = val ? ini_strdup (val) : NULL;
 		  /* Value has been modified: return */
 		  return 0;
 		}
@@ -342,7 +362,7 @@ ini_table_set (INI_TABLE * ini, char *key, char *val, int lineno)
   ini->n++;
   ini->lineno[i] = lineno;
   ini->hash[i] = hash;
-  ini->key[i] = strdup (key);
+  ini->key[i] = ini_strdup (key);
   if (val == NULL)
     {
       ini->nsec++;		/* section */
@@ -350,7 +370,7 @@ ini_table_set (INI_TABLE * ini, char *key, char *val, int lineno)
     }
   else
     {
-      ini->val[i] = strdup (val);
+      ini->val[i] = ini_strdup (val);
     }
   return 0;
 }
@@ -398,11 +418,11 @@ ini_table_unset (INI_TABLE * ini, char *key)
       return;
     }
 
-  free (ini->key[i]);
+  ini_free (ini->key[i]);
   ini->key[i] = NULL;
   if (ini->val[i] != NULL)
     {
-      free (ini->val[i]);
+      ini_free (ini->val[i]);
       ini->val[i] = NULL;
     }
   ini->lineno[i] = EOF;

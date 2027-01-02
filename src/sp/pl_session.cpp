@@ -29,6 +29,9 @@
 #include "method_error.hpp"
 
 #include "method_struct_parameter_info.hpp"
+#include "alloc_error.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -63,24 +66,42 @@ namespace cubpl
     return s;   // s can be null on error cases, especially, on session expriation
   }
 
+  session *get_session_if_exists ()
+  {
+    cubthread::entry *thread_p = thread_get_thread_entry_info ();
+#if defined (SERVER_MODE)
+    if (thread_p && thread_p->type != TT_WORKER)
+      {
+	return nullptr;
+      }
+#endif
+    return session_get_pl_session_if_exists (thread_p);
+  }
+
 //////////////////////////////////////////////////////////////////////////
 // Runtime Context
 //////////////////////////////////////////////////////////////////////////
 
-  session::session (SESSION_ID id)
+  session::session (SESSION_ID id, cubmem::heap_id heap_id)
     : m_mutex_stack ()
     , m_mutex_connection ()
     , m_mutex_cursor ()
-    , m_session_cursors {}
-    , m_stack_map {}
-    , m_exec_stack {}
-    , m_cursor_map {}
+    , m_heap_id (heap_id)
+    , m_session_cursors (heap_id)
+    , m_session_handler_map (heap_id)
+    , m_stack_map (heap_id)
+    , m_exec_stack (heap_id)
+    , m_cursor_map (heap_id)
+    , m_session_connections (heap_id)
     , m_req_id {0}
     , m_param_info {nullptr}
+    , m_session_params (heap_id)
+    , m_session_param_changed_ids (heap_id)
     , m_all_session_params_required {true}
     , m_last_conn_epoch (CONN_EPOCH_NEVER)
     , m_stack_idx {-1}
     , m_interrupt_id (NO_ERROR)
+    , m_interrupt_msg (heap_id)
     , m_call_deadline {0}
     , m_id (id)
   {
@@ -91,16 +112,27 @@ namespace cubpl
   {
     er_log_debug (ARG_FILE_LINE, "pl_session (delete): %d\n", m_id);
 
+    assert (m_stack_map.empty () && m_stack_idx == -1);
+    discard_all_cursors_on_session_end ();
+    cubmem::alloc_delete (m_heap_id, m_param_info);
+    m_param_info = nullptr;
+
     std::lock_guard<std::mutex> lock (m_mutex_connection);
     if (!m_session_connections.empty ())
       {
 	/* The PL server keeps the context of the session until SP_CODE_DESTROY, also when a failed call closed the
 	 * connection: send_buffer () connects again. */
-	cubmethod::header header (m_id, SP_CODE_DESTROY);
-	m_session_connections.front ()->send_buffer_args (header);
+	try
+	  {
+	    cubmethod::header header (m_id, SP_CODE_DESTROY);
+	    m_session_connections.front ()->send_buffer_args (header);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    /* Do not terminate from ~session () when packing SP_CODE_DESTROY fails under OOM. */
+	  }
       }
     m_session_connections.clear ();
-    // TODO: delete other resources
   }
 
   /* Same-thread argument nesting still exists without SQL: in SELECT f(g(x)) the outer executor
@@ -123,11 +155,12 @@ namespace cubpl
 	return create_px_stack (thread_p);
       }
 
-    std::lock_guard<std::mutex> lock (m_mutex_stack);
+    std::unique_lock<std::mutex> lock (m_mutex_stack);
 
     if (m_stack_idx >= METHOD_MAX_RECURSION_DEPTH)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_SP_TOO_MANY_NESTED_CALL, 0);
+	lock.unlock ();
 	set_interrupt (ER_SP_TOO_MANY_NESTED_CALL);
 	return nullptr;
       }
@@ -146,31 +179,45 @@ namespace cubpl
 	return nullptr;
       }
 
-    execution_stack *stack = new execution_stack (thread_p, this);
-    if (stack)
+    // the heap of the request: a session heap costs its mutex at each allocation, and the frame that opens the stack
+    // closes it on the same thread
+    const cubmem::heap_id heap_id = cubmem::req_heap_id (SHMEM_ID_PL_SERVER);
+    execution_stack *stack = cubmem::alloc_new<execution_stack> (heap_id, heap_id, thread_p, this);
+    if (stack == nullptr)
       {
-	// update stack index
-	m_stack_idx++;
+	lock.unlock ();
+	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
+	return nullptr;
+      }
 
-	// push to exec_stack
-	PL_STACK_ID stack_id = stack->get_id ();
-	m_stack_map [stack_id] = stack;
+    const PL_STACK_ID stack_id = stack->get_id ();
+    const int next_idx = m_stack_idx + 1;
+    try
+      {
+	m_stack_map.emplace (stack_id, stack);
 
-	int stack_size = (int) m_exec_stack.size ();
-	if (m_stack_idx < stack_size)
+	const int stack_size = (int) m_exec_stack.size ();
+	if (next_idx < stack_size)
 	  {
-	    m_exec_stack [m_stack_idx] = stack_id;
+	    m_exec_stack[next_idx] = stack_id;
 	  }
 	else
 	  {
 	    m_exec_stack.emplace_back (stack_id);
 	  }
       }
-    else
+    catch (const std::bad_alloc &)
       {
+	m_stack_map.erase (stack_id);
+	cubmem::alloc_delete (heap_id, stack);
+	cubmem::ensure_out_of_memory_error (sizeof (execution_stack));
+	lock.unlock ();
 	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
+	return nullptr;
       }
 
+    m_stack_idx = next_idx;
+    stack->mark_registered ();
     return stack;
   }
 
@@ -184,7 +231,7 @@ namespace cubpl
      * only registers in m_stack_map, which is what the three pieces of bookkeeping that must see
      * it read - is_thread_involved() (rmutex owner lookup), is_sp_running() and
      * wait_until_pl_session_done() (session teardown must not run out from under a worker). */
-    std::lock_guard<std::mutex> lock (m_mutex_stack);
+    std::unique_lock<std::mutex> lock (m_mutex_stack);
 
     if (tl_px_stack_depth >= METHOD_MAX_RECURSION_DEPTH)
       {
@@ -212,15 +259,31 @@ namespace cubpl
 	return nullptr;
       }
 
-    execution_stack *stack = new execution_stack (thread_p, this);
+    // the heap of the request, as in create_and_push_stack ()
+    const cubmem::heap_id heap_id = cubmem::req_heap_id (SHMEM_ID_PL_SERVER);
+    execution_stack *stack = cubmem::alloc_new<execution_stack> (heap_id, heap_id, thread_p, this);
     if (stack == nullptr)
       {
+	lock.unlock ();
 	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
 	return nullptr;
       }
 
-    m_stack_map [stack->get_id ()] = stack;
+    try
+      {
+	m_stack_map.emplace (stack->get_id (), stack);
+      }
+    catch (const std::bad_alloc &)
+      {
+	cubmem::alloc_delete (heap_id, stack);
+	cubmem::ensure_out_of_memory_error (sizeof (execution_stack));
+	lock.unlock ();
+	set_interrupt (ER_OUT_OF_VIRTUAL_MEMORY);
+	return nullptr;
+      }
+
     tl_px_stack_depth++;
+    stack->mark_registered ();
 
     return stack;
   }
@@ -368,7 +431,14 @@ namespace cubpl
 	    m_last_conn_epoch = conn->get_epoch ();
 	  }
 
-	m_session_connections.emplace_back (std::move (conn));
+	try
+	  {
+	    m_session_connections.emplace_back (std::move (conn));
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    /* conn's deleter retires it to the pool without throwing from ~execution_stack (). */
+	  }
       }
   }
 
@@ -381,14 +451,21 @@ namespace cubpl
 	cubmethod::header header (m_id, SP_CODE_DESTROY);
 	m_last_conn_epoch = CONN_EPOCH_NONE;
 
-	connection_view cv = claim_connection ();
-	if (cv)
+	try
 	  {
-	    if (cv->is_valid ())
+	    connection_view cv = claim_connection ();
+	    if (cv)
 	      {
-		cv->send_buffer_args (header);
+		if (cv->is_valid ())
+		  {
+		    cv->send_buffer_args (header);
+		  }
+		release_connection (cv);
 	      }
-	    release_connection (cv);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    /* Best-effort remote context destroy; do not rethrow from an OOM error path. */
 	  }
       }
   }
@@ -432,7 +509,7 @@ namespace cubpl
   }
 
   void
-  session::set_interrupt (int reason, std::string msg)
+  session::set_interrupt (int reason, pl_str msg)
   {
     std::unique_lock<std::mutex> lock (m_mutex_interrupt);
 
@@ -481,7 +558,7 @@ namespace cubpl
   session::set_local_error_for_interrupt ()
   {
     int id;
-    std::string msg;
+    pl_str msg (m_heap_id);
 
     {
       std::lock_guard<std::mutex> lock (m_mutex_interrupt);
@@ -506,7 +583,7 @@ namespace cubpl
     return m_interrupt_id;
   }
 
-  std::string
+  pl_str
   session::get_interrupt_msg ()
   {
     std::lock_guard<std::mutex> lock (m_mutex_interrupt);
@@ -639,12 +716,15 @@ namespace cubpl
     else
       {
 	// not found, create a new server-side cursor
-	cursor = new query_cursor (thread_p, query_id, is_oid_included);
+	cursor = cubmem::alloc_new<query_cursor> (m_heap_id, thread_p, query_id, m_heap_id, is_oid_included);
+	if (cursor == nullptr)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (query_cursor));
+	    return nullptr;
+	  }
 
 	// store a new cursor in map
 	m_cursor_map [query_id] = cursor;
-
-	assert (cursor != nullptr);
       }
 
     return cursor;
@@ -665,7 +745,7 @@ namespace cubpl
     auto search = m_cursor_map.find (query_id);
     if (search != m_cursor_map.end ())
       {
-	delete search->second;  // search->second cannot be null
+	cubmem::alloc_delete (m_heap_id, search->second);	// search->second cannot be null
 	m_cursor_map.erase (search);
       }
   }
@@ -704,7 +784,7 @@ namespace cubpl
   }
 
   void
-  session::destroy_all_cursors ()
+  session::destroy_all_cursors (cubthread::entry *thread_p)
   {
     std::lock_guard<std::mutex> lock (m_mutex_cursor);
 
@@ -713,7 +793,29 @@ namespace cubpl
 	query_cursor *cursor = it.second;
 	if (cursor)
 	  {
-	    delete cursor;
+	    if (thread_p != nullptr)
+	      {
+		cursor->close_on_thread (thread_p);
+	      }
+	    cubmem::alloc_delete (m_heap_id, cursor);
+	  }
+      }
+    m_cursor_map.clear ();
+    m_session_cursors.clear ();
+  }
+
+  void
+  session::discard_all_cursors_on_session_end ()
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_cursor);
+
+    for (auto &it : m_cursor_map)
+      {
+	query_cursor *cursor = it.second;
+	if (cursor)
+	  {
+	    cursor->discard_on_session_end ();
+	    cubmem::alloc_delete (m_heap_id, cursor);
 	  }
       }
     m_cursor_map.clear ();
@@ -738,10 +840,10 @@ namespace cubpl
     return m_last_conn_epoch < 0 || !conn || m_last_conn_epoch != conn->get_epoch () || !conn->is_valid ();
   }
 
-  const std::vector <sys_param>
+  const pl_vec <sys_param>
   session::obtain_session_parameters (const connection_view &conn)
   {
-    std::vector<sys_param> changed_sys_params;
+    pl_vec<sys_param> changed_sys_params (m_heap_id);
 
     /* Every px worker running an SP enters here concurrently, each with its own connection, so the
      * whole read-modify-write of the parameter state is held under one lock - the containers
@@ -769,7 +871,7 @@ namespace cubpl
 	bool is_param_changed = m_session_param_changed_ids.find (next_param->prm_id) != m_session_param_changed_ids.end ();
 	if (m_all_session_params_required || is_param_changed)
 	  {
-	    changed_sys_params.emplace_back (next_param);
+	    changed_sys_params.emplace_back (next_param, m_heap_id);
 	  }
 
 	next_param = next_param->next;
@@ -848,14 +950,14 @@ namespace cubpl
       }
   }
 
-  sys_param::sys_param (const SYSPRM_ASSIGN_VALUE *db_param)
-    : sys_param (GET_PRM (db_param->prm_id))
+  sys_param::sys_param (const SYSPRM_ASSIGN_VALUE *db_param, cubmem::heap_id heap_id)
+    : sys_param (GET_PRM (db_param->prm_id), heap_id)
   {
     //
   }
 
-  sys_param::sys_param (const SYSPRM_PARAM *db_param)
-    : sys_param ((int) db_param->id, (int) GET_PRM (db_param->id)->datatype, "")
+  sys_param::sys_param (const SYSPRM_PARAM *db_param, cubmem::heap_id heap_id)
+    : sys_param ((int) db_param->id, (int) GET_PRM (db_param->id)->datatype, pl_str (heap_id))
   {
     if (prm_id < static_cast<int> (sys_param_id::PRM_ID_BEGIN))
       {
@@ -863,7 +965,7 @@ namespace cubpl
       }
   }
 
-  sys_param::sys_param (int prm_id, int prm_type, std::string prm_value)
+  sys_param::sys_param (int prm_id, int prm_type, pl_str prm_value)
     : prm_id (prm_id), prm_type (prm_type), prm_value (prm_value)
   {
 
@@ -904,17 +1006,23 @@ namespace cubpl
     else if (prm_type == PRM_INTEGER)
       {
 	int val = prm_get_integer_value (prm->id);
-	prm_value = std::to_string (val);
+	char buf[32];
+	snprintf (buf, sizeof (buf), "%d", val);
+	prm_value.assign (buf);
       }
     else if (prm_type == PRM_BIGINT)
       {
 	UINT64 val = prm_get_bigint_value (prm->id);
-	prm_value = std::to_string (val);
+	char buf[32];
+	snprintf (buf, sizeof (buf), "%llu", (unsigned long long) val);
+	prm_value.assign (buf);
       }
     else if (prm_type == PRM_FLOAT)
       {
 	float val = prm_get_float_value (prm->id);
-	prm_value = std::to_string (val);
+	char buf[64];
+	snprintf (buf, sizeof (buf), "%f", (double) val);
+	prm_value.assign (buf);
       }
     else
       {

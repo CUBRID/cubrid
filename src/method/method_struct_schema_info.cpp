@@ -50,19 +50,19 @@ namespace cubmethod
     return serializator.get_all_packed_size_starting_offset (start_offset, SCHEMA_INFO_REQUEST_PACKER_ARGS ());
   }
 
-  static std::vector<column_info> get_schema_table_meta ();
-  static std::vector<column_info> get_schema_query_spec_meta ();
-  static std::vector<column_info> get_schema_attr_meta ();
-  static std::vector<column_info> get_schema_method_meta ();
-  static std::vector<column_info> get_schema_methodfile_meta ();
-  static std::vector<column_info> get_schema_superclasss_meta ();
-  static std::vector<column_info> get_schema_constraint_meta ();
-  static std::vector<column_info> get_schema_trigger_meta ();
-  static std::vector<column_info> get_schema_classpriv_meta ();
-  static std::vector<column_info> get_schema_attrpriv_meta ();
-  static std::vector<column_info> get_schema_directsuper_meta ();
-  static std::vector<column_info> get_schema_primarykey_meta ();
-  static std::vector<column_info> get_schema_fk_info_meta ();
+  static pl_vec<column_info> get_schema_table_meta ();
+  static pl_vec<column_info> get_schema_query_spec_meta ();
+  static pl_vec<column_info> get_schema_attr_meta ();
+  static pl_vec<column_info> get_schema_method_meta ();
+  static pl_vec<column_info> get_schema_methodfile_meta ();
+  static pl_vec<column_info> get_schema_superclasss_meta ();
+  static pl_vec<column_info> get_schema_constraint_meta ();
+  static pl_vec<column_info> get_schema_trigger_meta ();
+  static pl_vec<column_info> get_schema_classpriv_meta ();
+  static pl_vec<column_info> get_schema_attrpriv_meta ();
+  static pl_vec<column_info> get_schema_directsuper_meta ();
+  static pl_vec<column_info> get_schema_primarykey_meta ();
+  static pl_vec<column_info> get_schema_fk_info_meta ();
 
   void
   schema_info::set_schema_info (int schema_type)
@@ -144,21 +144,21 @@ namespace cubmethod
     return size;
   }
 
-  std::vector<column_info> get_schema_table_meta ()
+  pl_vec<column_info> get_schema_table_meta ()
   {
     column_info name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "NAME");
     column_info type (DB_TYPE_SHORT, DB_TYPE_NULL, 0, 0, lang_charset(), "TYPE");
     column_info remarks (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_CLASS_COMMENT_LENGTH, lang_charset(), "REMARKS");
-    return std::vector<column_info> {name, type, remarks};
+    return pl_vec<column_info> (pl_heap_id (), {name, type, remarks});
   }
 
-  std::vector<column_info> get_schema_query_spec_meta ()
+  pl_vec<column_info> get_schema_query_spec_meta ()
   {
     column_info query_spec (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "QUERY_SPEC");
-    return std::vector<column_info> {query_spec};
+    return pl_vec<column_info> (pl_heap_id (), {query_spec});
   }
 
-  std::vector<column_info> get_schema_attr_meta ()
+  pl_vec<column_info> get_schema_attr_meta ()
   {
     column_info attr_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "ATTR_NAME");
     column_info domain (DB_TYPE_SHORT, DB_TYPE_NULL, 0, 0, lang_charset(), "DOMAIN");
@@ -177,31 +177,31 @@ namespace cubmethod
     column_info source_class (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "SOURCE_CLASS");
     column_info is_key (DB_TYPE_SHORT, DB_TYPE_NULL, 0, 0, lang_charset(), "IS_KEY");
     column_info remarks (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_CLASS_COMMENT_LENGTH, lang_charset(), "REMARKS");
-    return std::vector<column_info> {attr_name, domain, scale, precision, indexed, non_null, shared, unique, default_, attr_order, class_name, source_class, is_key, remarks};
+    return pl_vec<column_info> (pl_heap_id (), {attr_name, domain, scale, precision, indexed, non_null, shared, unique, default_, attr_order, class_name, source_class, is_key, remarks});
   }
 
-  std::vector<column_info> get_schema_method_meta ()
+  pl_vec<column_info> get_schema_method_meta ()
   {
     column_info name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "NAME");
     column_info ret_domain (DB_TYPE_SHORT, DB_TYPE_NULL, 0, 0, lang_charset(), "RET_DOMAIN");
     column_info arg_domain (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "ARG_DOMAIN");
-    return std::vector<column_info> {name, ret_domain, arg_domain};
+    return pl_vec<column_info> (pl_heap_id (), {name, ret_domain, arg_domain});
   }
 
-  std::vector<column_info> get_schema_methodfile_meta ()
+  pl_vec<column_info> get_schema_methodfile_meta ()
   {
     column_info met_file (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "METHOD_FILE");
-    return std::vector<column_info> {met_file};
+    return pl_vec<column_info> (pl_heap_id (), {met_file});
   }
 
-  std::vector<column_info> get_schema_superclasss_meta ()
+  pl_vec<column_info> get_schema_superclasss_meta ()
   {
     column_info class_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "CLASS_NAME");
     column_info type (DB_TYPE_SHORT, DB_TYPE_NULL, 0, 0, lang_charset(), "TYPE");
-    return std::vector<column_info> {class_name, type};
+    return pl_vec<column_info> (pl_heap_id (), {class_name, type});
   }
 
-  std::vector<column_info> get_schema_constraint_meta ()
+  pl_vec<column_info> get_schema_constraint_meta ()
   {
     column_info type (DB_TYPE_SHORT, DB_TYPE_NULL, 0, 0, lang_charset(), "TYPE");
     column_info name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "NAME");
@@ -211,10 +211,10 @@ namespace cubmethod
     column_info primary_key (DB_TYPE_SHORT, DB_TYPE_NULL, 0, 0, lang_charset(), "PRIMARY_KEY");
     column_info key_order (DB_TYPE_SHORT, DB_TYPE_NULL, 0, 0, lang_charset(), "KEY_ORDER");
     column_info asc_desc (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "ASC_DESC");
-    return std::vector<column_info> {type, name, attr_name, num_pages, num_keys, primary_key, key_order, asc_desc};
+    return pl_vec<column_info> (pl_heap_id (), {type, name, attr_name, num_pages, num_keys, primary_key, key_order, asc_desc});
   }
 
-  std::vector<column_info> get_schema_trigger_meta ()
+  pl_vec<column_info> get_schema_trigger_meta ()
   {
     column_info name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "NAME");
     column_info status (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "STATUS");
@@ -228,43 +228,43 @@ namespace cubmethod
 				"CONDITION_TIME");
     column_info condition (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "CONDITION");
     column_info remarks (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_CLASS_COMMENT_LENGTH, lang_charset(), "REMARKS");
-    return std::vector<column_info> {name, status, event, target_class, target_attr, action_time, action, priority, condition_time, condition, remarks};
+    return pl_vec<column_info> (pl_heap_id (), {name, status, event, target_class, target_attr, action_time, action, priority, condition_time, condition, remarks});
 
   }
-  std::vector<column_info> get_schema_classpriv_meta ()
+  pl_vec<column_info> get_schema_classpriv_meta ()
   {
     column_info class_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "CLASS_NAME");
     column_info privilege (DB_TYPE_STRING, DB_TYPE_NULL, 0, 10, lang_charset(), "PRIVILEGE");
     column_info grantable (DB_TYPE_STRING, DB_TYPE_NULL, 0, 5, lang_charset(), "GRANTABLE");
-    return std::vector<column_info> {class_name, privilege, grantable};
+    return pl_vec<column_info> (pl_heap_id (), {class_name, privilege, grantable});
   }
 
-  std::vector<column_info> get_schema_attrpriv_meta ()
+  pl_vec<column_info> get_schema_attrpriv_meta ()
   {
     column_info attr_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "ATTR_NAME");
     column_info privilege (DB_TYPE_STRING, DB_TYPE_NULL, 0, 10, lang_charset(), "PRIVILEGE");
     column_info grantable (DB_TYPE_STRING, DB_TYPE_NULL, 0, 5, lang_charset(), "GRANTABLE");
-    return std::vector<column_info> {attr_name, privilege, grantable};
+    return pl_vec<column_info> (pl_heap_id (), {attr_name, privilege, grantable});
   }
 
-  std::vector<column_info> get_schema_directsuper_meta ()
+  pl_vec<column_info> get_schema_directsuper_meta ()
   {
     column_info class_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "CLASS_NAME");
     column_info super_class_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(),
 				  "SUPER_CLASS_NAME");
-    return std::vector<column_info> {class_name, super_class_name};
+    return pl_vec<column_info> (pl_heap_id (), {class_name, super_class_name});
   }
 
-  std::vector<column_info> get_schema_primarykey_meta ()
+  pl_vec<column_info> get_schema_primarykey_meta ()
   {
     column_info class_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "CLASS_NAME");
     column_info attr_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "ATTR_NAME");
     column_info num_keys (DB_TYPE_INTEGER, DB_TYPE_NULL, 0, 0, lang_charset(), "KEY_SEQ");
     column_info key_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "KEY_NAME");
-    return std::vector<column_info> {class_name, attr_name, num_keys, key_name};
+    return pl_vec<column_info> (pl_heap_id (), {class_name, attr_name, num_keys, key_name});
   }
 
-  std::vector<column_info> get_schema_fk_info_meta ()
+  pl_vec<column_info> get_schema_fk_info_meta ()
   {
     column_info pktable_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "PKTABLE_NAME");
     column_info pkcolumn_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "PKCOLUMN_NAME");
@@ -275,7 +275,7 @@ namespace cubmethod
     column_info delete_rule (DB_TYPE_SHORT, DB_TYPE_NULL, 0, 0, lang_charset(), "DELETE_RULE");
     column_info fk_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "FK_NAME");
     column_info pk_name (DB_TYPE_STRING, DB_TYPE_NULL, 0, DB_MAX_IDENTIFIER_LENGTH, lang_charset(), "PK_NAME");
-    return std::vector<column_info> {pktable_name, pkcolumn_name, fktable_name, fkcolumn_name, key_seq, update_rule, delete_rule, fk_name, pk_name};
+    return pl_vec<column_info> (pl_heap_id (), {pktable_name, pkcolumn_name, fktable_name, fkcolumn_name, key_seq, update_rule, delete_rule, fk_name, pk_name});
   }
 
 }

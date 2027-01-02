@@ -19,8 +19,9 @@
  * cgroup.cpp - get information about cgroup
  */
 
+#include <cstdio>
 #include <cstdlib>
-#include <fstream>
+#include <cstring>
 #include <limits>
 
 #include "filesys_parser.hpp"
@@ -31,39 +32,72 @@
 
 namespace os::cgroup
 {
+  namespace
+  {
+    std::string_view strip_newline (char *buf)
+    {
+      std::size_t len = std::strlen (buf);
+      while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+	{
+	  len--;
+	}
+      return std::string_view (buf, len);
+    }
+
+    bool read_first_token (const char *file_path, char *buf, std::size_t buf_size, std::string_view &token)
+    {
+      FILE *fp = std::fopen (file_path, "r");
+      if (fp == nullptr)
+	{
+	  return false;
+	}
+      bool ok = (std::fgets (buf, static_cast<int> (buf_size), fp) != nullptr);
+      std::fclose (fp);
+      if (!ok)
+	{
+	  return false;
+	}
+      std::string_view sv = strip_newline (buf);
+      std::size_t start = sv.find_first_not_of (" \t");
+      if (start == std::string_view::npos)
+	{
+	  return false;
+	}
+      std::size_t end = sv.find_first_of (" \t", start);
+      token = (end == std::string_view::npos) ? sv.substr (start) : sv.substr (start, end - start);
+      return !token.empty ();
+    }
+  }
+
   std::optional<std::filesystem::path> mountpoint_v2 (std::filesystem::path *root)
   {
-    std::ifstream file (path::proc_mountinfo);
+    FILE *file = std::fopen (path::proc_mountinfo, "r");
     std::size_t separator, whitespace;
-    std::string line, name, path;
+    char buf[4096];
 
-    if (!file)
+    if (file == nullptr)
       {
 	/* _er_log_debug (ARG_FILE_LINE, "failed to open %s: %s\n", path::proc_mountinfo, strerror (errno)); */
 	return std::nullopt;
       }
 
-    while (std::getline (file, line))
+    while (std::fgets (buf, sizeof (buf), file) != nullptr)
       {
+	std::string_view line = strip_newline (buf);
 	separator = line.find (" - ");
-	if (separator == std::string::npos)
+	if (separator == std::string_view::npos)
 	  {
 	    continue;
 	  }
 
 	whitespace = line.find (' ', separator + 3);
-	if (whitespace == std::string::npos)
+	if (whitespace == std::string_view::npos)
 	  {
 	    continue;
 	  }
 
-	name = line.substr (separator + 3, whitespace - (separator + 3));
-	if (name.empty ())
-	  {
-	    continue;
-	  }
-
-	if (name.compare ("cgroup2"))
+	std::string_view name = line.substr (separator + 3, whitespace - (separator + 3));
+	if (name.empty () || name != "cgroup2")
 	  {
 	    continue;
 	  }
@@ -73,29 +107,33 @@ namespace os::cgroup
 	  {
 	    if (root)
 	      {
-		*root = vec[3];
+		*root = vec[3].c_str ();
 	      }
-	    return vec[4];
+	    std::fclose (file);
+	    return std::filesystem::path (vec[4].c_str ());
 	  }
+	std::fclose (file);
 	return std::nullopt;
       }
 
+    std::fclose (file);
     return std::nullopt;
   }
 
   std::optional<std::filesystem::path> relative_v2 ()
   {
-    std::ifstream file (path::proc_cgroup);
-    std::string line;
+    FILE *file = std::fopen (path::proc_cgroup, "r");
+    char buf[4096];
 
-    if (!file)
+    if (file == nullptr)
       {
 	/* _er_log_debug (ARG_FILE_LINE, "failed to open %s: %s\n", path::proc_cgroup, strerror (errno)); */
 	return std::nullopt;
       }
 
-    while (std::getline (file, line))
+    while (std::fgets (buf, sizeof (buf), file) != nullptr)
       {
+	std::string_view line = strip_newline (buf);
 	auto vec = parser::string_to_vector (line, ':');
 	if (vec.size () <= 2)
 	  {
@@ -105,28 +143,31 @@ namespace os::cgroup
 	  {
 	    continue;
 	  }
-	return vec[2];
+	std::fclose (file);
+	return std::filesystem::path (vec[2].c_str ());
       }
 
+    std::fclose (file);
     return std::nullopt;
   }
 
-  std::optional<std::filesystem::path> mountpoint_v1 (const std::string &controller, std::filesystem::path *root)
+  std::optional<std::filesystem::path> mountpoint_v1 (std::string_view controller, std::filesystem::path *root)
   {
-    std::ifstream file (path::proc_mountinfo);
+    FILE *file = std::fopen (path::proc_mountinfo, "r");
     std::size_t separator;
-    std::string line;
+    char buf[4096];
 
-    if (!file)
+    if (file == nullptr)
       {
 	/* _er_log_debug (ARG_FILE_LINE, "failed to open %s: %s\n", path::proc_mountinfo, strerror (errno)); */
 	return std::nullopt;
       }
 
-    while (std::getline (file, line))
+    while (std::fgets (buf, sizeof (buf), file) != nullptr)
       {
+	std::string_view line = strip_newline (buf);
 	separator = line.find (" - ");
-	if (separator == std::string::npos)
+	if (separator == std::string_view::npos)
 	  {
 	    continue;
 	  }
@@ -143,7 +184,7 @@ namespace os::cgroup
 	    continue;
 	  }
 
-	auto options = parser::string_to_vector (post[post.size () - 1], ',');
+	auto options = parser::string_to_vector (post[post.size () - 1].view (), ',');
 	bool found = false;
 	for (const auto &option : options)
 	  {
@@ -163,13 +204,16 @@ namespace os::cgroup
 	  {
 	    if (root)
 	      {
-		*root = vec[3];
+		*root = vec[3].c_str ();
 	      }
-	    return vec[4];
+	    std::fclose (file);
+	    return std::filesystem::path (vec[4].c_str ());
 	  }
+	std::fclose (file);
 	return std::nullopt;
       }
 
+    std::fclose (file);
     return std::nullopt;
   }
 
@@ -224,19 +268,20 @@ namespace os::cgroup
     }
   }
 
-  std::optional<std::filesystem::path> relative_v1 (const std::string &controller)
+  std::optional<std::filesystem::path> relative_v1 (std::string_view controller)
   {
-    std::ifstream file (path::proc_cgroup);
-    std::string line;
+    FILE *file = std::fopen (path::proc_cgroup, "r");
+    char buf[4096];
 
-    if (!file)
+    if (file == nullptr)
       {
 	/* _er_log_debug (ARG_FILE_LINE, "failed to open %s: %s\n", path::proc_cgroup, strerror (errno)); */
 	return std::nullopt;
       }
 
-    while (std::getline (file, line))
+    while (std::fgets (buf, sizeof (buf), file) != nullptr)
       {
+	std::string_view line = strip_newline (buf);
 	/* format: <hierarchy-id>:<controller-list>:<cgroup-path> */
 	auto vec = parser::string_to_vector (line, ':');
 	if (vec.size () <= 2)
@@ -244,16 +289,18 @@ namespace os::cgroup
 	    continue;
 	  }
 
-	auto controllers = parser::string_to_vector (vec[1], ',');
+	auto controllers = parser::string_to_vector (vec[1].view (), ',');
 	for (const auto &name : controllers)
 	  {
 	    if (!name.compare (controller))
 	      {
-		return vec[2];
+		std::fclose (file);
+		return std::filesystem::path (vec[2].c_str ());
 	      }
 	  }
       }
 
+    std::fclose (file);
     return std::nullopt;
   }
 
@@ -261,26 +308,29 @@ namespace os::cgroup
   {
     std::optional<double> max_v2 (std::filesystem::path path)
     {
-      std::ifstream file (path / "cpu.max");
-      std::string first;
+      std::filesystem::path file_path = path / "cpu.max";
+      FILE *file = std::fopen (file_path.c_str (), "r");
+      char first[64];
       double quota, period = 0;
 
-      if (!file)
+      if (file == nullptr)
 	{
 	  return std::nullopt;
 	}
 
-      if (! (file >> first >> period) || period <= 0)
+      int n = std::fscanf (file, "%63s %lf", first, &period);
+      std::fclose (file);
+      if (n != 2 || period <= 0)
 	{
 	  return std::nullopt;
 	}
 
-      if (!first.compare ("max"))
+      if (std::strcmp (first, "max") == 0)
 	{
 	  return std::numeric_limits<double>::max ();
 	}
 
-      quota = std::atof (first.c_str ());
+      quota = std::atof (first);
       if (quota > 0)
 	{
 	  return quota / period;
@@ -288,18 +338,13 @@ namespace os::cgroup
       return std::nullopt;
     }
 
-    std::optional<std::set<std::size_t>> effective_v2 (std::filesystem::path path)
+    std::optional<cubmem::set<std::size_t>> effective_v2 (std::filesystem::path path)
     {
-      std::ifstream file (path / "cpuset.cpus.effective");
-      std::string line;
+      std::filesystem::path file_path = path / "cpuset.cpus.effective";
+      char buf[4096];
+      std::string_view line;
 
-      if (!file)
-	{
-	  return std::nullopt;
-	}
-
-      file >> line;
-      if (line.empty ())
+      if (!read_first_token (file_path.c_str (), buf, sizeof (buf), line))
 	{
 	  /* _er_log_debug (ARG_FILE_LINE, "the file %s is empty.\n", path.c_str ()); */
 	  return std::nullopt;
@@ -310,7 +355,7 @@ namespace os::cgroup
     context quota_v2 ()
     {
       std::optional<std::filesystem::path> mountpoint, relative;
-      std::optional<std::set<std::size_t>> effective;
+      std::optional<cubmem::set<std::size_t>> effective;
       std::optional<double> max;
       std::filesystem::path path, root;
       bool flag = true;
@@ -370,20 +415,31 @@ namespace os::cgroup
 
     std::optional<double> max_v1 (std::filesystem::path path)
     {
-      std::ifstream quota_file (path / "cpu.cfs_quota_us");
-      std::ifstream period_file (path / "cpu.cfs_period_us");
+      std::filesystem::path quota_path = path / "cpu.cfs_quota_us";
+      std::filesystem::path period_path = path / "cpu.cfs_period_us";
+      FILE *quota_file = std::fopen (quota_path.c_str (), "r");
+      FILE *period_file = std::fopen (period_path.c_str (), "r");
       double quota = 0, period = 0;
 
-      if (!quota_file || !period_file)
+      if (quota_file == nullptr || period_file == nullptr)
 	{
+	  if (quota_file != nullptr)
+	    {
+	      std::fclose (quota_file);
+	    }
+	  if (period_file != nullptr)
+	    {
+	      std::fclose (period_file);
+	    }
 	  return std::nullopt;
 	}
 
-      if (! (quota_file >> quota))
-	{
-	  return std::nullopt;
-	}
-      if (! (period_file >> period) || period <= 0)
+      int nq = std::fscanf (quota_file, "%lf", &quota);
+      int np = std::fscanf (period_file, "%lf", &period);
+      std::fclose (quota_file);
+      std::fclose (period_file);
+
+      if (nq != 1 || np != 1 || period <= 0)
 	{
 	  return std::nullopt;
 	}
@@ -400,39 +456,28 @@ namespace os::cgroup
       return std::nullopt;
     }
 
-    std::optional<std::set<std::size_t>> effective_v1 (std::filesystem::path path)
+    std::optional<cubmem::set<std::size_t>> effective_v1 (std::filesystem::path path)
     {
-      auto read_cpuset_file = [&path] (const std::string &filename) -> std::optional<std::string>
-      {
-	std::ifstream file (path / filename);
-	std::string line;
+      char buf[4096];
+      std::string_view line;
 
-	if (!file)
-	  {
-	    return std::nullopt;
-	  }
-
-	file >> line;
-	return line.empty () ? std::nullopt : std::make_optional (line);
-      };
-
-      auto line = read_cpuset_file ("cpuset.effective_cpus");
-      if (!line)
+      std::filesystem::path eff_path = path / "cpuset.effective_cpus";
+      if (!read_first_token (eff_path.c_str (), buf, sizeof (buf), line))
 	{
-	  line = read_cpuset_file ("cpuset.cpus");
-	}
-      if (!line)
-	{
-	  return std::nullopt;
+	  std::filesystem::path cpus_path = path / "cpuset.cpus";
+	  if (!read_first_token (cpus_path.c_str (), buf, sizeof (buf), line))
+	    {
+	      return std::nullopt;
+	    }
 	}
 
-      return parser::range_set_to_set<std::size_t> (*line);
+      return parser::range_set_to_set<std::size_t> (line);
     }
 
     context quota_v1 ()
     {
       std::optional<std::filesystem::path> mountpoint, relative;
-      std::optional<std::set<std::size_t>> effective;
+      std::optional<cubmem::set<std::size_t>> effective;
       std::optional<double> max;
       std::filesystem::path path, root;
       bool flag = true;
@@ -538,15 +583,15 @@ namespace os::cgroup
   {
     static std::optional<std::uint64_t> read_limit_file (const std::filesystem::path &file_path)
     {
-      std::ifstream file (file_path);
-      std::string token;
-      if (!file || ! (file >> token) || token == "max")
+      char buf[128];
+      std::string_view token;
+      if (!read_first_token (file_path.c_str (), buf, sizeof (buf), token) || token == "max")
 	{
 	  return std::nullopt;
 	}
       char *endp = nullptr;
-      unsigned long long val = std::strtoull (token.c_str (), &endp, 10);
-      if (endp == token.c_str () || val == 0)
+      unsigned long long val = std::strtoull (buf, &endp, 10);
+      if (endp == buf || val == 0)
 	{
 	  return std::nullopt;
 	}

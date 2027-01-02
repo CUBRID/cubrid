@@ -54,13 +54,15 @@ namespace cubmonitor
   //////////////////////////////////////////////////////////////////////////
 
   void
-  build_name_vector (std::vector<std::string> &names, const char *basename, const char *prefix);
+  build_name_vector (perf_string_vec &names, const char *basename, const char *prefix);
 
   template <typename ... Args>
   void
-  build_name_vector (std::vector<std::string> &names, const char *basename, const char *prefix, Args &&... args)
+  build_name_vector (perf_string_vec &names, const char *basename, const char *prefix, Args &&... args)
   {
-    names.push_back (std::string (prefix) + basename);
+    perf_string name (shmem_heap_id_unlimited (SHMEM_ID_PERFMON), prefix);
+    name.append (basename);
+    names.push_back (std::move (name));
     build_name_vector (names, basename, args...);
   }
 
@@ -394,7 +396,7 @@ namespace cubmonitor
     const char *count_prefix = "Num_";
     const char *total_time_prefix = "Total_time_";
     const char *average_time_prefix = "Avg_time_";
-    std::vector<std::string> names;
+    perf_string_vec names (shmem_heap_id_unlimited (SHMEM_ID_PERFMON));
     build_name_vector (names, basename, count_prefix, total_time_prefix, average_time_prefix);
 
     std::size_t stat_count = get_statistics_count () + 1;
@@ -525,7 +527,7 @@ namespace cubmonitor
     const char *total_time_prefix = "Total_time_";
     const char *max_time_prefix = "Max_time_";
     const char *average_time_prefix = "Avg_time_";
-    std::vector<std::string> names;
+    perf_string_vec names (shmem_heap_id_unlimited (SHMEM_ID_PERFMON));
     build_name_vector (names, basename, count_prefix, total_time_prefix, max_time_prefix, average_time_prefix);
 
     std::size_t stat_count = get_statistics_count () + 1;

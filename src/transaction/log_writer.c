@@ -65,6 +65,7 @@
 #include "heartbeat.h"
 #endif
 #include "string_buffer.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -503,7 +504,7 @@ logwr_initialize (const char *db_name, const char *log_path, int mode, LOG_PAGEI
   if (logwr_Gl.logpg_area == NULL)
     {
       logwr_Gl.logpg_area_size = log_nbuffers * LOG_PAGESIZE;
-      logwr_Gl.logpg_area = (char *) malloc (logwr_Gl.logpg_area_size);
+      logwr_Gl.logpg_area = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, logwr_Gl.logpg_area_size);
       if (logwr_Gl.logpg_area == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) logwr_Gl.logpg_area_size);
@@ -517,7 +518,8 @@ logwr_initialize (const char *db_name, const char *log_path, int mode, LOG_PAGEI
       int i;
 
       logwr_Gl.max_toflush = log_nbuffers - 1;
-      logwr_Gl.toflush = (LOG_PAGE **) calloc (logwr_Gl.max_toflush, sizeof (logwr_Gl.toflush));
+      logwr_Gl.toflush =
+	(LOG_PAGE **) shmem_calloc_unlimited (SHMEM_ID_LOG_MGR, logwr_Gl.max_toflush, sizeof (logwr_Gl.toflush));
       if (logwr_Gl.toflush == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -629,14 +631,14 @@ logwr_finalize (void)
 {
   if (logwr_Gl.logpg_area != NULL)
     {
-      free_and_init (logwr_Gl.logpg_area);
+      shmem_free_and_init (logwr_Gl.logpg_area);
       logwr_Gl.logpg_area_size = 0;
       logwr_Gl.logpg_fill_size = 0;
       logwr_Gl.loghdr_pgptr = NULL;
     }
   if (logwr_Gl.toflush != NULL)
     {
-      free_and_init (logwr_Gl.toflush);
+      shmem_free_and_init (logwr_Gl.toflush);
       logwr_Gl.max_toflush = 0;
       logwr_Gl.num_toflush = 0;
     }
@@ -1371,7 +1373,7 @@ logwr_archive_active_log (void)
     }
 
   /* Create the archive header page */
-  malloc_arv_hdr_pgptr = (LOG_PAGE *) malloc (LOG_PAGESIZE);
+  malloc_arv_hdr_pgptr = (LOG_PAGE *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, LOG_PAGESIZE);
   if (malloc_arv_hdr_pgptr == NULL)
     {
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1583,7 +1585,7 @@ logwr_archive_active_log (void)
   logwr_er_log ("logwr_archive_active_log, arv_num(%d), fpageid(%lld) lpageid(%lld)\n", arvhdr->arv_num,
 		(long long) arvhdr->fpageid, (long long) (arvhdr->fpageid + arvhdr->npages - 1));
 
-  free_and_init (malloc_arv_hdr_pgptr);
+  shmem_free_and_init (malloc_arv_hdr_pgptr);
 
   return NO_ERROR;
 
@@ -1591,7 +1593,7 @@ error:
 
   if (malloc_arv_hdr_pgptr != NULL)
     {
-      free_and_init (malloc_arv_hdr_pgptr);
+      shmem_free_and_init (malloc_arv_hdr_pgptr);
     }
 
   if (vdes != NULL_VOLDES)
@@ -1771,7 +1773,7 @@ logwr_copy_log_header_check (const char *db_name, bool verbose, LOG_LSA * master
 
       la_print_log_header (db_name, &hdr, verbose);
 
-      free_and_init (logpg_area);
+      shmem_free_and_init (logpg_area);
     }
 
   /* END REQUEST */
@@ -2308,7 +2310,7 @@ logwr_register_writer_entry (LOGWR_ENTRY ** wr_entry_p, THREAD_ENTRY * thread_p,
 
   if (entry == NULL)
     {
-      entry = (LOGWR_ENTRY *) malloc (sizeof (LOGWR_ENTRY));
+      entry = (LOGWR_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, sizeof (LOGWR_ENTRY));
       if (entry == NULL)
 	{
 	  pthread_mutex_unlock (&writer_info->wr_list_mutex);
@@ -2425,7 +2427,7 @@ logwr_unregister_writer_entry (LOGWR_ENTRY * wr_entry, int status)
 		{
 		  prev_entry->next = entry->next;
 		}
-	      free_and_init (entry);
+	      shmem_free_and_init (entry);
 	      break;
 	    }
 	  prev_entry = entry;
@@ -2765,11 +2767,42 @@ logwr_update_last_sent_eof_lsa (LOGWR_ENTRY * entry)
  *
  * Note:
  */
+static pthread_mutex_t logwr_Spare_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t logwr_Spare_cond = PTHREAD_COND_INITIALIZER;
+static char *logwr_Spare_logpg_area = NULL;
+static bool logwr_Spare_in_use = false;
+
+void
+logwr_init_spare_logpg_area (void)
+{
+  pthread_mutex_lock (&logwr_Spare_mutex);
+  if (logwr_Spare_logpg_area == NULL)
+    {
+      size_t sz = (size_t) LOGWR_COPY_LOG_BUFFER_NPAGES * (size_t) LOG_PAGESIZE;
+      logwr_Spare_logpg_area = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, sz);
+      logwr_Spare_in_use = false;
+    }
+  pthread_mutex_unlock (&logwr_Spare_mutex);
+}
+
+void
+logwr_finalize_spare_logpg_area (void)
+{
+  pthread_mutex_lock (&logwr_Spare_mutex);
+  if (logwr_Spare_logpg_area != NULL)
+    {
+      shmem_free_and_init (logwr_Spare_logpg_area);
+    }
+  logwr_Spare_in_use = false;
+  pthread_mutex_unlock (&logwr_Spare_mutex);
+}
+
 int
 xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MODE mode)
 {
   LOGWR_ENTRY *entry;
   char *logpg_area;
+  bool used_spare = false;
   int logpg_used_size;
   LOG_PAGEID next_fpageid;
   LOGWR_MODE next_mode;
@@ -2789,7 +2822,37 @@ xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MO
   bool copy_from_first_phy_page = false;
 
   logpg_used_size = 0;
-  logpg_area = (char *) malloc (LOGWR_COPY_LOG_BUFFER_NPAGES * LOG_PAGESIZE);
+  /* Normal allocation first; spare area is the second way only when shared_memory_limit refuses. */
+  logpg_area = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, LOGWR_COPY_LOG_BUFFER_NPAGES * LOG_PAGESIZE);
+  if (logpg_area == NULL)
+    {
+      pthread_mutex_lock (&logwr_Spare_mutex);
+      while (logwr_Spare_logpg_area != NULL && logwr_Spare_in_use)
+	{
+	  bool cont = false;
+	  if (logtb_is_interrupted (thread_p, false, &cont)
+	      || (thread_p->conn_entry != NULL && thread_p->conn_entry->status != CONN_OPEN))
+	    {
+	      break;
+	    }
+	  struct timespec wait_to;
+	  clock_gettime (CLOCK_REALTIME, &wait_to);
+	  wait_to.tv_nsec += 500000000L;
+	  if (wait_to.tv_nsec >= 1000000000L)
+	    {
+	      wait_to.tv_sec += 1;
+	      wait_to.tv_nsec -= 1000000000L;
+	    }
+	  (void) pthread_cond_timedwait (&logwr_Spare_cond, &logwr_Spare_mutex, &wait_to);
+	}
+      if (logwr_Spare_logpg_area != NULL && !logwr_Spare_in_use)
+	{
+	  logwr_Spare_in_use = true;
+	  logpg_area = logwr_Spare_logpg_area;
+	  used_spare = true;
+	}
+      pthread_mutex_unlock (&logwr_Spare_mutex);
+    }
   if (logpg_area == NULL)
     {
       return ER_OUT_OF_VIRTUAL_MEMORY;
@@ -3039,7 +3102,17 @@ error:
   logwr_cs_exit (thread_p, &check_cs_own);
   logwr_write_end (thread_p, writer_info, entry, status);
 
-  free_and_init (logpg_area);
+  if (used_spare)
+    {
+      pthread_mutex_lock (&logwr_Spare_mutex);
+      logwr_Spare_in_use = false;
+      pthread_cond_signal (&logwr_Spare_cond);
+      pthread_mutex_unlock (&logwr_Spare_mutex);
+    }
+  else
+    {
+      shmem_free_and_init (logpg_area);
+    }
 
   return error_code;
 }

@@ -2269,7 +2269,7 @@ namespace cubload
       case DB_TYPE_CFILE:
       {
 	/* the text of ^E'...', which to_db_elo_ext () reads as a null terminated string */
-	std::string elo_text (col.data, col.size);
+	load_str elo_text (load_heap_id (), col.data, col.size);
 
 	return to_db_elo_ext (elo_text.c_str (), elo_text.size (), attr, val);
       }

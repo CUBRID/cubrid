@@ -25,6 +25,8 @@
 #ident "$Id$"
 
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 #include "span.hpp"
 
 #include <arpa/inet.h>
@@ -33,6 +35,7 @@
 #include <sys/uio.h>
 #include <type_traits>
 #include <deque>
+#include <new>
 #include <vector>
 #include <cstddef>
 
@@ -72,9 +75,9 @@ namespace cubbase
     private:
       const std::size_t m_iovmax;
 
-      std::deque<int> m_header;
-      std::vector<cubbase::span<std::byte>> m_buf;
-      std::vector<std::byte *> m_heap;
+      cubmem::deque<int> m_header;
+      cubmem::vector<cubbase::span<std::byte>> m_buf;
+      cubmem::vector<std::byte *> m_heap;
       std::size_t m_length;
       std::size_t m_index;
       std::size_t m_compacted_iov_count;
@@ -89,7 +92,15 @@ namespace cubbase
   {
     std::byte *mem;
 
+#if defined (SERVER_MODE)
+    mem = static_cast<std::byte *> (shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, sizeof (T)));
+    if (mem == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+#else
     mem = new std::byte[sizeof (T)];
+#endif
     m_heap.push_back (mem);
     return reinterpret_cast<T *> (mem);
   }

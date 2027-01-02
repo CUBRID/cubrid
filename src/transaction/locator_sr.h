@@ -37,12 +37,16 @@
 #include "heap_file.h"
 #include "locator.h"
 #include "lock_manager.h"
+#include "memory_private_allocator.hpp"
 #include "oid.h"
 #include "partition_sr.h"
 #include "query_evaluator.h"
 #include "replication.h"
 #include "storage_common.h"
 #include "thread_compat.hpp"
+#if defined (SERVER_MODE)
+#include "memory_segment.h"
+#endif
 
 // forward definitions
 // *INDENT-OFF*
@@ -231,7 +235,8 @@ extern int locator_copyarea_add_fetch (const OID * class_oid, const OID * oid, c
 
 // *INDENT-OFF*
 extern int locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid,
-				       std::vector<heap_pending_record> &recdes, int has_index, int op_type,
+				       cubmem::vector<heap_pending_record> &recdes,
+				       int has_index, int op_type,
 				       HEAP_SCANCACHE * scan_cache, int *force_count, int pruning_type,
 				       PRUNING_CONTEXT * pcontext, FUNC_PRED_UNPACK_INFO * func_preds,
 				       UPDATE_INPLACE_STYLE force_in_place, bool dont_check_fk);

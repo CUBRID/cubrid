@@ -25,6 +25,7 @@
 #include "error_code.h"
 #include "error_manager.h"
 #include "memory_alloc.h"
+#include "memory_segment.h"
 #if defined (SERVER_MODE)
 #include "thread_entry.hpp"
 #include "thread_manager.hpp"
@@ -73,6 +74,11 @@ namespace cuberr
 
   void er_message::swap (er_message &other)
   {
+    if (this == &other)
+      {
+	return;
+      }
+
     ERMSG_LOG ("before_swap", *this);
     ERMSG_LOG ("before_swap", other);
 
@@ -167,7 +173,11 @@ namespace cuberr
   {
     if (msg_area != msg_buffer)
       {
+#if defined (SERVER_MODE)
+	shmem_heap_free (msg_area);
+#else
 	delete [] msg_area;
+#endif
 
 	msg_area = msg_buffer;
 	msg_area_size = sizeof (msg_buffer);
@@ -179,7 +189,7 @@ namespace cuberr
   {
     if (args != NULL)
       {
-	free_and_init (args);
+	shmem_free_and_init (args);
       }
     nargs = 0;
   }
@@ -203,6 +213,19 @@ namespace cuberr
     clear_message_area ();
 
     char *new_area = NULL;
+#if defined (SERVER_MODE)
+    /* a refusal sets its own error on this level, and the caller reports the first one */
+    const int first_err_id = err_id;
+    const int first_severity = severity;
+    const char *first_file_name = file_name;
+    const int first_line_no = line_no;
+
+    new_area = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_ERROR_MGR, new_size);
+    err_id = first_err_id;
+    severity = first_severity;
+    file_name = first_file_name;
+    line_no = first_line_no;
+#else
     try
       {
 	new_area = new char[new_size];
@@ -211,6 +234,7 @@ namespace cuberr
       {
 	// the operator new of the server returns NULL instead
       }
+#endif
     if (new_area == NULL)
       {
 	return;
@@ -223,7 +247,7 @@ namespace cuberr
 
   context::context (bool automatic_registration, bool logging)
     : m_base_level (m_logging)
-    , m_stack ()
+    , m_stack (shmem_heap_id_unlimited (SHMEM_ID_ERROR_MGR))
     , m_spare_level (m_logging)
     , m_spare_depth (0)
     , m_automatic_registration (automatic_registration)
@@ -363,11 +387,20 @@ namespace cuberr
   void
   context::clear_stack (void)
   {
-    // clear stack by swapping; I hope this works
-    std::stack<er_message> ().swap (m_stack);
+    /* Pop in place so ~context () does not allocate a temporary deque on SHMEM_ID_ERROR_MGR. */
+    while (!m_stack.empty ())
+      {
+	m_stack.pop ();
+      }
     m_spare_level.clear_error ();
     m_spare_level.clear_message_area ();
     m_spare_depth = 0;
+  }
+
+  bool
+  context::has_thread_local_context (void)
+  {
+    return tl_Context_p != NULL;
   }
 
   cuberr::context &

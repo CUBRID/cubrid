@@ -21,6 +21,8 @@
 #include "dbtype_def.h"
 #include "internal_lob_file.hpp"
 #include "internal_lob_unit.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 #include "storage_common.h"
 #include "thread_compat.hpp"
 
@@ -32,8 +34,13 @@
 class internal_lob_upload_store
 {
   public:
-    internal_lob_upload_store ();
+    explicit internal_lob_upload_store (cubmem::heap_id heap_id);
     ~internal_lob_upload_store ();
+
+    cubmem::heap_id get_heap_id () const noexcept
+    {
+      return m_heap_id;
+    }
 
     int begin (DB_TYPE type, DB_BIGINT data_length, DB_BIGINT logical_length, INT64 &token, INT64 owner = 0);
     int append (INT64 token, const char *data, int data_size);
@@ -54,7 +61,7 @@ class internal_lob_upload_store
       INT64 owner = 0;		/* the query whose values it holds, or 0 */
       int live = 0;		/* payloads with a range in spool */
     };
-    using shared_list = std::list<shared_spool>;
+    using shared_list = cubmem::list<shared_spool>;
 
     /* A piece of a value a query stages, stored compressed when that is shorter.  Pieces of the values that workers
      * stage at the same time interleave in the spool, so each knows its place. */
@@ -66,6 +73,11 @@ class internal_lob_upload_store
 
     struct payload
     {
+      explicit payload (cubmem::heap_id heap_id) noexcept
+	: blocks (heap_id)
+      {
+      }
+
       DB_TYPE type = DB_TYPE_NULL;
       DB_BIGINT data_length = 0;
       DB_BIGINT logical_length = 0;
@@ -80,9 +92,9 @@ class internal_lob_upload_store
       bool in_shared = false;	/* the payload is [base, base + received) of shared->spool instead */
       shared_list::iterator shared;
       DB_BIGINT base = 0;
-      std::vector<block> blocks;	/* of a query's value, in place of that range */
+      cubmem::vector<block> blocks;	/* of a query's value, in place of that range */
     };
-    using payload_map = std::unordered_map<INT64, payload>;
+    using payload_map = cubmem::unordered_map<INT64, payload>;
 
     /* Drops one payload with its own spool or its shared range.  Caller holds m_mutex. */
     payload_map::iterator erase (payload_map::iterator it);
@@ -95,6 +107,7 @@ class internal_lob_upload_store
     static int read_blocks (void *ctx, DB_BIGINT offset, char *buf, int size);
 
     std::mutex m_mutex;
+    cubmem::heap_id m_heap_id;
     INT64 m_next_token;
     payload_map m_payloads;
     shared_list m_shared;	/* the spools of queries come first */

@@ -1612,7 +1612,7 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1455 The stored DEFAULT expression of "%1$s" cannot be restored.
 
-1456 The limit of the memory that statements use (runtime_memory_limit) is %1$zu bytes. The page buffer (data_buffer_size), the log buffer (log_buffer_size) and the plan cache (max_plan_cache_entries) leave %2$zu of %3$zu bytes of memory for them. A statement that exceeds a small limit ends with an error, and a limit above what is left can exhaust the memory: lower those parameters, or set runtime_memory_limit.
+1456 The limit of the memory that statements use (work_memory_limit) is %1$zu bytes. The page buffer (data_buffer_size), the log buffer (log_buffer_size), and the shared memory (shared_memory_limit and double_write_buffer_size, or the plan cache, max_plan_cache_entries, when shared_memory_limit is not set) leave %2$zu of %3$zu bytes of memory for them. A statement that exceeds a small limit ends with an error, and a limit above what is left can exhaust the memory: lower those parameters, or set work_memory_limit.
 
 1457 Package "%1$s" already exists.
 1458 Package Body "%1$s" already exists.
@@ -1637,7 +1637,15 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1473 Vacuum stopped taking new log blocks at block %1$lld: out of memory. Archive logs pile up until the server restarts. Restart it with the TDE key file (_keys) in place; vacuum then processes those blocks.
 
-1474 Last Error
+1474 Configured shared_memory_limit (%1$zu bytes) is smaller than the startup minimum (%2$zu bytes: fixed %3$zu bytes, reserve %4$zu bytes). Increase shared_memory_limit or set it to -1.
+
+1475 Configured shared_memory_limit (%1$zu bytes) leaves %2$zu bytes for the plan cache, below max_plan_cache_entries maximum (%3$zu bytes); plan cache limit is capped to that size.
+
+1476 Shared memory held (%1$zu bytes) exceeded the eviction goal (%2$zu bytes). Caches are evicted in the background; allocations continue because shared_memory_limit is not set.
+
+1477 Configured shared_memory_limit (%1$zu bytes) is smaller than the post-recovery minimum (%2$zu bytes); using the minimum for this run.
+
+1478 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

@@ -89,8 +89,9 @@ extern "C"
   extern void trace_json_decref (trace_json_t * node);
 
   /* two-space indent, members in insertion order; the caller frees the result
-   * with free (). NULL if the tree holds something that cannot be written. */
+   * with trace_json_free_string (). NULL if the tree holds something that cannot be written. */
   extern char *trace_json_dumps (const trace_json_t * node);
+  extern void trace_json_free_string (char *str);
 
   extern trace_json_t *trace_json_loads (const char *text);
 

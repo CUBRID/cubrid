@@ -24,6 +24,7 @@
 #include "sp_constants.hpp"
 #include "error_manager.h"
 #if defined (SERVER_MODE)
+#include "memory_segment.h"
 #include "thread_manager.hpp"
 #endif
 
@@ -470,7 +471,7 @@ namespace cubpl
   {
     if (sigs)
       {
-	delete [] sigs;
+	shmem_delete_array (SHMEM_ID_PL_SERVER, sigs);
 	sigs = nullptr;
       }
   }
@@ -491,18 +492,21 @@ namespace cubpl
     deserializator.unpack_int (num_sigs);
     if (num_sigs > 0)
       {
-#if defined(MMON_DEBUG_LEVEL)
+#if defined (SERVER_MODE)
+	sigs = cubmem::alloc_new_array<pl_signature> (shmem_get_heap_id_unlimited (SHMEM_ID_PL_SERVER), num_sigs);
+#elif defined(MMON_DEBUG_LEVEL)
 	sigs = new  pl_signature [num_sigs];
 #else
 	sigs = new (std::nothrow) pl_signature [num_sigs];
 #endif
-	assert_release (sigs != NULL);
-	if (sigs)
+	if (sigs == NULL)
 	  {
-	    for (int i = 0; i < num_sigs; i++)
-	      {
-		sigs[i].unpack (deserializator);
-	      }
+	    num_sigs = 0;
+	    throw std::bad_alloc ();
+	  }
+	for (int i = 0; i < num_sigs; i++)
+	  {
+	    sigs[i].unpack (deserializator);
 	  }
       }
   }

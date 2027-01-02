@@ -34,6 +34,7 @@
 #include "object_representation_sr.h"
 #include "log_comm.h"
 #include "lock_manager.h"
+#include "memory_segment.h"
 #include "scope_exit.hpp"
 #include "server_support.h"
 #include "thread_entry_task.hpp"
@@ -866,7 +867,7 @@ TEST (OosServerTest, ReplicaOosItemsAccumulateAndFixupConsumesInOrder)
   EXPECT_EQ (read_replicated_heap_oos_length (heap_recdes, n_variables, 1), 1001);
 
   /* the rewritten stubs now read back as live chain references through the extractor */
-  OOS_REF_VECTOR refs;
+  OOS_REF_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
   ASSERT_EQ (heap_recdes_get_oos_refs (&heap_recdes, refs), NO_ERROR);
   ASSERT_EQ (refs.size (), 2U);
   EXPECT_TRUE (OID_EQ (&refs[0].head_oid, &slave_oid1));
@@ -1022,7 +1023,7 @@ TEST (OosServerTest, ReplicaFixupHandlesFourByteVariableOffsetTable)
   EXPECT_EQ (read_replicated_heap_oos_length (recdes, n_variables, 1, OR_INT_SIZE), 1001);
 
   /* the rewritten stubs read back as chain references through the extractor */
-  OOS_REF_VECTOR refs;
+  OOS_REF_VECTOR refs (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
   ASSERT_EQ (heap_recdes_get_oos_refs (&recdes, refs), NO_ERROR);
   ASSERT_EQ (refs.size (), 2U);
   EXPECT_TRUE (OID_EQ (&refs[0].head_oid, &slave_oid1));
@@ -1452,7 +1453,7 @@ pack_one_column_layout (TP_DOMAIN *domain)
   int length = 0;
   EXPECT_EQ (repl_layout_pack (0, 1, 1, &column, &data, &length), NO_ERROR);
   std::string bytes = data != NULL ? std::string (data, length) : std::string ();
-  free_and_init (data);
+  shmem_free_and_init (data);
   return bytes;
 }
 
@@ -1743,7 +1744,7 @@ TEST (OosServerTest, ReplicationKeyWithEnumColumnMatchesItsDigest)
   char digest[REPL_KEY_DIGEST_SIZE];
   repl_key_digest (data, length, digest);
   EXPECT_TRUE (repl_key_matches_digest (digest, REPL_KEY_DIGEST_SIZE, data, length));
-  free_and_init (data);
+  shmem_free_and_init (data);
 }
 
 TEST (OosServerTest, ReplicaFixupRejectsInsufficientOids)

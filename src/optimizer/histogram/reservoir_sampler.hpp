@@ -43,6 +43,11 @@
 #include <utility>
 #include <vector>
 
+#if defined (SERVER_MODE)
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
+#endif
+
 #if !defined (WINDOWS)
 #include <sys/mman.h>
 #endif
@@ -60,11 +65,22 @@ namespace cubsampling
   {
     public:
       typedef T value_type;
+      using propagate_on_container_move_assignment = std::true_type;
+      using propagate_on_container_swap = std::true_type;
 
-      mapped_allocator () noexcept = default;
-      template <typename U>
-      mapped_allocator (const mapped_allocator<U> &) noexcept
+      explicit mapped_allocator (cubmem::heap_id heap_id) noexcept
+	: m_heap_id (heap_id)
       {
+      }
+      template <typename U>
+      mapped_allocator (const mapped_allocator<U> &other) noexcept
+	: m_heap_id (other.get_heap_id ())
+      {
+      }
+
+      cubmem::heap_id get_heap_id () const noexcept
+      {
+	return m_heap_id;
       }
 
       T *allocate (std::size_t n)
@@ -80,7 +96,16 @@ namespace cubsampling
 	    return static_cast<T *> (p);
 	  }
 #endif
+#if defined (SERVER_MODE)
+	void *p = memseg_alloc (m_heap_id, n * sizeof (T));
+	if (p == NULL)
+	  {
+	    throw std::bad_alloc ();
+	  }
+	return static_cast<T *> (p);
+#else
 	return std::allocator<T> ().allocate (n);
+#endif
       }
 
       void deallocate (T *p, std::size_t n) noexcept
@@ -92,24 +117,36 @@ namespace cubsampling
 	    return;
 	  }
 #endif
+#if defined (SERVER_MODE)
+	(void) memseg_free (m_heap_id, p);
+#else
 	std::allocator<T> ().deallocate (p, n);
+#endif
       }
 
     private:
       static constexpr std::size_t MAPPED_BYTES = 64 * 1024;
+      cubmem::heap_id m_heap_id;
   };
   template <typename T, typename U>
-  inline bool operator== (const mapped_allocator<T> &, const mapped_allocator<U> &) noexcept
+  inline bool operator== (const mapped_allocator<T> &a, const mapped_allocator<U> &b) noexcept
   {
-    return true;
+    return a.get_heap_id () == b.get_heap_id ();
   }
   template <typename T, typename U>
-  inline bool operator!= (const mapped_allocator<T> &, const mapped_allocator<U> &) noexcept
+  inline bool operator!= (const mapped_allocator<T> &a, const mapped_allocator<U> &b) noexcept
   {
-    return false;
+    return a.get_heap_id () != b.get_heap_id ();
   }
   template <typename T>
   using sample_vector = std::vector<T, mapped_allocator<T>>;
+#if defined (SERVER_MODE)
+  template <typename T>
+  using sample_list = cubmem::vector<T>;
+#else
+  template <typename T>
+  using sample_list = std::vector<T>;
+#endif
 
   class reservoir_selector
   {
@@ -238,8 +275,10 @@ namespace cubsampling
   class reservoir_sampler
   {
     public:
-      explicit reservoir_sampler (std::size_t capacity, std::uint64_t seed = RESERVOIR_DEFAULT_SEED)
+      explicit reservoir_sampler (std::size_t capacity, cubmem::heap_id heap_id,
+				  std::uint64_t seed = RESERVOIR_DEFAULT_SEED)
 	: m_selector (capacity, seed)
+	, m_reservoir (mapped_allocator<T> (heap_id))
       {
 	m_reservoir.reserve (capacity);
       }
@@ -361,12 +400,13 @@ namespace cubsampling
    */
   template <typename T>
   sample_vector<T>
-  merge_partition_samples (std::vector<sample_vector<T>> &part_samples,
-			   const std::vector<std::uint64_t> &part_seen,
+  merge_partition_samples (sample_list<sample_vector<T>> &part_samples,
+			   const sample_list<std::uint64_t> &part_seen,
 			   std::size_t capacity,
+			   cubmem::heap_id heap_id,
 			   std::uint64_t seed = RESERVOIR_DEFAULT_SEED)
   {
-    sample_vector<T> out;
+    sample_vector<T> out { mapped_allocator<T> (heap_id) };
     const std::size_t m = part_samples.size ();
     if (m == 0 || capacity == 0)
       {
@@ -390,7 +430,11 @@ namespace cubsampling
     std::mt19937_64 rng (seed);
 
     /* population-proportional target per partition, capped at what it actually holds */
+#if defined (SERVER_MODE)
+    cubmem::vector<std::size_t> take (heap_id, m, 0);
+#else
     std::vector<std::size_t> take (m, 0);
+#endif
     std::size_t assigned = 0;
     if (total_seen > 0)
       {

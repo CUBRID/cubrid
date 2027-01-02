@@ -53,7 +53,7 @@ namespace hist
   }
 
   template<>
-  void HistogramBuilder::write<std::string> (char *&dest, std::string v)
+  void HistogramBuilder::write<std::string_view> (char *&dest, std::string_view v)
   {
     // write length and offset or inline data
     OR_PUT_INT (dest, v.length());
@@ -113,14 +113,16 @@ namespace hist
       case DB_TYPE_BIT:
       case DB_TYPE_VARBIT:
       case DB_TYPE_CHAR:
+#if !defined (SERVER_MODE)
 	if (std::holds_alternative<std::string> (v))
 	  {
-	    write<std::string> (dest, std::get<std::string> (v));
+	    write<std::string_view> (dest, std::get<std::string> (v));
 	    return true;
 	  }
-	else if (std::holds_alternative<std::string_view> (v))
+#endif
+	if (std::holds_alternative<std::string_view> (v))
 	  {
-	    write<std::string> (dest, std::string (std::get<std::string_view> (v)));
+	    write<std::string_view> (dest, std::get<std::string_view> (v));
 	    return true;
 	  }
 	return false;
@@ -206,19 +208,22 @@ namespace hist
 
 	auto append_str = [&] (const HistogramTypes &v) -> bool
 	{
-	  std::string str_val;
+	  std::string_view str_val;
+#if !defined (SERVER_MODE)
 	  if (std::holds_alternative<std::string> (v))
 	    {
 	      str_val = std::get<std::string> (v);
 	    }
-	  else if (std::holds_alternative<std::string_view> (v))
-	    {
-	      str_val = std::string (std::get<std::string_view> (v));
-	    }
 	  else
-	    {
-	      return false;
-	    }
+#endif
+	    if (std::holds_alternative<std::string_view> (v))
+	      {
+		str_val = std::get<std::string_view> (v);
+	      }
+	    else
+	      {
+		return false;
+	      }
 	  if (str_val.length() > 4)
 	    {
 	      memcpy (cur_str_blob_ptr, str_val.data(), str_val.length());

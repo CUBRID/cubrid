@@ -37,6 +37,20 @@
 #include "class_object.h"
 #include "schema_manager.h"
 #endif
+#include "memory_segment.h"
+
+static inline void *
+rkey_rt_realloc (void *p, size_t sz)
+{
+  return shmem_realloc_unlimited (SHMEM_ID_CDC, p, sz);
+}
+
+static inline void
+rkey_rt_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -85,7 +99,7 @@ repl_key_buffer_reserve_space (repl_key_buffer * b, int extra)
       capacity = needed;
     }
 
-  char *data = (char *) realloc (b->data, capacity);
+  char *data = (char *) rkey_rt_realloc (b->data, capacity);
   if (data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, capacity);
@@ -412,7 +426,8 @@ repl_key_pack (const char *name, int type, int count, const REPL_KEY_COLUMN * co
 error:
   if (b.data != NULL)
     {
-      free_and_init (b.data);
+      rkey_rt_free (b.data);
+      b.data = NULL;
     }
 
   int error = er_errid ();
@@ -476,7 +491,12 @@ repl_layout_pack (int fixed_length, int n_variable, int count, const REPL_LAYOUT
 error:
   if (b.data != NULL)
     {
-      free_and_init (b.data);
+      do
+	{
+	  rkey_rt_free (b.data);
+	  (b.data) = NULL;
+	}
+      while (0);
     }
 
   int error = er_errid ();
@@ -801,7 +821,12 @@ repl_key_from_class (struct db_object *class_obj, char **data, int *length)
     }
 
   error = repl_key_pack (chosen->name, kind, count, columns, data, length);
-  free_and_init (columns);
+  do
+    {
+      rkey_rt_free (columns);
+      (columns) = NULL;
+    }
+  while (0);
   return error;
 }
 #endif

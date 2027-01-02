@@ -56,6 +56,7 @@
 #include "storage_common.h"
 #include "system_parameter.h"
 #include "object_representation.h"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -437,7 +438,7 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 	  {
 	    LOG_REC_DONETIME *donetime;
 	    FLASHBACK_SUMMARY_ENTRY tmp_summary_entry = {
-	      -1, "\0", 0, 0, 0, 0, 0, LSA_INITIALIZER, LSA_INITIALIZER, std::unordered_set < OID > {}
+	      -1, "\0", 0, 0, 0, 0, 0, LSA_INITIALIZER, LSA_INITIALIZER
 	    };
 
 	    if (context->num_summary == FLASHBACK_MAX_NUM_TRAN_TO_SUMMARY)
@@ -500,6 +501,7 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 	      {
 		/* er_set */
 		error = ER_FAILED;
+		shmem_free_and_init (supp_recdes.data);
 		goto exit;
 	      }
 
@@ -511,7 +513,7 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 		  {
 		    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, supplement_length);
 		    error = ER_OUT_OF_VIRTUAL_MEMORY;
-		    free_and_init (supp_recdes.data);
+		    shmem_free_and_init (supp_recdes.data);
 		    goto exit;
 		  }
 		else
@@ -523,7 +525,7 @@ flashback_make_summary_list (THREAD_ENTRY * thread_p, FLASHBACK_SUMMARY_CONTEXT 
 
 	    CDC_MAKE_SUPPLEMENT_DATA (supplement_data, supp_recdes);
 
-	    free_and_init (supp_recdes.data);
+	    shmem_free_and_init (supp_recdes.data);
 
 	    switch (rec_type)
 	      {
@@ -792,7 +794,7 @@ flashback_pack_loginfo (THREAD_ENTRY * thread_p, char *ptr, FLASHBACK_LOGINFO_CO
 
       ptr = ptr + entry->length;
 
-      free_and_init (entry->log_info);
+      shmem_free_and_init (entry->log_info);
       db_private_free_and_init (thread_p, entry);
 
       // *INDENT-OFF*
@@ -824,7 +826,7 @@ flashback_free_loginfo_queue (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT
       context->loginfo_queue.pop ();
       // *INDENT-ON*
 
-      free_and_init (entry->log_info);
+      shmem_free_and_init (entry->log_info);
       db_private_free_and_init (thread_p, entry);
     }
 
@@ -1081,7 +1083,7 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, supplement_length);
 		  error = ER_OUT_OF_VIRTUAL_MEMORY;
-		  free_and_init (supp_recdes.data);
+		  shmem_free_and_init (supp_recdes.data);
 		  goto error;
 		}
 	      else
@@ -1095,7 +1097,7 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 	  memcpy (supplement_data, &supp_recdes.type, sizeof (supp_recdes.type));
 	  memcpy (supplement_data + sizeof (supp_recdes.type), supp_recdes.data, supp_recdes.length);
 
-	  free_and_init (supp_recdes.data);
+	  shmem_free_and_init (supp_recdes.data);
 
 	  switch (rec_type)
 	    {
@@ -1255,12 +1257,12 @@ flashback_make_loginfo (THREAD_ENTRY * thread_p, FLASHBACK_LOGINFO_CONTEXT * con
 
       if (undo_recdes.data != NULL)
 	{
-	  free_and_init (undo_recdes.data);
+	  shmem_free_and_init (undo_recdes.data);
 	}
 
       if (redo_recdes.data != NULL)
 	{
-	  free_and_init (redo_recdes.data);
+	  shmem_free_and_init (redo_recdes.data);
 	}
     }
 
@@ -1291,14 +1293,17 @@ error:
       db_private_free_and_init (thread_p, supplement_data);
     }
 
+  /* cdc_get_undo_record () leaves it also when it fails */
+  shmem_free_and_init (supp_recdes.data);
+
   if (undo_recdes.data != NULL)
     {
-      free_and_init (undo_recdes.data);
+      shmem_free_and_init (undo_recdes.data);
     }
 
   if (redo_recdes.data != NULL)
     {
-      free_and_init (redo_recdes.data);
+      shmem_free_and_init (redo_recdes.data);
     }
 
   if (log_info_entry != NULL)

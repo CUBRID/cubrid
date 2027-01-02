@@ -53,6 +53,7 @@
 
 #include "oos_file.hpp"
 #include "oos_log.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -105,7 +106,7 @@ struct oos_hdr_freespace_update
 static int
 oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_ref &ref,
 		  oos_delete_outcome *outcome_out,
-		  std::vector<oos_hdr_freespace_update> *pending_hdr_updates = NULL,
+		  cubmem::vector<oos_hdr_freespace_update> *pending_hdr_updates = NULL,
 		  const OOS_RECORD_HEADER *known_head_header = NULL);
 
 STATIC_INLINE __attribute__ ((ALWAYS_INLINE))
@@ -238,7 +239,7 @@ static std::atomic<int> oos_Test_fail_reclaim_error { ER_GENERIC_ERROR };
 /* Error-level pushes before a free-space hint update that still throw std::bad_alloc; 0 when disarmed. */
 static std::atomic<int> oos_Test_fail_hint_error_level_pushes { 0 };
 /* Files the synthetic-owner oos_create_file overload created and oos_remove_file has not removed. */
-static std::vector<VFID> oos_Test_created_files;
+static cubmem::vector<VFID> oos_Test_created_files (shmem_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE));
 static std::mutex oos_Test_created_files_mutex;
 static void (*oos_Test_reclaim_fail_stop_hook) (int error) = NULL;
 static std::atomic<void (*) (THREAD_ENTRY *thread_p)> oos_Test_reclaim_postpone_hook { NULL };
@@ -313,7 +314,7 @@ oos_stats_entry_free (THREAD_ENTRY *thread_p, void *data, void *args)
 	}
       else
 	{
-	  free_and_init (ent);
+	  shmem_free_and_init (ent);
 	}
     }
   return NO_ERROR;
@@ -344,18 +345,32 @@ oos_bestspace_initialize (void)
   oos_Bestspace->free_list_count = 0;
   oos_Bestspace->free_list = NULL;
 
+#if defined (SERVER_MODE)
+  oos_Bestspace->vpid_ht = mht_create_on_heap (shmem_get_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE),
+			   "OOS best-space vpid hash table",
+			   OOS_BESTSPACE_CACHE_CAPACITY,
+			   oos_hash_vpid, oos_compare_vpid);
+#else
   oos_Bestspace->vpid_ht = mht_create ("OOS best-space vpid hash table",
 				       OOS_BESTSPACE_CACHE_CAPACITY,
 				       oos_hash_vpid, oos_compare_vpid);
+#endif
   if (oos_Bestspace->vpid_ht == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (MHT_TABLE));
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
 
+#if defined (SERVER_MODE)
+  oos_Bestspace->vfid_ht = mht_create_on_heap (shmem_get_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE),
+			   "OOS best-space vfid hash table",
+			   OOS_BESTSPACE_CACHE_CAPACITY,
+			   oos_hash_vfid, oos_compare_vfid);
+#else
   oos_Bestspace->vfid_ht = mht_create ("OOS best-space vfid hash table",
 				       OOS_BESTSPACE_CACHE_CAPACITY,
 				       oos_hash_vfid, oos_compare_vfid);
+#endif
   if (oos_Bestspace->vfid_ht == NULL)
     {
       mht_destroy (oos_Bestspace->vpid_ht);
@@ -393,7 +408,7 @@ oos_bestspace_finalize (void)
   while (ent != NULL)
     {
       OOS_STATS_ENTRY *next = ent->next;
-      free_and_init (ent);
+      shmem_free_and_init (ent);
       ent = next;
     }
   oos_Bestspace->free_list = NULL;
@@ -445,7 +460,7 @@ oos_stats_add_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid, VPID *vpid, i
     }
   else
     {
-      ent = (OOS_STATS_ENTRY *) malloc (sizeof (OOS_STATS_ENTRY));
+      ent = (OOS_STATS_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_OOS_BESTSPACE, sizeof (OOS_STATS_ENTRY));
       if (ent == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (OOS_STATS_ENTRY));
@@ -897,7 +912,8 @@ oos_stats_find_page_in_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid, cons
  *   ER_PB_BAD_PAGEID, and verify ptype == PAGE_OOS. The sticky first page IS included.
  */
 static int
-oos_collect_data_page_vpids (THREAD_ENTRY *thread_p, const VFID *vfid, std::vector<VPID> &vpids_out)
+oos_collect_data_page_vpids (THREAD_ENTRY *thread_p, const VFID *vfid,
+			     cubmem::vector<VPID> &vpids_out)
 {
   FILE_FTAB_COLLECTOR collector = FILE_FTAB_COLLECTOR_INITIALIZER;
 
@@ -960,7 +976,7 @@ oos_stats_sync_bestspace (THREAD_ENTRY *thread_p, const VFID *vfid,
   int total_pages;
   int skipped_deallocated = 0;
 
-  std::vector<VPID> scan_vpids;
+  cubmem::vector<VPID> scan_vpids (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   if (oos_collect_data_page_vpids (thread_p, vfid, scan_vpids) != NO_ERROR)
     {
       er_clear ();
@@ -1209,7 +1225,7 @@ oos_stats_try_push_error_level (void)
 
 static void
 oos_stats_flush_header_updates (THREAD_ENTRY *thread_p, const VFID *vfid,
-				std::vector<oos_hdr_freespace_update> &updates)
+				cubmem::vector<oos_hdr_freespace_update> &updates)
 {
   if (updates.empty () || vfid == NULL || VFID_ISNULL (vfid))
     {
@@ -1261,7 +1277,7 @@ oos_stats_flush_header_updates (THREAD_ENTRY *thread_p, const VFID *vfid,
 
 static void
 oos_stats_record_delete (THREAD_ENTRY *thread_p, PAGE_PTR pgptr, const VFID *vfid,
-			 std::vector<oos_hdr_freespace_update> &pending_hdr_updates)
+			 cubmem::vector<oos_hdr_freespace_update> &pending_hdr_updates)
 {
   int freespace = spage_get_free_space_without_saving (thread_p, pgptr);
   VPID page_vpid;
@@ -1560,7 +1576,7 @@ struct oos_reclaim_lap_state
  * so losing an entry costs one lap, never a page. */
 struct oos_reclaim_file_state
 {
-  std::set<VPID, oos_vpid_order> emptied;	/* pages that became empty and were not reused or refilled
+  cubmem::set<VPID, oos_vpid_order> emptied { shmem_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE) };	/* pages that became empty and were not reused or refilled
 						 * since; a page leaves only under a latch that proves it
 						 * non-empty or takes it */
   bool unknown = true;		/* emptied may miss an empty page (boot, out of memory, size limit);
@@ -1602,7 +1618,8 @@ static const int oos_Reclaim_lap_budget = OOS_RECLAIM_LAP_BUDGET;
 
 /* One entry per OOS file used since boot; a missing entry reads as unknown. Guarded by
  * oos_Bestspace->bestspace_mutex. */
-static std::map<VFID, oos_reclaim_file_state, oos_vfid_order> oos_Reclaim_states;
+static cubmem::map<VFID, oos_reclaim_file_state, oos_vfid_order>
+oos_Reclaim_states (shmem_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE));
 /* A single condition variable is sufficient: waiters always re-check their own VFID predicate
  * under bestspace_mutex, and a broadcast lets exactly one waiter per file claim the next step. */
 static pthread_cond_t oos_Reclaim_sweep_cond = PTHREAD_COND_INITIALIZER;
@@ -2108,7 +2125,8 @@ oos_reclaim_release_growth (const VFID &oos_vfid)
  */
 static int
 oos_reclaim_check_emptied (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_vpid, int rec_length,
-			   std::set<VPID, oos_vpid_order> &examined, VPID &vpid_out, PAGE_PTR &page_out)
+			   cubmem::set<VPID, oos_vpid_order> &examined,
+			   VPID &vpid_out, PAGE_PTR &page_out)
 {
   page_out = NULL;
   VPID last_pick;
@@ -2125,7 +2143,8 @@ oos_reclaim_check_emptied (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const V
 	{
 	  try
 	    {
-	      const std::set<VPID, oos_vpid_order> &emptied = it->second.emptied;
+	      const cubmem::set<VPID, oos_vpid_order> &emptied =
+		      it->second.emptied;
 	      auto member = VPID_ISNULL (&last_pick) ? emptied.begin () : emptied.upper_bound (last_pick);
 	      while (true)
 		{
@@ -2226,7 +2245,8 @@ oos_next_data_page (const FILE_FTAB_COLLECTOR &collector, const VPID &after, int
  */
 static int
 oos_reclaim_lap_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_vpid, int rec_length,
-		      const std::set<VPID, oos_vpid_order> &examined, oos_reclaim_lap_state &lap, bool &completed,
+		      const cubmem::set<VPID, oos_vpid_order> &examined,
+		      oos_reclaim_lap_state &lap, bool &completed,
 		      VPID &vpid_out, PAGE_PTR &page_out)
 {
   completed = false;
@@ -2359,7 +2379,8 @@ oos_reclaim_lap_step (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &
  */
 static int
 oos_reclaim_lap (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &hdr_vpid, int rec_length,
-		 std::set<VPID, oos_vpid_order> &examined, VPID &vpid_out, PAGE_PTR &page_out)
+		 cubmem::set<VPID, oos_vpid_order> &examined,
+		 VPID &vpid_out, PAGE_PTR &page_out)
 {
   page_out = NULL;
 
@@ -3774,8 +3795,8 @@ namespace
 
   struct oos_vector_done
   {
-    std::vector<char> flags;
-    explicit oos_vector_done (std::size_t n) : flags (n, 0) {}
+    cubmem::vector<char> flags;
+    explicit oos_vector_done (std::size_t n) : flags (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE), n, 0) {}
     bool is_done (std::size_t idx) const
     {
       return flags[idx] != 0;
@@ -3788,7 +3809,7 @@ namespace
 
   struct oos_vector_continuations
   {
-    std::vector<oos_read_continuation> items;
+    cubmem::vector<oos_read_continuation> items { cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE) };
     void clear ()
     {
       items.clear ();
@@ -4220,7 +4241,7 @@ oos_grow_into_existing_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const
 {
   header_failed = false;
 
-  std::set<VPID, oos_vpid_order> examined;
+  cubmem::set<VPID, oos_vpid_order> examined (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   int err = oos_reclaim_check_emptied (thread_p, oos_vfid, hdr_vpid, rec_length, examined, vpid_out, page_out);
   if (err != NO_ERROR || page_out != NULL)
     {
@@ -4616,7 +4637,7 @@ oos_fix_expected_chunk (THREAD_ENTRY *thread_p, const oos_chain_ref &expected, P
  * the head last, so after any interruption the chunks still present form exactly this prefix.
  */
 static int
-oos_collect_chain_prefix (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, std::vector<oos_chain_ref> &chain_out,
+oos_collect_chain_prefix (THREAD_ENTRY *thread_p, const oos_chain_ref &ref, oos_chain_ref_vec &chain_out,
 			  oos_chunk_probe &head_probe_out, const OOS_RECORD_HEADER *known_head_header = NULL)
 {
   chain_out.clear ();
@@ -4746,7 +4767,7 @@ oos_consume_test_reclaim_failure (THREAD_ENTRY *thread_p)
 
 static void
 oos_reclaim_finish_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPID &vpid, PAGE_PTR page_ptr,
-			 std::vector<oos_hdr_freespace_update> &pending_hdr_updates)
+			 cubmem::vector<oos_hdr_freespace_update> &pending_hdr_updates)
 {
   if (spage_number_of_records (page_ptr) == 0)
     {
@@ -4798,7 +4819,7 @@ oos_reclaim_finish_page (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const VPI
 static int
 oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_ref &ref,
 		  oos_delete_outcome *outcome_out,
-		  std::vector<oos_hdr_freespace_update> *pending_hdr_updates,
+		  cubmem::vector<oos_hdr_freespace_update> *pending_hdr_updates,
 		  const OOS_RECORD_HEADER *known_head_header)
 {
   *outcome_out = OOS_DELETE_OUTCOME_UNKNOWN;
@@ -4813,8 +4834,8 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
       return ER_HEAP_OOS_INVALID_ARGUMENT;
     }
 
-  std::vector<oos_hdr_freespace_update> local_hdr_updates;
-  std::vector<oos_hdr_freespace_update> &hdr_updates = pending_hdr_updates != NULL
+  cubmem::vector<oos_hdr_freespace_update> local_hdr_updates (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
+  cubmem::vector<oos_hdr_freespace_update> &hdr_updates = pending_hdr_updates != NULL
       ? *pending_hdr_updates : local_hdr_updates;
   const bool owns_hdr_updates = (pending_hdr_updates == NULL);
   scope_exit hdr_flusher ([&] ()
@@ -4892,7 +4913,7 @@ oos_delete_chain (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const oos_chain_
       head_hdr_for_walk = &probed_head_header;
     }
 
-  std::vector<oos_chain_ref> chain;
+  oos_chain_ref_vec chain (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   oos_chunk_probe head_probe = OOS_CHUNK_PAGE_GONE;
   int error = oos_collect_chain_prefix (thread_p, ref, chain, head_probe, head_hdr_for_walk);
   if (error != NO_ERROR)
@@ -5210,7 +5231,7 @@ oos_pack_reclaim_intent (const VFID &oos_vfid, const HFID &heap_hfid, const OID 
  * ER_HEAP_OOS_CORRUPTED_RECORD, which a rerun hits again (oos_reclaim_skip_if_permanent). */
 static int
 oos_unpack_reclaim_intent (const char *data, int length, oos_reclaim_intent_header &header_out,
-			   std::vector<oos_chain_ref> &refs_out)
+			   oos_chain_ref_vec &refs_out)
 {
   if (data == NULL || length < (int) sizeof (header_out))
     {
@@ -5285,7 +5306,7 @@ oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID 
 
 int
 oos_log_reclaim_intent (THREAD_ENTRY *thread_p, const VFID &oos_vfid, const OID &owner_oid, int flags,
-			const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+			const char *op_ctx, const oos_chain_ref_vec &refs)
 {
   return oos_log_reclaim_intent (thread_p, oos_vfid, owner_oid, flags, op_ctx,
 				 cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()));
@@ -5337,7 +5358,7 @@ oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, cons
 
 int
 oos_log_heap_reclaim_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const OID &owner_oid, int flags,
-			     const char *op_ctx, const std::vector<oos_chain_ref> &refs)
+			     const char *op_ctx, const oos_chain_ref_vec &refs)
 {
   return oos_log_heap_reclaim_intent (thread_p, heap_hfid, owner_oid, flags, op_ctx,
 				      cubbase::span<const oos_chain_ref> (refs.data (), refs.size ()));
@@ -5394,7 +5415,7 @@ oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, cubba
 }
 
 int
-oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const std::vector<oos_chain_ref> &refs,
+oos_log_update_drop_intent (THREAD_ENTRY *thread_p, const HFID &heap_hfid, const oos_chain_ref_vec &refs,
 			    int flags)
 {
   return oos_log_update_drop_intent (thread_p, heap_hfid,
@@ -5685,7 +5706,7 @@ class oos_reclaim_batch_context
     PAGE_PTR m_held_page = NULL;
     VPID m_held_vpid = VPID_INITIALIZER;
     bool m_held_modified = false;
-    std::vector<oos_hdr_freespace_update> m_pending_hdr_updates;
+    cubmem::vector<oos_hdr_freespace_update> m_pending_hdr_updates { cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE) };
 };
 
 /*
@@ -5709,8 +5730,10 @@ int
 oos_rv_reclaim_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
 {
   oos_reclaim_intent_header header {};
-  std::vector<oos_chain_ref> refs;
+  oos_chain_ref_vec refs (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
+  memseg_rv_reserve_enter ();
   int error = oos_unpack_reclaim_intent (rcv->data, rcv->length, header, refs);
+  memseg_rv_reserve_leave ();
   if (error != NO_ERROR)
     {
       if (oos_reclaim_skip_if_permanent (error, header.oos_vfid, oos_chain_ref {oid_Null_oid, NULL_LSA}))
@@ -5882,14 +5905,16 @@ oos_rv_update_drop_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
 {
   oos_update_drop_prefix prefix;
   oos_reclaim_intent_header header {};
-  std::vector<oos_chain_ref> refs;
+  oos_chain_ref_vec refs (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
 
   int error = ER_HEAP_OOS_CORRUPTED_RECORD;
   if (rcv->length > (int) sizeof (prefix))
     {
       std::memcpy (&prefix, rcv->data, sizeof (prefix));
+      memseg_rv_reserve_enter ();
       error = oos_unpack_reclaim_intent (rcv->data + sizeof (prefix), rcv->length - (int) sizeof (prefix), header,
 					 refs);
+      memseg_rv_reserve_leave ();
     }
   if (error == NO_ERROR && (!MVCCID_IS_VALID (prefix.mvccid) || HFID_IS_NULL (&header.heap_hfid)))
     {
@@ -5978,10 +6003,10 @@ oos_rv_update_drop_on_postpone (THREAD_ENTRY *thread_p, LOG_RCV *rcv)
  */
 int
 oos_reclaim_notified_chains (THREAD_ENTRY *thread_p, const char *notify_data, int notify_length, HFID *heap_hfid_out,
-			     const std::vector<VFID> *deferred_heaps, bool defer_transient)
+			     const oos_vfid_vec *deferred_heaps, bool defer_transient)
 {
   oos_reclaim_intent_header header {};
-  std::vector<oos_chain_ref> refs;
+  oos_chain_ref_vec refs (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   int error = oos_unpack_reclaim_intent (notify_data, notify_length, header, refs);
   if (error != NO_ERROR)
     {
@@ -6123,7 +6148,7 @@ void
 oos_rv_dump_reclaim_intent (FILE *fp, int length, void *data)
 {
   oos_reclaim_intent_header header {};
-  std::vector<oos_chain_ref> refs;
+  oos_chain_ref_vec refs (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   if (oos_unpack_reclaim_intent ((const char *) data, length, header, refs) != NO_ERROR)
     {
       er_clear ();
@@ -6460,7 +6485,7 @@ oos_get_stats_by_vfid (THREAD_ENTRY *thread_p, const VFID &oos_vfid, OOS_STATS_I
       return er_errid ();
     }
 
-  std::vector<VPID> scan_vpids;
+  cubmem::vector<VPID> scan_vpids (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   if (oos_collect_data_page_vpids (thread_p, &oos_vfid, scan_vpids) != NO_ERROR)
     {
       ASSERT_ERROR ();
@@ -6790,8 +6815,8 @@ oos_check_describe (const oos_check_report &report, char *buf, std::size_t buf_s
  */
 int
 oos_check_find_unreferenced_heads (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
-				   const std::vector<oos_chain_ref> &sorted_refs,
-				   std::vector<oos_check_head> &unreferenced_out)
+				   const oos_chain_ref_vec &sorted_refs,
+				   oos_check_head_vec &unreferenced_out)
 {
   VPID hdr_vpid;
   VPID_SET_NULL (&hdr_vpid);
@@ -6802,7 +6827,7 @@ oos_check_find_unreferenced_heads (THREAD_ENTRY *thread_p, const VFID &oos_vfid,
       return error;
     }
 
-  std::vector<VPID> vpids;
+  cubmem::vector<VPID> vpids (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   error = oos_collect_data_page_vpids (thread_p, &oos_vfid, vpids);
   if (error != NO_ERROR)
     {
@@ -7210,7 +7235,7 @@ oos_test_exit_after_empty_page_reinit (int exit_code)
 void
 oos_test_remove_created_files (THREAD_ENTRY *thread_p)
 {
-  std::vector<VFID> files;
+  cubmem::vector<VFID> files (shmem_heap_id_unlimited (SHMEM_ID_OOS_BESTSPACE));
   {
     std::lock_guard<std::mutex> guard (oos_Test_created_files_mutex);
     files.swap (oos_Test_created_files);

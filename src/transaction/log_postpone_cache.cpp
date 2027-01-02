@@ -29,8 +29,65 @@
 
 #include <cstring>
 #include <new>
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (SERVER_MODE)
+static void
+log_postpone_block_alloc (cubmem::block &b, size_t size)
+{
+  if (b.ptr == NULL || b.dim == 0)
+    {
+      char *ptr = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_TRAN_TABLE, size);
+      if (ptr == NULL)
+	{
+	  throw cubmem::bad_block_alloc (size);
+	}
+      b.ptr = ptr;
+      b.dim = size;
+    }
+  else if (size <= b.dim)
+    {
+      /* do not reduce */
+    }
+  else
+    {
+      char *new_ptr = (char *) shmem_heap_realloc_unlimited (SHMEM_ID_TRAN_TABLE, b.ptr, size);
+      if (new_ptr == NULL)
+	{
+	  throw cubmem::bad_block_alloc (size);
+	}
+      b.ptr = new_ptr;
+      b.dim = size;
+    }
+}
+
+static void
+log_postpone_block_dealloc (cubmem::block &b)
+{
+  shmem_heap_free (b.ptr);
+  b.ptr = NULL;
+  b.dim = 0;
+}
+
+static const cubmem::block_allocator LOG_POSTPONE_BLOCK_ALLOCATOR { log_postpone_block_alloc,
+	 log_postpone_block_dealloc };
+#endif /* SERVER_MODE */
+
+log_postpone_cache::log_postpone_cache ()
+#if defined (SERVER_MODE)
+  : m_redo_data_buf (LOG_POSTPONE_BLOCK_ALLOCATOR)
+#else
+  : m_redo_data_buf ()
+#endif
+  , m_redo_data_offset (0)
+  , m_is_redo_data_buf_full (false)
+  , m_max_cache_entries (static_cast<std::size_t> (prm_get_integer_value (PRM_ID_LOG_POSTPONE_CACHE_SIZE)))
+  , m_cursor (0)
+  , m_cache_entries (shmem_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY), m_max_cache_entries)
+{
+}
 
 void
 log_postpone_cache::copy_to (log_postpone_cache &dest) const

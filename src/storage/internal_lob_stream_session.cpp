@@ -26,6 +26,8 @@
 
 #include <cassert>
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -120,7 +122,7 @@ internal_lob_stream_session_create (THREAD_ENTRY *thread_p, const char *config, 
       return NULL;
     }
 
-  session = new internal_lob_stream_session ();
+  session = shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, internal_lob_stream_session);
   if (session == NULL)
     {
       *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -130,7 +132,7 @@ internal_lob_stream_session_create (THREAD_ENTRY *thread_p, const char *config, 
 			       (DB_BIGINT) data_length, (DB_BIGINT) logical_length);
   if (*error_code != NO_ERROR)
     {
-      delete session;
+      shmem_delete (SHMEM_ID_SESSION_TABLE, session);
       return NULL;
     }
   return session;
@@ -250,7 +252,7 @@ internal_lob_read_source_create (THREAD_ENTRY *thread_p, const char *config, int
     }
 #endif /* SERVER_MODE */
 
-  source = new internal_lob_read_source ();
+  source = shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, internal_lob_read_source);
   if (source == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (internal_lob_read_source));
@@ -261,7 +263,7 @@ internal_lob_read_source_create (THREAD_ENTRY *thread_p, const char *config, int
       *error_code = source->open (thread_p, locator, start_offset);
       if (*error_code != NO_ERROR)
 	{
-	  delete source;
+	  shmem_delete (SHMEM_ID_SESSION_TABLE, source);
 	  source = NULL;
 	}
     }

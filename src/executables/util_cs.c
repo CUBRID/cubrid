@@ -5616,7 +5616,7 @@ flashback (UTIL_FUNCTION_ARG * arg)
   int num_item = 5;
   char *loginfo_list = NULL;
 
-  FLASHBACK_SUMMARY_INFO_MAP summary_info;
+  FLASHBACK_SUMMARY_INFO_MAP summary_info (shmem_heap_id_unlimited (SHMEM_ID_CDC));
   FLASHBACK_SUMMARY_INFO *summary_entry = NULL;
 
   bool need_shutdown = false;
@@ -5872,6 +5872,9 @@ flashback (UTIL_FUNCTION_ARG * arg)
 	  free_and_init (invalid_class);
 
 	  break;
+	case ER_OUT_OF_VIRTUAL_MEMORY:
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	  break;
 	case ER_FLASHBACK_EXCEED_MAX_NUM_TRAN_TO_SUMMARY:
 	  PRINT_AND_LOG_ERR_MSG (msgcat_message
 				 (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_FLASHBACK, FLASHBACK_MSG_TOO_MANY_TRANSACTION));
@@ -5971,6 +5974,9 @@ flashback (UTIL_FUNCTION_ARG * arg)
 				     (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_FLASHBACK,
 				      FLASHBACK_MSG_LOG_VOLUME_NOT_EXIST));
 	      break;
+	    case ER_OUT_OF_VIRTUAL_MEMORY:
+	      PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
+	      break;
 	    default:
 	      break;
 	    }
@@ -6051,10 +6057,14 @@ memmon (UTIL_FUNCTION_ARG * arg)
   int error_code = NO_ERROR;
   MMON_SERVER_INFO server_info;
   const char *dba_password = NULL;
+  int top_n = 50;
+  bool raw_bytes = false;
 
   outfile_name = utility_get_option_string_value (arg_map, MEMMON_OUTPUT_S, 0);
   disable_force = utility_get_option_bool_value (arg_map, MEMMON_DISABLE_FORCE_S);
   dba_password = utility_get_option_string_value (arg_map, MEMMON_DBA_PASSWORD_S, 0);
+  top_n = utility_get_option_int_value (arg_map, MEMMON_TOP_S);
+  raw_bytes = utility_get_option_bool_value (arg_map, MEMMON_BYTES_S);
 
   database_name = utility_get_option_string_value (arg_map, OPTION_STRING_TABLE, 0);
   if (database_name == NULL)
@@ -6102,14 +6112,14 @@ memmon (UTIL_FUNCTION_ARG * arg)
     }
   need_shutdown = true;
 
-  if (!prm_get_bool_value (PRM_ID_ENABLE_MEMORY_MONITORING))
-    {
-      PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MEMMON, MEMMON_MSG_NOT_SUPPORTED));
-      goto error_exit;
-    }
-
   if (disable_force)
     {
+      if (!prm_get_bool_value (PRM_ID_ENABLE_MEMORY_MONITORING))
+	{
+	  PRINT_AND_LOG_ERR_MSG (msgcat_message
+				 (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MEMMON, MEMMON_MSG_NOT_SUPPORTED));
+	  goto error_exit;
+	}
       error_code = mmon_disable_force ();
       if (error_code != NO_ERROR)
 	{
@@ -6129,7 +6139,7 @@ memmon (UTIL_FUNCTION_ARG * arg)
     }
 
   /* execute phase */
-  error_code = mmon_get_server_info (server_info);
+  error_code = mmon_get_server_info (server_info, top_n, raw_bytes);
   if (error_code != NO_ERROR)
     {
       switch (error_code)
@@ -6141,6 +6151,12 @@ memmon (UTIL_FUNCTION_ARG * arg)
 	case ER_INTERFACE_NOT_SUPPORTED_OPERATION:
 	  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MEMMON,
 						 MEMMON_MSG_NOT_SUPPORTED_OS));
+	  break;
+	case ER_INTERFACE_HANDLE_TIMEOUT:
+	  PRINT_AND_LOG_ERR_MSG (msgcat_message (MSGCAT_CATALOG_UTILS, MSGCAT_UTIL_SET_MEMMON, MEMMON_MSG_BUSY));
+	  break;
+	case ER_OUT_OF_VIRTUAL_MEMORY:
+	  PRINT_AND_LOG_ERR_MSG ("%s\n", db_error_string (3));
 	  break;
 	default:
 	  break;

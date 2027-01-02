@@ -40,7 +40,8 @@
 #include "query_opfunc.h"
 #include "scope_exit.hpp"
 #include "page_buffer.h"
-#include "runtime_memory.h"
+#include "alloc_error.hpp"
+#include "memory_segment.h"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -59,11 +60,11 @@ namespace parallel_scan
 	}
     });
     bool is_worker = (&thread_ref != m_parent_thread_p);
-    rtmem_query_ctx_t *qctx = (m_query_entry != nullptr) ? m_query_entry->qctx : nullptr;
-    rtmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
-				  is_worker ? m_rtmem_account : nullptr,
-				  is_worker ? qctx : nullptr,
-				  is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
+    workmem_query_ctx_t *qctx = (m_query_entry != nullptr) ? m_query_entry->qctx : nullptr;
+    workmem_worker_guard mem_guard (is_worker ? thread_ref.private_heap_id : 0,
+				    is_worker ? m_workmem_account : nullptr,
+				    is_worker ? qctx : nullptr,
+				    is_worker && (thread_ref.m_px_orig_thread_entry == nullptr));
 #if !defined (NDEBUG)
     if (is_worker)
       {
@@ -79,28 +80,45 @@ namespace parallel_scan
 	}
     });
 #endif // !NDEBUG
-    err_code = initialize (thread_ref);
-    if (err_code != NO_ERROR)
+    bool finalized = false;
+    try
       {
-	m_err_messages->move_top_error_message_to_this();
-	m_interrupt->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
-	/* release what initialize () already acquired: the XASL clone and its cache entry fix above all */
+	err_code = initialize (thread_ref);
+	if (err_code != NO_ERROR)
+	  {
+	    m_err_messages->move_top_error_message_to_this ();
+	    m_interrupt->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	    /* release what initialize () already acquired: the XASL clone and its cache entry fix above all */
+	    finalize (thread_ref);
+	    finalized = true;
+	    return;
+	  }
+	loop (thread_ref);
 	finalize (thread_ref);
-	return;
+	finalized = true;
       }
-    loop (thread_ref);
-    finalize (thread_ref);
+    catch (const std::bad_alloc &)
+      {
+	cubmem::ensure_out_of_memory_error ();
+	m_err_messages->move_top_error_message_to_this ();
+	m_interrupt->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+	if (!finalized)
+	  {
+	    finalize (thread_ref);
+	  }
+	pgbuf_unfix_all (&thread_ref);
+      }
   }
 
   template <RESULT_TYPE result_type, SCAN_TYPE ST>
   void task<result_type, ST>::retire()
   {
     parallel_query::worker_manager *wm = m_worker_manager;
-    rtmem_query_ctx_t *qctx = m_query_entry->qctx;
+    workmem_query_ctx_t *qctx = m_query_entry->qctx;
     assert (qctx != nullptr);
-    /* Destroy & free BEFORE pop_task () so wait_workers () cannot destroy qctx while rtmem_free runs. */
+    /* Destroy & free BEFORE pop_task () so wait_workers () cannot destroy qctx while memseg_free runs. */
     this->~task ();
-    rtmem_free (rtmem_qctx_to_heap_id (qctx), this);
+    memseg_free (workmem_qctx_to_heap_id (qctx), this);
     wm->pop_task ();
   }
 
@@ -334,9 +352,17 @@ namespace parallel_scan
       {
 	m_input_handler->initialize (&thread_ref, &hsidp->hfid, m_scan_id);
       }
+    /* finalize () ends the handlers of a start that failed, too */
+    bool started;
     if constexpr (result_type == RESULT_TYPE::BUILDVALUE_OPT)
       {
-	m_result_handler->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list, m_vd, m_xasl);
+	started = m_result_handler->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl->proc.buildvalue.agg_list,
+		  m_vd, m_xasl);
+	m_handlers_initialized = true;
+	if (!started)
+	  {
+	    return ER_FAILED;
+	  }
 	if constexpr (ST == SCAN_TYPE::HEAP)
 	  {
 	    /* the worker takes its pages a page at a time when the block allows it (expr_batch.h), the same
@@ -363,7 +389,12 @@ namespace parallel_scan
       }
     else
       {
-	m_result_handler->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl, m_vd);
+	started = m_result_handler->write_initialize (&thread_ref, m_xasl->outptr_list, m_xasl, m_vd);
+	m_handlers_initialized = true;
+	if (!started)
+	  {
+	    return ER_FAILED;
+	  }
 	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST && ST == SCAN_TYPE::HEAP)
 	  {
 	    /* a projecting block takes its pages a chunk at a time too, the rows the filter keeps
@@ -425,11 +456,7 @@ namespace parallel_scan
 	      }
 	  }
       }
-    /* set before the er_errid () check on purpose: an error still pending here (left by a callee whose
-     * return code is not checked) is detected only after the handlers were initialized, and finalize ()
-     * must still run their finalizers. write_initialize () moves its own errors out, so its early
-     * returns do not depend on this order. */
-    m_handlers_initialized = true;
+    /* an error still pending here was left by a callee whose return code is not checked */
     if (er_errid () != NO_ERROR)
       {
 	return er_errid ();
@@ -457,23 +484,39 @@ namespace parallel_scan
 	  }
       }
 
-    /* finalize () also runs after a failed initialize (); what it did not reach is skipped below */
-    if (thread_ref.on_trace && m_handlers_initialized)
+    auto record_oom = [this] ()
+    {
+      cubmem::ensure_out_of_memory_error ();
+      m_err_messages->move_top_error_message_to_this ();
+      m_interrupt->set_code (parallel_query::interrupt::interrupt_code::ERROR_INTERRUPTED_FROM_WORKER_THREAD);
+    };
+
+    /* finalize () also runs after a failed initialize () or partial finalize (); each step runs at most once */
+    bool handlers_init = m_handlers_initialized;
+    m_handlers_initialized = false;
+    if (thread_ref.on_trace && handlers_init)
       {
-	TSC_TICKS end_tick;
-	TSCTIMEVAL tv_diff;
-	struct timeval elapsed_time = {0, 0};
-	tsc_getticks (&end_tick);
-	tsc_elapsed_time_usec (&tv_diff, end_tick, m_start_tick);
-	TSC_ADD_TIMEVAL (elapsed_time, tv_diff);
-	if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
+	try
 	  {
-	    m_trace_handler->m_trace_storage_for_sibling_xasl.merge_xasl_tree (m_xasl);
+	    TSC_TICKS end_tick;
+	    TSCTIMEVAL tv_diff;
+	    struct timeval elapsed_time = {0, 0};
+	    tsc_getticks (&end_tick);
+	    tsc_elapsed_time_usec (&tv_diff, end_tick, m_start_tick);
+	    TSC_ADD_TIMEVAL (elapsed_time, tv_diff);
+	    if constexpr (result_type == RESULT_TYPE::MERGEABLE_LIST || result_type == RESULT_TYPE::BUILDVALUE_OPT)
+	      {
+		m_trace_handler->m_trace_storage_for_sibling_xasl.merge_xasl_tree (m_xasl);
+	      }
+	    /* this clone's compiled programs are still alive here (qexec_clear_xasl () below frees them) */
+	    m_trace_handler->add_expr_compile_dump (m_xasl, m_scan_id);
+	    m_trace_handler->add_trace (m_scan_fixes.fetches, m_scan_fixes.ioreads, m_scan_fixes.fetch_time,
+					m_scan_fixes.oos_reads, m_scan_id, elapsed_time);
 	  }
-	/* this clone's compiled programs are still alive here (qexec_clear_xasl () below frees them) */
-	m_trace_handler->add_expr_compile_dump (m_xasl, m_scan_id);
-	m_trace_handler->add_trace (m_scan_fixes.fetches, m_scan_fixes.ioreads, m_scan_fixes.fetch_time,
-				    m_scan_fixes.oos_reads, m_scan_id, elapsed_time);
+	catch (const std::bad_alloc &)
+	  {
+	    record_oom ();
+	  }
       }
     /* read before write_finalize () lets the leader go on: once every worker is through it the leader ends the job
      * (JOB_ENDED), and a worker that read the code after that would take the end for an error and drop the probe
@@ -482,9 +525,16 @@ namespace parallel_scan
     const bool has_err = (end_code != parallel_query::interrupt::interrupt_code::NO_INTERRUPT
 			  && end_code != parallel_query::interrupt::interrupt_code::INST_NUM_SATISFIED);
 
-    if (m_handlers_initialized)
+    if (handlers_init)
       {
-	m_result_handler->write_finalize (&thread_ref);
+	try
+	  {
+	    m_result_handler->write_finalize (&thread_ref);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    record_oom ();
+	  }
 	m_input_handler->finalize (&thread_ref);
 	m_slot_iterator.finalize (&thread_ref);
       }
@@ -521,9 +571,16 @@ namespace parallel_scan
 		BTID_COPY (&xptr->spec_list->indexptr->btid, &xptr->spec_list->btid);
 	      }
 
-	    if (m_handlers_initialized)
+	    if (handlers_init)
 	      {
-		m_pre_execution_info->record_pre_execution_info (xptr->header.id, xptr);
+		try
+		  {
+		    m_pre_execution_info->record_pre_execution_info (xptr->header.id, xptr);
+		  }
+		catch (const std::bad_alloc &)
+		  {
+		    record_oom ();
+		  }
 		/* qexec_clear_xasl () frees the dptr lists first; a scan stopped by an error holds a page of one */
 		scan_end_scan (&thread_ref, &xptr->curr_spec->s_id);
 	      }
@@ -533,7 +590,7 @@ namespace parallel_scan
       }
     else if constexpr (result_type == RESULT_TYPE::XASL_SNAPSHOT)
       {
-	if (m_handlers_initialized)
+	if (handlers_init)
 	  {
 	    scan_end_scan (&thread_ref, m_scan_id);
 	    scan_close_scan (&thread_ref, m_scan_id);
@@ -543,15 +600,22 @@ namespace parallel_scan
     /* restore injected table-subquery lists and reset injected subquery state before clone clear/retire */
     pre_execution_info::restore_precomp_in_clone (m_injected_precomps);
 
-    qexec_free_xasl_state (&thread_ref, m_xasl_state);
+    if (m_xasl_state != nullptr)
+      {
+	qexec_free_xasl_state (&thread_ref, m_xasl_state);
+	m_xasl_state = nullptr;
+      }
     pre_execution_info::restore_cte_lists (m_borrowed_ctes);
     if (m_xasl_tree != nullptr)
       {
 	qexec_clear_worker_xasl (&thread_ref, m_xasl_tree, m_xasl);
+	m_xasl_tree = nullptr;
+	m_xasl = nullptr;
       }
     else if (m_xasl != nullptr)
       {
 	qexec_clear_xasl (&thread_ref, m_xasl, true, false);
+	m_xasl = nullptr;
       }
 
     pthread_mutex_lock (&main_thread_p->m_px_lock_mutex);
@@ -561,10 +625,12 @@ namespace parallel_scan
 	if (m_xasl_clone.xasl != nullptr)
 	  {
 	    xcache_retire_clone (&thread_ref, m_xasl_cache_entry, &m_xasl_clone);
+	    m_xasl_clone.xasl = nullptr;
 	  }
 	if (m_xasl_cache_entry != nullptr)
 	  {
 	    xcache_unfix (&thread_ref, m_xasl_cache_entry);
+	    m_xasl_cache_entry = nullptr;
 	  }
       }
     else
@@ -573,6 +639,7 @@ namespace parallel_scan
 	  {
 	    /* free the XASL tree */
 	    free_xasl_unpack_info (&thread_ref, m_xasl_unpack_info);
+	    m_xasl_unpack_info = nullptr;
 	  }
       }
     pthread_mutex_unlock (&main_thread_p->m_px_lock_mutex);
@@ -581,7 +648,14 @@ namespace parallel_scan
      * if_pred and of outptr_list, ...) to the leader, which merges it once in trace_handler::merge_stats () */
     if (thread_ref.m_px_stats != nullptr)
       {
-	m_trace_handler->add_px_stats (thread_ref.m_px_stats);
+	try
+	  {
+	    m_trace_handler->add_px_stats (thread_ref.m_px_stats);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    record_oom ();
+	  }
       }
     perfmon_destroy_parallel_stats (&thread_ref);
     /* the worker goes back to the pool: the next task sets its own (initialize ()) */

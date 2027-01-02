@@ -182,7 +182,7 @@ static int boot_check_timezone_checksum (BOOT_CLIENT_CREDENTIAL * client_credent
 static int boot_client_find_and_cache_class_oids (void);
 static int boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_sub_client);
 #if defined (CS_MODE)
-static int boot_prove_client_password (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_sub_client);
+static int boot_prove_client_password (BOOT_CLIENT_CREDENTIAL * client_credential);
 #endif /* CS_MODE */
 
 static int reset_isolation_and_wait_times (void);
@@ -664,6 +664,10 @@ boot_restart_failure_cleanup (DB_INFO * db,
   else
     {
 #if !defined(SA_MODE)
+      /* A client that is not registered has nothing else that closes its connection. A broker process lives on and tries again:
+       * each try would leave one more at the server, up to max_clients. */
+      (void) net_client_final (false);
+
       if (boot_Server_credential.db_full_name)
 	{
 	  db_private_free_and_init (NULL, boot_Server_credential.db_full_name);
@@ -1072,24 +1076,26 @@ boot_initialize_client (BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_DB_PATH
     }
 
   // create session
-  (void) db_find_or_create_session (client_credential->get_db_user (), client_credential->get_program_name ());
-
-  oid_set_root (&rootclass_oid);
-  OID_INIT_TEMPID ();
-
-  error_code = ws_init (false);
+  error_code = db_find_or_create_session (client_credential->get_db_user (), client_credential->get_program_name ());
   if (error_code == NO_ERROR)
     {
-      sm_create_root (&rootclass_oid, &rootclass_hfid);
-      error_code = install_system_metadata ();
-      if (error_code == NO_ERROR)
-	{
-	  error_code = tran_commit (false);
-	}
+      oid_set_root (&rootclass_oid);
+      OID_INIT_TEMPID ();
 
+      error_code = ws_init (false);
       if (error_code == NO_ERROR)
 	{
-	  error_code = sp_builtin_install ();
+	  sm_create_root (&rootclass_oid, &rootclass_hfid);
+	  error_code = install_system_metadata ();
+	  if (error_code == NO_ERROR)
+	    {
+	      error_code = tran_commit (false);
+	    }
+
+	  if (error_code == NO_ERROR)
+	    {
+	      error_code = sp_builtin_install ();
+	    }
 	}
     }
 
@@ -1126,26 +1132,15 @@ error_exit:
  * boot_prove_client_password () - prove the declared user's password to the server
  *   return: NO_ERROR, or the error the proof ended with
  *   client_credential(in): the client's credential
- *   is_sub_client(in): true if called by boot_restart_client_sub ()
  *
- * Note: when the proof fails, the client is not registered yet, so nothing else
- *   closes the main connection: this does. A sub-client's connection is closed
- *   by boot_restart_client_sub (), and net_client_final () would also reset the
- *   process-wide state.
+ * Note: when the proof fails, the caller closes the connection: boot_restart_failure_cleanup () that of the main client,
+ *   boot_restart_client_sub () that of a sub-client.
  */
 static int
-boot_prove_client_password (BOOT_CLIENT_CREDENTIAL * client_credential, bool is_sub_client)
+boot_prove_client_password (BOOT_CLIENT_CREDENTIAL * client_credential)
 {
-  int error_code;
-
-  error_code = au_prove_password (client_credential->get_db_user (), Au_user_password_des_oldstyle,
-				  Au_user_password_sha1, Au_user_password_sha2_512);
-  if (error_code != NO_ERROR && !is_sub_client)
-    {
-      (void) net_client_final (false);
-    }
-
-  return error_code;
+  return au_prove_password (client_credential->get_db_user (), Au_user_password_des_oldstyle, Au_user_password_sha1,
+			    Au_user_password_sha2_512);
 }
 #endif /* CS_MODE */
 
@@ -1220,7 +1215,7 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
 			  && Au_user_password_sha2_512[0] != '\0');
   if (BOOT_PASSWORD_PROOF_CLIENT_TYPE (client_credential->client_type) || admin_password_given)
     {
-      error_code = boot_prove_client_password (client_credential, is_sub_client);
+      error_code = boot_prove_client_password (client_credential);
       if (error_code != NO_ERROR)
 	{
 	  goto error;
@@ -1238,7 +1233,7 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
     {
       /* the server wants the password from this host: prove it and register again */
       er_clear ();
-      error_code = boot_prove_client_password (client_credential, is_sub_client);
+      error_code = boot_prove_client_password (client_credential);
       if (error_code != NO_ERROR)
 	{
 	  goto error;
@@ -1326,7 +1321,11 @@ boot_register_and_init_client (BOOT_CLIENT_CREDENTIAL * client_credential, bool 
    * They are only read here, and the parameter values (prm_Def) are not rewritten for a sub-client
    * (see csession_find_or_create_session ()).
    */
-  (void) db_find_or_create_session (client_credential->get_db_user (), client_credential->get_program_name ());
+  error_code = db_find_or_create_session (client_credential->get_db_user (), client_credential->get_program_name ());
+  if (error_code != NO_ERROR)
+    {
+      return error_code;
+    }
 
 #if defined(CS_MODE)
   if (!is_sub_client)

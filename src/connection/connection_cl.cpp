@@ -961,7 +961,7 @@ connection_cl::css_connect_to_master_server (int master_port_id, const char *ser
   int server_port_id;
   int connection_protocol;
 #if !defined(WINDOWS)
-  std::string pname;
+  char pname[PATH_MAX];
   int datagram_fd, socket_fd;
 #endif
 
@@ -1053,32 +1053,32 @@ connection_cl::css_connect_to_master_server (int master_port_id, const char *ser
 #else /* WINDOWS */
       /* send the "pathname" for the datagram */
       /* be sure to open the datagram first.  */
-      pname = filesys::temp_directory_path ();
-      pname += "/csql_tcp_setup_server" + std::to_string (getpid ());
-      (void) unlink (pname.c_str ());	// make sure file is deleted
+      std::snprintf (pname, sizeof (pname), "%s/csql_tcp_setup_server%d",
+		     filesys::temp_directory_path ().c_str (), (int) getpid ());
+      (void) unlink (pname);	// make sure file is deleted
 
-      if (!css_tcp_setup_server_datagram (pname.c_str (), &socket_fd))
+      if (!css_tcp_setup_server_datagram (pname, &socket_fd))
 	{
-	  (void) unlink (pname.c_str ());
+	  (void) unlink (pname);
 	  css_set_server_connect_error (server_name);
 	  goto fail_end;
 	}
-      if (css_send_data (conn, rid, pname.c_str (), pname.length () + 1) != NO_ERRORS)
+      if (css_send_data (conn, rid, pname, (int) std::strlen (pname) + 1) != NO_ERRORS)
 	{
-	  (void) unlink (pname.c_str ());
+	  (void) unlink (pname);
 	  close (socket_fd);
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
 	  goto fail_end;
 	}
       if (!css_tcp_listen_server_datagram (socket_fd, &datagram_fd))
 	{
-	  (void) unlink (pname.c_str ());
+	  (void) unlink (pname);
 	  close (socket_fd);
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ERR_CSS_ERROR_DURING_SERVER_CONNECT, 1, server_name);
 	  goto fail_end;
 	}
       // success
-      (void) unlink (pname.c_str ());
+      (void) unlink (pname);
       css_free_conn (conn);
       close (socket_fd);
       return (css_make_conn (datagram_fd));

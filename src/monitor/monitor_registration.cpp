@@ -21,6 +21,7 @@
 //
 
 #include "monitor_registration.hpp"
+#include "memory_private_allocator.hpp"
 
 #include <string>
 #include <vector>
@@ -46,8 +47,8 @@ namespace cubmonitor
   //////////////////////////////////////////////////////////////////////////
   monitor::monitor ()
     : m_total_statistics_count (0)
-    , m_all_names ()
-    , m_registrations ()
+    , m_all_names (shmem_heap_id_unlimited (SHMEM_ID_PERFMON))
+    , m_registrations (shmem_heap_id_unlimited (SHMEM_ID_PERFMON))
   {
 
   }
@@ -64,7 +65,7 @@ namespace cubmonitor
     return m_registrations.size ();
   }
 
-  const std::string &
+  const perf_string &
   monitor::get_statistic_name (std::size_t index) const
   {
     return m_all_names[index];
@@ -85,7 +86,7 @@ namespace cubmonitor
   statistic_value *
   monitor::allocate_statistics_buffer (void) const
   {
-    return new statistic_value[get_statistics_count ()];
+    return shmem_new_array_unlimited (SHMEM_ID_PERFMON, statistic_value, get_statistics_count ());
   }
 
   void
@@ -136,7 +137,7 @@ namespace cubmonitor
 
   void
   monitor::register_statistics (std::size_t statistics_count, const fetch_function &fetch_global,
-				const std::vector<std::string> &names)
+				const perf_string_vec &names)
   {
     if (statistics_count != names.size ())
       {

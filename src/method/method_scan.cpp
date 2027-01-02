@@ -26,6 +26,9 @@
 #include "pl_session.hpp"
 #include "pl_signature.hpp"
 
+#include "alloc_error.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -60,7 +63,15 @@ namespace cubscan
 
       if (m_method_group == nullptr) // signature is not initialized
 	{
-	  m_method_group = new cubmethod::method_invoke_group (sig_array);
+	  /* it throws when its vector of results is refused, and the callers are C code */
+	  int error = cubmem::catch_alloc_error ([&] ()
+	  {
+	    m_method_group = shmem_new_unlimited (SHMEM_ID_PL_SERVER, cubmethod::method_invoke_group, sig_array);
+	  });
+	  if (error != NO_ERROR)
+	    {
+	      return error;
+	    }
 	  if (!m_method_group)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -135,7 +146,7 @@ namespace cubscan
 	    {
 	      m_method_group->end ();
 
-	      delete m_method_group;
+	      shmem_delete (SHMEM_ID_PL_SERVER, m_method_group);
 	      m_method_group = nullptr; // will be destroyed by cubmethod::runtime_context
 	    }
 
@@ -186,11 +197,18 @@ namespace cubscan
 
       int error = NO_ERROR;
 
-      std::vector<std::reference_wrapper<DB_VALUE>> arg_wrapper (m_arg_vector, m_arg_vector + m_arg_count);
-
-      if (scan_code == S_SUCCESS && (error = m_method_group->execute (arg_wrapper)) != NO_ERROR)
+      if (scan_code == S_SUCCESS)
 	{
-	  scan_code = S_ERROR;
+	  error = cubmem::catch_alloc_error ([&] ()
+	  {
+	    cubmethod::pl_vec<std::reference_wrapper<DB_VALUE>> arg_wrapper (cubpl::pl_heap_id (), m_arg_vector,
+		m_arg_vector + m_arg_count);
+	    return m_method_group->execute (arg_wrapper);
+	  });
+	  if (error != NO_ERROR)
+	    {
+	      scan_code = S_ERROR;
+	    }
 	}
 
       if (scan_code == S_SUCCESS)

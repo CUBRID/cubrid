@@ -20,14 +20,14 @@
 
 #include "error_manager.h"
 #if !defined (CS_MODE)
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 namespace cubmethod
 {
-  void handle_method_error (int err_id, const std::string &err_msg)
+  void handle_method_error (int err_id, const pl_str &err_msg)
   {
     switch (err_id)
       {
@@ -55,7 +55,7 @@ namespace cubmethod
 	    if (bytes > 0)
 	      {
 		/* only an interrupt for the limit gives the bytes */
-		rtmem_set_limit_error (ARG_FILE_LINE, bytes);
+		workmem_set_limit_error (ARG_FILE_LINE, bytes);
 		break;
 	      }
 #endif
@@ -94,7 +94,7 @@ namespace cubmethod
     return err_id;
   }
 
-  std::string
+  pl_str
   error_context::get_error_msg ()
   {
     return err_string;

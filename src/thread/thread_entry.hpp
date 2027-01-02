@@ -27,11 +27,19 @@
 #error Wrong module
 #endif // not SERVER_MODE and not SA_MODE
 
+namespace cubthread
+{
+  class entry;
+}
+typedef cubthread::entry THREAD_ENTRY;
+
 #include "error_context.hpp"
+#include "memory_private_allocator.hpp"
 #include "lock_deferred_wake.hpp"
 #include "lockfree_transaction_def.hpp"
 #include "log_lsa.hpp"      // for LOG_LSA (oos_published_ref)
 #include "porting.h"        // for pthread_mutex_t, drand48_data
+#include "memory_segment.h"
 #include "system.h"         // for UINTPTR, INT64, HL_HEAPID
 
 #include <memory>
@@ -72,6 +80,7 @@ struct xasl_unpack_info;
 struct pgbuf_holder_anchor;
 
 struct serial_repl_apply;
+struct shmem_tcache;
 
 // forward resource trackers
 namespace cubbase
@@ -296,7 +305,7 @@ namespace cubthread
 				 * logtb_set_thread_wait_msecs () and restores it before it ends; the constructor and
 				 * entry_manager (recycle_context, retire_context) reset it. see
 				 * logtb_set_thread_wait_msecs () for why this lives here and not in LOG_TDES. */
-      int growth_debt_usecs;	/* how long the thread has to sleep for the memory it took near the runtime memory limit:
+      int growth_debt_usecs;	/* how long the thread has to sleep for the memory it took near the work memory limit:
 				 * workmem_pay_growth_debt () */
       bool growth_waits_scan;	/* it took memory so fast that it has to sleep until the next scan of the limit */
       bool wait_for_latch_promote;	/* this thread is waiting for latch promotion */
@@ -316,6 +325,7 @@ namespace cubthread
       struct log_zip *log_unzip_undo;	/* reader side: decompressing an undo image back out */
       char *log_data_ptr;
       int log_data_length;
+      UINTPTR log_scratch_heap_id;
       struct log_prior_chunk *log_chunk_reserve;	/* set aside for the commit this thread runs (log_prior_reserve ()) */
       struct log_prior_chunk *log_chunk;	/* the log records this thread makes are cut from it */
 
@@ -357,6 +367,12 @@ namespace cubthread
 
       HL_HEAPID own_heap_id;	/* the heap of this entry for its whole life; private_heap_id names another allocator for a
 				 * while (db_change_private_heap ()) */
+      HL_HEAPID request_heap_id;	/* active request heap; equals own_heap_id when no connection heap is bound */
+#if defined (SERVER_MODE)
+      shmem_tcache *shared_tcache;	/* thread-local small-block cache for hot shared heaps */
+      uint64_t workmem_conn_claim_ok;	/* per-thread primary connection heap claims */
+      uint64_t workmem_conn_claim_busy;	/* per-thread non-nested claims that found the connection heap held */
+#endif
 
 #if !defined(NDEBUG)
       fi_test_item *fi_test_array;
@@ -369,7 +385,7 @@ namespace cubthread
 	const char *request;
 	std::int64_t query_id;
 	char sql[256];			// the beginning of the last statement
-	const char *memory_limit;	// what runtime_memory_limit did to it, NULL if nothing
+	const char *memory_limit;	// what work_memory_limit did to it, NULL if nothing
       } work;
 #endif
       std::atomic_int m_qlist_count;
@@ -398,10 +414,10 @@ namespace cubthread
 	bool reused = false;
 	LOG_LSA log_lsa = NULL_LSA;	/* RVOOS_INSERT of the chain's head chunk, for the supplemental log */
       };
-      std::vector<oos_published_ref> oos_oids;
+      cubmem::vector<oos_published_ref> oos_oids { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       /* paired 1:1 with oos_oids for replication: each OID's attribute id and whether it is an internal LOB node */
-      std::vector<int> oos_attrids;
-      std::vector<bool> oos_is_internal_lob;
+      cubmem::vector<int> oos_attrids { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
+      cubmem::vector<bool> oos_is_internal_lob { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
 
       void clear_oos_tracking ()
       {
@@ -434,7 +450,7 @@ namespace cubthread
 	int lob_type = 0;		/* DB_TYPE_BLOB or DB_TYPE_CLOB for an Internal LOB, else 0 (DB_TYPE_NULL) */
 	INT64 lob_length = 0;		/* an Internal LOB's logical length: bytes for CLOB, bits for BLOB */
       };
-      std::vector<supp_oos_old_ref> supp_oos_old_refs;
+      cubmem::vector<supp_oos_old_ref> supp_oos_old_refs { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       OID supp_oos_old_owner = OID_INITIALIZER;
 
       /* Reusable per-thread scratch buffers leased by a single scoped heap_pending_record on server
@@ -496,6 +512,70 @@ namespace cubthread
       {
 	return m_csect_tracker;
       }
+      void inc_csect_hold_count (void) noexcept
+      {
+	m_csect_hold_count++;
+      }
+      void dec_csect_hold_count (void) noexcept
+      {
+	m_csect_hold_count--;
+      }
+      int get_csect_hold_count (void) const noexcept
+      {
+	return m_csect_hold_count;
+      }
+#if defined (SERVER_MODE)
+      void inc_in_rv_critical_path (void) noexcept
+      {
+	m_in_rv_critical_path++;
+      }
+      void dec_in_rv_critical_path (void) noexcept
+      {
+	m_in_rv_critical_path--;
+      }
+      uint8_t get_in_rv_critical_path (void) const noexcept
+      {
+	return m_in_rv_critical_path;
+      }
+      void inc_in_rv_optional_insert (void) noexcept
+      {
+	m_in_rv_optional_insert++;
+      }
+      void dec_in_rv_optional_insert (void) noexcept
+      {
+	m_in_rv_optional_insert--;
+      }
+      uint8_t get_in_rv_optional_insert (void) const noexcept
+      {
+	return m_in_rv_optional_insert;
+      }
+      void inc_in_rv_reserve (void) noexcept
+      {
+	m_in_rv_reserve++;
+      }
+      void dec_in_rv_reserve (void) noexcept
+      {
+	m_in_rv_reserve--;
+      }
+      uint8_t get_in_rv_reserve (void) const noexcept
+      {
+	return m_in_rv_reserve;
+      }
+#if !defined (NDEBUG)
+      void inc_in_rv_debug_diag (void) noexcept
+      {
+	m_in_rv_debug_diag++;
+      }
+      void dec_in_rv_debug_diag (void) noexcept
+      {
+	m_in_rv_debug_diag--;
+      }
+      uint8_t get_in_rv_debug_diag (void) const noexcept
+      {
+	return m_in_rv_debug_diag;
+      }
+#endif
+#endif
 
       log_system_tdes *get_system_tdes (void)
       {
@@ -530,11 +610,38 @@ namespace cubthread
       void start_wait_clock (void);
       void stop_wait_clock (void);
       std::int64_t get_wait_elapsed_msecs (void) const;	// -1 when no wait clock is running
+      bool is_cleared (void) const
+      {
+	return m_cleared;
+      }
+      inline UINTPTR get_or_create_log_scratch_heap (void)
+      {
+	UINTPTR hid = __atomic_load_n (&log_scratch_heap_id, __ATOMIC_ACQUIRE);
+	if (__builtin_expect (hid != 0, 1))
+	  {
+	    return hid;
+	  }
+	return create_log_scratch_heap_slow ();
+      }
+      UINTPTR create_log_scratch_heap_slow (void);
+      inline void free_log_scratch (void)
+      {
+	if (__builtin_expect (log_zip_undo == NULL && log_zip_redo == NULL
+			      && log_unzip_undo == NULL && log_data_ptr == NULL, 1))
+	  {
+	    return;
+	  }
+	free_log_scratch_slow ();
+      }
+      void free_log_scratch_slow (void);
 
     private:
       void clear_resources (void);
 
       thread_id_t m_id;
+#if !defined (WINDOWS)
+      pthread_t m_posix_id = 0;
+#endif
 
       // error manager context
       cuberr::context m_error;
@@ -547,12 +654,28 @@ namespace cubthread
       cubbase::alloc_tracker &m_element_tracker;
       cubbase::pgbuf_tracker &m_pgbuf_tracker;
       cubsync::critical_section_tracker &m_csect_tracker;
+      int m_csect_hold_count;
+#if defined (SERVER_MODE)
+      uint8_t m_in_rv_critical_path;
+      uint8_t m_in_rv_optional_insert;
+      uint8_t m_in_rv_reserve;
+#if !defined (NDEBUG)
+      uint8_t m_in_rv_debug_diag;
+#endif
+#endif
       log_system_tdes *m_systdes;
 
       lockfree::tran::index m_lf_tran_index;
 
       std::atomic<std::int64_t> m_wait_start_nsecs;	// steady clock time the current wait started, 0 if none
   };
+
+#if defined (SERVER_MODE)
+  extern bool thread_holds_unrecoverable_resource (void) noexcept;
+  // for a request or a task that caught std::bad_alloc and goes on: sets the error, and ends the server when the thread
+  // still holds a page, a critical section or a system operation
+  extern void on_bad_alloc_in_worker (entry *thread_p, const char *where) noexcept;
+#endif
 
 } // namespace cubthread
 

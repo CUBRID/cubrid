@@ -77,6 +77,8 @@
 #include "probes.h"
 #endif /* ENABLE_SYSTEMTAP */
 #include "thread_entry.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -449,6 +451,10 @@ struct pgbuf_batch_flush_helper
   VPID vpids[2 * PGBUF_MAX_NEIGHBOR_PAGES - 1];
 };
 
+#if !defined(NDEBUG)
+#define PGBUF_FIXED_AT_SIZE        (64 * 1024)
+#endif /* NDEBUG */
+
 /* BCB holder entry */
 struct pgbuf_holder
 {
@@ -459,7 +465,7 @@ struct pgbuf_holder
   PGBUF_HOLDER_STAT perf_stat;
   bool is_new_page;		/* the thread allocated the page and has held it since */
 #if !defined(NDEBUG)
-  char fixed_at[64 * 1024];
+  char *fixed_at;
   int fixed_at_size;
 #endif				/* NDEBUG */
 
@@ -486,6 +492,9 @@ static_assert (sizeof (PGBUF_HOLDER_ANCHOR) == 64, "pgbuf_holder_anchor must be 
 struct pgbuf_holder_set
 {
   PGBUF_HOLDER element[PGBUF_NUM_ALLOC_HOLDER];	/* BCB holder array */
+#if !defined(NDEBUG)
+  char *fixed_at_block;		/* uncounted debug allocation for element[].fixed_at */
+#endif				/* NDEBUG */
   PGBUF_HOLDER_SET *next_set;	/* next array */
 };
 
@@ -826,6 +835,10 @@ struct pgbuf_buffer_pool
    */
   PGBUF_HOLDER_ANCHOR *thrd_holder_info;
   PGBUF_HOLDER *thrd_reserved_holder;
+#if !defined(NDEBUG)
+  char *thrd_reserved_fixed_at;
+  size_t thrd_reserved_fixed_at_size;
+#endif				/* NDEBUG */
 
   /*
    * free BCB holder list shared by all the threads.
@@ -838,6 +851,10 @@ struct pgbuf_buffer_pool
    */
 #if defined(SERVER_MODE)
   pthread_mutex_t free_holder_set_mutex;
+  PGBUF_HOLDER_SET *spare_holder_set_list;
+  int spare_holder_set_count;
+  int initial_spare_holder_set_count;
+  int critical_spare_holder_set_floor;
 #endif				/* SERVER_MODE */
   PGBUF_HOLDER_SET *free_holder_set;
   int free_index;
@@ -943,7 +960,8 @@ struct pgbuf_copy_buffer
 PGBUF_COPY_BUFFER_HANDLE
 pgbuf_copy_buffer_alloc (void)
 {
-  struct pgbuf_copy_buffer *buf = (struct pgbuf_copy_buffer *) malloc (PGBUF_COPY_BUFFER_ALLOC_SIZE);
+  struct pgbuf_copy_buffer *buf =
+    (struct pgbuf_copy_buffer *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, PGBUF_COPY_BUFFER_ALLOC_SIZE);
 
   if (buf == NULL)
     {
@@ -974,7 +992,7 @@ pgbuf_copy_buffer_free (PGBUF_COPY_BUFFER_HANDLE handle)
        * no-op, but keeps construction/destruction symmetric if PGBUF_BCB members change */
       handle->dummy_bcb. ~ pgbuf_bcb ();
     }
-  free_and_init (handle);
+  shmem_free_and_init (handle);
 }
 
 void
@@ -1197,8 +1215,8 @@ STATIC_INLINE PGBUF_BCB *pgbuf_search_hash_chain (THREAD_ENTRY * thread_p, PGBUF
   __attribute__ ((ALWAYS_INLINE));
 static void pgbuf_set_bcb_trylock_error (void);
 static void pgbuf_log_bcb_trylock_error (void);
-STATIC_INLINE PAGE_PTR pgbuf_lockfree_fix_ro (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode)
-  __attribute__ ((ALWAYS_INLINE));
+STATIC_INLINE PAGE_PTR pgbuf_lockfree_fix_ro (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
+					      bool * oom) __attribute__ ((ALWAYS_INLINE));
 #if !defined(NDEBUG)
 static PAGE_PTR pgbuf_fix_internal (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode,
 				    PGBUF_LATCH_MODE request_mode, PGBUF_LATCH_CONDITION condition,
@@ -1731,9 +1749,19 @@ pgbuf_initialize (void)
 
   pgbuf_Pool.thrd_holder_info = NULL;
   pgbuf_Pool.thrd_reserved_holder = NULL;
+#if !defined(NDEBUG)
+  pgbuf_Pool.thrd_reserved_fixed_at = NULL;
+  pgbuf_Pool.thrd_reserved_fixed_at_size = 0;
+#endif /* NDEBUG */
 
   pgbuf_Pool.free_holder_set = NULL;
   pgbuf_Pool.free_index = 0;
+#if defined(SERVER_MODE)
+  pgbuf_Pool.spare_holder_set_list = NULL;
+  pgbuf_Pool.spare_holder_set_count = 0;
+  pgbuf_Pool.initial_spare_holder_set_count = 0;
+  pgbuf_Pool.critical_spare_holder_set_floor = 0;
+#endif
 
   pgbuf_Pool.check_for_interrupts = false;
 
@@ -1835,7 +1863,8 @@ pgbuf_initialize (void)
   pgbuf_Pool.check_for_interrupts = false;
 
   pgbuf_Pool.victim_cand_list =
-    ((PGBUF_VICTIM_CANDIDATE_LIST *) malloc (pgbuf_Pool.num_buffers * sizeof (PGBUF_VICTIM_CANDIDATE_LIST)));
+    ((PGBUF_VICTIM_CANDIDATE_LIST *)
+     shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, pgbuf_Pool.num_buffers * sizeof (PGBUF_VICTIM_CANDIDATE_LIST)));
   if (pgbuf_Pool.victim_cand_list == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1863,7 +1892,8 @@ pgbuf_initialize (void)
   pgbuf_Pool.monitor.dirties_cnt = 0;
 
 #if defined (SERVER_MODE)
-  pgbuf_Pool.direct_victims.bcb_victims = (PGBUF_BCB **) malloc (thread_num_total_threads () * sizeof (PGBUF_BCB *));
+  pgbuf_Pool.direct_victims.bcb_victims =
+    (PGBUF_BCB **) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, thread_num_total_threads () * sizeof (PGBUF_BCB *));
   if (pgbuf_Pool.direct_victims.bcb_victims == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1874,7 +1904,11 @@ pgbuf_initialize (void)
 
   /* *INDENT-OFF* */
   pgbuf_Pool.direct_victims.waiter_threads_high_priority =
+    #if defined (SERVER_MODE)
+    cubmem::alloc_new<lockfree::circular_queue<THREAD_ENTRY *>> (shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL), thread_num_total_threads (), shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL));
+    #else
     new lockfree::circular_queue<THREAD_ENTRY *> (thread_num_total_threads ());
+    #endif
   /* *INDENT-ON* */
   if (pgbuf_Pool.direct_victims.waiter_threads_high_priority == NULL)
     {
@@ -1884,7 +1918,11 @@ pgbuf_initialize (void)
 
   /* *INDENT-OFF* */
   pgbuf_Pool.direct_victims.waiter_threads_low_priority =
+    #if defined (SERVER_MODE)
+    cubmem::alloc_new<lockfree::circular_queue<THREAD_ENTRY *>> (shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL), 2 * thread_num_total_threads (), shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL));
+    #else
     new lockfree::circular_queue<THREAD_ENTRY *> (2 * thread_num_total_threads ());
+    #endif
   /* *INDENT-ON* */
   if (pgbuf_Pool.direct_victims.waiter_threads_low_priority == NULL)
     {
@@ -1893,7 +1931,11 @@ pgbuf_initialize (void)
     }
 
   /* *INDENT-OFF* */
+  #if defined (SERVER_MODE)
+  pgbuf_Pool.flushed_bcbs = cubmem::alloc_new<lockfree::circular_queue<PGBUF_BCB *>> (shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL), PGBUF_FLUSHED_BCBS_BUFFER_SIZE, shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL));
+  #else
   pgbuf_Pool.flushed_bcbs = new lockfree::circular_queue<PGBUF_BCB *> (PGBUF_FLUSHED_BCBS_BUFFER_SIZE);
+  #endif
   /* *INDENT-ON* */
   if (pgbuf_Pool.flushed_bcbs == NULL)
     {
@@ -1905,7 +1947,11 @@ pgbuf_initialize (void)
   if (PGBUF_PAGE_QUOTA_IS_ENABLED)
     {
       /* *INDENT-OFF* */
+      #if defined (SERVER_MODE)
+      pgbuf_Pool.private_lrus_with_victims = cubmem::alloc_new<lockfree::circular_queue<int>> (shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL), PGBUF_PRIVATE_LRU_COUNT * 2, shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL));
+      #else
       pgbuf_Pool.private_lrus_with_victims = new lockfree::circular_queue<int> (PGBUF_PRIVATE_LRU_COUNT * 2);
+      #endif
       /* *INDENT-ON* */
       if (pgbuf_Pool.private_lrus_with_victims == NULL)
 	{
@@ -1914,7 +1960,11 @@ pgbuf_initialize (void)
 	}
 
       /* *INDENT-OFF* */
+      #if defined (SERVER_MODE)
+      pgbuf_Pool.big_private_lrus_with_victims = cubmem::alloc_new<lockfree::circular_queue<int>> (shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL), PGBUF_PRIVATE_LRU_COUNT * 2, shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL));
+      #else
       pgbuf_Pool.big_private_lrus_with_victims = new lockfree::circular_queue<int> (PGBUF_PRIVATE_LRU_COUNT * 2);
+      #endif
       /* *INDENT-ON* */
       if (pgbuf_Pool.big_private_lrus_with_victims == NULL)
 	{
@@ -1924,7 +1974,11 @@ pgbuf_initialize (void)
     }
 
   /* *INDENT-OFF* */
+  #if defined (SERVER_MODE)
+  pgbuf_Pool.shared_lrus_with_victims = cubmem::alloc_new<lockfree::circular_queue<int>> (shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL), PGBUF_SHARED_LRU_COUNT * 2, shmem_get_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL));
+  #else
   pgbuf_Pool.shared_lrus_with_victims = new lockfree::circular_queue<int> (PGBUF_SHARED_LRU_COUNT * 2);
+  #endif
   /* *INDENT-ON* */
   if (pgbuf_Pool.shared_lrus_with_victims == NULL)
     {
@@ -1956,6 +2010,58 @@ error:
   return ER_FAILED;
 }
 
+static PGBUF_HOLDER_SET *
+pgbuf_alloc_holder_set (bool set_error)
+{
+  PGBUF_HOLDER_SET *hs = (PGBUF_HOLDER_SET *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, PGBUF_HOLDER_SET_SIZEOF);
+  if (hs == NULL)
+    {
+      if (set_error)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, PGBUF_HOLDER_SET_SIZEOF);
+	}
+      return NULL;
+    }
+#if !defined(NDEBUG)
+  hs->fixed_at_block = (char *) memseg_debug_alloc_uncounted (PGBUF_NUM_ALLOC_HOLDER * PGBUF_FIXED_AT_SIZE);
+  if (hs->fixed_at_block == NULL)
+    {
+      shmem_free_and_init (hs);
+      if (set_error)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+		  (size_t) (PGBUF_NUM_ALLOC_HOLDER * PGBUF_FIXED_AT_SIZE));
+	}
+      return NULL;
+    }
+  for (int k = 0; k < PGBUF_NUM_ALLOC_HOLDER; k++)
+    {
+      hs->element[k].fixed_at = hs->fixed_at_block + ((size_t) k * PGBUF_FIXED_AT_SIZE);
+      hs->element[k].fixed_at[0] = '\0';
+      hs->element[k].fixed_at_size = 0;
+    }
+#endif /* NDEBUG */
+  return hs;
+}
+
+static void
+pgbuf_free_holder_set_list (PGBUF_HOLDER_SET ** head_p)
+{
+  while (*head_p != NULL)
+    {
+      PGBUF_HOLDER_SET *hs = *head_p;
+      *head_p = hs->next_set;
+#if !defined(NDEBUG)
+      if (hs->fixed_at_block != NULL)
+	{
+	  memseg_debug_free_uncounted (hs->fixed_at_block, PGBUF_NUM_ALLOC_HOLDER * PGBUF_FIXED_AT_SIZE);
+	  hs->fixed_at_block = NULL;
+	}
+#endif /* NDEBUG */
+      shmem_free_and_init (hs);
+    }
+}
+
 /*
  * pgbuf_finalize () - Terminate the page buffer manager
  *   return: void
@@ -1970,7 +2076,6 @@ void
 pgbuf_finalize (void)
 {
   PGBUF_BCB *bufptr;
-  PGBUF_HOLDER_SET *holder_set;
   int i;
   size_t hash_size, j;
 
@@ -1986,13 +2091,13 @@ pgbuf_finalize (void)
 	{
 	  pthread_mutex_destroy (&pgbuf_Pool.buf_hash_table[j].hash_mutex);
 	}
-      free_and_init (pgbuf_Pool.buf_hash_table);
+      shmem_free_and_init (pgbuf_Pool.buf_hash_table);
     }
 
   /* final task for buffer lock table */
   if (pgbuf_Pool.buf_lock_table != NULL)
     {
-      free_and_init (pgbuf_Pool.buf_lock_table);
+      shmem_free_and_init (pgbuf_Pool.buf_lock_table);
     }
 
   /* final task for BCB table */
@@ -2006,13 +2111,13 @@ pgbuf_finalize (void)
 	  bufptr->~pgbuf_bcb ();
 	  // *INDENT-ON*
 	}
-      free_and_init (pgbuf_Pool.BCB_table);
+      shmem_free_and_init (pgbuf_Pool.BCB_table);
       pgbuf_Pool.num_buffers = 0;
     }
 
   if (pgbuf_Pool.iopage_table != NULL)
     {
-      free_and_init (pgbuf_Pool.iopage_table);
+      shmem_free_and_init (pgbuf_Pool.iopage_table);
     }
 
   /* final task for LRU list */
@@ -2022,36 +2127,46 @@ pgbuf_finalize (void)
 	{
 	  pthread_mutex_destroy (&pgbuf_Pool.buf_LRU_list[i].mutex);
 	}
-      free_and_init (pgbuf_Pool.buf_LRU_list);
+      shmem_free_and_init (pgbuf_Pool.buf_LRU_list);
     }
 
   /* final task for thrd_holder_info */
   if (pgbuf_Pool.thrd_holder_info != NULL)
     {
-      free_and_init (pgbuf_Pool.thrd_holder_info);
+      shmem_free_and_init (pgbuf_Pool.thrd_holder_info);
     }
 
   if (pgbuf_Pool.thrd_reserved_holder != NULL)
     {
-      free_and_init (pgbuf_Pool.thrd_reserved_holder);
+      shmem_free_and_init (pgbuf_Pool.thrd_reserved_holder);
     }
+#if !defined(NDEBUG)
+  if (pgbuf_Pool.thrd_reserved_fixed_at != NULL)
+    {
+      memseg_debug_free_uncounted (pgbuf_Pool.thrd_reserved_fixed_at, pgbuf_Pool.thrd_reserved_fixed_at_size);
+      pgbuf_Pool.thrd_reserved_fixed_at = NULL;
+      pgbuf_Pool.thrd_reserved_fixed_at_size = 0;
+    }
+#endif /* NDEBUG */
 
   /* final task for free holder set */
-  while (pgbuf_Pool.free_holder_set != NULL)
-    {
-      holder_set = pgbuf_Pool.free_holder_set;
-      pgbuf_Pool.free_holder_set = holder_set->next_set;
-      free_and_init (holder_set);
-    }
+  pgbuf_free_holder_set_list (&pgbuf_Pool.free_holder_set);
+
+#if defined(SERVER_MODE)
+  pgbuf_free_holder_set_list (&pgbuf_Pool.spare_holder_set_list);
+  pgbuf_Pool.spare_holder_set_count = 0;
+  pgbuf_Pool.initial_spare_holder_set_count = 0;
+  pgbuf_Pool.critical_spare_holder_set_floor = 0;
+#endif /* SERVER_MODE */
 
   if (pgbuf_Pool.victim_cand_list != NULL)
     {
-      free_and_init (pgbuf_Pool.victim_cand_list);
+      shmem_free_and_init (pgbuf_Pool.victim_cand_list);
     }
 
   if (pgbuf_Pool.buf_AOUT_list.bufarray != NULL)
     {
-      free_and_init (pgbuf_Pool.buf_AOUT_list.bufarray);
+      shmem_free_and_init (pgbuf_Pool.buf_AOUT_list.bufarray);
     }
 
   if (pgbuf_Pool.buf_AOUT_list.aout_buf_ht != NULL)
@@ -2060,7 +2175,7 @@ pgbuf_finalize (void)
 	{
 	  mht_destroy (pgbuf_Pool.buf_AOUT_list.aout_buf_ht[i]);
 	}
-      free_and_init (pgbuf_Pool.buf_AOUT_list.aout_buf_ht);
+      shmem_free_and_init (pgbuf_Pool.buf_AOUT_list.aout_buf_ht);
 
       pgbuf_Pool.buf_AOUT_list.num_hashes = 0;
     }
@@ -2073,75 +2188,75 @@ pgbuf_finalize (void)
 
   if (pgbuf_Pool.seq_chkpt_flusher.flush_list != NULL)
     {
-      free_and_init (pgbuf_Pool.seq_chkpt_flusher.flush_list);
+      shmem_free_and_init (pgbuf_Pool.seq_chkpt_flusher.flush_list);
     }
 
   /* Free quota structure data */
   if (pgbuf_Pool.quota.lru_victim_flush_priority_per_lru != NULL)
     {
-      free_and_init (pgbuf_Pool.quota.lru_victim_flush_priority_per_lru);
+      shmem_free_and_init (pgbuf_Pool.quota.lru_victim_flush_priority_per_lru);
     }
   if (pgbuf_Pool.quota.private_lru_session_cnt != NULL)
     {
-      free_and_init (pgbuf_Pool.quota.private_lru_session_cnt);
+      shmem_free_and_init (pgbuf_Pool.quota.private_lru_session_cnt);
     }
 
   /* Free monitor structure data */
   if (pgbuf_Pool.monitor.lru_hits != NULL)
     {
-      free_and_init (pgbuf_Pool.monitor.lru_hits);
+      shmem_free_and_init (pgbuf_Pool.monitor.lru_hits);
     }
   if (pgbuf_Pool.monitor.lru_activity != NULL)
     {
-      free_and_init (pgbuf_Pool.monitor.lru_activity);
+      shmem_free_and_init (pgbuf_Pool.monitor.lru_activity);
     }
 
 #if defined (SERVER_MODE)
   if (pgbuf_Pool.monitor.bcb_locks != NULL)
     {
-      free_and_init (pgbuf_Pool.monitor.bcb_locks);
+      shmem_free_and_init (pgbuf_Pool.monitor.bcb_locks);
     }
 
   if (pgbuf_Pool.direct_victims.bcb_victims != NULL)
     {
-      free_and_init (pgbuf_Pool.direct_victims.bcb_victims);
+      shmem_free_and_init (pgbuf_Pool.direct_victims.bcb_victims);
     }
   if (pgbuf_Pool.direct_victims.waiter_threads_high_priority != NULL)
     {
-      delete pgbuf_Pool.direct_victims.waiter_threads_high_priority;
+      shmem_delete (SHMEM_ID_PGBUF_CTRL, pgbuf_Pool.direct_victims.waiter_threads_high_priority);
       pgbuf_Pool.direct_victims.waiter_threads_high_priority = NULL;
     }
   if (pgbuf_Pool.direct_victims.waiter_threads_low_priority != NULL)
     {
-      delete pgbuf_Pool.direct_victims.waiter_threads_low_priority;
+      shmem_delete (SHMEM_ID_PGBUF_CTRL, pgbuf_Pool.direct_victims.waiter_threads_low_priority);
       pgbuf_Pool.direct_victims.waiter_threads_low_priority = NULL;
     }
   if (pgbuf_Pool.flushed_bcbs != NULL)
     {
-      delete pgbuf_Pool.flushed_bcbs;
+      shmem_delete (SHMEM_ID_PGBUF_CTRL, pgbuf_Pool.flushed_bcbs);
       pgbuf_Pool.flushed_bcbs = NULL;
     }
 #endif /* SERVER_MODE */
 
   if (pgbuf_Pool.private_lrus_with_victims != NULL)
     {
-      delete pgbuf_Pool.private_lrus_with_victims;
+      shmem_delete (SHMEM_ID_PGBUF_CTRL, pgbuf_Pool.private_lrus_with_victims);
       pgbuf_Pool.private_lrus_with_victims = NULL;
     }
   if (pgbuf_Pool.big_private_lrus_with_victims != NULL)
     {
-      delete pgbuf_Pool.big_private_lrus_with_victims;
+      shmem_delete (SHMEM_ID_PGBUF_CTRL, pgbuf_Pool.big_private_lrus_with_victims);
       pgbuf_Pool.big_private_lrus_with_victims = NULL;
     }
   if (pgbuf_Pool.shared_lrus_with_victims != NULL)
     {
-      delete pgbuf_Pool.shared_lrus_with_victims;
+      shmem_delete (SHMEM_ID_PGBUF_CTRL, pgbuf_Pool.shared_lrus_with_victims);
       pgbuf_Pool.shared_lrus_with_victims = NULL;
     }
 
   if (pgbuf_Pool.rv_unreserved_sectors.sectors != NULL)
     {
-      free_and_init (pgbuf_Pool.rv_unreserved_sectors.sectors);
+      shmem_free_and_init (pgbuf_Pool.rv_unreserved_sectors.sectors);
     }
   pgbuf_Pool.rv_unreserved_sectors.count = 0;
   pgbuf_Pool.rv_unreserved_sectors.capacity = 0;
@@ -2441,7 +2556,13 @@ try_again:
       && (fetch_mode == OLD_PAGE || fetch_mode == OLD_PAGE_PREVENT_DEALLOC || fetch_mode == OLD_PAGE_MAYBE_DEALLOCATED)
       && condition == PGBUF_UNCONDITIONAL_LATCH)
     {
-      pgptr = pgbuf_lockfree_fix_ro (thread_p, vpid, fetch_mode);
+      bool lockfree_oom = false;
+      pgptr = pgbuf_lockfree_fix_ro (thread_p, vpid, fetch_mode, &lockfree_oom);
+      if (pgptr == NULL && lockfree_oom)
+	{
+	  PGBUF_BCB_CHECK_MUTEX_LEAKS ();
+	  return NULL;
+	}
       if (pgptr != NULL)
 	{
 	  CAST_PGPTR_TO_BFPTR (bufptr, pgptr);
@@ -2979,7 +3100,7 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
   PGBUF_HOLDER_STAT perf_stat;
   int stat_success = 0;
   int rv = NO_ERROR;
-  int fix_count;
+  int fix_count = 0;
 #endif /* SERVER_MODE */
 
 #if !defined (NDEBUG)
@@ -3137,10 +3258,16 @@ pgbuf_promote_read_latch_release (THREAD_ENTRY * thread_p, PAGE_PTR * pgptr_p, P
       holder = pgbuf_allocate_thrd_holder_entry (thread_p);
       if (holder == NULL)
 	{
-	  /* We have new latch, but can't add a holder entry; consider the page as fixed */
-	  /* This situation must not be occurred. */
-	  assert_release (false);
-	  return ER_FAILED;
+	  for (int uf = 0; uf < fix_count; uf++)
+	    {
+	      PGBUF_BCB_LOCK (bufptr);
+	      (void) pgbuf_unlatch_bcb_upon_unfix (thread_p, bufptr, NO_ERROR);
+	    }
+#if !defined (NDEBUG)
+	  thread_p->get_pgbuf_tracker ().decrement (*pgptr_p, fix_count);
+#endif /* !NDEBUG */
+	  *pgptr_p = NULL;
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
       holder->fix_count = fix_count;
       holder->bufptr = bufptr;
@@ -4062,7 +4189,9 @@ pgbuf_rv_add_unreserved_sector (const VSID * vsid, const LOG_LSA * unreserve_lsa
   if (rv->count == rv->capacity)
     {
       new_capacity = (rv->capacity == 0) ? 1024 : rv->capacity * 2;
-      new_sectors = (PGBUF_RV_UNRESERVED_SECTOR *) malloc (new_capacity * sizeof (PGBUF_RV_UNRESERVED_SECTOR));
+      new_sectors =
+	(PGBUF_RV_UNRESERVED_SECTOR *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL,
+							      new_capacity * sizeof (PGBUF_RV_UNRESERVED_SECTOR));
       if (new_sectors == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -4073,7 +4202,7 @@ pgbuf_rv_add_unreserved_sector (const VSID * vsid, const LOG_LSA * unreserve_lsa
       if (rv->sectors != NULL)
 	{
 	  memcpy (new_sectors, rv->sectors, rv->count * sizeof (PGBUF_RV_UNRESERVED_SECTOR));
-	  free_and_init (rv->sectors);
+	  shmem_free_and_init (rv->sectors);
 	}
       rv->sectors = new_sectors;
       rv->capacity = new_capacity;
@@ -4157,7 +4286,7 @@ pgbuf_rv_discard_unreserved_pages (THREAD_ENTRY * thread_p)
   er_log_debug (ARG_FILE_LINE, "pgbuf_rv_discard_unreserved_pages: %d unreserved sectors, %d pages discarded\n",
 		nsects, ndiscarded);
 
-  free_and_init (rv->sectors);
+  shmem_free_and_init (rv->sectors);
   rv->count = 0;
   rv->capacity = 0;
 }
@@ -6487,7 +6616,7 @@ pgbuf_initialize_bcb_table (void)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, "data_buffer_pages");
       return ER_PRM_BAD_VALUE;
     }
-  pgbuf_Pool.BCB_table = (PGBUF_BCB *) malloc ((size_t) alloc_size);
+  pgbuf_Pool.BCB_table = (PGBUF_BCB *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, (size_t) alloc_size);
   if (pgbuf_Pool.BCB_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) alloc_size);
@@ -6501,17 +6630,17 @@ pgbuf_initialize_bcb_table (void)
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_PRM_BAD_VALUE, 1, "data_buffer_pages");
       if (pgbuf_Pool.BCB_table != NULL)
 	{
-	  free_and_init (pgbuf_Pool.BCB_table);
+	  shmem_free_and_init (pgbuf_Pool.BCB_table);
 	}
       return ER_PRM_BAD_VALUE;
     }
-  pgbuf_Pool.iopage_table = (PGBUF_IOPAGE_BUFFER *) malloc ((size_t) alloc_size);
+  pgbuf_Pool.iopage_table = (PGBUF_IOPAGE_BUFFER *) shmem_alloc_unlimited (SHMEM_ID_PAGE_BUFFER, (size_t) alloc_size);
   if (pgbuf_Pool.iopage_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) alloc_size);
       if (pgbuf_Pool.BCB_table != NULL)
 	{
-	  free_and_init (pgbuf_Pool.BCB_table);
+	  shmem_free_and_init (pgbuf_Pool.BCB_table);
 	}
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
@@ -6604,7 +6733,8 @@ pgbuf_initialize_hash_table (void)
   hashsize = (size_t) 1 << bits;
   pgbuf_Pool.buf_hash_mask = (unsigned int) (hashsize - 1);
   pgbuf_Pool.buf_hash_volid_shift = PGBUF_HASH_MAX_SIZE_BITS - bits;
-  pgbuf_Pool.buf_hash_table = (PGBUF_BUFFER_HASH *) malloc (hashsize * PGBUF_BUFFER_HASH_SIZEOF);
+  pgbuf_Pool.buf_hash_table =
+    (PGBUF_BUFFER_HASH *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, hashsize * PGBUF_BUFFER_HASH_SIZEOF);
   if (pgbuf_Pool.buf_hash_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (hashsize * PGBUF_BUFFER_HASH_SIZEOF));
@@ -6640,7 +6770,7 @@ pgbuf_initialize_lock_table (void)
 #endif /* !SERVER_MODE */
 
   alloc_size = thrd_num_total * PGBUF_BUFFER_LOCK_SIZEOF;
-  pgbuf_Pool.buf_lock_table = (PGBUF_BUFFER_LOCK *) malloc (alloc_size);
+  pgbuf_Pool.buf_lock_table = (PGBUF_BUFFER_LOCK *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, alloc_size);
   if (pgbuf_Pool.buf_lock_table == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, alloc_size);
@@ -6687,7 +6817,8 @@ pgbuf_initialize_lru_list (void)
     }
 
   /* allocate memory space for the page buffer LRU lists */
-  pgbuf_Pool.buf_LRU_list = (PGBUF_LRU_LIST *) malloc (PGBUF_TOTAL_LRU_COUNT * PGBUF_LRU_LIST_SIZEOF);
+  pgbuf_Pool.buf_LRU_list =
+    (PGBUF_LRU_LIST *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, PGBUF_TOTAL_LRU_COUNT * PGBUF_LRU_LIST_SIZEOF);
   if (pgbuf_Pool.buf_LRU_list == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -6755,7 +6886,7 @@ pgbuf_initialize_aout_list (void)
   list->max_count = MIN (list->max_count, PGBUF_LIMIT_AOUT_BUFFERS);
   alloc_size = list->max_count * sizeof (PGBUF_AOUT_BUF);
 
-  list->bufarray = (PGBUF_AOUT_BUF *) malloc (alloc_size);
+  list->bufarray = (PGBUF_AOUT_BUF *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, alloc_size);
   if (list->bufarray == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, alloc_size);
@@ -6782,7 +6913,7 @@ pgbuf_initialize_aout_list (void)
   list->num_hashes = MAX (list->max_count / AOUT_HASH_DIVIDE_RATIO, 1);
 
   alloc_size = list->num_hashes * sizeof (MHT_TABLE *);
-  list->aout_buf_ht = (MHT_TABLE **) malloc (alloc_size);
+  list->aout_buf_ht = (MHT_TABLE **) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, alloc_size);
   if (list->aout_buf_ht == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, alloc_size);
@@ -6793,7 +6924,9 @@ pgbuf_initialize_aout_list (void)
 
   for (i = 0; i < list->num_hashes; i++)
     {
-      list->aout_buf_ht[i] = mht_create ("PGBUF_AOUT_HASH", list->max_count, pgbuf_hash_vpid, pgbuf_compare_vpid);
+      list->aout_buf_ht[i] =
+	mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_PGBUF_CTRL), "PGBUF_AOUT_HASH", list->max_count,
+			    pgbuf_hash_vpid, pgbuf_compare_vpid);
 
       if (list->aout_buf_ht[i] == NULL)
 	{
@@ -6807,7 +6940,7 @@ error_return:
   list->Aout_free = NULL;
   if (list->bufarray != NULL)
     {
-      free_and_init (list->bufarray);
+      shmem_free_and_init (list->bufarray);
     }
 
   if (list->aout_buf_ht != NULL)
@@ -6816,7 +6949,7 @@ error_return:
 	{
 	  mht_destroy (list->aout_buf_ht[i]);
 	}
-      free_and_init (list->aout_buf_ht);
+      shmem_free_and_init (list->aout_buf_ht);
     }
 
   return ER_FAILED;
@@ -6904,7 +7037,8 @@ pgbuf_initialize_thrd_holder (void)
   assert (thrd_num_total == 1);
 #endif /* !SERVER_MODE */
 
-  pgbuf_Pool.thrd_holder_info = (PGBUF_HOLDER_ANCHOR *) malloc (thrd_num_total * PGBUF_HOLDER_ANCHOR_SIZEOF);
+  pgbuf_Pool.thrd_holder_info =
+    (PGBUF_HOLDER_ANCHOR *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, thrd_num_total * PGBUF_HOLDER_ANCHOR_SIZEOF);
   if (pgbuf_Pool.thrd_holder_info == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -6914,12 +7048,25 @@ pgbuf_initialize_thrd_holder (void)
 
   /* phase 1: allocate memory space that is used for BCB holder entries */
   alloc_size = thrd_num_total * PGBUF_DEFAULT_FIX_COUNT * PGBUF_HOLDER_SIZEOF;
-  pgbuf_Pool.thrd_reserved_holder = (PGBUF_HOLDER *) malloc (alloc_size);
+  pgbuf_Pool.thrd_reserved_holder = (PGBUF_HOLDER *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, alloc_size);
   if (pgbuf_Pool.thrd_reserved_holder == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, alloc_size);
       return ER_OUT_OF_VIRTUAL_MEMORY;
     }
+#if !defined(NDEBUG)
+  {
+    size_t fixed_at_alloc_size = (size_t) thrd_num_total * PGBUF_DEFAULT_FIX_COUNT * PGBUF_FIXED_AT_SIZE;
+    pgbuf_Pool.thrd_reserved_fixed_at = (char *) memseg_debug_alloc_uncounted (fixed_at_alloc_size);
+    if (pgbuf_Pool.thrd_reserved_fixed_at == NULL)
+      {
+	shmem_free_and_init (pgbuf_Pool.thrd_reserved_holder);
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, fixed_at_alloc_size);
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+    pgbuf_Pool.thrd_reserved_fixed_at_size = fixed_at_alloc_size;
+  }
+#endif /* NDEBUG */
 
   /* phase 2: initialize all the BCB holder entries */
 
@@ -6946,6 +7093,12 @@ pgbuf_initialize_thrd_holder (void)
 	  pgbuf_Pool.thrd_reserved_holder[idx].first_watcher = NULL;
 	  pgbuf_Pool.thrd_reserved_holder[idx].last_watcher = NULL;
 	  pgbuf_Pool.thrd_reserved_holder[idx].watch_count = 0;
+#if !defined(NDEBUG)
+	  pgbuf_Pool.thrd_reserved_holder[idx].fixed_at =
+	    pgbuf_Pool.thrd_reserved_fixed_at + ((size_t) idx * PGBUF_FIXED_AT_SIZE);
+	  pgbuf_Pool.thrd_reserved_holder[idx].fixed_at[0] = '\0';
+	  pgbuf_Pool.thrd_reserved_holder[idx].fixed_at_size = 0;
+#endif /* NDEBUG */
 
 	  if (j == (PGBUF_DEFAULT_FIX_COUNT - 1))
 	    {
@@ -6962,8 +7115,60 @@ pgbuf_initialize_thrd_holder (void)
   pgbuf_Pool.free_holder_set = NULL;
   pgbuf_Pool.free_index = -1;	/* -1 means that there is no free holder entry */
 
+#if defined(SERVER_MODE)
+  {
+    int spare_sets = MAX (64, (int) prm_get_integer_value (PRM_ID_CSS_MAX_CLIENTS));
+    pgbuf_Pool.spare_holder_set_list = NULL;
+    pgbuf_Pool.spare_holder_set_count = 0;
+    pgbuf_Pool.initial_spare_holder_set_count = spare_sets;
+    pgbuf_Pool.critical_spare_holder_set_floor = MAX (16, spare_sets / 4);
+    for (int s = 0; s < spare_sets; s++)
+      {
+	PGBUF_HOLDER_SET *hs = pgbuf_alloc_holder_set (true);
+	if (hs == NULL)
+	  {
+	    pgbuf_free_holder_set_list (&pgbuf_Pool.spare_holder_set_list);
+	    pgbuf_Pool.spare_holder_set_count = 0;
+	    return ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
+	hs->next_set = pgbuf_Pool.spare_holder_set_list;
+	pgbuf_Pool.spare_holder_set_list = hs;
+	pgbuf_Pool.spare_holder_set_count++;
+      }
+  }
+#endif /* SERVER_MODE */
+
   return NO_ERROR;
 }
+
+#if defined(SERVER_MODE)
+static bool
+pgbuf_is_critical_holder_caller (THREAD_ENTRY * thread_p)
+{
+  if (thread_p == NULL)
+    {
+      return true;
+    }
+  if (thread_p->type == TT_VACUUM_MASTER || thread_p->type == TT_VACUUM_WORKER
+      || thread_p->type == TT_DAEMON || thread_p->type == TT_RECOVERY)
+    {
+      return true;
+    }
+  if (pgbuf_Pool.is_checkpoint || logtb_am_i_dba_client (thread_p))
+    {
+      return true;
+    }
+  if (thread_p->tran_index >= 0 && thread_p->tran_index < log_Gl.trantable.num_total_indices)
+    {
+      LOG_TDES *tdes = log_Gl.trantable.all_tdes[thread_p->tran_index];
+      if (tdes != NULL && tdes->state != TRAN_ACTIVE && tdes->state != TRAN_UNACTIVE_UNKNOWN)
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+#endif /* SERVER_MODE */
 
 /*
  * pgbuf_allocate_thrd_holder_entry () - Allocates one buffer holder entry
@@ -7012,15 +7217,43 @@ pgbuf_allocate_thrd_holder_entry (THREAD_ENTRY * thread_p)
       if (pgbuf_Pool.free_index == -1)
 	{
 	  /* no usable free holder entry */
-	  /* expand the free BCB holder list shared by threads */
-	  holder_set = (PGBUF_HOLDER_SET *) malloc (PGBUF_HOLDER_SET_SIZEOF);
-	  if (holder_set == NULL)
+	  /* expand the free BCB holder list shared by threads: normal alloc first, spare pool second */
+	  holder_set = pgbuf_alloc_holder_set (false);
+	  if (holder_set != NULL)
 	    {
-	      /* This situation must not be occurred. */
-	      assert (false);
-	      pthread_mutex_unlock (&pgbuf_Pool.free_holder_set_mutex);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, PGBUF_HOLDER_SET_SIZEOF);
-	      return NULL;
+#if defined(SERVER_MODE)
+	      /* Refill one spent spare set per normal expansion so critical callers stay protected. */
+	      if (pgbuf_Pool.spare_holder_set_count < pgbuf_Pool.initial_spare_holder_set_count)
+		{
+		  er_stack_push ();
+		  PGBUF_HOLDER_SET *refill_hs = pgbuf_alloc_holder_set (false);
+		  if (refill_hs != NULL)
+		    {
+		      refill_hs->next_set = pgbuf_Pool.spare_holder_set_list;
+		      pgbuf_Pool.spare_holder_set_list = refill_hs;
+		      pgbuf_Pool.spare_holder_set_count++;
+		    }
+		  er_stack_pop ();
+		}
+#endif /* SERVER_MODE */
+	    }
+	  else
+	    {
+#if defined(SERVER_MODE)
+	      int floor = pgbuf_is_critical_holder_caller (thread_p) ? 0 : pgbuf_Pool.critical_spare_holder_set_floor;
+	      if (pgbuf_Pool.spare_holder_set_list != NULL && pgbuf_Pool.spare_holder_set_count > floor)
+		{
+		  holder_set = pgbuf_Pool.spare_holder_set_list;
+		  pgbuf_Pool.spare_holder_set_list = holder_set->next_set;
+		  pgbuf_Pool.spare_holder_set_count--;
+		}
+#endif /* SERVER_MODE */
+	      if (holder_set == NULL)
+		{
+		  pthread_mutex_unlock (&pgbuf_Pool.free_holder_set_mutex);
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, PGBUF_HOLDER_SET_SIZEOF);
+		  return NULL;
+		}
 	    }
 
 	  holder_set->next_set = pgbuf_Pool.free_holder_set;
@@ -7462,9 +7695,17 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
       holder = pgbuf_allocate_thrd_holder_entry (thread_p);
       if (holder == NULL)
 	{
-	  /* This situation must not be occurred. */
-	  assert (false);
-	  return ER_FAILED;
+	  if (buf_lock_acquired)
+	    {
+	      /* nobody else knows the BCB yet, and the caller puts it into the invalid list: not into an LRU list, too */
+	      set_latch_and_fcnt (&bufptr->atomic_latch, PGBUF_NO_LATCH, 0);
+	    }
+	  else
+	    {
+	      PGBUF_BCB_LOCK (bufptr);
+	      (void) pgbuf_unlatch_bcb_upon_unfix (thread_p, bufptr, NO_ERROR);
+	    }
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
 
       holder->fix_count = 1;
@@ -7513,9 +7754,9 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
 	  holder = pgbuf_allocate_thrd_holder_entry (thread_p);
 	  if (holder == NULL)
 	    {
-	      /* This situation must not be occurred. */
-	      assert (false);
-	      return ER_FAILED;
+	      PGBUF_BCB_LOCK (bufptr);
+	      (void) pgbuf_unlatch_bcb_upon_unfix (thread_p, bufptr, NO_ERROR);
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
 	    }
 
 	  holder->fix_count = 1;
@@ -7533,10 +7774,18 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
 
       return NO_ERROR;
     }
+  int old_fix_count = 0;
+#if !defined (NDEBUG)
+  PAGE_PTR old_pgptr = NULL;
+#endif /* !NDEBUG */
   if (promote_needed)
     {
       /* Drop the holder's READ fixes; the request waits for WRITE with them added (Sub-case 2-2) */
-      request_fcnt += holder->fix_count;
+      old_fix_count = holder->fix_count;
+#if !defined (NDEBUG)
+      CAST_BFPTR_TO_PGPTR (old_pgptr, bufptr);
+#endif /* !NDEBUG */
+      request_fcnt += old_fix_count;
 
       holder->fix_count = 0;
 
@@ -7598,6 +7847,12 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
       unlock_BCB.release ();
       if (pgbuf_block_bcb (thread_p, bufptr, request_mode, request_fcnt, false) != NO_ERROR)
 	{
+#if !defined (NDEBUG)
+	  if (old_fix_count > 0)
+	    {
+	      thread_p->get_pgbuf_tracker ().decrement (old_pgptr, old_fix_count);
+	    }
+#endif /* !NDEBUG */
 	  return ER_FAILED;
 	}
       /* Above function released bufptr->mutex unconditionally */
@@ -7607,9 +7862,18 @@ pgbuf_latch_bcb_upon_fix (THREAD_ENTRY * thread_p, PGBUF_BCB * bufptr, PGBUF_LAT
       holder = pgbuf_allocate_thrd_holder_entry (thread_p);
       if (holder == NULL)
 	{
-	  /* This situation must not be occurred. */
-	  assert (false);
-	  return ER_FAILED;
+	  for (int uf = 0; uf < request_fcnt; uf++)
+	    {
+	      PGBUF_BCB_LOCK (bufptr);
+	      (void) pgbuf_unlatch_bcb_upon_unfix (thread_p, bufptr, NO_ERROR);
+	    }
+#if !defined (NDEBUG)
+	  if (old_fix_count > 0)
+	    {
+	      thread_p->get_pgbuf_tracker ().decrement (old_pgptr, old_fix_count);
+	    }
+#endif /* !NDEBUG */
+	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
 
       /* set BCB holder entry */
@@ -8792,9 +9056,10 @@ pgbuf_log_bcb_trylock_error (void)
 }
 
 STATIC_INLINE PAGE_PTR
-pgbuf_lockfree_fix_ro (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode)
+pgbuf_lockfree_fix_ro (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MODE fetch_mode, bool * oom)
 {
   assert (fetch_mode == OLD_PAGE || fetch_mode == OLD_PAGE_PREVENT_DEALLOC || fetch_mode == OLD_PAGE_MAYBE_DEALLOCATED);
+  *oom = false;
   PGBUF_HOLDER *holder = NULL;
   PGBUF_ATOMIC_LATCH_IMPL impl, new_impl;
   PGBUF_BCB *bufptr =
@@ -8846,8 +9111,9 @@ pgbuf_lockfree_fix_ro (THREAD_ENTRY * thread_p, const VPID * vpid, PAGE_FETCH_MO
       holder = pgbuf_allocate_thrd_holder_entry (thread_p);
       if (holder == NULL)
 	{
-	  /* This situation must not be occurred. */
-	  assert (false);
+	  PGBUF_BCB_LOCK (bufptr);
+	  (void) pgbuf_unlatch_bcb_upon_unfix (thread_p, bufptr, NO_ERROR);
+	  *oom = true;
 	  return NULL;
 	}
 
@@ -12835,7 +13101,7 @@ pgbuf_is_consistent (const PGBUF_BCB * bufptr, int likely_bad_after_fixcnt)
 
   if (!VPID_ISNULL (&bufptr->vpid))
     {
-      malloc_io_pgptr = (FILEIO_PAGE *) malloc (IO_PAGESIZE);
+      malloc_io_pgptr = (FILEIO_PAGE *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, IO_PAGESIZE);
       if (malloc_io_pgptr == NULL)
 	{
 	  return consistent;
@@ -12877,7 +13143,7 @@ pgbuf_is_consistent (const PGBUF_BCB * bufptr, int likely_bad_after_fixcnt)
 	    }
 	}
 
-      free_and_init (malloc_io_pgptr);
+      shmem_free_and_init (malloc_io_pgptr);
     }
   else
     {
@@ -12910,6 +13176,11 @@ pgbuf_add_fixed_at (PGBUF_HOLDER * holder, const char *caller_file, int caller_l
   char buf[256];
   const char *p;
 
+  if (holder->fixed_at == NULL)
+    {
+      return;
+    }
+
   p = caller_file + strlen (caller_file);
   while (p)
     {
@@ -12939,7 +13210,7 @@ pgbuf_add_fixed_at (PGBUF_HOLDER * holder, const char *caller_file, int caller_l
 	{
 	  strcat (holder->fixed_at, buf);
 	  holder->fixed_at_size += (int) strlen (buf);
-	  assert (holder->fixed_at_size < (64 * 1024));
+	  assert (holder->fixed_at_size < PGBUF_FIXED_AT_SIZE);
 	}
     }
 
@@ -15535,7 +15806,8 @@ pgbuf_initialize_page_quota (void)
   quota = &(pgbuf_Pool.quota);
 
   quota->lru_victim_flush_priority_per_lru =
-    (float *) malloc (PGBUF_TOTAL_LRU_COUNT * sizeof (quota->lru_victim_flush_priority_per_lru[0]));
+    (float *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL,
+				     PGBUF_TOTAL_LRU_COUNT * sizeof (quota->lru_victim_flush_priority_per_lru[0]));
   if (quota->lru_victim_flush_priority_per_lru == NULL)
     {
       error_status = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -15550,7 +15822,8 @@ pgbuf_initialize_page_quota (void)
   if (PGBUF_PRIVATE_LRU_COUNT > 0)
     {
       quota->private_lru_session_cnt =
-	(int *) malloc (PGBUF_PRIVATE_LRU_COUNT * sizeof (quota->private_lru_session_cnt[0]));
+	(int *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL,
+				       PGBUF_PRIVATE_LRU_COUNT * sizeof (quota->private_lru_session_cnt[0]));
       if (quota->private_lru_session_cnt == NULL)
 	{
 	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -15610,7 +15883,8 @@ pgbuf_initialize_page_monitor (void)
 #endif /* SERVER_MODE */
   monitor->victim_rich = false;
 
-  monitor->lru_hits = (int *) malloc (PGBUF_TOTAL_LRU_COUNT * sizeof (monitor->lru_hits[0]));
+  monitor->lru_hits =
+    (int *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, PGBUF_TOTAL_LRU_COUNT * sizeof (monitor->lru_hits[0]));
   if (monitor->lru_hits == NULL)
     {
       error_status = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -15619,7 +15893,8 @@ pgbuf_initialize_page_monitor (void)
       goto exit;
     }
 
-  monitor->lru_activity = (int *) malloc (PGBUF_TOTAL_LRU_COUNT * sizeof (monitor->lru_activity[0]));
+  monitor->lru_activity =
+    (int *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, PGBUF_TOTAL_LRU_COUNT * sizeof (monitor->lru_activity[0]));
   if (monitor->lru_activity == NULL)
     {
       error_status = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -15641,7 +15916,9 @@ pgbuf_initialize_page_monitor (void)
 #if defined (SERVER_MODE)
   if (pgbuf_Monitor_locks)
     {
-      monitor->bcb_locks = (PGBUF_MONITOR_BCB_MUTEX *) calloc (count_threads, sizeof (PGBUF_MONITOR_BCB_MUTEX));
+      monitor->bcb_locks =
+	(PGBUF_MONITOR_BCB_MUTEX *) shmem_calloc_unlimited (SHMEM_ID_PGBUF_CTRL, count_threads,
+							    sizeof (PGBUF_MONITOR_BCB_MUTEX));
       if (monitor->bcb_locks == NULL)
 	{
 	  error_status = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -16204,7 +16481,7 @@ pgbuf_initialize_seq_flusher (PGBUF_SEQ_FLUSHER * seq_flusher, PGBUF_VICTIM_CAND
   else
     {
       alloc_size = seq_flusher->flush_max_size * sizeof (seq_flusher->flush_list[0]);
-      seq_flusher->flush_list = (PGBUF_VICTIM_CANDIDATE_LIST *) malloc (alloc_size);
+      seq_flusher->flush_list = (PGBUF_VICTIM_CANDIDATE_LIST *) shmem_alloc_unlimited (SHMEM_ID_PGBUF_CTRL, alloc_size);
       if (seq_flusher->flush_list == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, alloc_size);
@@ -19017,7 +19294,7 @@ pgbuf_page_maintenance_daemon_init ()
   assert (pgbuf_Page_maintenance_daemon == NULL);
 
   cubthread::looper looper = cubthread::looper (std::chrono::milliseconds (100));
-  cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (pgbuf_page_maintenance_execute);
+  cubthread::entry_callable_task *daemon_task = shmem_new_unlimited (SHMEM_ID_PGBUF_CTRL, cubthread::entry_callable_task, pgbuf_page_maintenance_execute);
 
   pgbuf_Page_maintenance_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-maintain");
 }
@@ -19035,7 +19312,7 @@ pgbuf_page_flush_daemon_init ()
   assert (pgbuf_Page_flush_daemon == NULL);
 
   cubthread::looper looper = cubthread::looper (pgbuf_get_page_flush_interval);
-  pgbuf_page_flush_daemon_task *daemon_task = new pgbuf_page_flush_daemon_task ();
+  pgbuf_page_flush_daemon_task *daemon_task = shmem_new_unlimited (SHMEM_ID_PGBUF_CTRL, pgbuf_page_flush_daemon_task);
 
   pgbuf_Page_flush_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-page-flush");
 }
@@ -19059,7 +19336,7 @@ pgbuf_page_post_flush_daemon_init ()
     }};
 
   cubthread::looper looper = cubthread::looper (looper_interval);
-  cubthread::entry_callable_task *daemon_task = new cubthread::entry_callable_task (pgbuf_page_post_flush_execute);
+  cubthread::entry_callable_task *daemon_task = shmem_new_unlimited (SHMEM_ID_PGBUF_CTRL, cubthread::entry_callable_task, pgbuf_page_post_flush_execute);
 
   pgbuf_Page_post_flush_daemon = cubthread::get_manager ()->create_daemon (looper, daemon_task, "pgbuf-page-post-flush");
 }
@@ -19076,11 +19353,15 @@ pgbuf_flush_control_daemon_init ()
 {
   assert (pgbuf_Flush_control_daemon == NULL);
 
-  pgbuf_flush_control_daemon_task *daemon_task = new pgbuf_flush_control_daemon_task ();
+  pgbuf_flush_control_daemon_task *daemon_task = shmem_new_unlimited (SHMEM_ID_PGBUF_CTRL, pgbuf_flush_control_daemon_task);
+  if (daemon_task == NULL)
+    {
+      return;
+    }
 
   if (daemon_task->initialize () != NO_ERROR)
     {
-      delete daemon_task;
+      shmem_delete (SHMEM_ID_PGBUF_CTRL, daemon_task);
       return;
     }
 

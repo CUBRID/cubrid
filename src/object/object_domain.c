@@ -71,6 +71,10 @@
 #include "dbtype.h"
 #include "error_manager.h"
 #include "memory_private_allocator.hpp"
+#include "memory_segment.h"
+#if defined (SERVER_MODE)
+#include "memory_alloc.h"
+#endif
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -674,7 +678,8 @@ tp_init (void)
     }
 
   /* create our allocation area */
-  tp_Domain_area = area_create ("Domains", sizeof (TP_DOMAIN), 1024);
+  tp_Domain_area =
+    area_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_DOMAIN_CACHE), "Domains", sizeof (TP_DOMAIN), 1024);
   if (tp_Domain_area == NULL)
     {
       assert (er_errid () != NO_ERROR);
@@ -760,7 +765,7 @@ tp_final (void)
 	{
 	  TP_PACKED_DOMAIN_ENTRY *next_entry = entry->next;
 
-	  free_and_init (entry);
+	  shmem_free_and_init (entry);
 	  entry = next_entry;
 	}
     }
@@ -841,11 +846,11 @@ tp_domain_clear_enumeration (DB_ENUMERATION * enumeration)
     {
       if (DB_GET_ENUM_ELEM_STRING (&enumeration->elements[i]) != NULL)
 	{
-	  free_and_init (DB_GET_ENUM_ELEM_STRING (&enumeration->elements[i]));
+	  shmem_free_and_init (DB_GET_ENUM_ELEM_STRING (&enumeration->elements[i]));
 	}
     }
 
-  free_and_init (enumeration->elements);
+  shmem_free_and_init (enumeration->elements);
 }
 
 /*
@@ -1237,7 +1242,8 @@ tp_domain_copy_enumeration (DB_ENUMERATION * dest, const DB_ENUMERATION * src)
 
   dest->count = src->count;
 
-  dest->elements = (DB_ENUM_ELEMENT *) malloc (src->count * sizeof (DB_ENUM_ELEMENT));
+  dest->elements =
+    (DB_ENUM_ELEMENT *) shmem_alloc_unlimited (SHMEM_ID_DOMAIN_CACHE, src->count * sizeof (DB_ENUM_ELEMENT));
   if (dest->elements == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, src->count * sizeof (DB_ENUM_ELEMENT));
@@ -1254,7 +1260,8 @@ tp_domain_copy_enumeration (DB_ENUMERATION * dest, const DB_ENUMERATION * src)
 
       if (DB_GET_ENUM_ELEM_STRING (src_elem) != NULL)
 	{
-	  dest_str = (char *) malloc (DB_GET_ENUM_ELEM_STRING_SIZE (src_elem) + 1);
+	  dest_str =
+	    (char *) shmem_alloc_unlimited (SHMEM_ID_DOMAIN_CACHE, DB_GET_ENUM_ELEM_STRING_SIZE (src_elem) + 1);
 	  if (dest_str == NULL)
 	    {
 	      er_set (ER_WARNING_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -1283,10 +1290,10 @@ error_return:
 	{
 	  if (DB_GET_ENUM_ELEM_STRING (&dest->elements[i]) != NULL)
 	    {
-	      free_and_init (DB_GET_ENUM_ELEM_STRING (&dest->elements[i]));
+	      shmem_free_and_init (DB_GET_ENUM_ELEM_STRING (&dest->elements[i]));
 	    }
 	}
-      free_and_init (dest->elements);
+      shmem_free_and_init (dest->elements);
     }
   dest->count = 0;
 
@@ -3366,21 +3373,39 @@ tp_domain_from_packed (const char *packed, int size)
 #if !defined (NDEBUG)
 	  /* not the pointers: threads that unpack an object domain together can each cache one */
 	  or_init (&buf, CONST_CAST (char *, packed), size);
-	  assert (tp_domain_match (or_get_domain (&buf, NULL, NULL), entry->domain, TP_EXACT_MATCH));
+#if defined (SERVER_MODE)
+	  memseg_debug_rv_guard_suspend ();
+#endif
+	  TP_DOMAIN *dbg_dom = or_get_domain (&buf, NULL, NULL);
+#if defined (SERVER_MODE)
+	  memseg_debug_rv_guard_resume ();
+#endif
+	  if (dbg_dom != NULL)
+	    {
+	      assert (tp_domain_match (dbg_dom, entry->domain, TP_EXACT_MATCH));
+	    }
 #endif /* !NDEBUG */
 	  return entry->domain;
 	}
     }
 
   or_init (&buf, CONST_CAST (char *, packed), size);
+  memseg_rv_reserve_enter ();
   domain = or_get_domain (&buf, NULL, NULL);
+  memseg_rv_reserve_leave ();
   if (domain == NULL)
     {
       return NULL;
     }
   assert (buf.ptr == packed + size);
 
-  entry = (TP_PACKED_DOMAIN_ENTRY *) malloc (offsetof (TP_PACKED_DOMAIN_ENTRY, packed) + size);
+  er_stack_push ();
+  memseg_rv_optional_enter ();
+  entry =
+    (TP_PACKED_DOMAIN_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_DOMAIN_CACHE,
+						      offsetof (TP_PACKED_DOMAIN_ENTRY, packed) + size);
+  memseg_rv_optional_leave ();
+  er_stack_pop ();
   if (entry == NULL)
     {
       /* not an error: the next call unpacks it again */
@@ -5263,6 +5288,9 @@ tp_string_to_real (const DB_VALUE *src, T *num_value, DB_DATA_STATUS *data_stat)
   char str[NUM_BUF_SIZE];
   const char *num_str = NULL;
   bool do_alloc = false;
+#if defined (SERVER_MODE)
+  HL_HEAPID tmp_heap_id = 0;
+#endif
   T d;
   const char *start, *end;
   int status = NO_ERROR;
@@ -5299,7 +5327,13 @@ tp_string_to_real (const DB_VALUE *src, T *num_value, DB_DATA_STATUS *data_stat)
 
       if (size > sizeof (str) - 1)
 	{
+#if defined (SERVER_MODE)
+	  tmp_heap_id = (memseg_is_request_thread () && db_get_request_heap () != 0)
+			? db_get_request_heap () : shmem_get_heap_id_unlimited (SHMEM_ID_VALUE_AREA);
+	  trimmed = (char *) memseg_alloc (tmp_heap_id, size + 1);
+#else
 	  trimmed = (char *) malloc (size + 1);
+#endif
 	  if (trimmed == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (size + 1));
@@ -5355,7 +5389,12 @@ tp_string_to_real (const DB_VALUE *src, T *num_value, DB_DATA_STATUS *data_stat)
 
   if (do_alloc)
     {
+#if defined (SERVER_MODE)
+      (void) memseg_free (tmp_heap_id, CONST_CAST (char *, num_str));
+      num_str = NULL;
+#else
       free_and_init (num_str);
+#endif
     }
 
   return status;
@@ -5641,7 +5680,12 @@ tp_ltoa (DB_BIGINT value, char *string, int radix)
 
   if (string == NULL)
     {
+#if defined (SERVER_MODE)
+      assert (false);
+      string = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_DOMAIN_CACHE, (tp - tmp) + sign + 1);
+#else
       string = (char *) malloc ((tp - tmp) + sign + 1);
+#endif
       if (string == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) ((tp - tmp) + sign + 1));

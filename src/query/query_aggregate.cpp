@@ -51,6 +51,7 @@
 #include "thread_manager.hpp"
 
 #include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1209,7 +1210,7 @@ qdata_agg_operand_prog_ensure (cubthread::entry *thread_p, cubxasl::aggregate_li
 	{
 	  /* the scan filter whose slots it reads was recompiled: recompile */
 	  expr_prog_free (operand_prog);
-	  free_and_init (agg_list_p->operand_prog_idx);
+	  shmem_free_and_init (agg_list_p->operand_prog_idx);
 	  agg_list_p->operand_prog = NULL;
 	  agg_list_p->operand_prog_state = 0;
 	  qdata_agg_operand_prog_compile (thread_p, agg_list_p, val_desc_p);
@@ -1564,7 +1565,7 @@ qdata_agg_operand_prog_compile (cubthread::entry *thread_p, cubxasl::aggregate_l
   if (prog->n_compute == 0 && prog->n_shared == 0)
     {
       expr_prog_free (prog);
-      free_and_init (idx);
+      shmem_free_and_init (idx);
       agg_list_p->operand_prog = NULL;
       agg_list_p->operand_prog_idx = NULL;
       agg_list_p->operand_prog_state = 3;

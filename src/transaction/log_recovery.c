@@ -45,6 +45,8 @@
 #include "slotted_page.h"
 #include "system_parameter.h"
 #include "thread_manager.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -252,7 +254,7 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
   else
     {
       /* Need to copy the data into a contiguous area */
-      area = (char *) malloc (rcv->length);
+      area = (char *) log_thread_scratch_alloc (thread_p, rcv->length);
       if (area == NULL)
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_undo_record");
@@ -298,7 +300,9 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
 	{
 	  /* this only modifies in memory data that is only flushed to disk on checkpoints. we need to execute undo
 	   * every time recovery is run, and we cannot compensate it. */
+	  memseg_rv_critical_enter ();
 	  error_code = (*RV_fun[rcvindex].undofun) (thread_p, rcv);
+	  memseg_rv_critical_leave ();
 	  assert (error_code == NO_ERROR);
 	}
       else if (RCV_IS_LOGICAL_COMPENSATE_MANUAL (rcvindex))
@@ -308,7 +312,9 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
 	   * logical compensation. */
 	  /* Invoke Undo recovery function */
 	  LSA_COPY (&rcv->reference_lsa, &tdes->undo_nxlsa);
+	  memseg_rv_critical_enter ();
 	  error_code = (*RV_fun[rcvindex].undofun) (thread_p, rcv);
+	  memseg_rv_critical_leave ();
 	  if (error_code != NO_ERROR)
 	    {
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE,
@@ -333,7 +339,9 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
 	{
 	  log_append_compensate (thread_p, rcvindex, rcv_vpid, rcv->offset, rcv->pgptr, rcv->length, rcv->data, tdes);
 
+	  memseg_rv_critical_enter ();
 	  error_code = (*RV_fun[rcvindex].undofun) (thread_p, rcv);
+	  memseg_rv_critical_leave ();
 
 	  if (error_code != NO_ERROR)
 	    {
@@ -376,7 +384,9 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
 	    LOG_LSA check_tail_lsa;
 
 	    LSA_COPY (&check_tail_lsa, &tdes->tail_lsa);
+	    memseg_rv_critical_enter ();
 	    (void) (*RV_fun[rcvindex].undofun) (rcv);
+	    memseg_rv_critical_leave ();
 
 	    /*
 	     * Make sure that a CLR was logged.
@@ -395,7 +405,9 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
 	      }
 	  }
 #else /* CUBRID_DEBUG */
+	  memseg_rv_critical_enter ();
 	  (void) (*RV_fun[rcvindex].undofun) (thread_p, rcv);
+	  memseg_rv_critical_leave ();
 #endif /* CUBRID_DEBUG */
 
 	  log_sysop_end_logical_compensate (thread_p, &rcv->reference_lsa);
@@ -416,7 +428,7 @@ log_rv_undo_record (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_PAGE * log_p
 end:
   if (area != NULL)
     {
-      free_and_init (area);
+      log_thread_scratch_free_and_init (thread_p, area);
     }
 
   if (rcv->pgptr != NULL)
@@ -645,7 +657,15 @@ log_rv_get_unzip_log_data (THREAD_ENTRY * thread_p, int length, log_reader & log
 {
   char *area_ptr = nullptr;	/* Temporary working pointer */
   // *INDENT-OFF*
+#if defined (SERVER_MODE)
+  auto area_deleter = [thread_p] (char *p)
+  {
+    log_thread_scratch_free (thread_p, p);
+  };
+  std::unique_ptr<char, decltype (area_deleter)> area (nullptr, area_deleter);
+#else
   std::unique_ptr<char[]> area;
+#endif
   // *INDENT-ON*
 
   /*
@@ -668,7 +688,16 @@ log_rv_get_unzip_log_data (THREAD_ENTRY * thread_p, int length, log_reader & log
   else
     {
       /* Need to copy the data into a contiguous area */
+#if defined (SERVER_MODE)
+      area.reset ((char *) log_thread_scratch_alloc (thread_p, unzip_length));
+      if (area == nullptr)
+	{
+	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_rv_get_unzip_log_data");
+	  return ER_FAILED;
+	}
+#else
       area.reset (new char[unzip_length]);
+#endif
       area_ptr = area.get ();
       log_pgptr_reader.copy_from_log (area_ptr, unzip_length);
     }
@@ -2022,7 +2051,7 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
   else
     {
       /* Need to copy the data into a contiguous area */
-      area = malloc (size);
+      area = log_thread_scratch_alloc (thread_p, size);
       if (area == NULL)
 	{
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
@@ -2039,7 +2068,7 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
     {
       if (area != NULL)
 	{
-	  free_and_init (area);
+	  log_thread_scratch_free_and_init (thread_p, area);
 	}
 
       logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
@@ -2061,7 +2090,7 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
 	{
 	  if (area != NULL)
 	    {
-	      free_and_init (area);
+	      log_thread_scratch_free_and_init (thread_p, area);
 	    }
 
 	  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
@@ -2100,7 +2129,7 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
 
   if (area != NULL)
     {
-      free_and_init (area);
+      log_thread_scratch_free_and_init (thread_p, area);
     }
 
   /*
@@ -2123,7 +2152,7 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
       else
 	{
 	  /* Need to copy the data into a contiguous area */
-	  area = malloc (size);
+	  area = log_thread_scratch_alloc (thread_p, size);
 	  if (area == NULL)
 	    {
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
@@ -2144,7 +2173,7 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
 	    {
 	      if (area != NULL)
 		{
-		  free_and_init (area);
+		  log_thread_scratch_free_and_init (thread_p, area);
 		}
 
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
@@ -2157,7 +2186,7 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
 		{
 		  if (area != NULL)
 		    {
-		      free_and_init (area);
+		      log_thread_scratch_free_and_init (thread_p, area);
 		    }
 
 		  logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
@@ -2201,7 +2230,7 @@ log_rv_analysis_end_checkpoint (THREAD_ENTRY * thread_p, LOG_LSA * log_lsa, LOG_
 
   if (area != NULL)
     {
-      free_and_init (area);
+      log_thread_scratch_free_and_init (thread_p, area);
     }
 
   return NO_ERROR;
@@ -3241,7 +3270,11 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
       else
 	{
 	  /* Need to copy the data into a contiguous area */
-	  area = malloc (size);
+#if defined (SERVER_MODE)
+	  area = memseg_alloc (thread_p->own_heap_id, size);
+#else
+	  area = shmem_alloc_unlimited (SHMEM_ID_LOG_RECOVERY, size);
+#endif
 	  if (area == NULL)
 	    {
 	      logpb_fatal_error (thread_p, true, ARG_FILE_LINE, "log_recovery_analysis");
@@ -3267,7 +3300,7 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 	}
       if (area != NULL)
 	{
-	  free_and_init (area);
+	  log_thread_scratch_free_and_init (thread_p, area);
 	}
     }
 
@@ -3966,16 +3999,34 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 
   cublog::reusable_jobs_stack reusable_jobs;
   // *INDENT-OFF*
+#if defined (SERVER_MODE)
+  auto redo_del = [] (cublog::redo_parallel * p) { cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY), p); };
+  std::unique_ptr<cublog::redo_parallel, decltype (redo_del)> parallel_recovery_redo (nullptr, redo_del);
+#else
   std::unique_ptr<cublog::redo_parallel> parallel_recovery_redo;
+#endif
   // *INDENT-ON*
 
 #if defined(SERVER_MODE)
   const int log_recovery_redo_parallel_count = log_recovery_get_redo_parallel_count ();
 
-  reusable_jobs.initialize (log_recovery_redo_parallel_count);
-  // *INDENT-OFF*
-  parallel_recovery_redo.reset (new cublog::redo_parallel (log_recovery_redo_parallel_count, false, MAX_LSA, redo_context));
-  // *INDENT-ON*
+  try
+  {
+    reusable_jobs.initialize (log_recovery_redo_parallel_count);
+      // *INDENT-OFF*
+      parallel_recovery_redo.reset (cubmem::alloc_new<cublog::redo_parallel> (shmem_get_heap_id_unlimited (SHMEM_ID_LOG_RECOVERY), log_recovery_redo_parallel_count, false, MAX_LSA, redo_context));
+      // *INDENT-ON*
+  }
+  catch (const std::bad_alloc &)
+  {
+    parallel_recovery_redo.reset (nullptr);
+  }
+  if (parallel_recovery_redo == nullptr)
+    {
+      reusable_jobs.reset ();
+      _er_log_debug (ARG_FILE_LINE, "parallel recovery redo fell back to serial redo due to shared_memory_limit\n");
+      er_clear ();
+    }
 #endif
 
   // *INDENT-OFF*
@@ -4381,7 +4432,7 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 
 			const int num_particps = start_2pc->num_particps;	/* Number of participating sites */
 			const int particp_id_length = start_2pc->particp_id_length;	/* Length of particp_ids block */
-			void *block_particps_ids = malloc (particp_id_length * num_particps);	/* A block of participant ids */
+			void *block_particps_ids = shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC, particp_id_length * num_particps);	/* A block of participant ids */
 			if (block_particps_ids == NULL)
 			  {
 			    /* Out of memory */
@@ -4410,7 +4461,8 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
 			 * already been received. we need to continue reading the log */
 
 			if ((tdes->coord->ack_received =
-			     (bool *) malloc (sizeof (bool) * tdes->coord->num_particps)) == NULL)
+			     (bool *) shmem_alloc_unlimited (SHMEM_ID_TRAN_2PC,
+							     sizeof (bool) * tdes->coord->num_particps)) == NULL)
 			  {
 			    /* Out of memory */
 			    LSA_SET_NULL (&log_Gl.unique_stats_table.curr_rcv_rec_lsa);
@@ -5844,7 +5896,7 @@ log_unformat_ahead_volumes (THREAD_ENTRY * thread_p, VOLID volid, VOLID * start_
 	  fileio_unformat (thread_p, vlabel);
 	  if (vlabel)
 	    {
-	      free (vlabel);
+	      shmem_free (vlabel);
 	    }
 	}
     }
@@ -5893,7 +5945,7 @@ log_recovery_notpartof_volumes (THREAD_ENTRY * thread_p)
    */
 
   /* Use the directory where the primary volume is located */
-  alloc_extpath = (char *) malloc (PATH_MAX);
+  alloc_extpath = (char *) shmem_alloc_unlimited (SHMEM_ID_LOG_RECOVERY, PATH_MAX);
   if (alloc_extpath != NULL)
     {
       ext_path = fileio_get_directory_path (alloc_extpath, log_Db_fullname);
@@ -5940,7 +5992,7 @@ log_recovery_notpartof_volumes (THREAD_ENTRY * thread_p)
 
   if (alloc_extpath)
     {
-      free_and_init (alloc_extpath);
+      shmem_free_and_init (alloc_extpath);
     }
 
   (void) logpb_recreate_volume_info (thread_p, false);
@@ -6021,11 +6073,11 @@ log_recovery_resetlog (THREAD_ENTRY * thread_p, const LOG_LSA * new_append_lsa, 
       arv_num = arv_num + 1;
 
       catmsg = msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_LOG, MSGCAT_LOG_RESETLOG_DUE_INCOMPLTE_MEDIA_RECOVERY);
-      catmsg_dup = strdup (catmsg);
+      catmsg_dup = shmem_strdup_unlimited (SHMEM_ID_LOG_RECOVERY, catmsg);
       if (catmsg_dup != NULL)
 	{
 	  log_recovery_notpartof_archives (thread_p, arv_num, catmsg_dup);
-	  free_and_init (catmsg_dup);
+	  shmem_free_and_init (catmsg_dup);
 	}
       else
 	{
@@ -6769,7 +6821,7 @@ log_recovery_find_first_postpone (THREAD_ENTRY * thread_p, LOG_LSA * ret_lsa, LO
 end:
   if (nxtop_stack != nxtop_array && nxtop_stack != NULL)
     {
-      free_and_init (nxtop_stack);
+      log_thread_scratch_free_and_init (thread_p, nxtop_stack);
     }
 
   if (start_postpone_lsa_wasapplied == false)

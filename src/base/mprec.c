@@ -83,6 +83,10 @@
 /*#include <_ansi.h>*/
 #include <assert.h>
 #include <stdlib.h>
+#if defined (SERVER_MODE)
+#include "memory_alloc.h"
+#include "memory_segment.h"
+#endif
 #include <string.h>
 /* #include <reent.h> */
 #include "mprec.h"
@@ -127,11 +131,23 @@ typedef unsigned long __ULong;
 typedef long __Long;
 
 static void *
-mprec_calloc (void *ignore, size_t x1, size_t x2)
+mprec_calloc (void *ctx, size_t x1, size_t x2)
 {
+#if defined (SERVER_MODE)
+  struct _Jv_reent *reent = (struct _Jv_reent *) ctx;
+  UINTPTR heap_id = (UINTPTR) reent->_workmem_heap;
+  char *result = (char *) memseg_alloc (heap_id, x1 * x2);
+  if (result != NULL)
+    {
+      memset (result, 0, x1 * x2);
+    }
+  return result;
+#else
+  (void) ctx;
   char *result = (char *) malloc (x1 * x2);
   memset (result, 0, x1 * x2);
   return result;
+#endif
 }
 
 _Bigint *
@@ -154,8 +170,17 @@ _DEFUN (Balloc, (ptr, k), struct _reent * ptr _AND int k)
     }
   else if (new_k > ptr->_max_k)
     {
+#if defined (SERVER_MODE)
+      struct _Bigint **new_list = (struct _Bigint **) memseg_realloc ((UINTPTR) ptr->_workmem_heap, ptr->_freelist,
+								      new_k * sizeof (struct _Bigint *));
+#else
       struct _Bigint **new_list = (struct _Bigint **) realloc (ptr->_freelist,
 							       new_k * sizeof (struct _Bigint *));
+#endif
+      if (new_list == NULL)
+	{
+	  return NULL;
+	}
       memset (&new_list[ptr->_max_k], 0, (new_k - ptr->_max_k) * sizeof (struct _Bigint *));
       ptr->_freelist = new_list;
       ptr->_max_k = new_k;

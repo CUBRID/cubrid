@@ -29,6 +29,7 @@
 #include "px_merge_join_partition.hpp"
 #include "px_task_manager.hpp"
 #include "query_list.h"
+#include "memory_segment.h"
 #include "thread_entry_task.hpp"
 
 #include <vector>
@@ -43,6 +44,10 @@ namespace parallel_query
     /* shared, read-only state of one parallel merge run (owned by the coordinator) */
     struct merge_manager
     {
+      explicit merge_manager (cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR))
+	: m_outputs (heap_id)
+      {
+      }
       QFILE_LIST_ID *m_outer_list_id;
       QFILE_LIST_ID *m_inner_list_id;
       QFILE_LIST_MERGE_INFO *m_merge_info;
@@ -50,7 +55,7 @@ namespace parallel_query
       const DOMAIN_COMPARE *m_compares;
       const VAL_DESCR *m_vd;
       const merge_partitions *m_parts;
-      std::vector<QFILE_LIST_ID *> m_outputs;	/* one private output list per range, opened on the main thread */
+      cubmem::vector<QFILE_LIST_ID *> m_outputs;	/* one private output list per range, opened on the main thread */
       UINT64 *m_px_worker_stats;	/* one perf stat slice per range when stats are read, else NULL */
 
       UINT64 *get_worker_stats (int range_index) const;

@@ -46,6 +46,7 @@
 #include <cstring>
 #include <mutex>
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -2848,10 +2849,10 @@ domain_key_pairs_free (DOMAIN_TYPE_PAIR_TABLE * pairs)
 {
   if (pairs != NULL)
     {
-      free (pairs->entry[0]);
-      free (pairs->entry[1]);
-      free (pairs->pool);
-      free (pairs);
+      shmem_free (pairs->entry[0]);
+      shmem_free (pairs->entry[1]);
+      shmem_free (pairs->pool);
+      shmem_free (pairs);
     }
 }
 
@@ -2859,7 +2860,8 @@ domain_key_pairs_free (DOMAIN_TYPE_PAIR_TABLE * pairs)
 static DOMAIN_TYPE_PAIR_TABLE *
 domain_key_pairs_make (void)
 {
-  DOMAIN_TYPE_PAIR_TABLE *pairs = (DOMAIN_TYPE_PAIR_TABLE *) calloc (1, sizeof (*pairs));
+  DOMAIN_TYPE_PAIR_TABLE *pairs =
+    (DOMAIN_TYPE_PAIR_TABLE *) shmem_calloc_unlimited (SHMEM_ID_DOMAIN_CACHE, 1, sizeof (*pairs));
   if (pairs == NULL)
     {
       return NULL;
@@ -2885,10 +2887,10 @@ domain_key_pairs_make (void)
 	}
     }
   const int n = pairs->n_keys;
-  DOMAIN_COMPARE_KEY *keys = (DOMAIN_COMPARE_KEY *) malloc (sizeof (*keys) * n);
-  pairs->entry[0] = (int *) malloc (sizeof (int) * n * n);
-  pairs->entry[1] = (int *) malloc (sizeof (int) * n * n);
-  pairs->pool = (DOMAIN_COMPARE *) malloc (sizeof (DOMAIN_COMPARE) * 2 * n * n);
+  DOMAIN_COMPARE_KEY *keys = (DOMAIN_COMPARE_KEY *) shmem_alloc_unlimited (SHMEM_ID_DOMAIN_CACHE, sizeof (*keys) * n);
+  pairs->entry[0] = (int *) shmem_alloc_unlimited (SHMEM_ID_DOMAIN_CACHE, sizeof (int) * n * n);
+  pairs->entry[1] = (int *) shmem_alloc_unlimited (SHMEM_ID_DOMAIN_CACHE, sizeof (int) * n * n);
+  pairs->pool = (DOMAIN_COMPARE *) shmem_alloc_unlimited (SHMEM_ID_DOMAIN_CACHE, sizeof (DOMAIN_COMPARE) * 2 * n * n);
   bool ok = keys != NULL && pairs->entry[0] != NULL && pairs->entry[1] != NULL && pairs->pool != NULL;
   for (int t = 0; ok && t < DOMAIN_ELEMENT_TYPES; t++)
     {
@@ -2951,13 +2953,14 @@ domain_key_pairs_make (void)
 	    }
 	}
     }
-  free (keys);
+  shmem_free (keys);
   if (!ok)
     {
       domain_key_pairs_free (pairs);
       return NULL;
     }
-  DOMAIN_COMPARE *pool = (DOMAIN_COMPARE *) realloc (pairs->pool, sizeof (DOMAIN_COMPARE) * pairs->n_pool);
+  DOMAIN_COMPARE *pool = (DOMAIN_COMPARE *) shmem_realloc_unlimited (SHMEM_ID_DOMAIN_CACHE, pairs->pool,
+								     sizeof (DOMAIN_COMPARE) * pairs->n_pool);
   if (pool != NULL)
     {
       pairs->pool = pool;

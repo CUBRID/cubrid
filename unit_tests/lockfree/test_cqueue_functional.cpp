@@ -22,6 +22,9 @@
 #include "test_debug.hpp"
 
 #include "lockfree_circular_queue.hpp"
+#if defined (SERVER_MODE)
+#include "memory_segment.h"
+#endif
 
 #ifdef strlen
 #undef strlen
@@ -43,6 +46,16 @@ namespace test_lockfree
   typedef std::atomic<op_count_type> atomic_op_count_type;
   typedef std::atomic<size_t> atomic_size_t;
   typedef lockfree::circular_queue<int> test_cqueue;
+
+  static inline std::uintptr_t
+  test_lf_heap_id (void)
+  {
+#if defined (SERVER_MODE)
+    return shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE);
+#else
+    return 0;
+#endif
+  }
 
   void
   print_action (const std::string &my_name, const char *action_name, op_count_type count)
@@ -118,7 +131,7 @@ namespace test_lockfree
     atomic_op_count_type consumed_op_count = {0};
     std::thread *producers = new std::thread[producer_count];
     std::thread *consumers = new std::thread[consumer_count];
-    test_cqueue cqueue (cqueue_size);
+    test_cqueue cqueue (cqueue_size, test_lf_heap_id ());
     atomic_size_t finished_producers_count = {0};
     atomic_size_t finished_consumers_count = {0};
 
@@ -217,7 +230,7 @@ namespace test_lockfree
     std::thread *producers = new std::thread [thread_count];
     std::thread *consumers = new std::thread [thread_count];
 
-    test_cqueue cqueue (cqueue_size);
+    test_cqueue cqueue (cqueue_size, test_lf_heap_id ());
 
     std::cout << "  running test_cqueue_values_match - " << std::endl;
     std::cout << "    producer/consumer count = " << thread_count << std::endl;

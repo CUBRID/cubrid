@@ -32,6 +32,7 @@
 #include <new>
 #include <utility>
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -55,7 +56,7 @@ heap_pending_record::heap_pending_record (THREAD_ENTRY *thread_p)
       auto &scratch = thread_p->m_pending_record_scratch;
       if (scratch.record_buf == nullptr)
 	{
-	  char *buf = (char *) malloc ((std::size_t) IO_MAX_PAGE_SIZE);
+	  char *buf = (char *) shmem_alloc_unlimited (SHMEM_ID_THREAD_MGR, (std::size_t) IO_MAX_PAGE_SIZE);
 	  if (buf != nullptr)
 	    {
 	      scratch.record_buf = buf;
@@ -96,8 +97,13 @@ heap_pending_record::~heap_pending_record ()
     {
       if (entry.heap_owned)
 	{
+#if defined (SERVER_MODE)
+	  char *data = entry.buffer.data ();
+	  db_private_free_and_init (m_scratch_owner, data);
+#else
 	  char *data = entry.buffer.data ();
 	  free_and_init (data);
+#endif
 	}
     }
   if (m_scratch_owner != nullptr)
@@ -143,7 +149,7 @@ heap_pending_record::reserve_payload_scratch (std::size_t total_bytes) noexcept
       target = PENDING_PAYLOAD_SCRATCH_CAP;
     }
 
-  char *new_buf = (char *) realloc (scratch.payload_buf, target);
+  char *new_buf = (char *) shmem_realloc_unlimited (SHMEM_ID_THREAD_MGR, scratch.payload_buf, target);
   if (new_buf != nullptr)
     {
       scratch.payload_buf = new_buf;

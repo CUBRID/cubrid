@@ -56,6 +56,7 @@
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
 #include "thread_entry.hpp"	// for thread suspend/wakeup primitives
 #endif /* SERVER_MODE */
+#include "alloc_error.hpp"
 
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
@@ -5450,7 +5451,7 @@ db_evaluate_json_contains (DB_VALUE * result, DB_VALUE * const *arg, int const n
     {
       JSON_DOC_STORE extracted_doc;
       /* *INDENT-OFF* */
-      std::string raw_path;
+      db_json_string raw_path (db_json_container_heap_id ());
       error_code = db_value_to_json_path (*path, F_JSON_CONTAINS, raw_path);
       if (error_code != NO_ERROR)
         {
@@ -5551,7 +5552,8 @@ db_evaluate_json_valid (DB_VALUE * result, DB_VALUE * const *arg, int const num_
     {
       /* *INDENT-OFF* */
       const int error_code =
-        db_json_validate_json (std::string (db_get_string (value), db_get_string_size (value)).c_str ());
+        db_json_validate_json (db_json_string (db_json_container_heap_id (), db_get_string (value),
+					       db_get_string_size (value)).c_str ());
       /* *INDENT-ON* */
       if (error_code == ER_OUT_OF_VIRTUAL_MEMORY)
 	{
@@ -5599,7 +5601,7 @@ db_evaluate_json_length (DB_VALUE * result, DB_VALUE * const *arg, int const num
     {
       JSON_DOC_STORE extracted_doc;
       /* *INDENT-OFF* */
-      std::string raw_path;
+      db_json_string raw_path (db_json_container_heap_id ());
       error_code = db_value_to_json_path (*path, F_JSON_LENGTH, raw_path);
       if (error_code != NO_ERROR)
         {
@@ -5814,22 +5816,29 @@ db_accumulate_json_objectagg (const DB_VALUE * json_key, const DB_VALUE * json_d
 
   // get the current key
   /* *INDENT-OFF* */
-  std::string key_str;
+  db_json_string key_str (db_json_container_heap_id ());
   /* *INDENT-ON* */
-  error_code = db_value_to_json_key (*json_key, key_str);
-  if (error_code != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return error_code;
-    }
+  try
+  {
+    error_code = db_value_to_json_key (*json_key, key_str);
+    if (error_code != NO_ERROR)
+      {
+	ASSERT_ERROR ();
+	return error_code;
+      }
 
-  // get the current value
-  error_code = db_value_to_json_value (*json_db_val, val_doc);
-  if (error_code != NO_ERROR)
-    {
-      ASSERT_ERROR ();
-      return error_code;
-    }
+    // get the current value
+    error_code = db_value_to_json_value (*json_db_val, val_doc);
+    if (error_code != NO_ERROR)
+      {
+	ASSERT_ERROR ();
+	return error_code;
+      }
+  }
+  catch (const std::bad_alloc &)
+  {
+    return cubmem::ensure_out_of_memory_error ();
+  }
 
   // append to existing document
   // allocate only first time
@@ -5898,12 +5907,12 @@ db_evaluate_json_extract (DB_VALUE * result, DB_VALUE * const *args, int num_arg
       return error_code;
     }
   /* *INDENT-OFF* */
-  std::vector<std::string> paths;
+  db_json_vec<db_json_string> paths (db_json_container_heap_id ());
   /* *INDENT-ON* */
   for (int path_idx = 1; path_idx < num_args; path_idx++)
     {
       const DB_VALUE *path_value = args[path_idx];
-      paths.emplace_back ();
+      paths.emplace_back (db_json_container_heap_id ());
       error_code = db_value_to_json_path (*path_value, F_JSON_EXTRACT, paths.back ());
       if (error_code != NO_ERROR)
 	{
@@ -5960,7 +5969,7 @@ db_evaluate_json_object (DB_VALUE * result, DB_VALUE * const *arg, int const num
 	}
 
       /* *INDENT-OFF* */
-      std::string value_key;
+      db_json_string value_key (db_json_container_heap_id ());
       /* *INDENT-ON* */
       error_code = db_value_to_json_key (*arg[i], value_key);
       if (error_code != NO_ERROR)
@@ -6062,7 +6071,7 @@ db_evaluate_json_insert (DB_VALUE * result, DB_VALUE * const *arg, int const num
 
       // extract path
       /* *INDENT-OFF* */
-      std::string value_path;
+      db_json_string value_path (db_json_container_heap_id ());
       /* *INDENT-ON* */
       error_code = db_value_to_json_path (*arg[i], F_JSON_INSERT, value_path);
       if (error_code != NO_ERROR)
@@ -6130,7 +6139,7 @@ db_evaluate_json_replace (DB_VALUE * result, DB_VALUE * const *arg, int const nu
 
       // extract path
       /* *INDENT-OFF* */
-      std::string value_path;
+      db_json_string value_path (db_json_container_heap_id ());
       /* *INDENT-ON* */
       error_code = db_value_to_json_path (*arg[i], F_JSON_REPLACE, value_path);
       if (error_code != NO_ERROR)
@@ -6197,7 +6206,7 @@ db_evaluate_json_set (DB_VALUE * result, DB_VALUE * const *arg, int const num_ar
 
       // extract path
       /* *INDENT-OFF* */
-      std::string value_path;
+      db_json_string value_path (db_json_container_heap_id ());
       /* *INDENT-ON* */
       error_code = db_value_to_json_path (*arg[i], F_JSON_SET, value_path);
       if (error_code != NO_ERROR)
@@ -6233,7 +6242,7 @@ db_evaluate_json_keys (DB_VALUE * result, DB_VALUE * const *arg, int const num_a
   int error_code = NO_ERROR;
   JSON_DOC_STORE new_doc;
   /* *INDENT-OFF* */
-  std::string path;
+  db_json_string path (db_json_container_heap_id ());
   /* *INDENT-ON* */
 
   db_make_null (result);
@@ -6293,7 +6302,7 @@ db_evaluate_json_remove (DB_VALUE * result, DB_VALUE * const *arg, int const num
   int i, error_code;
   JSON_DOC_STORE new_doc;
   // *INDENT-OFF*
-  std::string path;
+  db_json_string path (db_json_container_heap_id ());
   // *INDENT-ON*
 
   db_make_null (result);
@@ -6376,7 +6385,7 @@ db_evaluate_json_array_append (DB_VALUE * result, DB_VALUE * const *arg, int con
 
       // extract path
       /* *INDENT-OFF* */
-      std::string value_path;
+      db_json_string value_path (db_json_container_heap_id ());
       /* *INDENT-ON* */
       error_code = db_value_to_json_path (*arg[i], F_JSON_ARRAY_APPEND, value_path);
       if (error_code != NO_ERROR)
@@ -6444,7 +6453,7 @@ db_evaluate_json_array_insert (DB_VALUE * result, DB_VALUE * const *arg, int con
 
       // extract path
       /* *INDENT-OFF* */
-      std::string value_path;
+      db_json_string value_path (db_json_container_heap_id ());
       /* *INDENT-ON* */
       error_code = db_value_to_json_path (*arg[i], F_JSON_ARRAY_INSERT, value_path);
       if (error_code != NO_ERROR)
@@ -6482,7 +6491,7 @@ db_evaluate_json_contains_path (DB_VALUE * result, DB_VALUE * const *arg, const 
   int error_code = NO_ERROR;
   JSON_DOC_STORE doc;
   /* *INDENT-OFF* */
-  std::vector<std::string> paths;
+  db_json_vec<db_json_string> paths (db_json_container_heap_id ());
   /* *INDENT-ON* */
   db_make_null (result);
 
@@ -6508,7 +6517,7 @@ db_evaluate_json_contains_path (DB_VALUE * result, DB_VALUE * const *arg, const 
   for (int i = 2; i < num_args; ++i)
     {
       /* *INDENT-OFF* */
-      paths.emplace_back ();
+      paths.emplace_back (db_json_container_heap_id ());
       /* *INDENT-ON* */
       error_code = db_value_to_json_path (*arg[i], F_JSON_CONTAINS_PATH, paths.back ());
       if (error_code != NO_ERROR)
@@ -6699,10 +6708,10 @@ db_evaluate_json_search (DB_VALUE *result, DB_VALUE * const * args, const int nu
       }
     }
 
-  std::vector<std::string> starting_paths;
+  db_json_vec<db_json_string> starting_paths (db_json_container_heap_id ());
   for (int i = 4; i < num_args; ++i)
     {
-      starting_paths.emplace_back ();
+      starting_paths.emplace_back (db_json_container_heap_id ());
       error_code = db_value_to_json_path (*args[i], F_JSON_SEARCH, starting_paths.back ());
       if (error_code != NO_ERROR)
         {
@@ -6713,10 +6722,10 @@ db_evaluate_json_search (DB_VALUE *result, DB_VALUE * const * args, const int nu
 
   if (starting_paths.empty ())
     {
-      starting_paths.push_back ("$");
+      starting_paths.emplace_back (db_json_container_heap_id (), "$");
     }
 
-  std::vector<JSON_PATH> paths;
+  db_json_vec<JSON_PATH> paths (db_json_container_heap_id ());
   error_code = db_json_search_func (*doc.get_immutable (), pattern, esc_char, paths, starting_paths, find_all);
   if (error_code != NO_ERROR)
     {
@@ -6731,7 +6740,7 @@ db_evaluate_json_search (DB_VALUE *result, DB_VALUE * const * args, const int nu
   JSON_DOC *result_json = nullptr;
   if (paths.size () == 1)
     {
-      std::string path = paths[0].dump_json_path ();
+      db_json_string path = paths[0].dump_json_path ();
       error_code = db_json_path_unquote_object_keys_external (path);
       if (error_code)
       {
@@ -6763,7 +6772,7 @@ db_evaluate_json_search (DB_VALUE *result, DB_VALUE * const * args, const int nu
     }
   for (std::size_t i = 0; i < paths.size (); ++i)
     {
-      std::string path = paths[i].dump_json_path ();
+      db_json_string path = paths[i].dump_json_path ();
 
       error_code = db_json_path_unquote_object_keys_external (path);
       if (error_code != NO_ERROR)
@@ -6935,7 +6944,7 @@ is_str_find_all (DB_VALUE * val, bool & find_all)
     }
 
   // *INDENT-OFF*
-  std::string find_all_str (db_get_string (val), db_get_string_size (val));
+  db_json_string find_all_str (db_json_container_heap_id (), db_get_string (val), db_get_string_size (val));
   std::transform (find_all_str.begin (), find_all_str.end (), find_all_str.begin (), [] (unsigned char c)
   {
     return std::tolower (c);

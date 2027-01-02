@@ -29,13 +29,14 @@
 
 #include "system.h"
 #include "thread_manager.hpp"
+#include "thread_worker_pool_taskcap.hpp"
 
 namespace cubload
 {
   // forward definitions
   class session;
 
-  bool worker_manager_try_task (cubthread::entry_task *task);
+  cubthread::worker_pool_task_capper::try_task_status worker_manager_try_task (cubthread::entry_task *task);
   void worker_manager_stop_all ();
 
   void worker_manager_register_session (session &load_session);

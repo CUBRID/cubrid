@@ -25,10 +25,14 @@
 #ident "$Id$"
 
 #include "DMRB.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
-#include <map>
+#include <functional>
 #include <cstring>
 #include <cstddef>
+#include <cstdint>
+#include <utility>
 
 namespace cubbase
 {
@@ -52,7 +56,11 @@ namespace cubbase
       cubbase::span<const std::byte> peek () const;
 
     private:
-      std::map<std::uint64_t, std::uint64_t> m_free;
+      /* (position, size) of what was freed out of order, by position: at most one entry for each packet in use. The
+       * list keeps its room between packets. */
+      using free_list_type = cubmem::vector<std::pair<std::uint64_t, std::uint64_t>>;
+      free_list_type m_free;
+      std::size_t m_in_use = 0;
   };
 }
 

@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <assert.h>
+#include <new>
 
 #if defined(CS_MODE)
 #include "server_interface.h"
@@ -40,6 +41,7 @@
 #include "event_log.h"
 #include "log_impl.h"
 #include "memory_alloc.h"
+#include "memory_segment.h"
 #include "message_catalog.h"
 #include "network.h"
 #include "network_interface_sr.h"
@@ -870,9 +872,11 @@ net_server_init (void)
 
   /* memmon */
   req_p = &net_Requests[NET_SERVER_MMON_GET_SERVER_INFO];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = smmon_get_server_info;
 
   req_p = &net_Requests[NET_SERVER_MMON_DISABLE_FORCE];
+  req_p->action_attribute = CHECK_AUTHORIZATION;
   req_p->processing_function = smmon_disable_force;
 
   /* tdes */
@@ -962,6 +966,55 @@ net_server_request_is_refused_when_prepared (THREAD_ENTRY * thread_p, int reques
   return tdes != NULL && LOG_ISTRAN_2PC_PREPARE (tdes);
 }
 
+static bool
+net_server_request_needs_admission (int request)
+{
+  switch (request)
+    {
+    case NET_SERVER_BO_REGISTER_CLIENT:
+    case NET_SERVER_SES_CREATE_PREPARED_STATEMENT:
+    case NET_SERVER_SES_SET_SESSION_VARIABLES:
+    case NET_SERVER_QM_QUERY_PREPARE:
+    case NET_SERVER_QM_QUERY_EXECUTE:
+    case NET_SERVER_QM_QUERY_PREPARE_AND_EXECUTE:
+    case NET_SERVER_PL_CALL:
+    case NET_SERVER_PLCSQL_COMPILE:
+    case NET_SERVER_LD_INIT:
+    case NET_SERVER_BTREE_ADDINDEX:
+    case NET_SERVER_BTREE_LOADINDEX:
+    case NET_SERVER_QST_UPDATE_STATISTICS:
+    case NET_SERVER_QST_HISTOGRAM_BUILD_BY_RESERVOIR:
+    case NET_SERVER_BO_BACKUP:
+    case NET_SERVER_BO_COMPACT_DB:
+    case NET_SERVER_BO_COMPACT_DB_START:
+    case NET_SERVER_CDC_START_SESSION:
+    case NET_SERVER_STREAM_INIT:
+    case NET_SERVER_STREAM_READ_OPEN:
+      return true;
+    default:
+      return false;
+    }
+}
+
+/*
+ * net_server_registers_replicator () - Whether the request registers a log copier or a log applier. The gate lets it
+ *					pass: the limit never refuses them, but it knows them only once they have a
+ *					transaction (css_caller_is_never_refused ()).
+ */
+static bool
+net_server_registers_replicator (int request, const char *buffer, int size)
+{
+  int client_type;
+
+  if (request != NET_SERVER_BO_REGISTER_CLIENT || buffer == NULL || size < OR_INT_SIZE)
+    {
+      return false;
+    }
+  /* the first item of the credential (clientids::pack ()) */
+  client_type = OR_GET_INT (buffer);
+  return BOOT_LOG_REPLICATOR_TYPE (client_type);
+}
+
 /*
  * net_server_request () - The main server request dispatch handler
  *   return: error status
@@ -979,6 +1032,8 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
   int error_code;
   int lost_tran_index;
   CSS_CONN_ENTRY *conn;
+  int claimed_slot = -1;
+  UINTPTR claimed_heap_id = 0;
 
   conn = thread_p->conn_entry;
   assert (conn != NULL);
@@ -994,6 +1049,47 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
   if (!net_server_request_runs_alongside (request))
     {
       logtb_exec_begin (thread_p);
+    }
+
+  /* Bind the connection workmem pool only at request entry so copied conn_entry pointers keep own_heap_id. The client may
+   * send its next request before this one is cleaned up: under the token the heap changes hands only after that. */
+  if (!net_server_request_runs_alongside (request))
+    {
+      bool allow_nested = conn->has_outstanding_method_callback ();
+      int slot = conn->try_claim_workmem_slot (workmem_self_tid (), allow_nested);
+      if (slot >= 0)
+	{
+	  UINTPTR conn_hid = __atomic_load_n (&conn->workmem_heaps[slot].heap_id, __ATOMIC_RELAXED);
+	  if (__builtin_expect (conn_hid == 0, 0))
+	    {
+	      conn_hid = workmem_heap_create ();
+	      __atomic_store_n (&conn->workmem_heaps[slot].heap_id, conn_hid, __ATOMIC_RELEASE);
+	    }
+	  if (__builtin_expect (conn_hid > MEMSEG_EMERGENCY_SYS_HEAP_ID, 1))
+	    {
+	      assert (thread_p->private_heap_id == thread_p->own_heap_id);
+#if !defined (NDEBUG)
+	      workmem_heap_debug_claim (conn_hid);
+#endif
+	      thread_p->private_heap_id = conn_hid;
+	      thread_p->request_heap_id = conn_hid;
+	      claimed_slot = slot;
+	      claimed_heap_id = conn_hid;
+	      if (slot == WORKMEM_CONN_HEAP_PRIMARY)
+		{
+		  thread_p->workmem_conn_claim_ok++;
+		}
+	    }
+	  else
+	    {
+	      conn->release_workmem_slot (slot);
+	    }
+	}
+      else if (!allow_nested)
+	{
+	  /* The next request arrived before the previous worker cleared and released the heap. */
+	  thread_p->workmem_conn_claim_busy++;
+	}
     }
 
   if (buffer == NULL && size > 0)
@@ -1101,6 +1197,19 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	  _er_log_debug (ARG_FILE_LINE, "net_server_request(): request %s\n", get_net_request_name (request));
 	}
 
+      if (net_server_request_needs_admission (request) && !net_server_registers_replicator (request, buffer, size)
+	  && !shmem_admit_request_limited (0U))
+	{
+	  if (request == NET_SERVER_QM_QUERY_EXECUTE)
+	    {
+	      sqmgr_end_queries_of_refused_execute (thread_p, buffer, size);
+	    }
+	  net_drop_data_of_refused_request (thread_p, rid, request, buffer, size);
+	  return_error_to_client (thread_p, rid);
+	  css_send_abort_to_client (conn, rid);
+	  goto end;
+	}
+
 #if !defined (NDEBUG)
       thread_p->work = cubthread::entry::work_info ();
       thread_p->work.request = get_net_request_name (request);
@@ -1111,7 +1220,20 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
 	{
 	  logtb_invalidate_snapshot_data (thread_p);
 	}
-      (*func) (thread_p, rid, buffer, size);
+      try
+      {
+	(*func) (thread_p, rid, buffer, size);
+      }
+      catch (const std::bad_alloc &)
+      {
+	cubthread::on_bad_alloc_in_worker (thread_p, get_net_request_name (request));
+	if (er_errid () != ER_OUT_OF_VIRTUAL_MEMORY)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) 0);
+	  }
+	return_error_to_client (thread_p, rid);
+	css_send_abort_to_client (conn, rid);
+      }
 
       thread_p->pop_resource_tracks ();
 
@@ -1126,15 +1248,43 @@ net_server_request (THREAD_ENTRY * thread_p, unsigned int rid, int request, int 
     }
 
 end:
-  logtb_exec_end (thread_p);
-
   if (buffer != NULL && size > 0)
     {
       thread_p->release_packet (buffer);
     }
 
   /* clear memory to be used at request handling */
-  db_clear_private_heap (thread_p, 0);
+  if (claimed_slot >= 0)
+    {
+      assert (thread_p->private_heap_id == claimed_heap_id);
+      db_clear_private_heap (thread_p, claimed_heap_id);
+      workmem_heap_bind_account (claimed_heap_id, NULL);
+      thread_p->request_heap_id = thread_p->own_heap_id;
+      thread_p->private_heap_id = thread_p->own_heap_id;
+      if (claimed_slot == WORKMEM_CONN_HEAP_PRIMARY)
+	{
+	  /* Execution token orders outer and nested exits, so one clear of slot 1 here suffices. */
+	  UINTPTR nested_hid =
+	    __atomic_load_n (&conn->workmem_heaps[WORKMEM_CONN_HEAP_NESTED].heap_id, __ATOMIC_ACQUIRE);
+	  if (__builtin_expect (nested_hid > MEMSEG_EMERGENCY_SYS_HEAP_ID, 0)
+	      && conn->try_claim_workmem_slot_at (WORKMEM_CONN_HEAP_NESTED, workmem_self_tid ()))
+	    {
+	      workmem_heap_clear (nested_hid);
+	      conn->release_workmem_slot (WORKMEM_CONN_HEAP_NESTED);
+	    }
+	}
+      conn->release_workmem_slot (claimed_slot);
+    }
+  else
+    {
+      assert (thread_p->private_heap_id == thread_p->own_heap_id);
+      db_clear_private_heap (thread_p, thread_p->own_heap_id);
+      workmem_heap_bind_account (thread_p->own_heap_id, NULL);
+      thread_p->private_heap_id = thread_p->own_heap_id;
+    }
+
+  /* after the heap of the connection is clean and free again */
+  logtb_exec_end (thread_p);
 
   return (status);
 }
@@ -1268,6 +1418,8 @@ net_server_conn_down (THREAD_ENTRY * thread_p, int tran_index)
 
   (void) xboot_unregister_client (thread_p, tran_index);
   session_remove_query_entry_all (thread_p);
+  /* Connection worker never runs net_server_request or idle trim; drop spliced qctx segments now. */
+  workmem_heap_release_all (thread_p->private_heap_id);
 
   return NO_ERROR;
 }
@@ -1286,6 +1438,8 @@ net_server_start (const char *server_name)
   int r, status = 0;
   CHECK_ARGS check_coll_and_timezone = { true, true };
   THREAD_ENTRY *thread_p = NULL;
+
+  cub_malloc_guard_init ();
 
   if (er_init (NULL, ER_NEVER_EXIT) != NO_ERROR)
     {
@@ -1369,7 +1523,8 @@ net_server_start (const char *server_name)
       packed_name = css_pack_server_name (server_name, &name_length);
 
       r = css_init (thread_p, packed_name, name_length, prm_get_integer_value (PRM_ID_TCP_PORT_ID));
-      free_and_init (packed_name);
+      shmem_heap_free (packed_name);
+      packed_name = NULL;
 
       if (r < 0)
 	{

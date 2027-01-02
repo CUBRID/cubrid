@@ -39,10 +39,14 @@
 
 #include "test_adversarial_performance.hpp"
 
+#include "test_hashmap.hpp"
 #include "test_output.hpp"
 
 #include "lock_free.h"
 #include "lockfree_hashmap.hpp"
+#if defined (SERVER_MODE)
+#include "memory_segment.h"
+#endif
 #include "lockfree_transaction_system.hpp"
 
 #include <algorithm>
@@ -781,7 +785,7 @@ namespace test_lockfree
       threads.reserve (sp.m_threads);
       for (size_t i = 0; i < sp.m_threads; i++)
 	{
-	  threads.emplace_back (worker<Hash, Tran>, &sp, &hash, trans[i], &g, i);
+	  threads.emplace_back (with_error_context (worker<Hash, Tran>), &sp, &hash, trans[i], &g, i);
 	}
       while (g.m_arrived.load () < sp.m_threads)
 	{
@@ -864,7 +868,13 @@ namespace test_lockfree
       g_edesc.max_alloc_cnt = (sp.m_max_alloc == 0) ? LF_ENTRY_DESCRIPTOR_MAX_ALLOC : (int) sp.m_max_alloc;
 
       clock_type::time_point init_start = clock_type::now ();
-      lockfree::tran::system transys { equalize_width (sp.m_threads) };
+      lockfree::tran::system transys { equalize_width (sp.m_threads),
+#if defined (SERVER_MODE)
+				       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
+#else
+				       0
+#endif
+				     };
       std::vector<lockfree::tran::index> idxs;
       for (size_t i = 0; i < sp.m_threads; i++)
 	{
@@ -901,7 +911,13 @@ namespace test_lockfree
 
       clock_type::time_point init_start = clock_type::now ();
       lf_tran_system transys;
-      lf_tran_system_init (&transys, (int) sp.m_threads);
+      lf_tran_system_init_on_heap (&transys, (int) sp.m_threads,
+#if defined (SERVER_MODE)
+				   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
+#else
+				   0
+#endif
+				  );
       std::vector<lf_tran_entry *> ents;
       for (size_t i = 0; i < sp.m_threads; i++)
 	{
@@ -1735,7 +1751,13 @@ namespace test_lockfree
 
       if (is_new)
 	{
-	  lockfree::tran::system transys { 1 };
+	  lockfree::tran::system transys { 1,
+#if defined (SERVER_MODE)
+					   shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
+#else
+					   0
+#endif
+					 };
 	  lockfree::tran::index idx = transys.assign_index ();
 	  lockfree::hashmap<adv_key, sized> hash;
 	  hash.init (transys, hash_size, block_size, block_count, ed);
@@ -1758,7 +1780,13 @@ namespace test_lockfree
       else
 	{
 	  lf_tran_system transys;
-	  lf_tran_system_init (&transys, 1);
+	  lf_tran_system_init_on_heap (&transys, 1,
+#if defined (SERVER_MODE)
+				       shmem_get_heap_id_unlimited (SHMEM_ID_LOCK_TABLE)
+#else
+				       0
+#endif
+				      );
 	  lf_tran_entry *te = lf_tran_request_entry (&transys);
 	  lf_hash_table_cpp<adv_key, sized> hash;
 	  hash.init (transys, (int) hash_size, (int) block_count, (int) block_size, ed);

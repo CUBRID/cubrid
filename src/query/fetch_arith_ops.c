@@ -58,6 +58,7 @@
 #include "dbtype.h"
 #include "internal_lob_marker.h"
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -4837,7 +4838,8 @@ fetch_op_rand (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
 	  if (arithptr->rand_seed == NULL)
 	    {
-	      arithptr->rand_seed = (struct drand48_data *) malloc (sizeof (struct drand48_data));
+	      arithptr->rand_seed =
+		(struct drand48_data *) shmem_alloc_unlimited (SHMEM_ID_XCACHE_META, sizeof (struct drand48_data));
 
 	      if (arithptr->rand_seed == NULL)
 		{
@@ -4897,7 +4899,8 @@ fetch_op_drand (THREAD_ENTRY * thread_p, FETCH_ARITH_ARGS * a)
 
 	  if (arithptr->rand_seed == NULL)
 	    {
-	      arithptr->rand_seed = (struct drand48_data *) malloc (sizeof (struct drand48_data));
+	      arithptr->rand_seed =
+		(struct drand48_data *) shmem_alloc_unlimited (SHMEM_ID_XCACHE_META, sizeof (struct drand48_data));
 
 	      if (arithptr->rand_seed == NULL)
 		{

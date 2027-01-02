@@ -12719,7 +12719,7 @@ pt_check_into_clause (PARSER_CONTEXT * parser, PT_NODE * qry)
 static int
 pt_normalize_path (PARSER_CONTEXT * parser, REFPTR (char, c))
 {
-  std::string normalized_path;
+  db_json_string normalized_path (db_json_container_heap_id ());
 
   int error_code = db_json_normalize_path_string (c, normalized_path);
   if (error_code != NO_ERROR)

@@ -24,6 +24,13 @@
 
 void mmon_print_server_info (MMON_SERVER_INFO &server_info, FILE *outfile_fp)
 {
+  if (!server_info.summary_text.empty ())
+    {
+      fputs (server_info.summary_text.c_str (), outfile_fp);
+      fflush (outfile_fp);
+      return;
+    }
+
   double mem_usage_ratio = 0.0;
 
   fprintf (outfile_fp, "====================cubrid memmon====================\n");

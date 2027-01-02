@@ -33,7 +33,14 @@ namespace cubthread
       explicit worker_pool_task_capper (worker_pool *worker_pool);
       ~worker_pool_task_capper () = default;
 
-      bool try_task (task<entry> *task);
+      enum class try_task_status
+      {
+	ACCEPTED,
+	FULL,
+	ALLOC_FAILED
+      };
+
+      try_task_status try_task (task<entry> *task);
       void push_task (task<entry> *task);
       cubthread::worker_pool *get_worker_pool () const;
 
@@ -43,7 +50,7 @@ namespace cubthread
 
       void end_task ();
 
-      void execute (task<entry> *task); // function does not acquire m_mutex lock
+      try_task_status execute (task<entry> *task, std::unique_lock<std::mutex> &ulock, bool retire_on_fail);
 
       cubthread::worker_pool *m_worker_pool;
       size_t m_tasks_available;
@@ -60,6 +67,7 @@ namespace cubthread
       ~capped_task ();
 
       void execute (entry &ctx) override;
+      void release_nested_task ();
 
     private:
       worker_pool_task_capper &m_capper;

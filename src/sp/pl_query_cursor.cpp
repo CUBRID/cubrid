@@ -23,6 +23,7 @@
 #include "dbtype_def.h"
 #include "list_file.h"
 #include "log_impl.h"
+#include "memory_segment.h"
 #include "object_representation.h"
 #include "xserver_interface.h"
 
@@ -31,10 +32,38 @@
 
 namespace cubpl
 {
-  query_cursor::query_cursor (cubthread::entry *thread_p, QUERY_ID qid, bool oid_included)
+  /* Mirror qfile_clear_list_id () without qfile_update_qlist_count () so session-end teardown on another
+   * thread does not decrement that thread's m_qlist_count. */
+  static void
+  clear_list_id_without_qlist_count (QFILE_LIST_ID *list_id_p)
+  {
+    qfile_tpl_descr_free (&list_id_p->tpl_descr);
+
+    if (list_id_p->sort_list)
+      {
+	qfile_free_sort_list (NULL, list_id_p->sort_list);
+	list_id_p->sort_list = NULL;
+      }
+
+    if (list_id_p->type_list.domp != NULL)
+      {
+	shmem_free_and_init (list_id_p->type_list.domp);
+      }
+
+    if (list_id_p->dependent_list_id != NULL)
+      {
+	clear_list_id_without_qlist_count (list_id_p->dependent_list_id);
+	shmem_free_and_init (list_id_p->dependent_list_id);
+      }
+
+    QFILE_CLEAR_LIST_ID (list_id_p);
+  }
+
+  query_cursor::query_cursor (cubthread::entry *thread_p, QUERY_ID qid, cubmem::heap_id heap_id, bool oid_included)
     : m_thread (thread_p)
     , m_query_id (qid)
     , m_query_entry (nullptr)
+    , m_current_tuple (heap_id)
     , m_current_row_index (0)
     , m_is_oid_included (oid_included)
     , m_is_opened (false)
@@ -108,6 +137,36 @@ namespace cubpl
 
 	// clear query entry
 	xqmgr_end_query (m_thread, m_query_id);
+	clear ();
+	m_is_opened = false;
+      }
+  }
+
+  void
+  query_cursor::close_on_thread (cubthread::entry *thread_p)
+  {
+    if (thread_p != nullptr)
+      {
+	m_thread = thread_p;
+      }
+    close ();
+  }
+
+  void
+  query_cursor::discard_on_session_end ()
+  {
+    if (m_is_opened)
+      {
+	/* At session end the stored m_thread may be recycled or serving another session, and
+	 * qmgr_clear_trans_wakeup () / session_free_sentry_data () / net_server_request () already
+	 * ended the query, temp files, and page fixes. Free only cursor-owned memory. */
+	if (m_scan_id.status != S_CLOSED)
+	  {
+	    qfile_slot_clear (&m_scan_id.tplrec);
+	    clear_list_id_without_qlist_count (&m_scan_id.list_id);
+	    m_scan_id.curr_pgptr = NULL;
+	    m_scan_id.status = S_CLOSED;
+	  }
 	clear ();
 	m_is_opened = false;
       }
@@ -222,7 +281,7 @@ namespace cubpl
     return m_thread;
   }
 
-  std::vector<DB_VALUE>
+  pl_vec<DB_VALUE>
   query_cursor::get_current_tuple ()
   {
     return m_current_tuple;

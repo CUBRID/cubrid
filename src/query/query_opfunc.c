@@ -67,6 +67,9 @@
 #include <chrono>
 #include <regex>
 #include <unordered_map>
+#include "alloc_error.hpp"
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -94,7 +97,18 @@ struct qdata_class_stats
 // *INDENT-OFF*
 struct qdata_class_stats_memo
 {
+#if defined (SERVER_MODE)
+  HL_HEAPID alloc_heap_id;
+  cubmem::unordered_map<OID, qdata_class_stats> by_class;
+
+  explicit qdata_class_stats_memo (HL_HEAPID hid)
+    : alloc_heap_id (hid)
+    , by_class (cubmem::heap_id (hid))
+  {
+  }
+#else
   std::unordered_map<OID, qdata_class_stats> by_class;
+#endif
 };
 // *INDENT-ON*
 
@@ -409,7 +423,7 @@ qdata_valptr_prog_compile (THREAD_ENTRY * thread_p, valptr_list_node * valptr_li
       return;
     }
 
-  idx = (int *) malloc (sizeof (int) * valptr_list_p->valptr_cnt);
+  idx = (int *) shmem_alloc_unlimited (SHMEM_ID_XCACHE_META, sizeof (int) * valptr_list_p->valptr_cnt);
   if (idx == NULL)
     {
       return;
@@ -418,7 +432,7 @@ qdata_valptr_prog_compile (THREAD_ENTRY * thread_p, valptr_list_node * valptr_li
   prog = expr_valptr_prog_settle (thread_p, valptr_list_p, val_desc_p, idx);
   if (prog == NULL)
     {
-      free_and_init (idx);
+      shmem_free_and_init (idx);
       return;
     }
 
@@ -506,7 +520,7 @@ qdata_free_valptr_list_prog (THREAD_ENTRY * thread_p, valptr_list_node * valptr_
     }
   expr_prog_free ((EXPR_PROG *) valptr_list_p->eval_prog);
   valptr_list_p->eval_prog = NULL;
-  free_and_init (valptr_list_p->eval_prog_idx);
+  shmem_free_and_init (valptr_list_p->eval_prog_idx);
   valptr_list_p->eval_prog_state = 0;
   valptr_list_p->eval_prog_row_ready = false;
 }
@@ -5547,7 +5561,11 @@ qdata_get_val_list_type_list (THREAD_ENTRY * thread_p, VAL_LIST * val_list, qfil
       return NO_ERROR;
     }
 
+#if defined (SERVER_MODE)
+  type_list_p->domp = (TP_DOMAIN **) db_private_alloc (thread_p, sizeof (TP_DOMAIN *) * type_list_p->type_cnt);
+#else
   type_list_p->domp = (TP_DOMAIN **) malloc (sizeof (TP_DOMAIN *) * type_list_p->type_cnt);
+#endif
   if (type_list_p->domp == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -7637,6 +7655,11 @@ qdata_regexp_function (THREAD_ENTRY * thread_p, FUNCTION_TYPE * function_p, VAL_
       }
 
     args = (DB_VALUE **) db_private_alloc (thread_p, sizeof (DB_VALUE *) * no_args);
+    if (args == NULL)
+      {
+	error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	goto exit;
+      }
 
     operand = function_p->operand;
     while (operand != NULL)
@@ -7681,8 +7704,29 @@ qdata_regexp_function (THREAD_ENTRY * thread_p, FUNCTION_TYPE * function_p, VAL_
 
     if (function_p->tmp_obj == NULL)
       {
+#if defined (SERVER_MODE)
+	function_p->tmp_obj =
+	  cubmem::alloc_new < function_tmp_obj > (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META));
+	if (function_p->tmp_obj == NULL)
+	  {
+	    error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (function_tmp_obj));
+	    goto exit;
+	  }
+	function_p->tmp_obj->compiled_regex =
+	  cubmem::alloc_new < cub_compiled_regex > (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META));
+	if (function_p->tmp_obj->compiled_regex == NULL)
+	  {
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META), function_p->tmp_obj);
+	    function_p->tmp_obj = NULL;
+	    error_status = ER_OUT_OF_VIRTUAL_MEMORY;
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (cub_compiled_regex));
+	    goto exit;
+	  }
+#else
 	function_p->tmp_obj = new function_tmp_obj;
 	function_p->tmp_obj->compiled_regex = new cub_compiled_regex ();
+#endif
       }
 
     cub_compiled_regex *&compiled_regex = function_p->tmp_obj->compiled_regex;
@@ -7745,7 +7789,14 @@ qdata_convert_operands_to_value_and_call (THREAD_ENTRY * thread_p, FUNCTION_TYPE
 
   assert (index == no_args);
 
-  error_status = function_to_call (function_p->value, args, no_args);
+  try
+  {
+    error_status = function_to_call (function_p->value, args, no_args);
+  }
+  catch (const std::bad_alloc &)
+  {
+    error_status = cubmem::ensure_out_of_memory_error ();
+  }
   if (error_status != NO_ERROR)
     {
       goto exit;
@@ -8169,8 +8220,15 @@ qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid
     {
       if (vd->class_stats_memo == NULL)
 	{
+#if defined (SERVER_MODE)
+	  HL_HEAPID hid = (vd->xasl_state != NULL && vd->xasl_state->qctx != NULL)
+			  ? workmem_qctx_to_heap_id (vd->xasl_state->qctx)
+			  : shmem_get_heap_id_unlimited (SHMEM_ID_QUERY_MGR);
 	  /* the server's new returns NULL rather than throw (memory_wrapper.hpp) */
+	  vd->class_stats_memo = cubmem::alloc_new<qdata_class_stats_memo> (hid, hid);
+#else
 	  vd->class_stats_memo = new qdata_class_stats_memo ();
+#endif
 	}
       if (vd->class_stats_memo != NULL)
 	{
@@ -8188,7 +8246,15 @@ qdata_read_class_stats (THREAD_ENTRY * thread_p, VAL_DESCR * vd, OID * class_oid
 void
 qdata_free_class_stats_memo (VAL_DESCR * vd)
 {
+#if defined (SERVER_MODE)
+  if (vd->class_stats_memo != NULL)
+    {
+      HL_HEAPID hid = vd->class_stats_memo->alloc_heap_id;
+      cubmem::alloc_delete (hid, vd->class_stats_memo);
+    }
+#else
   delete vd->class_stats_memo;
+#endif
   vd->class_stats_memo = NULL;
 }
 

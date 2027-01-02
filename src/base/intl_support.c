@@ -38,6 +38,14 @@
 #include "chartype.h"
 #include "system_parameter.h"
 #include "charset_converters.h"
+#include "memory_segment.h"
+
+static inline void *
+intl_rt_malloc (size_t sz)
+{
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -4633,7 +4641,7 @@ intl_text_single_byte_to_utf8_ext (void *t, const unsigned char *in_buf, const i
   if (*out_buf == NULL)
     {
       /* a ISO8859-X character is encoded on maximum 2 bytes in UTF-8 */
-      *out_buf = (unsigned char *) malloc (in_size * 2 + 1);
+      *out_buf = (unsigned char *) intl_rt_malloc (in_size * 2 + 1);
       if (*out_buf == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (in_size * 2 + 1));
@@ -4727,7 +4735,7 @@ intl_text_utf8_to_single_byte (const char *in_buf, const int in_size, char **out
 
   if (*out_buf == NULL)
     {
-      *out_buf = (char *) malloc (in_size + 1);
+      *out_buf = (char *) intl_rt_malloc (in_size + 1);
       if (*out_buf == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (in_size + 1));
@@ -4954,7 +4962,7 @@ intl_text_dbcs_to_utf8_ext (void *t, const unsigned char *in_buf, const int in_s
       /* a DBCS text may contain ASCII characters (encoded with 1 byte) which may expand to maximum 2 bytes in UTF-8
        * and DBCS characters (2 bytes) which may expand to maximum 3 bytes in UTF-8; Also it may contain single byte
        * characters which may expand to 3 bytes characters in UTF-8 Apply a safe expansion of 3 */
-      *out_buf = (unsigned char *) malloc (in_size * 3 + 1);
+      *out_buf = (unsigned char *) intl_rt_malloc (in_size * 3 + 1);
       if (*out_buf == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (in_size * 3 + 1));
@@ -5054,7 +5062,7 @@ intl_text_utf8_to_dbcs (const char *in_buf, const int in_size, char **out_buf, i
 
   if (*out_buf == NULL)
     {
-      *out_buf = (char *) malloc (in_size + 1);
+      *out_buf = (char *) intl_rt_malloc (in_size + 1);
       if (*out_buf == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (in_size + 1));

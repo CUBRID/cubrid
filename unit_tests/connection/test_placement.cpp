@@ -27,6 +27,21 @@
 
 using namespace cubconn::connection;
 
+/* Outside the server the containers use the standard allocator, whatever the heap is. */
+static const cubmem::heap_id TEST_HEAP_ID = shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE);
+
+static placement::connections
+conns (std::initializer_list<placement::connections::value_type> init)
+{
+  return placement::connections (TEST_HEAP_ID, init);
+}
+
+static placement::migrating_set
+flight (std::initializer_list<std::uint64_t> init)
+{
+  return placement::migrating_set (TEST_HEAP_ID, init);
+}
+
 static placement::activity
 ticks_of (std::uint32_t events, std::uint32_t ticks, std::uint64_t last_active_ns)
 {
@@ -102,67 +117,67 @@ TEST_CASE ("the share counts the last 16 ticks, or fewer before 16 are recorded"
 
 TEST_CASE ("a connection in flight counts on neither worker", "[placement]")
 {
-  placement::connections from = { { 1, busy (10) }, { 2, ticks_of (0xFF, 16, 10) }, { 3, busy (10) } };
-  placement::connections to = { { 3, busy (10) }, { 4, busy (10) } };
+  placement::connections from = conns ({ { 1, busy (10) }, { 2, ticks_of (0xFF, 16, 10) }, { 3, busy (10) } });
+  placement::connections to = conns ({ { 3, busy (10) }, { 4, busy (10) } });
   placement::load l;
 
-  l = placement::measure (from, { 3 });
+  l = placement::measure (from, flight ({ 3 }));
   REQUIRE (l.active == placement::SHARE_UNIT * 3 / 2);
   REQUIRE (l.count == 2);
 
-  l = placement::measure (to, { 3 });
+  l = placement::measure (to, flight ({ 3 }));
   REQUIRE (l.active == placement::SHARE_UNIT);
   REQUIRE (l.count == 1);
 }
 
 TEST_CASE ("shares of fewer than 16 ticks add up exactly", "[placement]")
 {
-  std::vector<placement::connections> workers (2);
+  placement::worker_connections_vec workers (TEST_HEAP_ID, 2, conns ({}));
   placement::streaks streaks { 0, 0 };
 
   /* 1/10 + 2/10 and 3/10 + 0 + 0: an exact A tie, so the smaller N wins */
-  workers[0] = { { 1, ticks_of (0b1, 10, 10) }, { 2, ticks_of (0b11, 10, 10) } };
-  workers[1] = { { 3, ticks_of (0b111, 10, 10) }, { 4, ticks_of (0, 10, 10) }, { 5, ticks_of (0, 10, 10) } };
-  REQUIRE (placement::choose_worker (workers, {}) == 0);
+  workers[0] = conns ({ { 1, ticks_of (0b1, 10, 10) }, { 2, ticks_of (0b11, 10, 10) } });
+  workers[1] = conns ({ { 3, ticks_of (0b111, 10, 10) }, { 4, ticks_of (0, 10, 10) }, { 5, ticks_of (0, 10, 10) } });
+  REQUIRE (placement::choose_worker (workers, flight ({})) == 0);
 
   /* 3/10 + 1 + 1 against 1/10 + 2/10: a gap of exactly 2 holds */
-  workers[1] = { { 3, ticks_of (0b111, 10, 10) }, { 4, busy (10) }, { 5, busy (10) } };
-  placement::rebalance (workers, {}, streaks);
+  workers[1] = conns ({ { 3, ticks_of (0b111, 10, 10) }, { 4, busy (10) }, { 5, busy (10) } });
+  placement::rebalance (workers, flight ({}), streaks);
   REQUIRE (streaks.active == 1);
 }
 
 TEST_CASE ("a new connection goes to the worker with the smallest (A, N), the lowest index on a tie", "[placement]")
 {
-  std::vector<placement::connections> workers (3);
+  placement::worker_connections_vec workers (TEST_HEAP_ID, 3, conns ({}));
 
   SECTION ("the smallest A")
   {
-    workers[0] = { { 1, busy (10) }, { 2, busy (10) } };
-    workers[1] = { { 3, busy (10) }, { 4, idle (10) }, { 5, idle (10) }, { 6, idle (10) } };
-    workers[2] = { { 7, busy (10) }, { 8, ticks_of (0xFF, 16, 10) } };
-    REQUIRE (placement::choose_worker (workers, {}) == 1);
+    workers[0] = conns ({ { 1, busy (10) }, { 2, busy (10) } });
+    workers[1] = conns ({ { 3, busy (10) }, { 4, idle (10) }, { 5, idle (10) }, { 6, idle (10) } });
+    workers[2] = conns ({ { 7, busy (10) }, { 8, ticks_of (0xFF, 16, 10) } });
+    REQUIRE (placement::choose_worker (workers, flight ({})) == 1);
   }
 
   SECTION ("the smallest N on an A tie")
   {
-    workers[0] = { { 1, busy (10) }, { 2, idle (10) }, { 3, idle (10) } };
-    workers[1] = { { 4, busy (10) } };
-    workers[2] = { { 5, busy (10) }, { 6, idle (10) } };
-    REQUIRE (placement::choose_worker (workers, {}) == 1);
+    workers[0] = conns ({ { 1, busy (10) }, { 2, idle (10) }, { 3, idle (10) } });
+    workers[1] = conns ({ { 4, busy (10) } });
+    workers[2] = conns ({ { 5, busy (10) }, { 6, idle (10) } });
+    REQUIRE (placement::choose_worker (workers, flight ({})) == 1);
   }
 
   SECTION ("the lowest index on an (A, N) tie")
   {
-    workers[0] = { { 1, busy (10) } };
-    REQUIRE (placement::choose_worker (workers, {}) == 1);
+    workers[0] = conns ({ { 1, busy (10) } });
+    REQUIRE (placement::choose_worker (workers, flight ({})) == 1);
   }
 
   SECTION ("a connection in flight is not counted")
   {
-    workers[0] = { { 1, busy (10) }, { 2, busy (10) } };
-    workers[1] = { { 3, busy (10) }, { 4, idle (10) } };
-    workers[2] = { { 5, busy (10) }, { 6, idle (10) } };
-    REQUIRE (placement::choose_worker (workers, { 2 }) == 0);
+    workers[0] = conns ({ { 1, busy (10) }, { 2, busy (10) } });
+    workers[1] = conns ({ { 3, busy (10) }, { 4, idle (10) } });
+    workers[2] = conns ({ { 5, busy (10) }, { 6, idle (10) } });
+    REQUIRE (placement::choose_worker (workers, flight ({ 2 })) == 0);
   }
 
   SECTION ("a placed connection counts 1 at once, so a burst spreads")
@@ -172,7 +187,7 @@ TEST_CASE ("a new connection goes to the worker with the smallest (A, N), the lo
 
     for (id = 1; id <= 6; id++)
       {
-	w = placement::choose_worker (workers, {});
+	w = placement::choose_worker (workers, flight ({}));
 	REQUIRE (w == (id - 1) % 3);
 	workers[w].emplace (id, placement::activity {});
       }
@@ -181,19 +196,19 @@ TEST_CASE ("a new connection goes to the worker with the smallest (A, N), the lo
 
 TEST_CASE ("the A rule moves an active connection when the A gap is 2 or more for two rounds", "[placement]")
 {
-  std::vector<placement::connections> workers (2);
+  placement::worker_connections_vec workers (TEST_HEAP_ID, 2, conns ({}));
   placement::streaks streaks { 0, 0 };
   placement::move m;
 
-  workers[0] = { { 1, busy (100) }, { 2, busy (300) }, { 3, busy (200) } };
+  workers[0] = conns ({ { 1, busy (100) }, { 2, busy (300) }, { 3, busy (200) } });
 
   SECTION ("the second round moves the most recently active of the largest share")
   {
-    m = placement::rebalance (workers, {}, streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 0);
     REQUIRE (streaks.active == 1);
 
-    m = placement::rebalance (workers, {}, streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 2);
     REQUIRE (m.from == 0);
     REQUIRE (m.to == 1);
@@ -202,38 +217,38 @@ TEST_CASE ("the A rule moves an active connection when the A gap is 2 or more fo
 
   SECTION ("a gap under 2 resets the streak")
   {
-    m = placement::rebalance (workers, {}, streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (streaks.active == 1);
 
-    workers[1] = { { 4, busy (10) }, { 5, busy (10) } };
-    m = placement::rebalance (workers, {}, streaks);
+    workers[1] = conns ({ { 4, busy (10) }, { 5, busy (10) } });
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 0);
     REQUIRE (streaks.active == 0);
 
     workers[1].clear ();
-    m = placement::rebalance (workers, {}, streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 0);
     REQUIRE (streaks.active == 1);
   }
 
   SECTION ("an unreported, an in-flight and an idle connection are not moved")
   {
-    workers[0] = { { 1, placement::activity {} }, { 2, busy (900) }, { 3, ticks_of (0xFF, 16, 500) },
+    workers[0] = conns ({ { 1, placement::activity {} }, { 2, busy (900) }, { 3, ticks_of (0xFF, 16, 500) },
       { 4, ticks_of (0xFF, 16, 800) }, { 5, idle (1000) }
-    };
-    placement::rebalance (workers, { 2 }, streaks);
-    m = placement::rebalance (workers, { 2 }, streaks);
+    });
+    placement::rebalance (workers, flight ({ 2 }), streaks);
+    m = placement::rebalance (workers, flight ({ 2 }), streaks);
     REQUIRE (m.id == 4);
   }
 
   SECTION ("no connection to move keeps the streak")
   {
-    workers[0] = { { 1, placement::activity {} }, { 2, placement::activity {} }, { 3, placement::activity {} },
+    workers[0] = conns ({ { 1, placement::activity {} }, { 2, placement::activity {} }, { 3, placement::activity {} },
       { 4, idle (1000) }
-    };
-    workers[1] = { { 5, idle (10) } };
-    placement::rebalance (workers, {}, streaks);
-    m = placement::rebalance (workers, {}, streaks);
+    });
+    workers[1] = conns ({ { 5, idle (10) } });
+    placement::rebalance (workers, flight ({}), streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 0);
     REQUIRE (streaks.active == 2);
   }
@@ -241,20 +256,20 @@ TEST_CASE ("the A rule moves an active connection when the A gap is 2 or more fo
 
 TEST_CASE ("the N rule moves the longest idle connection when the N gap is 4 or more for two rounds", "[placement]")
 {
-  std::vector<placement::connections> workers (2);
+  placement::worker_connections_vec workers (TEST_HEAP_ID, 2, conns ({}));
   placement::streaks streaks { 0, 0 };
   placement::move m;
 
   SECTION ("the second round moves the longest idle, not an active, unreported or in-flight one")
   {
-    workers[0] = { { 1, idle (10) }, { 2, placement::activity {} }, { 3, ticks_of (1, 16, 5) }, { 4, idle (30) },
+    workers[0] = conns ({ { 1, idle (10) }, { 2, placement::activity {} }, { 3, ticks_of (1, 16, 5) }, { 4, idle (30) },
       { 5, idle (20) }, { 6, idle (40) }
-    };
-    m = placement::rebalance (workers, { 1 }, streaks);
+    });
+    m = placement::rebalance (workers, flight ({ 1 }), streaks);
     REQUIRE (m.id == 0);
     REQUIRE (streaks.count == 1);
 
-    m = placement::rebalance (workers, { 1 }, streaks);
+    m = placement::rebalance (workers, flight ({ 1 }), streaks);
     REQUIRE (m.id == 5);
     REQUIRE (m.from == 0);
     REQUIRE (m.to == 1);
@@ -263,26 +278,26 @@ TEST_CASE ("the N rule moves the longest idle connection when the N gap is 4 or 
 
   SECTION ("a gap of 3 moves nothing")
   {
-    workers[0] = { { 1, idle (10) }, { 2, idle (20) }, { 3, idle (30) } };
-    placement::rebalance (workers, {}, streaks);
-    m = placement::rebalance (workers, {}, streaks);
+    workers[0] = conns ({ { 1, idle (10) }, { 2, idle (20) }, { 3, idle (30) } });
+    placement::rebalance (workers, flight ({}), streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 0);
     REQUIRE (streaks.count == 0);
   }
 
   SECTION ("a round in which the A rule moved counts the streak and moves in the next round")
   {
-    workers[0] = { { 1, busy (100) }, { 2, busy (300) }, { 3, busy (200) }, { 4, idle (10) }, { 5, idle (20) },
+    workers[0] = conns ({ { 1, busy (100) }, { 2, busy (300) }, { 3, busy (200) }, { 4, idle (10) }, { 5, idle (20) },
       { 6, idle (30) }, { 7, idle (40) }
-    };
-    placement::rebalance (workers, {}, streaks);
-    m = placement::rebalance (workers, {}, streaks);
+    });
+    placement::rebalance (workers, flight ({}), streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 2);
     REQUIRE (streaks.count == 2);
 
     workers[1].emplace (2, workers[0].at (2));
     workers[0].erase (2);
-    m = placement::rebalance (workers, {}, streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 4);
     REQUIRE (m.from == 0);
     REQUIRE (m.to == 1);
@@ -291,14 +306,14 @@ TEST_CASE ("the N rule moves the longest idle connection when the N gap is 4 or 
 
   SECTION ("the N extremes are not the (A, N) extremes")
   {
-    workers.resize (3);
-    workers[0] = { { 1, busy (100) }, { 2, busy (100) } };
-    workers[1] = { { 3, busy (100) }, { 4, idle (40) }, { 5, idle (10) }, { 6, idle (30) }, { 7, idle (20) },
+    workers.resize (3, conns ({}));
+    workers[0] = conns ({ { 1, busy (100) }, { 2, busy (100) } });
+    workers[1] = conns ({ { 3, busy (100) }, { 4, idle (40) }, { 5, idle (10) }, { 6, idle (30) }, { 7, idle (20) },
       { 8, idle (50) }, { 9, idle (60) }
-    };
-    workers[2] = { { 10, busy (100) }, { 11, idle (5) } };
-    placement::rebalance (workers, {}, streaks);
-    m = placement::rebalance (workers, {}, streaks);
+    });
+    workers[2] = conns ({ { 10, busy (100) }, { 11, idle (5) } });
+    placement::rebalance (workers, flight ({}), streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 5);
     REQUIRE (m.from == 1);
     REQUIRE (m.to == 0);
@@ -306,22 +321,22 @@ TEST_CASE ("the N rule moves the longest idle connection when the N gap is 4 or 
 
   SECTION ("an A gap with no connection to move leaves the round to the N rule")
   {
-    workers[0] = { { 1, placement::activity {} }, { 2, placement::activity {} }, { 3, placement::activity {} },
+    workers[0] = conns ({ { 1, placement::activity {} }, { 2, placement::activity {} }, { 3, placement::activity {} },
       { 4, idle (30) }, { 5, idle (10) }, { 6, idle (20) }, { 7, idle (40) }
-    };
-    placement::rebalance (workers, {}, streaks);
-    m = placement::rebalance (workers, {}, streaks);
+    });
+    placement::rebalance (workers, flight ({}), streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 5);
     REQUIRE (streaks.active == 2);
   }
 
   SECTION ("no idle connection moves nothing")
   {
-    workers[0] = { { 1, placement::activity {} }, { 2, placement::activity {} }, { 3, placement::activity {} },
+    workers[0] = conns ({ { 1, placement::activity {} }, { 2, placement::activity {} }, { 3, placement::activity {} },
       { 4, placement::activity {} }
-    };
-    placement::rebalance (workers, {}, streaks);
-    m = placement::rebalance (workers, {}, streaks);
+    });
+    placement::rebalance (workers, flight ({}), streaks);
+    m = placement::rebalance (workers, flight ({}), streaks);
     REQUIRE (m.id == 0);
     REQUIRE (streaks.count == 2);
   }

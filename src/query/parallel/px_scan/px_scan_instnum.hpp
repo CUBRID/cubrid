@@ -35,6 +35,7 @@
 
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "query_list.h"
+#include "memory_segment.h"
 #include "thread_entry.hpp"
 #endif /* SERVER_MODE || SA_MODE */
 
@@ -143,15 +144,15 @@ namespace parallel_scan
    * engine (qfile_*, fetch_peek_dbval), which the client library does not link. */
 #if defined (SERVER_MODE) || defined (SA_MODE)
   /* Which mechanism this XASL needs; fills the out-params. */
-  instnum_mode detect_instnum_mode (XASL_NODE *x, std::vector<int> &rownum_col_indices, atomic_instnum &draw);
+  instnum_mode detect_instnum_mode (XASL_NODE *x, cubmem::vector<int> &rownum_col_indices, atomic_instnum &draw);
 
   /* Resolves the "<= ?" bound into draw.limit. On failure the error is already raised via er_set. */
   int resolve_instnum_limit (THREAD_ENTRY *thread_p, atomic_instnum &draw, VAL_DESCR *vd);
 
   /* Assigns global ROWNUM in-place across the worker lists, before merge and before any ORDER BY
    * sort. Continues from start_at: a scan block reset rebuilds the handler while dest keeps its rows. */
-  int renumber_instnum_lists (THREAD_ENTRY *thread_p, std::vector<QFILE_LIST_ID *> &lists,
-			      const std::vector<int> &col_indices, INT64 start_at);
+  int renumber_instnum_lists (THREAD_ENTRY *thread_p, cubmem::vector<QFILE_LIST_ID *> &lists,
+			      const cubmem::vector<int> &col_indices, INT64 start_at);
 #endif /* SERVER_MODE || SA_MODE */
 }
 

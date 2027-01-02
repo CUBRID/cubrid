@@ -31,6 +31,8 @@
 
 #include <algorithm>
 #include <string>
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -48,19 +50,19 @@ namespace cubregex
 	  case engine_type::LIB_CPPSTD:
 	    if (compiled->std_obj)
 	      {
-		delete compiled->std_obj;
+		shmem_delete (SHMEM_ID_XCACHE_META, compiled->std_obj);
 	      }
 	    break;
 	  case engine_type::LIB_RE2:
 	    if (compiled->re2_obj)
 	      {
-		delete compiled->re2_obj;
+		shmem_delete (SHMEM_ID_XCACHE_META, compiled->re2_obj);
 	      }
 	    break;
 	  default:
 	    assert (false);
 	  }
-	delete compiled;
+	shmem_delete (SHMEM_ID_XCACHE_META, compiled);
 	compiled = {nullptr};
       }
   }
@@ -80,15 +82,109 @@ namespace cubregex
   // regexp interface API
   //////////////////////////////////////////////////////////////////////////
 
-  int compile_regex_internal (REFPTR (compiled_regex, cr), const std::string &pattern_string, const engine_type type,
+  static bool
+  regex_convert_utf8_to_string (cubregex_string &out_string, const cubregex_string &utf8_string,
+				const INTL_CODESET codeset)
+  {
+    if (utf8_string.empty ())
+      {
+	out_string.clear ();
+	return true;
+      }
+    if (codeset == INTL_CODESET_UTF8)
+      {
+	out_string.assign (utf8_string);
+	return true;
+      }
+    cubregex_string to_str (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    to_str.resize (utf8_string.size ());
+    char *to_str_ptr = (char *) to_str.data ();
+    int conv_status = 0;
+    int conv_size = 0;
+    switch (codeset)
+      {
+      case INTL_CODESET_ISO88591:
+	conv_status = intl_utf8_to_iso88591 ((const unsigned char *) utf8_string.data (), utf8_string.size (),
+					     (unsigned char **) &to_str_ptr, &conv_size);
+	break;
+      case INTL_CODESET_KSC5601_EUC:
+	conv_status = intl_utf8_to_euckr ((const unsigned char *) utf8_string.data (), utf8_string.size (),
+					  (unsigned char **) &to_str_ptr, &conv_size);
+	break;
+      case INTL_CODESET_RAW_BYTES:
+	to_str.assign (utf8_string.data (), utf8_string.size ());
+	conv_size = (int) to_str.size ();
+	break;
+      default:
+	conv_status = 1;
+	assert (false);
+	break;
+      }
+    if (conv_status != 0)
+      {
+	return false;
+      }
+    to_str.resize (conv_size);
+    out_string.assign (std::move (to_str));
+    return true;
+  }
+
+  static bool
+  regex_convert_string_to_utf8 (cubregex_string &utf8_string, const cubregex_string &input_string,
+				const INTL_CODESET codeset)
+  {
+    if (input_string.empty ())
+      {
+	utf8_string.clear ();
+	return true;
+      }
+    if (codeset == INTL_CODESET_UTF8)
+      {
+	utf8_string.assign (input_string);
+	return true;
+      }
+    cubregex_string utf8_converted (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    utf8_converted.resize (input_string.size () * INTL_CODESET_MULT (INTL_CODESET_UTF8));
+    char *utf8_str_ptr = (char *) utf8_converted.data ();
+    int conv_status = 0;
+    int conv_size = 0;
+    switch (codeset)
+      {
+      case INTL_CODESET_ISO88591:
+	conv_status = intl_fast_iso88591_to_utf8 ((const unsigned char *) input_string.data (), input_string.size (),
+		      (unsigned char **) &utf8_str_ptr, &conv_size);
+	break;
+      case INTL_CODESET_KSC5601_EUC:
+	conv_status = intl_euckr_to_utf8 ((const unsigned char *) input_string.data (), input_string.size (),
+					  (unsigned char **) &utf8_str_ptr, &conv_size);
+	break;
+      case INTL_CODESET_RAW_BYTES:
+	intl_binary_to_utf8 ((const unsigned char *) input_string.data (), input_string.size (),
+			     (unsigned char **) &utf8_str_ptr, &conv_size);
+	break;
+      default:
+	conv_status = 1;
+	assert (false);
+	break;
+      }
+    if (conv_status != 0)
+      {
+	return false;
+      }
+    utf8_converted.resize (conv_size);
+    utf8_string.assign (std::move (utf8_converted));
+    return true;
+  }
+
+  int compile_regex_internal (REFPTR (compiled_regex, cr), const cubregex_string &pattern_string, const engine_type type,
 			      const opt_flag_type opt_flag, const LANG_COLLATION *collation);
-  bool should_compile_skip (REFPTR (compiled_regex, cr), const std::string &pattern, const engine_type type,
+  bool should_compile_skip (REFPTR (compiled_regex, cr), const cubregex_string &pattern, const engine_type type,
 			    const opt_flag_type opt_flag,
 			    const INTL_CODESET codeset);
-  opt_flag_type parse_match_type (const std::string &match_type);
+  opt_flag_type parse_match_type (const cubregex_string &match_type);
 
   int
-  compile (REFPTR (compiled_regex, cr), const std::string &pattern_string, const std::string &opt_str,
+  compile (REFPTR (compiled_regex, cr), const cubregex_string &pattern_string, const cubregex_string &opt_str,
 	   const LANG_COLLATION *collation)
   {
     assert (collation);
@@ -101,8 +197,8 @@ namespace cubregex
 
     engine_type type = static_cast<engine_type> (prm_get_integer_value (PRM_ID_REGEXP_ENGINE));
 
-    std::string utf8_pattern;
-    if (cublocale::convert_string_to_utf8 (utf8_pattern, pattern_string, collation->codeset) == false)
+    cubregex_string utf8_pattern (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    if (regex_convert_string_to_utf8 (utf8_pattern, pattern_string, collation->codeset) == false)
       {
 	return ER_QSTR_BAD_SRC_CODESET;
       }
@@ -117,15 +213,16 @@ namespace cubregex
   }
 
   int
-  search (int &result, const compiled_regex &reg, const std::string &src)
+  search (int &result, const compiled_regex &reg, const cubregex_string &src)
   {
-    std::string utf8_src;
-    if (cublocale::convert_string_to_utf8 (utf8_src, src, reg.codeset) == false)
+    cubregex_string utf8_src (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    if (regex_convert_string_to_utf8 (utf8_src, src, reg.codeset) == false)
       {
 	result = V_FALSE;
 	return ER_QSTR_BAD_SRC_CODESET;
       }
 
+    cubmem::library_new_scope scope;
     switch (reg.type)
       {
       case engine_type::LIB_CPPSTD:
@@ -141,15 +238,16 @@ namespace cubregex
   }
 
   int
-  count (int &result, const compiled_regex &reg, const std::string &src, const int position)
+  count (int &result, const compiled_regex &reg, const cubregex_string &src, const int position)
   {
-    std::string utf8_src;
-    if (cublocale::convert_string_to_utf8 (utf8_src, src, reg.codeset) == false)
+    cubregex_string utf8_src (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    if (regex_convert_string_to_utf8 (utf8_src, src, reg.codeset) == false)
       {
 	result = 0;
 	return ER_QSTR_BAD_SRC_CODESET;
       }
 
+    cubmem::library_new_scope scope;
     switch (reg.type)
       {
       case engine_type::LIB_CPPSTD:
@@ -165,16 +263,17 @@ namespace cubregex
   }
 
   int
-  instr (int &result, const compiled_regex &reg, const std::string &src, const int position, const int occurrence,
+  instr (int &result, const compiled_regex &reg, const cubregex_string &src, const int position, const int occurrence,
 	 const int return_opt)
   {
     result = 0;
-    std::string utf8_src;
-    if (cublocale::convert_string_to_utf8 (utf8_src, src, reg.codeset) == false)
+    cubregex_string utf8_src (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    if (regex_convert_string_to_utf8 (utf8_src, src, reg.codeset) == false)
       {
 	return ER_QSTR_BAD_SRC_CODESET;
       }
 
+    cubmem::library_new_scope scope;
     switch (reg.type)
       {
       case engine_type::LIB_CPPSTD:
@@ -190,25 +289,27 @@ namespace cubregex
     return ER_FAILED;
   }
 
-  int replace (std::string &result, const compiled_regex &reg, const std::string &src, const std::string &repl,
+  int replace (cubregex_string &result, const compiled_regex &reg, const cubregex_string &src,
+	       const cubregex_string &repl,
 	       const int position, const int occurrence)
   {
-    std::string utf8_src;
-    if (cublocale::convert_string_to_utf8 (utf8_src, src, reg.codeset) == false)
+    cubregex_string utf8_src (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    if (regex_convert_string_to_utf8 (utf8_src, src, reg.codeset) == false)
       {
 	result.assign (src);
 	return ER_QSTR_BAD_SRC_CODESET;
       }
 
-    std::string utf8_repl;
-    if (cublocale::convert_string_to_utf8 (utf8_repl, repl, reg.codeset) == false)
+    cubregex_string utf8_repl (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    if (regex_convert_string_to_utf8 (utf8_repl, repl, reg.codeset) == false)
       {
 	result.assign (src);
 	return ER_QSTR_BAD_SRC_CODESET;
       }
 
     int error = NO_ERROR;
-    std::string utf8_result;
+    cubregex_string utf8_result (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    cubmem::library_new_scope scope;
     switch (reg.type)
       {
       case engine_type::LIB_CPPSTD:
@@ -222,7 +323,7 @@ namespace cubregex
 	error = ER_FAILED;
       }
 
-    if (cublocale::convert_utf8_to_string (result, utf8_result, reg.codeset) == false)
+    if (regex_convert_utf8_to_string (result, utf8_result, reg.codeset) == false)
       {
 	result.assign (src);
 	return ER_QSTR_BAD_SRC_CODESET;
@@ -231,17 +332,18 @@ namespace cubregex
     return error;
   }
 
-  int substr (std::string &result, bool &is_matched, const compiled_regex &reg, const std::string &src,
+  int substr (cubregex_string &result, bool &is_matched, const compiled_regex &reg, const cubregex_string &src,
 	      const int position, const int occurrence)
   {
-    std::string utf8_src;
-    if (cublocale::convert_string_to_utf8 (utf8_src, src, reg.codeset) == false)
+    cubregex_string utf8_src (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    if (regex_convert_string_to_utf8 (utf8_src, src, reg.codeset) == false)
       {
 	return ER_QSTR_BAD_SRC_CODESET;
       }
 
     int error = NO_ERROR;
-    std::string utf8_result;
+    cubregex_string utf8_result (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    cubmem::library_new_scope scope;
     switch (reg.type)
       {
       case engine_type::LIB_CPPSTD:
@@ -255,7 +357,7 @@ namespace cubregex
 	error = ER_FAILED;
       }
 
-    if (cublocale::convert_utf8_to_string (result, utf8_result, reg.codeset) == false)
+    if (regex_convert_utf8_to_string (result, utf8_result, reg.codeset) == false)
       {
 	return ER_QSTR_BAD_SRC_CODESET;
       }
@@ -264,7 +366,7 @@ namespace cubregex
   }
 
   int
-  compile_regex_internal (REFPTR (compiled_regex, cr),  const std::string &pattern_string, const engine_type type,
+  compile_regex_internal (REFPTR (compiled_regex, cr),  const cubregex_string &pattern_string, const engine_type type,
 			  const opt_flag_type opt_flag,
 			  const LANG_COLLATION *collation)
   {
@@ -273,35 +375,82 @@ namespace cubregex
     // delete previous compiled object
     if (cr)
       {
-	delete cr;
+	shmem_delete (SHMEM_ID_XCACHE_META, cr);
+	cr = NULL;
       }
 
-    cr = new compiled_regex ();
-    cr->type = type;
-    cr->compiled = new compiled_regex_object { nullptr };
-    cr->pattern.assign (pattern_string);
-    cr->flags = opt_flag;
-    cr->codeset = collation->codeset;
-
-    switch (cr->type)
+    compiled_regex *new_cr = NULL;
+#if defined (SERVER_MODE)
+    new_cr = cubmem::alloc_new<compiled_regex> (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META));
+    if (new_cr == NULL)
       {
-      case engine_type::LIB_CPPSTD:
-	error = std_compile (cr, collation);
-	break;
-      case engine_type::LIB_RE2:
-	error = re2_compile (cr);
-	break;
-      default:
-	assert (false);
-	error = ER_FAILED;
-	break;
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (compiled_regex));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+    new_cr->type = type;
+    new_cr->compiled = cubmem::alloc_new<compiled_regex_object> (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META));
+    if (new_cr->compiled != NULL)
+      {
+	*new_cr->compiled = compiled_regex_object { nullptr };
+      }
+    if (new_cr->compiled == NULL)
+      {
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_XCACHE_META), new_cr);
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (compiled_regex_object));
+	return ER_OUT_OF_VIRTUAL_MEMORY;
+      }
+#else
+    new_cr = new compiled_regex ();
+    new_cr->type = type;
+    new_cr->compiled = new compiled_regex_object { nullptr };
+#endif
+    cubmem::library_new_scope scope;
+    try
+      {
+	new_cr->pattern.assign (pattern_string.data (), pattern_string.size ());
+	new_cr->flags = opt_flag;
+	new_cr->codeset = collation->codeset;
+
+	switch (new_cr->type)
+	  {
+	  case engine_type::LIB_CPPSTD:
+	    error = std_compile (new_cr, collation);
+	    break;
+	  case engine_type::LIB_RE2:
+	    error = re2_compile (new_cr);
+	    break;
+	  default:
+	    assert (false);
+	    error = ER_FAILED;
+	    break;
+	  }
+      }
+    catch (const std::bad_alloc &)
+      {
+#if defined (SERVER_MODE)
+	shmem_delete (SHMEM_ID_XCACHE_META, new_cr);
+#else
+	delete new_cr;
+#endif
+	throw;
       }
 
+    if (error != NO_ERROR)
+      {
+#if defined (SERVER_MODE)
+	shmem_delete (SHMEM_ID_XCACHE_META, new_cr);
+#else
+	delete new_cr;
+#endif
+	return error;
+      }
+
+    cr = new_cr;
     return error;
   }
 
   bool
-  should_compile_skip (REFPTR (compiled_regex, cr), const std::string &pattern, const engine_type type,
+  should_compile_skip (REFPTR (compiled_regex, cr), const cubregex_string &pattern, const engine_type type,
 		       const opt_flag_type opt_flag,
 		       const INTL_CODESET codeset)
   {
@@ -320,7 +469,7 @@ namespace cubregex
       }
   }
 
-  opt_flag_type parse_match_type (const std::string &opt_str)
+  opt_flag_type parse_match_type (const cubregex_string &opt_str)
   {
     opt_flag_type opt_flag = opt_flag::OPT_ICASE;
     auto mt_iter = opt_str.begin ();

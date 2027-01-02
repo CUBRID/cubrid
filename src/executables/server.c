@@ -58,6 +58,7 @@
 #include "heartbeat.h"
 #include "log_impl.h"
 #endif /* !defined (WINDOWS) */
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 

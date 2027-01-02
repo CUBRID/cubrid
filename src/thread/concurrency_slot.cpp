@@ -83,7 +83,9 @@ namespace cubthread
   {
     std::lock_guard<std::mutex> lock (m_mutex);
 
-    auto &subs = m_subscribers.emplace (identifier, std::vector<concurrency_slot_subscriber *> ()).first->second;
+    auto &subs = m_subscribers.emplace (identifier,
+					thr_sh_vec<concurrency_slot_subscriber *> (
+					    shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR))).first->second;
     if (std::find (subs.begin (), subs.end (), sub) == subs.end ())
       {
 	subs.push_back (sub);
@@ -125,6 +127,7 @@ namespace cubthread
   concurrency_slot::concurrency_slot (concurrency_slot_pool *owner_pool)
     : m_owner_pool (owner_pool)
     , m_holder_pool (nullptr)
+    , m_next_free (nullptr)
     , m_wait (false)
     , m_steal_on_demand (false)
     , m_wait_since ()
@@ -133,10 +136,12 @@ namespace cubthread
 
   concurrency_slot::~concurrency_slot ()
   {
+    assert (m_next_free == nullptr);
   }
 
   void concurrency_slot::reset ()
   {
+    assert (m_next_free == nullptr);
     m_holder_pool = nullptr;
     m_wait = false;
     m_steal_on_demand = false;
@@ -218,7 +223,7 @@ namespace cubthread
     , m_surplus_since ()
     , m_slot_count (0)
     , m_target_count (0)
-    , m_wait_queue ()
+    , m_wait_queue (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR))
     , m_slotless_wait_count (0)
     , m_mutex (&mtx)
   {
@@ -235,7 +240,12 @@ namespace cubthread
 
     for (i = 0; i < concurrency; i++)
       {
-	m_available_slots.emplace (std::unique_ptr<concurrency_slot> (new concurrency_slot (this)));
+	concurrency_slot *slot = cubmem::alloc_new<concurrency_slot> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), this);
+	if (slot == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
+	m_available_slots.push (std::unique_ptr<concurrency_slot> (slot));
       }
     m_slot_count = concurrency;
     m_target_count = concurrency;
@@ -257,26 +267,29 @@ namespace cubthread
   void
   concurrency_slot_pool::adjust_concurrency (std::size_t concurrency, std::unique_lock<std::mutex> &ulock)
   {
-    std::vector<std::unique_ptr<concurrency_slot>> bucket;
     std::size_t i;
 
     m_target_count = concurrency;
 
     if (m_slot_count < concurrency)
       {
-	i = m_slot_count;
-	m_slot_count = concurrency;
-	for (; i < concurrency; i++)
+	for (i = m_slot_count; i < concurrency; i++)
 	  {
-	    release_slot (std::unique_ptr<concurrency_slot> (new concurrency_slot (this)), ulock);
+	    concurrency_slot *raw = cubmem::alloc_new<concurrency_slot> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), this);
+	    if (raw == nullptr)
+	      {
+		break;
+	      }
+	    m_slot_count++;
+	    release_slot (std::unique_ptr<concurrency_slot> (raw), ulock);
 	  }
       }
     else if (m_slot_count > concurrency)
       {
+	available_slot_queue bucket;
 	while (m_slot_count > concurrency && !m_available_slots.empty ())
 	  {
-	    auto slot = std::move (m_available_slots.front ());
-	    m_available_slots.pop ();
+	    auto slot = m_available_slots.pop ();
 	    if (slot->m_owner_pool == this)
 	      {
 		slot.reset ();
@@ -285,12 +298,12 @@ namespace cubthread
 	      }
 	    else
 	      {
-		bucket.emplace_back (std::move (slot));
+		bucket.push (std::move (slot));
 	      }
 	  }
-	for (auto &slot : bucket)
+	while (!bucket.empty ())
 	  {
-	    m_available_slots.push (std::move (slot));
+	    m_available_slots.push (bucket.pop ());
 	  }
 
 	check_surplus_slots ();
@@ -315,8 +328,7 @@ namespace cubthread
 	return nullptr;
       }
 
-    std::unique_ptr<concurrency_slot> slot = std::move (m_available_slots.front ());
-    m_available_slots.pop ();
+    std::unique_ptr<concurrency_slot> slot = m_available_slots.pop ();
 
     assert (slot);
     slot->set_holder_pool (this);
@@ -332,7 +344,12 @@ namespace cubthread
   {
     assert (ulock.owns_lock ());
 
-    std::unique_ptr<concurrency_slot> slot (new concurrency_slot (this));
+    std::unique_ptr<concurrency_slot> slot (
+	    cubmem::alloc_new<concurrency_slot> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), this));
+    if (!slot)
+      {
+	return nullptr;
+      }
     ++m_slot_count;
 
     slot->set_holder_pool (this);
@@ -360,8 +377,7 @@ namespace cubthread
 
     if (!m_available_slots.empty ())
       {
-	thread_p->m_slot = std::move (m_available_slots.front ());
-	m_available_slots.pop ();
+	thread_p->m_slot = m_available_slots.pop ();
 
 	assert (thread_p->m_slot);
 	thread_p->m_slot->set_holder_pool (this);
@@ -480,7 +496,7 @@ namespace cubthread
     slot = give_to_waiter (std::move (slot), ulock);
     if (slot)
       {
-	m_available_slots.emplace (std::move (slot));
+	m_available_slots.push (std::move (slot));
       }
 
     check_surplus_slots ();
@@ -559,11 +575,11 @@ namespace cubthread
     return slot;
   }
 
-  std::vector<std::unique_ptr<concurrency_slot>>
+  thr_sh_vec<std::unique_ptr<concurrency_slot>>
       concurrency_slot_pool::borrow_surplus_slots (const std::chrono::time_point<std::chrono::steady_clock> &now)
   {
     constexpr auto threshold = std::chrono::milliseconds (2000);
-    std::vector<std::unique_ptr<concurrency_slot>> slots;
+    thr_sh_vec<std::unique_ptr<concurrency_slot>> slots (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
 
     std::unique_lock<std::mutex> ulock (*m_mutex);
 
@@ -573,8 +589,7 @@ namespace cubthread
       {
 	while (m_available_slots.size () >= SLOT_SURPLUS_THRESHOLD)
 	  {
-	    slots.emplace_back (std::move (m_available_slots.front ()));
-	    m_available_slots.pop ();
+	    slots.emplace_back (m_available_slots.pop ());
 	  }
 
 	check_surplus_slots ();
@@ -632,8 +647,7 @@ namespace cubthread
 	return nullptr;
       }
 
-    std::unique_ptr<concurrency_slot> slot = std::move (m_available_slots.front ());
-    m_available_slots.pop ();
+    std::unique_ptr<concurrency_slot> slot = m_available_slots.pop ();
     check_surplus_slots ();
 
     return slot;
@@ -750,19 +764,19 @@ namespace cubthread
       void execute (entry &thread_ref) override;
 
     private:
-      std::size_t count_slot_demand (std::vector<concurrency_slot_subscriber *> &subs);
+      std::size_t count_slot_demand (thr_sh_vec<concurrency_slot_subscriber *> &subs);
       void check_worker_progress (void *identifier);
 
-      void lend_to_slot_waiters (std::vector<concurrency_slot_subscriber *> &subs);
-      void steal_from_entries_if_excess (std::vector<std::unique_ptr<concurrency_slot>> &slots, void *identifier,
+      void lend_to_slot_waiters (thr_sh_vec<concurrency_slot_subscriber *> &subs);
+      void steal_from_entries_if_excess (thr_sh_vec<std::unique_ptr<concurrency_slot>> &slots, void *identifier,
 					 std::size_t slot_demand);
-      void steal_from_cores_if_excess (std::vector<std::unique_ptr<concurrency_slot>> &slots,
-				       std::vector<concurrency_slot_subscriber *> &subs);
+      void steal_from_cores_if_excess (thr_sh_vec<std::unique_ptr<concurrency_slot>> &slots,
+				       thr_sh_vec<concurrency_slot_subscriber *> &subs);
 
-      void distribute_slots (std::vector<std::unique_ptr<concurrency_slot>> &slots,
-			     std::vector<concurrency_slot_subscriber *> &subs);
+      void distribute_slots (thr_sh_vec<std::unique_ptr<concurrency_slot>> &slots,
+			     thr_sh_vec<concurrency_slot_subscriber *> &subs);
 
-      void wakeup_workers (void *identifier, std::vector<concurrency_slot_subscriber *> &subs);
+      void wakeup_workers (void *identifier, thr_sh_vec<concurrency_slot_subscriber *> &subs);
 
       void check_and_propagate_parameters ();
 
@@ -800,7 +814,7 @@ namespace cubthread
 
     static_cast<concurrency_slot_daemon *> (m_publisher)->traverse_subscribers ([this] (void *identifier, auto subs)
     {
-      std::vector<std::unique_ptr<concurrency_slot>> slots;
+      thr_sh_vec<std::unique_ptr<concurrency_slot>> slots (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
 
       assert (!subs.empty ());
 
@@ -830,7 +844,7 @@ namespace cubthread
   }
 
   std::size_t
-  concurrency_slot_daemon_task::count_slot_demand (std::vector<concurrency_slot_subscriber *> &subs)
+  concurrency_slot_daemon_task::count_slot_demand (thr_sh_vec<concurrency_slot_subscriber *> &subs)
   {
     std::size_t demand = 0;
 
@@ -858,9 +872,9 @@ namespace cubthread
   }
 
   void
-  concurrency_slot_daemon_task::lend_to_slot_waiters (std::vector<concurrency_slot_subscriber *> &subs)
+  concurrency_slot_daemon_task::lend_to_slot_waiters (thr_sh_vec<concurrency_slot_subscriber *> &subs)
   {
-    std::vector<std::size_t> spares;
+    thr_sh_vec<std::size_t> spares (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
 
     for (concurrency_slot_subscriber *sub : subs)
       {
@@ -905,7 +919,7 @@ namespace cubthread
   }
 
   void
-  concurrency_slot_daemon_task::steal_from_entries_if_excess (std::vector<std::unique_ptr<concurrency_slot>> &slots,
+  concurrency_slot_daemon_task::steal_from_entries_if_excess (thr_sh_vec<std::unique_ptr<concurrency_slot>> &slots,
       void *identifier, std::size_t slot_demand)
   {
     std::chrono::time_point<std::chrono::steady_clock> now = std::chrono::steady_clock::now ();
@@ -946,8 +960,8 @@ namespace cubthread
   }
 
   void
-  concurrency_slot_daemon_task::steal_from_cores_if_excess (std::vector<std::unique_ptr<concurrency_slot>> &slots,
-      std::vector<concurrency_slot_subscriber *> &subs)
+  concurrency_slot_daemon_task::steal_from_cores_if_excess (thr_sh_vec<std::unique_ptr<concurrency_slot>> &slots,
+      thr_sh_vec<concurrency_slot_subscriber *> &subs)
   {
     std::chrono::time_point<std::chrono::steady_clock> now = std::chrono::steady_clock::now ();
 
@@ -963,10 +977,10 @@ namespace cubthread
   }
 
   void
-  concurrency_slot_daemon_task::distribute_slots (std::vector<std::unique_ptr<concurrency_slot>> &slots,
-      std::vector<concurrency_slot_subscriber *> &subs)
+  concurrency_slot_daemon_task::distribute_slots (thr_sh_vec<std::unique_ptr<concurrency_slot>> &slots,
+      thr_sh_vec<concurrency_slot_subscriber *> &subs)
   {
-    std::vector<std::pair<concurrency_slot_pool *, float>> scores;
+    thr_sh_vec<std::pair<concurrency_slot_pool *, float>> scores (shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR));
     std::size_t i = 0;
 
     for (auto &sub : subs)
@@ -1004,7 +1018,7 @@ namespace cubthread
   }
 
   void
-  concurrency_slot_daemon_task::wakeup_workers (void *identifier, std::vector<concurrency_slot_subscriber *> &subs)
+  concurrency_slot_daemon_task::wakeup_workers (void *identifier, thr_sh_vec<concurrency_slot_subscriber *> &subs)
   {
     auto *base = static_cast<worker_pool *> (identifier);
     if (dynamic_cast<worker_pool_elastic<stats_t::on> *> (base))
@@ -1121,7 +1135,13 @@ namespace cubthread
     // worker_pool_elastic samples progress on this cadence too. Because both timers are sampled by this loop, a check
     // that lands just before its deadline is deferred to the next iteration (an effective 50-100 ms cadence).
     looper loop = looper (std::chrono::milliseconds (50));
-    concurrency_slot_daemon_task *daemon_task = new concurrency_slot_daemon_task (this);
+    concurrency_slot_daemon_task *daemon_task =
+	    cubmem::alloc_new<concurrency_slot_daemon_task> (shmem_get_heap_id_unlimited (SHMEM_ID_THREAD_MGR), this);
+    if (daemon_task == nullptr)
+      {
+	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (concurrency_slot_daemon_task));
+	return;
+      }
 
     m_daemon = cubthread::get_manager ()->create_daemon (loop, daemon_task, "concurrency");
   }

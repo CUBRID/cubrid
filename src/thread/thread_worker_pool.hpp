@@ -34,9 +34,12 @@
 #include "thread_entry_task.hpp"
 
 // cubrid includes
+#include "memory_segment.h"
 #include "perf_def.hpp"
 
 // system includes
+#include <cstddef>
+#include <new>
 #include <string>
 
 namespace cubthread
@@ -136,6 +139,25 @@ namespace cubthread
 
       virtual ~core (void) = default;
 
+      static void operator delete (void *ptr) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+      static void operator delete (void *ptr, std::size_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+#if __cpp_aligned_new
+      static void operator delete (void *ptr, std::align_val_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+      static void operator delete (void *ptr, std::size_t, std::align_val_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+#endif
+
       // init
       virtual void initialize (std::size_t worker_count) = 0;
 
@@ -187,6 +209,25 @@ namespace cubthread
   {
     public:
       virtual ~worker (void) = default;
+
+      static void operator delete (void *ptr) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+      static void operator delete (void *ptr, std::size_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+#if __cpp_aligned_new
+      static void operator delete (void *ptr, std::align_val_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+      static void operator delete (void *ptr, std::size_t, std::align_val_t) noexcept
+      {
+	shmem_heap_free (ptr);
+      }
+#endif
 
       // init
       virtual void initialize () = 0;

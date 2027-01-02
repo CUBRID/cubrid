@@ -51,6 +51,7 @@
 #include "thread_entry.hpp"
 #include "thread_lockfree_hash_map.hpp"
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -270,6 +271,13 @@ spage_save_head::~spage_save_head ()
 }
 // *INDENT-ON*
 
+static inline void *
+spage_save_alloc (size_t size)
+{
+  /* one for each page where a transaction saves space: a heap with shards and a thread cache */
+  return shmem_alloc_unlimited (SHMEM_ID_TRAN_TABLE, size);
+}
+
 /*
  * spage_save_head_alloc () - callback for allocation of a SPAGE_SAVE_HEAD
  *                            object
@@ -280,7 +288,7 @@ spage_save_head_alloc (void)
 {
   SPAGE_SAVE_HEAD *entry_p;
 
-  entry_p = (SPAGE_SAVE_HEAD *) malloc (sizeof (SPAGE_SAVE_HEAD));
+  entry_p = (SPAGE_SAVE_HEAD *) spage_save_alloc (sizeof (SPAGE_SAVE_HEAD));
   if (entry_p != NULL)
     {
       placement_new (entry_p);
@@ -300,7 +308,7 @@ spage_save_head_free (void *entry_p)
   // *INDENT-OFF*
   ((SPAGE_SAVE_HEAD *) entry_p)->~spage_save_head ();
   // *INDENT-ON*
-  free (entry_p);
+  shmem_free (entry_p);
   return NO_ERROR;
 }
 
@@ -343,7 +351,7 @@ spage_save_head_uninit (void *entry_p)
       while (list)
 	{
 	  next = list->next;
-	  free (list);
+	  shmem_free (list);
 	  list = next;
 	}
     }
@@ -451,7 +459,7 @@ spage_free_saved_spaces (THREAD_ENTRY * thread_p, void *first_save_entry)
 		  return;
 		}
 
-	      free_and_init (current);
+	      shmem_free_and_init (current);
 	      continue;
 	    }
 	}
@@ -477,7 +485,7 @@ spage_free_saved_spaces (THREAD_ENTRY * thread_p, void *first_save_entry)
 	      head->total_saved = 0;
 	    }
 	}
-      free_and_init (current);
+      shmem_free_and_init (current);
       pthread_mutex_unlock (&head->mutex);
     }
 
@@ -567,7 +575,7 @@ spage_add_saved_space (THREAD_ENTRY * thread_p, TRANID tranid, VPID * vpid_p, in
 
   if (head_p->first == NULL)
     {
-      entry_p = (SPAGE_SAVE_ENTRY *) malloc (sizeof (*entry_p));
+      entry_p = (SPAGE_SAVE_ENTRY *) spage_save_alloc (sizeof (*entry_p));
       if (entry_p == NULL)
 	{
 	  pthread_mutex_unlock (&head_p->mutex);
@@ -633,7 +641,7 @@ spage_add_saved_space (THREAD_ENTRY * thread_p, TRANID tranid, VPID * vpid_p, in
       /* Current transaction is not in the list */
 
       /* Need to allocate an entry */
-      entry_p = (SPAGE_SAVE_ENTRY *) malloc (sizeof (*entry_p));
+      entry_p = (SPAGE_SAVE_ENTRY *) spage_save_alloc (sizeof (*entry_p));
       if (entry_p == NULL)
 	{
 	  pthread_mutex_unlock (&head_p->mutex);
@@ -3072,7 +3080,11 @@ spage_split (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID slot_id, int off
 	   *
 	   * Save the second portion
 	   */
+#if defined (SERVER_MODE)
+	  copyarea = (char *) db_private_alloc (thread_p, remain_length);
+#else
 	  copyarea = (char *) malloc (remain_length);
+#endif
 	  if (copyarea == NULL)
 	    {
 	      (void) spage_delete_for_recovery (thread_p, page_p, *out_new_slot_id_p);
@@ -3107,7 +3119,11 @@ spage_split (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID slot_id, int off
 	      (void) spage_delete_for_recovery (thread_p, page_p, *out_new_slot_id_p);
 	      *out_new_slot_id_p = NULL_SLOTID;
 
+#if defined (SERVER_MODE)
+	      db_private_free_and_init (thread_p, copyarea);
+#else
 	      free_and_init (copyarea);
+#endif
 	      spage_verify_header (page_p);
 	      return SP_ERROR;
 	    }
@@ -3127,7 +3143,11 @@ spage_split (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID slot_id, int off
 	  memcpy (((char *) page_p + new_slot_p->offset_to_record), copyarea, remain_length);
 	  /* Adjust the header */
 	  spage_reduce_contiguous_free_space (page_p, remain_length + new_waste);
+#if defined (SERVER_MODE)
+	  db_private_free_and_init (thread_p, copyarea);
+#else
 	  free_and_init (copyarea);
+#endif
 	}
       else
 	{
@@ -3477,7 +3497,11 @@ spage_put_helper (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID slot_id, in
        * since we are appending.
        */
 
+#if defined (SERVER_MODE)
+      copyarea = (char *) db_private_alloc (thread_p, slot_p->record_length);
+#else
       copyarea = (char *) malloc (slot_p->record_length);
+#endif
       if (copyarea == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
@@ -3503,7 +3527,11 @@ spage_put_helper (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID slot_id, in
 	  ASSERT_ALIGN ((char *) page_p + slot_p->offset_to_record, page_header_p->alignment);
 	  page_header_p->total_free -= (old_waste + slot_p->record_length);
 	  page_header_p->num_records++;
+#if defined (SERVER_MODE)
+	  db_private_free_and_init (thread_p, copyarea);
+#else
 	  free_and_init (copyarea);
+#endif
 
 	  spage_verify_header (page_p);
 	  return SP_ERROR;
@@ -3539,7 +3567,11 @@ spage_put_helper (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID slot_id, in
 	  memcpy ((char *) page_p + page_header_p->offset_to_free_area + offset + record_descriptor_p->length,
 		  copyarea + offset, slot_p->record_length - offset);
 	}
+#if defined (SERVER_MODE)
+      db_private_free_and_init (thread_p, copyarea);
+#else
       free_and_init (copyarea);
+#endif
       slot_p->offset_to_record = page_header_p->offset_to_free_area;
       ASSERT_ALIGN ((char *) page_p + slot_p->offset_to_record, page_header_p->alignment);
       spage_reduce_contiguous_free_space (page_p, slot_p->record_length);
@@ -3756,7 +3788,11 @@ spage_merge (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID first_slot_id, P
        * the data on the contiguous space.
        */
 
+#if defined (SERVER_MODE)
+      copyarea = (char *) db_private_alloc (thread_p, first_slot_p->record_length + second_slot_p->record_length);
+#else
       copyarea = (char *) malloc (first_slot_p->record_length + second_slot_p->record_length);
+#endif
       if (copyarea == NULL)
 	{
 	  return SP_ERROR;
@@ -3796,7 +3832,11 @@ spage_merge (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID first_slot_id, P
 	  page_header_p->total_free -= (first_slot_p->record_length + second_slot_p->record_length + first_old_waste
 					+ second_old_waste);
 	  page_header_p->num_records += 2;
+#if defined (SERVER_MODE)
+	  db_private_free_and_init (thread_p, copyarea);
+#else
 	  free_and_init (copyarea);
+#endif
 
 	  spage_verify_header (page_p);
 	  return SP_ERROR;
@@ -3813,7 +3853,11 @@ spage_merge (THREAD_ENTRY * thread_p, PAGE_PTR page_p, PGSLOTID first_slot_id, P
 	}
       memcpy ((char *) page_p + page_header_p->offset_to_free_area, copyarea,
 	      first_slot_p->record_length + second_slot_p->record_length);
+#if defined (SERVER_MODE)
+      db_private_free_and_init (thread_p, copyarea);
+#else
       free_and_init (copyarea);
+#endif
 
       first_slot_p->offset_to_record = page_header_p->offset_to_free_area;
       ASSERT_ALIGN ((char *) page_p + first_slot_p->offset_to_record, page_header_p->alignment);

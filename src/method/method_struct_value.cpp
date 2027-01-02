@@ -26,6 +26,7 @@
 #include "object_representation.h" /* db_string_put_cs_and_collation() */
 #include "object_primitive.h"
 #include "language_support.h" /* lang_* () */
+#include "sp_constants.hpp"
 
 #include "memory_private_allocator.hpp" /* cubmem::PRIVATE_BLOCK_ALLOCATOR */
 
@@ -512,7 +513,7 @@ namespace cubmethod
 
       case DB_TYPE_NUMERIC:
       {
-	std::string numeric_str;
+	pl_str numeric_str (pl_heap_id ());
 	deserializator.unpack_string (numeric_str);
 
 	INTL_CODESET codeset;

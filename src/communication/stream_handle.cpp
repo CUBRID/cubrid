@@ -28,6 +28,8 @@
 #include <chrono>
 #include <cstdint>
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -64,7 +66,7 @@ namespace
   close_source (THREAD_ENTRY *thread_p, stream_source *source)
   {
     source->close (thread_p);
-    delete source;
+    shmem_delete (SHMEM_ID_SESSION_TABLE, source);
   }
 
   const char *const TOO_MANY_HANDLES = "too many stream handles open in this transaction";
@@ -92,13 +94,51 @@ namespace
       stream_handle_table &m_table;
       THREAD_ENTRY *m_thread_p;
   };
+
+  class read_request
+  {
+    public:
+      read_request (stream_handle_table &table, THREAD_ENTRY *thread_p, std::int64_t handle, int tran_index)
+	: m_table (table)
+	, m_thread_p (thread_p)
+	, m_handle (handle)
+	, m_tran_index (tran_index)
+	, m_release_on_exit (true)
+      {
+      }
+
+      void disarm_release ()
+      {
+	m_release_on_exit = false;
+      }
+
+      ~read_request ()
+      {
+	if (m_release_on_exit)
+	  {
+	    m_table.release (m_thread_p, m_handle, m_tran_index);
+	  }
+	m_table.put (m_thread_p, m_handle);
+      }
+
+      read_request (const read_request &) = delete;
+      read_request &operator= (const read_request &) = delete;
+
+    private:
+      stream_handle_table &m_table;
+      THREAD_ENTRY *m_thread_p;
+      std::int64_t m_handle;
+      int m_tran_index;
+      bool m_release_on_exit;
+  };
 }
 
-stream_handle_table::stream_handle_table ()
+stream_handle_table::stream_handle_table (cubmem::heap_id heap_id)
   : m_mutex ()
-  , m_entries ()
-  , m_tran_counts ()
-  , m_requests ()
+  , m_heap_id (heap_id)
+  , m_entries (heap_id)
+  , m_tran_counts (heap_id)
+  , m_requests (heap_id)
   , m_requests_done ()
   , m_size (0)
   , m_request_count (0)
@@ -124,11 +164,13 @@ stream_handle_table::issue (THREAD_ENTRY *thread_p, int kind, int tran_index, in
   {
     std::lock_guard<std::mutex> lock (m_mutex);
 
+    cubmem::map<int, int>::iterator cnt_it = m_tran_counts.find (tran_index);
+
     if (desc == NULL || desc->direction != STREAM_DOWNLOAD)
       {
 	error_code = set_handle_error (ER_STREAM_NOT_SUPPORTED, "unknown stream kind");
       }
-    else if (m_tran_counts[tran_index] >= STREAM_HANDLE_MAX_PER_TRAN)
+    else if (cnt_it != m_tran_counts.end () && cnt_it->second >= STREAM_HANDLE_MAX_PER_TRAN)
       {
 	error_code = set_handle_error (ER_STREAM_INVALID_USE, TOO_MANY_HANDLES);
       }
@@ -142,21 +184,44 @@ stream_handle_table::issue (THREAD_ENTRY *thread_p, int kind, int tran_index, in
 	  }
 	while (m_entries.find (value) != m_entries.end ());
 
-	entry &e = m_entries[value];
+	try
+	  {
+	    std::pair<entry_map::iterator, bool> inserted = m_entries.emplace (value, entry {});
+	    entry &e = inserted.first->second;
+	    try
+	      {
+		if (cnt_it == m_tran_counts.end ())
+		  {
+		    m_tran_counts.emplace (tran_index, 1);
+		  }
+		else
+		  {
+		    cnt_it->second++;
+		  }
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		m_entries.erase (inserted.first);
+		throw;
+	      }
 
-	e.tran_index = tran_index;
-	e.trid = trid;
-	e.client_id = client_id;
-	e.counted = true;
-	e.release_pending = false;
-	e.pins = 0;
-	e.source = source;
+	    e.tran_index = tran_index;
+	    e.trid = trid;
+	    e.client_id = client_id;
+	    e.counted = true;
+	    e.release_pending = false;
+	    e.pins = 0;
+	    e.source = source;
+	    m_size++;
 
-	m_tran_counts[tran_index]++;
-	m_size++;
-
-	*handle = value;
-	return NO_ERROR;
+	    *handle = value;
+	    return NO_ERROR;
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (entry));
+	    error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+	  }
       }
   }
 
@@ -168,7 +233,7 @@ bool
 stream_handle_table::begin_open (THREAD_ENTRY *thread_p, int tran_index, int *error_code)
 {
   std::lock_guard<std::mutex> lock (m_mutex);
-  std::map<int, int>::const_iterator count = m_tran_counts.find (tran_index);
+  cubmem::map<int, int>::const_iterator count = m_tran_counts.find (tran_index);
 
   /* a request that found the table before its session ended */
   if (m_closed)
@@ -182,7 +247,16 @@ stream_handle_table::begin_open (THREAD_ENTRY *thread_p, int tran_index, int *er
       return false;
     }
 
-  add_request_locked (tran_index, thread_p, 0);
+  try
+    {
+      add_request_locked (tran_index, thread_p, 0);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (request));
+      *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      return false;
+    }
   return true;
 }
 
@@ -215,15 +289,24 @@ stream_handle_table::get_source (THREAD_ENTRY *thread_p, std::int64_t handle, in
       return NULL;
     }
 
+  try
+    {
+      add_request_locked (tran_index, thread_p, handle);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (request));
+      *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      return NULL;
+    }
   it->second.pins++;
-  add_request_locked (tran_index, thread_p, handle);
   return it->second.source;
 }
 
 void
 stream_handle_table::put (THREAD_ENTRY *thread_p, std::int64_t handle)
 {
-  std::vector<stream_source *> to_close;
+  stream_source *to_close = NULL;
 
   {
     std::lock_guard<std::mutex> lock (m_mutex);
@@ -238,18 +321,21 @@ stream_handle_table::put (THREAD_ENTRY *thread_p, std::int64_t handle)
 
     if (--it->second.pins == 0 && it->second.release_pending)
       {
-	release_locked (it, to_close);
+	to_close = release_locked (it);
       }
     remove_request_locked (thread_p, handle);
   }
 
-  close_all (thread_p, to_close);
+  if (to_close != NULL)
+    {
+      close_source (thread_p, to_close);
+    }
 }
 
 void
 stream_handle_table::release (THREAD_ENTRY *thread_p, std::int64_t handle, int tran_index)
 {
-  std::vector<stream_source *> to_close;
+  stream_source *to_close = NULL;
 
   {
     std::lock_guard<std::mutex> lock (m_mutex);
@@ -258,18 +344,19 @@ stream_handle_table::release (THREAD_ENTRY *thread_p, std::int64_t handle, int t
     /* as get_source (): another connection or transaction of the session cannot end a download it did not open */
     if (it != m_entries.end () && it->second.tran_index == tran_index)
       {
-	release_locked (it, to_close);
+	to_close = release_locked (it);
       }
   }
 
-  close_all (thread_p, to_close);
+  if (to_close != NULL)
+    {
+      close_source (thread_p, to_close);
+    }
 }
 
 void
 stream_handle_table::end_tran (THREAD_ENTRY *thread_p, int tran_index, stream_holder_stuck_fn holder_is_stuck)
 {
-  std::vector<stream_source *> to_close;
-
   if (m_size.load () == 0 && m_request_count.load () == 0)
     {
       return;
@@ -283,56 +370,82 @@ stream_handle_table::end_tran (THREAD_ENTRY *thread_p, int tran_index, stream_ho
       {
 	(void) m_requests_done.wait_for (lock, END_TRAN_WAIT_SLICE);
       }
-
-    for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
-      {
-	entry_map::iterator next = std::next (it);
-
-	if (it->second.tran_index == tran_index)
-	  {
-	    release_locked (it, to_close);
-	  }
-	it = next;
-      }
   }
 
-  close_all (thread_p, to_close);
+  while (true)
+    {
+      stream_source *to_close = NULL;
+
+      {
+	std::lock_guard<std::mutex> lock (m_mutex);
+
+	for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
+	  {
+	    entry_map::iterator next = std::next (it);
+
+	    if (it->second.tran_index == tran_index && !it->second.release_pending)
+	      {
+		to_close = release_locked (it);
+		if (to_close != NULL)
+		  {
+		    break;
+		  }
+	      }
+	    it = next;
+	  }
+      }
+
+      if (to_close == NULL)
+	{
+	  break;
+	}
+      close_source (thread_p, to_close);
+    }
 }
 
 void
 stream_handle_table::end_client (THREAD_ENTRY *thread_p, int client_id)
 {
-  std::vector<stream_source *> to_close;
-
   if (m_size.load () == 0)
     {
       return;
     }
 
-  {
-    std::lock_guard<std::mutex> lock (m_mutex);
+  while (true)
+    {
+      stream_source *to_close = NULL;
 
-    for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
       {
-	entry_map::iterator next = std::next (it);
+	std::lock_guard<std::mutex> lock (m_mutex);
 
-	/* by connection, not by tran_index: a late close must not reach a handle of a reused index */
-	if (it->second.client_id == client_id)
+	for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
 	  {
-	    release_locked (it, to_close);
-	  }
-	it = next;
-      }
-  }
+	    entry_map::iterator next = std::next (it);
 
-  close_all (thread_p, to_close);
+	    /* by connection, not by tran_index: a late close must not reach a handle of a reused index */
+	    if (it->second.client_id == client_id && !it->second.release_pending)
+	      {
+		to_close = release_locked (it);
+		if (to_close != NULL)
+		  {
+		    break;
+		  }
+	      }
+	    it = next;
+	  }
+      }
+
+      if (to_close == NULL)
+	{
+	  break;
+	}
+      close_source (thread_p, to_close);
+    }
 }
 
 void
 stream_handle_table::clear (THREAD_ENTRY *thread_p, stream_holder_stuck_fn holder_is_stuck)
 {
-  std::vector<stream_source *> to_close;
-
   {
     std::unique_lock<std::mutex> lock (m_mutex);
 
@@ -342,17 +455,37 @@ stream_handle_table::clear (THREAD_ENTRY *thread_p, stream_holder_stuck_fn holde
 	(void) m_requests_done.wait_for (lock, END_TRAN_WAIT_SLICE);
       }
     m_closed = true;
-
-    for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
-      {
-	entry_map::iterator next = std::next (it);
-
-	release_locked (it, to_close);
-	it = next;
-      }
   }
 
-  close_all (thread_p, to_close);
+  while (true)
+    {
+      stream_source *to_close = NULL;
+
+      {
+	std::lock_guard<std::mutex> lock (m_mutex);
+
+	for (entry_map::iterator it = m_entries.begin (); it != m_entries.end ();)
+	  {
+	    entry_map::iterator next = std::next (it);
+
+	    if (!it->second.release_pending)
+	      {
+		to_close = release_locked (it);
+		if (to_close != NULL)
+		  {
+		    break;
+		  }
+	      }
+	    it = next;
+	  }
+      }
+
+      if (to_close == NULL)
+	{
+	  break;
+	}
+      close_source (thread_p, to_close);
+    }
 }
 
 void
@@ -377,7 +510,7 @@ stream_handle_table::add_request_locked (int tran_index, THREAD_ENTRY *thread_p,
 void
 stream_handle_table::remove_request_locked (THREAD_ENTRY *thread_p, std::int64_t handle)
 {
-  for (std::vector<request>::iterator it = m_requests.begin (); it != m_requests.end (); ++it)
+  for (cubmem::vector<request>::iterator it = m_requests.begin (); it != m_requests.end (); ++it)
     {
       if (it->thread_p == thread_p && it->handle == handle)
 	{
@@ -422,7 +555,7 @@ stream_handle_table::uncount (entry &e)
     }
   e.counted = false;
 
-  std::map<int, int>::iterator count = m_tran_counts.find (e.tran_index);
+  cubmem::map<int, int>::iterator count = m_tran_counts.find (e.tran_index);
 
   if (count != m_tran_counts.end () && --count->second <= 0)
     {
@@ -431,8 +564,8 @@ stream_handle_table::uncount (entry &e)
 }
 
 /* the caller holds m_mutex; the source is closed by the caller after it lets the mutex go */
-void
-stream_handle_table::release_locked (entry_map::iterator it, std::vector<stream_source *> &to_close)
+stream_source *
+stream_handle_table::release_locked (entry_map::iterator it)
 {
   /* off the limits at once, so that a reused tran_index is never charged for it */
   uncount (it->second);
@@ -440,22 +573,13 @@ stream_handle_table::release_locked (entry_map::iterator it, std::vector<stream_
   if (it->second.pins > 0)
     {
       it->second.release_pending = true;
-      return;
+      return NULL;
     }
 
-  to_close.push_back (it->second.source);
+  stream_source *source = it->second.source;
   m_entries.erase (it);
   m_size--;
-}
-
-/* outside the mutex: a consumer's close may take as long as it needs */
-void
-stream_handle_table::close_all (THREAD_ENTRY *thread_p, std::vector<stream_source *> &to_close)
-{
-  for (stream_source *source : to_close)
-    {
-      close_source (thread_p, source);
-    }
+  return source;
 }
 
 int
@@ -603,14 +727,26 @@ stream_download_read (THREAD_ENTRY *thread_p, stream_handle_table &table, std::i
       return error_code;
     }
 
-  error_code = stream_source_read_checked (thread_p, source, buf, stream_read_bound (max), nread, &eof);
+  read_request reading (table, thread_p, handle, tran_index);
+  try
+    {
+      error_code = stream_source_read_checked (thread_p, source, buf, stream_read_bound (max), nread, &eof);
+    }
+  catch (const std::bad_alloc &)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) stream_read_bound (max));
+      *reply_flags |= STREAM_FLAG_RELEASED;
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
   if (error_code != NO_ERROR || (eof && (flags & STREAM_FLAG_RELEASE_AT_EOF)))
     {
       /* deferred to the put below, which closes the source; the client is told on a failure too */
-      table.release (thread_p, handle, tran_index);
       *reply_flags |= STREAM_FLAG_RELEASED;
     }
-  table.put (thread_p, handle);
+  else
+    {
+      reading.disarm_release ();
+    }
 
   if (eof)
     {

@@ -36,13 +36,15 @@
 #include <vector>
 #include <new>
 
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
 class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
 {
   public:
-    internal_lob_xasl_dml_context (const std::vector<internal_lob_dml_slot_config> &slot_configs,
+    internal_lob_xasl_dml_context (const internal_lob_dml_slot_config_vec &slot_configs,
 				   const XASL_ID &xasl_id, int dbval_count, const char *dbval_data,
 				   int dbval_data_size, QUERY_FLAG query_flag, const CACHE_TIME &client_cache_time,
 				   int query_timeout)
@@ -57,7 +59,7 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
     {
       if (dbval_data_size > 0)
 	{
-	  m_dbval_data.assign (dbval_data, dbval_data + dbval_data_size);
+	  m_dbval_data.assign (dbval_data, (std::size_t) dbval_data_size);
 	}
     }
 
@@ -72,10 +74,15 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
     {
       int error = qmgr_fix_xasl_for_execute (thread_p, &m_xasl_id, &m_xasl_entry, &m_xclone);
 
-      if (error == NO_ERROR && !xcache_uses_clones ())
+      if (error == NO_ERROR)
 	{
-	  /* an uncached clone lives in this thread's private heap; END unpacks its own */
-	  xcache_retire_clone (thread_p, m_xasl_entry, &m_xclone);
+	  /* the fix outlives this INIT request until END, abort, or session close */
+	  xcache_untrack_fix (m_xasl_entry);
+	  if (!xcache_uses_clones ())
+	    {
+	      /* an uncached clone lives in this thread's private heap; END unpacks its own */
+	      xcache_retire_clone (thread_p, m_xasl_entry, &m_xclone);
+	    }
 	}
       return error;
     }
@@ -107,6 +114,7 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
       if (error != NO_ERROR)
 	{
 	  net_exec_log_free (&exec_log);
+	  release_xasl (thread_p);
 	  return error;
 	}
       if (m_xclone.xasl == NULL)
@@ -130,7 +138,7 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
       /* the entry owns the logged texts, so it is unfixed only after */
       (void) net_exec_log_end (thread_p, &exec_log, &info, m_dbval_count, (char *) dbval_data, &queryinfo_string,
 			       &queryinfo_string_length);
-      free_and_init (queryinfo_string);
+      shmem_free_and_init (queryinfo_string);
       net_exec_log_free (&exec_log);
       release_xasl (thread_p);
       if (list_id == NULL)
@@ -164,7 +172,7 @@ class internal_lob_xasl_dml_context : public internal_lob_dml_staging_context
 
     XASL_ID m_xasl_id;
     int m_dbval_count;
-    std::vector<char> m_dbval_data;
+    cubmem::string m_dbval_data { shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE) };
     QUERY_FLAG m_query_flag;
     CACHE_TIME m_client_cache_time;
     int m_query_timeout;
@@ -197,7 +205,7 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
   CACHE_TIME client_cache_time;
   int query_timeout;
   int slot_count;
-  std::vector<internal_lob_dml_slot_config> slot_configs;
+  internal_lob_dml_slot_config_vec slot_configs (cubmem::req_heap_id (SHMEM_ID_SESSION_TABLE));
   internal_lob_xasl_dml_context *context = NULL;
   internal_lob_dml_session *session = NULL;
 
@@ -269,8 +277,8 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
 	  slot_configs.push_back (slot);
 	}
 
-      context = new internal_lob_xasl_dml_context (slot_configs, xasl_id, dbval_count, ptr, dbval_data_size,
-	  query_flag, client_cache_time, query_timeout);
+      context = shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, internal_lob_xasl_dml_context, slot_configs, xasl_id,
+				     dbval_count, ptr, dbval_data_size, query_flag, client_cache_time, query_timeout);
     }
   catch (std::bad_alloc &)
     {
@@ -292,7 +300,7 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
     }
   if (*error_code != NO_ERROR)
     {
-      delete context;
+      shmem_delete (SHMEM_ID_SESSION_TABLE, context);
       return NULL;
     }
 
@@ -300,11 +308,19 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
    * request handler, so allocate the session under the same guard as the context above. */
   try
     {
-      session = new internal_lob_dml_session ();
+      session = shmem_new_unlimited (SHMEM_ID_SESSION_TABLE, internal_lob_dml_session);
     }
   catch (std::bad_alloc &)
     {
-      delete context;
+      shmem_delete (SHMEM_ID_SESSION_TABLE, context);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+	      (size_t) sizeof (internal_lob_dml_session));
+      *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
+      return NULL;
+    }
+  if (session == NULL)
+    {
+      shmem_delete (SHMEM_ID_SESSION_TABLE, context);
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
 	      (size_t) sizeof (internal_lob_dml_session));
       *error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -315,8 +331,8 @@ internal_lob_dml_create_session (THREAD_ENTRY *thread_p, const char *config, int
     {
       /* init () assigns m_context only after it validates, so on failure the session owns nothing and
        * ~internal_lob_dml_session () would not free the context (staging area, temp files). */
-      delete session;
-      delete context;
+      shmem_delete (SHMEM_ID_SESSION_TABLE, session);
+      shmem_delete (SHMEM_ID_SESSION_TABLE, context);
       return NULL;
     }
   return session;

@@ -76,7 +76,7 @@ namespace histogram_test
   inline std::string
   build_blob (const blob_spec &s)
   {
-    hist::HistogramBuilder builder;
+    hist::HistogramBuilder builder (shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
 
     for (const mcv_spec &m : s.mcvs)
       {

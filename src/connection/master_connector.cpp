@@ -50,6 +50,8 @@
 #include <string>
 #include <type_traits>
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -110,7 +112,7 @@ namespace cubconn::master
 	return;
       }
 
-    ctx = new context ();
+    ctx = cubmem::alloc_new<context> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
     if (!ctx)
       {
 	er_log_conn (__FILE__, __LINE__, "master::connector: failed to allocate memory\n");
@@ -121,12 +123,13 @@ namespace cubconn::master
     /* the eventfd has no connection entry. keep the descriptor itself in m_conn so that
      * ctx->m_conn->fd reads back the eventfd (fd is the first member of css_conn_entry).
      */
-    ctx->m_conn = reinterpret_cast<css_conn_entry *> (new int { m_eventfd });
+    ctx->m_conn = reinterpret_cast<css_conn_entry *> (cubmem::alloc_new<int> (
+			  shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), m_eventfd));
     if (!ctx->m_conn)
       {
 	er_log_conn (__FILE__, __LINE__, "master::connector: failed to allocate memory\n");
 	assert_release (false);
-	delete ctx;
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx);
 	return;
       }
     if (!m_events.add_descriptor (m_eventfd, EPOLLIN, ctx))
@@ -134,8 +137,9 @@ namespace cubconn::master
 	er_log_conn (__FILE__, __LINE__, "master::connector: add_descriptor failed\n");
 
 	/* m_conn was allocated as an int. it must be released as an int. */
-	delete reinterpret_cast<int *> (ctx->m_conn);
-	delete ctx;
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE),
+			      reinterpret_cast<int *> (ctx->m_conn));
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx);
 	assert_release (false);
 	return;
       }
@@ -151,8 +155,9 @@ namespace cubconn::master
       {
 	(void) m_events.remove_descriptor (m_eventfd);
 	/* m_conn is not a real connection entry. see the constructor. */
-	delete reinterpret_cast<int *> (m_eventfd_context->m_conn);
-	delete m_eventfd_context;
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE),
+			      reinterpret_cast<int *> (m_eventfd_context->m_conn));
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), m_eventfd_context);
       }
 
     if (m_eventfd != -1)
@@ -210,34 +215,42 @@ namespace cubconn::master
     return true;
   }
 
-  bool connector::run (int port, std::string &server_name) noexcept
+  bool connector::run (int port, cubmem::string &server_name) noexcept
   {
-    m_master_port = port;
-    m_server_name = server_name;
-
-    /* a failure below reports its own error. do not let an error left from the server boot hide it. */
-    er_clear ();
-
-    if (!this->connect (port))
+    try
       {
-	er_log_conn (__FILE__, __LINE__, "master::connector->run: connect failed");
+	m_master_port = port;
+	m_server_name = server_name;
+
+	/* a failure below reports its own error. do not let an error left from the server boot hide it. */
+	er_clear ();
+
+	if (!this->connect (port))
+	  {
+	    er_log_conn (__FILE__, __LINE__, "master::connector->run: connect failed");
+	    return false;
+	  }
+
+	if (!this->prepare_handshake (server_name))
+	  {
+	    er_log_conn (__FILE__, __LINE__, "master::connector->run: prepare_handshake failed");
+	    (void) this->dispose_master_connection ();
+	    return false;
+	  }
+
+	if (!this->execute ())
+	  {
+	    er_log_conn (__FILE__, __LINE__, "master::connector->run: execute failed");
+	    return false;
+	  }
+
+	return true;
+      }
+    catch (const std::bad_alloc &)
+      {
+	er_log_conn (__FILE__, __LINE__, "master::connector->run: std::bad_alloc\n");
 	return false;
       }
-
-    if (!this->prepare_handshake (server_name))
-      {
-	er_log_conn (__FILE__, __LINE__, "master::connector->run: prepare_handshake failed");
-	(void) this->dispose_master_connection ();
-	return false;
-      }
-
-    if (!this->execute ())
-      {
-	er_log_conn (__FILE__, __LINE__, "master::connector->run: execute failed");
-	return false;
-      }
-
-    return true;
   }
 
   inline bool connector::make_nonblocking (int fd) noexcept
@@ -293,14 +306,14 @@ namespace cubconn::master
 	    css_shutdown_socket (ctx->m_conn->fd);
 	    ctx->m_conn->fd = INVALID_SOCKET;
 	  }
-	delete ctx->m_conn;
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx->m_conn);
       }
     else
       {
 	css_prepare_shutdown_conn (ctx->m_conn);
 	css_free_conn (ctx->m_conn);
       }
-    delete ctx;
+    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx);
 
     return true;
   }
@@ -420,11 +433,11 @@ namespace cubconn::master
   {
     context *ctx;
 
-    ctx = new context;
+    ctx = cubmem::alloc_new<context> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
     if (!ctx)
       {
 	er_log_conn (__FILE__, __LINE__, "memory allocation failed: %s", strerror (errno));
-	assert_release (false);
+	return nullptr;
       }
     ctx->reset ();
 
@@ -496,7 +509,7 @@ namespace cubconn::master
   }
 
   inline void connector::set_registrant (css_server_proc_register *proc_register,
-					 std::string &server_name) noexcept
+					 cubmem::string &server_name) noexcept
   {
     char *p, *last;
     char **argv;
@@ -514,7 +527,18 @@ namespace cubconn::master
       }
   }
 
-  inline bool connector::prepare_handshake (std::string &server_name) noexcept
+  void connector::log_bad_alloc (const char *where) noexcept
+  {
+    auto now = std::chrono::steady_clock::now ();
+    if (m_last_bad_alloc_log == std::chrono::steady_clock::time_point {}
+	|| (now - m_last_bad_alloc_log) >= std::chrono::seconds (1))
+      {
+	m_last_bad_alloc_log = now;
+	er_log_conn (__FILE__, __LINE__, "master::connector: std::bad_alloc in %s\n", where);
+      }
+  }
+
+  inline bool connector::prepare_handshake (cubmem::string &server_name)
   {
     NET_HEADER *header[3];
     /* header[0]: magic number packet */
@@ -564,7 +588,7 @@ namespace cubconn::master
     return true;
   }
 
-  inline bool connector::prepare_switch_to_unix_socket (context *ctx) noexcept
+  inline bool connector::prepare_switch_to_unix_socket (context *ctx)
   {
     NET_HEADER *header;
     css_conn_entry *conn;
@@ -575,8 +599,10 @@ namespace cubconn::master
 
     /* send the pathname for the datagram */
     /* be sure to open the datagram first.  */
+    char pid_buf[32];
+    std::snprintf (pid_buf, sizeof (pid_buf), "/cubrid_tcp_setup_server%d", (int) getpid ());
     m_unixpath = filesys::temp_directory_path ();
-    m_unixpath += "/cubrid_tcp_setup_server" + std::to_string (getpid ());
+    m_unixpath += pid_buf;
     (void) ::unlink (m_unixpath.c_str ());
 
     /* setup unix domain socket and get the path */
@@ -609,7 +635,7 @@ namespace cubconn::master
     return true;
   }
 
-  inline bool connector::prepare_reply (context *ctx, int reason) noexcept
+  inline bool connector::prepare_reply (context *ctx, int reason)
   {
     css_conn_entry *conn;
     NET_HEADER *header;
@@ -635,7 +661,7 @@ namespace cubconn::master
     return true;
   }
 
-  inline bool connector::prepare_reply_refuse_connection (context *ctx, int reason) noexcept
+  inline bool connector::prepare_reply_refuse_connection (context *ctx, int reason)
   {
     NET_HEADER *header[2];
     css_conn_entry *conn;
@@ -684,7 +710,7 @@ namespace cubconn::master
     return true;
   }
 
-  inline bool connector::prepare_heartbeat_send_request (context *ctx, CSS_SERVER_REQUEST command) noexcept
+  inline bool connector::prepare_heartbeat_send_request (context *ctx, CSS_SERVER_REQUEST command)
   {
     int *response;
 
@@ -709,7 +735,7 @@ namespace cubconn::master
   }
 
   inline bool connector::prepare_heartbeat_send_request_with_data (context *ctx, CSS_SERVER_REQUEST command,
-      std::byte *data, std::size_t size) noexcept
+      std::byte *data, std::size_t size)
   {
 #define BODY_SIZE 2048
     std::aligned_storage_t<BODY_SIZE, 8> *body;
@@ -745,7 +771,7 @@ namespace cubconn::master
     return true;
   }
 
-  inline bool connector::prepare_heartbeat_register (context *ctx) noexcept
+  inline bool connector::prepare_heartbeat_register (context *ctx)
   {
     hbp_proc_register *hbp_register;
 
@@ -759,14 +785,16 @@ namespace cubconn::master
     if (!this->prepare_heartbeat_send_request_with_data (ctx, SERVER_REGISTER_HA_PROCESS,
 	reinterpret_cast<std::byte *> (hbp_register), sizeof (*hbp_register)))
       {
-	free_and_init (hbp_register);
+	shmem_heap_free (hbp_register);
+	hbp_register = NULL;
 	return false;
       }
-    free_and_init (hbp_register);
+    shmem_heap_free (hbp_register);
+    hbp_register = NULL;
     return true;
   }
 
-  inline bool connector::prepare_heartbeat_ha_mode (context *ctx) noexcept
+  inline bool connector::prepare_heartbeat_ha_mode (context *ctx)
   {
     int *response;
 
@@ -798,7 +826,7 @@ namespace cubconn::master
     return true;
   }
 
-  inline bool connector::prepare_heartbeat_log_eof (context *ctx) noexcept
+  inline bool connector::prepare_heartbeat_log_eof (context *ctx)
   {
     static LOG_LSA prev_eof_lsa = LSA_INITIALIZER;
     alignas (8) std::byte reply[OR_LOG_LSA_ALIGNED_SIZE];
@@ -828,7 +856,7 @@ namespace cubconn::master
     return true;
   }
 
-  inline bool connector::switch_to_unix_socket (context *ctx) noexcept
+  inline bool connector::switch_to_unix_socket (context *ctx)
   {
     int datagram_fd;
 
@@ -900,7 +928,7 @@ namespace cubconn::master
     return true;
   }
 
-  inline result connector::handshake_from_master (context *ctx) noexcept
+  inline result connector::handshake_from_master (context *ctx)
   {
     const int *buf;
     result status;
@@ -940,10 +968,11 @@ namespace cubconn::master
     return result::Ok;
   }
 
-  inline result connector::request_new_client (context *ctx) noexcept
+  inline result connector::request_new_client (context *ctx)
   {
-    context *new_ctx;
-    CSS_CONN_ENTRY *conn;
+    context *new_ctx = nullptr;
+    CSS_CONN_ENTRY *pre_conn = nullptr;
+    CSS_CONN_ENTRY *conn = nullptr;
     unsigned short request_id;
     SOCKET new_fd;
     int client_type;
@@ -977,47 +1006,61 @@ namespace cubconn::master
 	return result::RefuseConnection;
       }
 
-    /* make new context and conn */
-    new_ctx = make_context ();
-
-    /* check */
-    if (prm_get_bool_value (PRM_ID_ACCESS_IP_CONTROL) == true && css_check_accessibility (new_fd) != NO_ERROR)
+    try
       {
-	NEXT_STATE (ctx, RecvRequestType);
-	new_ctx->m_conn = new css_conn_entry;
-	css_initialize_conn (new_ctx->m_conn, new_fd);
-	new_ctx->m_conn->request_id = request_id;
-
-	if (!this->prepare_reply_refuse_connection (new_ctx, SERVER_INACCESSIBLE_IP))
+	/* make new context and conn */
+	new_ctx = make_context ();
+	if (new_ctx == nullptr)
 	  {
-	    /* the fd received from master is not registered anywhere. close it here. */
-	    css_shutdown_socket (new_fd);
-	    delete new_ctx->m_conn;
-	    delete new_ctx;
-
-	    return result::RefuseConnection;
+	    pre_conn = css_make_conn (new_fd);
+	    if (pre_conn != nullptr && m_entry != nullptr)
+	      {
+		CSS_CONN_ENTRY *prev_conn = m_entry->conn_entry;
+		m_entry->conn_entry = pre_conn;
+		new_ctx = make_context ();
+		m_entry->conn_entry = prev_conn;
+	      }
+	    if (new_ctx == nullptr)
+	      {
+		if (pre_conn != nullptr)
+		  {
+		    pre_conn->fd = INVALID_SOCKET;
+		    css_prepare_shutdown_conn (pre_conn);
+		    css_free_conn (pre_conn);
+		  }
+		::close (new_fd);
+		return result::RefuseConnection;
+	      }
 	  }
 
-	NEXT_STATE (new_ctx, SendReplyToClient);
-	return result::RefuseConnection;
-      }
-
-    if (is_valid_early_client_type (client_type))
-      {
-	if (css_increment_num_conn ((BOOT_CLIENT_TYPE) client_type) != NO_ERROR)
+	/* check */
+	if (prm_get_bool_value (PRM_ID_ACCESS_IP_CONTROL) == true && css_check_accessibility (new_fd) != NO_ERROR)
 	  {
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
-
-	    new_ctx->m_conn = new css_conn_entry;
+	    if (pre_conn != nullptr)
+	      {
+		pre_conn->fd = INVALID_SOCKET;
+		css_prepare_shutdown_conn (pre_conn);
+		css_free_conn (pre_conn);
+		pre_conn = nullptr;
+	      }
+	    NEXT_STATE (ctx, RecvRequestType);
+	    new_ctx->m_conn = cubmem::alloc_new<css_conn_entry> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
+	    if (new_ctx->m_conn == nullptr)
+	      {
+		css_shutdown_socket (new_fd);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
+		return result::RefuseConnection;
+	      }
 	    css_initialize_conn (new_ctx->m_conn, new_fd);
 	    new_ctx->m_conn->request_id = request_id;
+	    new_ctx->m_has_error = true;
 
-	    if (!this->prepare_reply_refuse_connection (new_ctx, SERVER_CLIENTS_EXCEEDED))
+	    if (!this->prepare_reply_refuse_connection (new_ctx, SERVER_INACCESSIBLE_IP))
 	      {
 		/* the fd received from master is not registered anywhere. close it here. */
 		css_shutdown_socket (new_fd);
-		delete new_ctx->m_conn;
-		delete new_ctx;
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 
 		return result::RefuseConnection;
 	      }
@@ -1026,87 +1069,183 @@ namespace cubconn::master
 	    return result::RefuseConnection;
 	  }
 
-	pending_client_type = true;
-      }
-
-    conn = css_make_conn (new_fd);
-    if (conn == NULL)
-      {
-	if (pending_client_type)
+	if (is_valid_early_client_type (client_type))
 	  {
-	    css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+	    if (css_increment_num_conn ((BOOT_CLIENT_TYPE) client_type) != NO_ERROR)
+	      {
+		if (pre_conn != nullptr)
+		  {
+		    pre_conn->fd = INVALID_SOCKET;
+		    css_prepare_shutdown_conn (pre_conn);
+		    css_free_conn (pre_conn);
+		    pre_conn = nullptr;
+		  }
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
+
+		new_ctx->m_conn = cubmem::alloc_new<css_conn_entry> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
+		if (new_ctx->m_conn == nullptr)
+		  {
+		    css_shutdown_socket (new_fd);
+		    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
+		    return result::RefuseConnection;
+		  }
+		css_initialize_conn (new_ctx->m_conn, new_fd);
+		new_ctx->m_conn->request_id = request_id;
+		new_ctx->m_has_error = true;
+
+		if (!this->prepare_reply_refuse_connection (new_ctx, SERVER_CLIENTS_EXCEEDED))
+		  {
+		    /* the fd received from master is not registered anywhere. close it here. */
+		    css_shutdown_socket (new_fd);
+		    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
+		    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
+
+		    return result::RefuseConnection;
+		  }
+
+		NEXT_STATE (new_ctx, SendReplyToClient);
+		return result::RefuseConnection;
+	      }
+
+	    pending_client_type = true;
 	  }
 
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
-
-	new_ctx->m_conn = new css_conn_entry;
-	css_initialize_conn (new_ctx->m_conn, new_fd);
-	new_ctx->m_conn->request_id = request_id;
-
-	if (!this->prepare_reply_refuse_connection (new_ctx, SERVER_CLIENTS_EXCEEDED))
+	conn = (pre_conn != nullptr) ? pre_conn : css_make_conn (new_fd);
+	pre_conn = nullptr;
+	if (conn == NULL)
 	  {
-	    /* the fd received from master is not registered anywhere. close it here. */
-	    css_shutdown_socket (new_fd);
-	    delete new_ctx->m_conn;
-	    delete new_ctx;
+	    if (pending_client_type)
+	      {
+		css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+		pending_client_type = false;
+	      }
+
+	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_CLIENTS_EXCEEDED, 1, NUM_NORMAL_TRANS);
+
+	    new_ctx->m_conn = cubmem::alloc_new<css_conn_entry> (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE));
+	    if (new_ctx->m_conn == nullptr)
+	      {
+		css_shutdown_socket (new_fd);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
+		return result::RefuseConnection;
+	      }
+	    css_initialize_conn (new_ctx->m_conn, new_fd);
+	    new_ctx->m_conn->request_id = request_id;
+	    new_ctx->m_has_error = true;
+
+	    if (!this->prepare_reply_refuse_connection (new_ctx, SERVER_CLIENTS_EXCEEDED))
+	      {
+		/* the fd received from master is not registered anywhere. close it here. */
+		css_shutdown_socket (new_fd);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
+
+		return result::RefuseConnection;
+	      }
+
+	    NEXT_STATE (new_ctx, SendReplyToClient);
+	    return result::RefuseConnection;
+	  }
+
+	new_ctx->m_conn = conn;
+	conn = nullptr;
+	new_ctx->m_conn->request_id = request_id;
+	if (pending_client_type)
+	  {
+	    new_ctx->m_conn->client_type = (BOOT_CLIENT_TYPE) client_type;
+	    pending_client_type = false;
+	  }
+	if (!this->prepare_reply (new_ctx, SERVER_CONNECTED))
+	  {
+	    css_prepare_shutdown_conn (new_ctx->m_conn);
+	    css_free_conn (new_ctx->m_conn);
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
+
+	    return result::RefuseConnection;
+	  }
+
+	/* try to send and register the fd to epoll if fails. */
+	status = buffered_socket::send_partial (new_ctx->m_conn->fd, new_ctx->m_sendbuf);
+	if (status == result::Ok)
+	  {
+	    this->sent_reply_to_client (new_ctx);
+
+	    return result::Ok;
+	  }
+	else if (status == result::PeerReset || status == result::Error)
+	  {
+	    css_prepare_shutdown_conn (new_ctx->m_conn);
+	    css_free_conn (new_ctx->m_conn);
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
+
+	    return result::RefuseConnection;
+	  }
+
+	assert (status == result::Pending);
+
+	if (!m_events.add_descriptor (new_ctx->m_conn->fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, new_ctx))
+	  {
+	    er_log_conn (__FILE__, __LINE__,
+			 "master::connector->request_new_client: m_events->add_descriptor failed: %s", strerror (errno));
+	    css_prepare_shutdown_conn (new_ctx->m_conn);
+	    css_free_conn (new_ctx->m_conn);
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
 
 	    return result::RefuseConnection;
 	  }
 
 	NEXT_STATE (new_ctx, SendReplyToClient);
-	return result::RefuseConnection;
-      }
-
-    new_ctx->m_conn = conn;
-    new_ctx->m_conn->request_id = request_id;
-    if (pending_client_type)
-      {
-	new_ctx->m_conn->client_type = (BOOT_CLIENT_TYPE) client_type;
-      }
-    if (!this->prepare_reply (new_ctx, SERVER_CONNECTED))
-      {
-	css_prepare_shutdown_conn (new_ctx->m_conn);
-	css_free_conn (new_ctx->m_conn);
-	delete new_ctx;
-
-	return result::RefuseConnection;
-      }
-
-    /* try to send and register the fd to epoll if fails. */
-    status = buffered_socket::send_partial (new_ctx->m_conn->fd, new_ctx->m_sendbuf);
-    if (status == result::Ok)
-      {
-	this->sent_reply_to_client (new_ctx);
-
 	return result::Ok;
       }
-    else if (status == result::PeerReset || status == result::Error)
+    catch (const std::bad_alloc &)
       {
-	css_prepare_shutdown_conn (new_ctx->m_conn);
-	css_free_conn (new_ctx->m_conn);
-	delete new_ctx;
-
+	this->log_bad_alloc ("request_new_client");
+	if (pending_client_type)
+	  {
+	    css_decrement_num_conn ((BOOT_CLIENT_TYPE) client_type);
+	  }
+	if (new_ctx != nullptr && new_ctx->m_conn != nullptr)
+	  {
+	    if (new_ctx->m_has_error)
+	      {
+		if (!IS_INVALID_SOCKET (new_ctx->m_conn->fd))
+		  {
+		    css_shutdown_socket (new_ctx->m_conn->fd);
+		  }
+		cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx->m_conn);
+	      }
+	    else
+	      {
+		css_prepare_shutdown_conn (new_ctx->m_conn);
+		css_free_conn (new_ctx->m_conn);
+	      }
+	    new_ctx->m_conn = nullptr;
+	  }
+	else if (conn != nullptr)
+	  {
+	    css_prepare_shutdown_conn (conn);
+	    css_free_conn (conn);
+	  }
+	else if (pre_conn != nullptr)
+	  {
+	    pre_conn->fd = INVALID_SOCKET;
+	    css_prepare_shutdown_conn (pre_conn);
+	    css_free_conn (pre_conn);
+	    ::close (new_fd);
+	  }
+	else
+	  {
+	    ::close (new_fd);
+	  }
+	if (new_ctx != nullptr)
+	  {
+	    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), new_ctx);
+	  }
 	return result::RefuseConnection;
       }
-
-    assert (status == result::Pending);
-
-    if (!m_events.add_descriptor (new_ctx->m_conn->fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP, new_ctx))
-      {
-	er_log_conn (__FILE__, __LINE__,
-		     "master::connector->request_new_client: m_events->add_descriptor failed: %s", strerror (errno));
-	css_prepare_shutdown_conn (new_ctx->m_conn);
-	css_free_conn (new_ctx->m_conn);
-	delete new_ctx;
-
-	return result::RefuseConnection;
-      }
-
-    NEXT_STATE (new_ctx, SendReplyToClient);
-    return result::Ok;
   }
 
-  inline result connector::handle_request (context *ctx) noexcept
+  inline result connector::handle_request (context *ctx)
   {
     const int *buf;
     result status;
@@ -1180,7 +1319,7 @@ namespace cubconn::master
     return result::Ok;
   }
 
-  inline result connector::change_ha_mode (context *ctx) noexcept
+  inline result connector::change_ha_mode (context *ctx)
   {
     HA_SERVER_STATE state;
     const int *buf;
@@ -1224,7 +1363,7 @@ namespace cubconn::master
     return result::Ok;
   }
 
-  inline bool connector::handle_master_reception (context *ctx) noexcept
+  inline bool connector::handle_master_reception (context *ctx)
   {
     result status = result::Ok;
 
@@ -1290,14 +1429,23 @@ namespace cubconn::master
     return true;
   }
 
-  inline void connector::sent_reply_to_client (context *ctx) noexcept
+  inline void connector::sent_reply_to_client (context *ctx)
   {
     if (!ctx->m_has_error)
       {
 	css_insert_into_active_conn_list (ctx->m_conn);
 
 	ctx->m_conn->request_id = 0;
-	m_connection_pool->dispatch (ctx->m_conn);
+	try
+	  {
+	    m_connection_pool->dispatch (ctx->m_conn);
+	  }
+	catch (const std::bad_alloc &)
+	  {
+	    this->log_bad_alloc ("dispatch");
+	    css_prepare_shutdown_conn (ctx->m_conn);
+	    css_free_conn (ctx->m_conn);
+	  }
       }
     else
       {
@@ -1307,14 +1455,14 @@ namespace cubconn::master
 	    css_shutdown_socket (ctx->m_conn->fd);
 	    ctx->m_conn->fd = INVALID_SOCKET;
 	  }
-	delete ctx->m_conn;
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx->m_conn);
       }
 
     ctx->m_conn = nullptr;
-    delete ctx;
+    cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_CONN_TABLE), ctx);
   }
 
-  inline bool connector::handle_master_transmission (context *ctx) noexcept
+  inline bool connector::handle_master_transmission (context *ctx)
   {
     result status;
 
@@ -1446,7 +1594,7 @@ namespace cubconn::master
     return true;
   }
 
-  inline bool connector::try_to_reestablish_with_master () noexcept
+  inline bool connector::try_to_reestablish_with_master ()
   {
     fprintf (stderr, "try to re-establish the connection with master...\n");
 
@@ -1579,8 +1727,16 @@ namespace cubconn::master
 	if (__builtin_expect (m_master_state == master_state::CLOSED, 0)
 	    && std::chrono::steady_clock::now () >= m_next_reestablish)
 	  {
-	    /* re-establish the connection with master if it died */
-	    this->try_to_reestablish_with_master ();
+	    try
+	      {
+		/* re-establish the connection with master if it died */
+		this->try_to_reestablish_with_master ();
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		this->log_bad_alloc ("reestablish");
+		(void) this->dispose_master_connection ();
+	      }
 	  }
 
 	for (i = 0; i < nfds; i++)
@@ -1588,60 +1744,84 @@ namespace cubconn::master
 	    assert (events[i].data.ptr);
 
 	    ctx = reinterpret_cast<context *> (events[i].data.ptr);
-	    if (ctx == &m_context && m_master_state == master_state::WAIT_RESPONSE
-		&& ctx->m_state == state::RecvInHandshake && (events[i].events & EPOLLIN))
+	    try
 	      {
-		/* master is sending the response, which is read below.
-		 * the deadline is for a master that sends nothing */
-		m_handshake_deadline = std::chrono::steady_clock::now () + HANDSHAKE_TIMEOUT;
-	      }
-	    /* handle hangup/error first to avoid writes on dead sockets */
-	    if (events[i].events & (EPOLLHUP | EPOLLRDHUP | EPOLLERR) && ctx->m_conn->fd != m_eventfd)
-	      {
-		er_log_conn (__FILE__, __LINE__, "master::connector->execute: master connection closed: %s", strerror (errno));
-		if (ctx == &m_context && (events[i].events & EPOLLIN) && ctx->m_state == state::RecvInHandshake)
+		if (ctx == &m_context && m_master_state == master_state::WAIT_RESPONSE
+		    && ctx->m_state == state::RecvInHandshake && (events[i].events & EPOLLIN))
 		  {
-		    /* master may send the reason (e.g. the same server name exists) and close at once.
-		     * read it so that the reason is reported. */
-		    (void) this->handle_master_reception (ctx);
+		    /* master is sending the response, which is read below.
+		     * the deadline is for a master that sends nothing */
+		    m_handshake_deadline = std::chrono::steady_clock::now () + HANDSHAKE_TIMEOUT;
 		  }
-		if (!this->disconnect (ctx))
+		/* handle hangup/error first to avoid writes on dead sockets */
+		if (events[i].events & (EPOLLHUP | EPOLLRDHUP | EPOLLERR) && ctx->m_conn->fd != m_eventfd)
 		  {
-		    return false;
-		  }
-		continue;
-	      }
-	    if (events[i].events & EPOLLIN)
-	      {
-		if (ctx->m_conn->fd == m_eventfd)
-		  {
-		    /* finalize */
-		    return !m_start_failed;
-		  }
-		if (ctx->has_data_to_send ())
-		  {
-		    /* don't read while there is pending data to send */
-		  }
-		else if (!this->handle_master_reception (ctx))
-		  {
-		    er_log_conn (__FILE__, __LINE__, "master::connector->execute: handle_master_reception failed: %d\n", 0);
+		    er_log_conn (__FILE__, __LINE__, "master::connector->execute: master connection closed: %s", strerror (errno));
+		    if (ctx == &m_context && (events[i].events & EPOLLIN) && ctx->m_state == state::RecvInHandshake)
+		      {
+			/* master may send the reason (e.g. the same server name exists) and close at once.
+			 * read it so that the reason is reported. */
+			(void) this->handle_master_reception (ctx);
+		      }
 		    if (!this->disconnect (ctx))
 		      {
 			return false;
 		      }
 		    continue;
 		  }
-	      }
-	    if (events[i].events & EPOLLOUT)
-	      {
-		if (!this->handle_master_transmission (ctx))
+		if (events[i].events & EPOLLIN)
 		  {
-		    er_log_conn (__FILE__, __LINE__, "master::connector->execute: handle_master_transmission failed");
-		    if (!this->disconnect (ctx))
+		    if (ctx->m_conn->fd == m_eventfd)
 		      {
-			return false;
+			/* finalize */
+			return !m_start_failed;
 		      }
-		    continue;
+		    if (ctx->has_data_to_send ())
+		      {
+			/* don't read while there is pending data to send */
+		      }
+		    else if (!this->handle_master_reception (ctx))
+		      {
+			er_log_conn (__FILE__, __LINE__, "master::connector->execute: handle_master_reception failed: %d\n", 0);
+			if (!this->disconnect (ctx))
+			  {
+			    return false;
+			  }
+			continue;
+		      }
+		  }
+		if (events[i].events & EPOLLOUT)
+		  {
+		    if (!this->handle_master_transmission (ctx))
+		      {
+			er_log_conn (__FILE__, __LINE__, "master::connector->execute: handle_master_transmission failed");
+			if (!this->disconnect (ctx))
+			  {
+			    return false;
+			  }
+			continue;
+		      }
+		  }
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		this->log_bad_alloc ("event");
+		if (ctx != &m_context && ctx->m_conn != nullptr && ctx->m_conn->fd != m_eventfd)
+		  {
+		    (void) this->disconnect (ctx);
+		  }
+		else if (ctx == &m_context)
+		  {
+		    if (!m_registered_once || m_master_state == master_state::WAIT_RESPONSE)
+		      {
+			(void) this->disconnect (&m_context);
+		      }
+		    else
+		      {
+			ctx->m_recvbuf.reset ();
+			ctx->m_sendbuf.clear ();
+			NEXT_STATE (ctx, RecvRequestType);
+		      }
 		  }
 	      }
 	  }
@@ -1651,12 +1831,20 @@ namespace cubconn::master
 	if (__builtin_expect (m_master_state == master_state::WAIT_RESPONSE, 0)
 	    && std::chrono::steady_clock::now () >= m_handshake_deadline)
 	  {
-	    /* master accepted the connection but sends nothing to complete the handshake */
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
-		    "Master server accepted the connection but did not answer the registration in time", "");
-	    if (!this->disconnect (&m_context))
+	    try
 	      {
-		return false;
+		/* master accepted the connection but sends nothing to complete the handshake */
+		er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_HB_PROCESS_EVENT, 2,
+			"Master server accepted the connection but did not answer the registration in time", "");
+		if (!this->disconnect (&m_context))
+		  {
+		    return false;
+		  }
+	      }
+	    catch (const std::bad_alloc &)
+	      {
+		this->log_bad_alloc ("handshake_deadline");
+		(void) this->disconnect (&m_context);
 	      }
 	  }
       }

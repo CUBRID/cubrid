@@ -37,6 +37,7 @@
 #include <owfs/owfs_errno.h>
 #include "thread_compat.hpp"
 #endif // CUBRID_OWFS
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -214,7 +215,7 @@ es_new_fsh (const char *mds_ip, const char *svc_code)
   int ret;
   ES_OWFS_FSH *es_fsh;
 
-  es_fsh = (ES_OWFS_FSH *) malloc (sizeof (ES_OWFS_FSH));
+  es_fsh = (ES_OWFS_FSH *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, sizeof (ES_OWFS_FSH));
   if (!es_fsh)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (ES_OWFS_FSH));
@@ -225,7 +226,7 @@ es_new_fsh (const char *mds_ip, const char *svc_code)
   if (ret < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_ES_GENERAL, 2, "OwFS", owfs_perror (ret));
-      free (es_fsh);
+      shmem_free (es_fsh);
       return NULL;
     }
 
@@ -357,7 +358,7 @@ es_owfs_final (void)
       es_fsh = ES_LIST_ENTRY (es_fslist.next, ES_OWFS_FSH, list);
       es_list_del (&es_fsh->list);
       owfs_close_fs (es_fsh->fsh);
-      free (es_fsh);
+      shmem_free (es_fsh);
     }
   owfs_finalize ();
 

@@ -27,8 +27,11 @@
 
 namespace cubbase
 {
-  packet_buffer::packet_buffer () :
-    m_iovmax (8)
+  packet_buffer::packet_buffer ()
+    : m_iovmax (8)
+    , m_header (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
+    , m_buf (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
+    , m_heap (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
   {
     m_buf.reserve (8);
     m_heap.reserve (8);
@@ -36,8 +39,11 @@ namespace cubbase
     this->clear ();
   }
 
-  packet_buffer::packet_buffer (int size) :
-    m_iovmax (size)
+  packet_buffer::packet_buffer (int size)
+    : m_iovmax (size)
+    , m_header (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
+    , m_buf (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
+    , m_heap (shmem_heap_id_unlimited (SHMEM_ID_COMM_BUF))
   {
     m_buf.reserve (size);
     m_heap.reserve (size);
@@ -59,7 +65,11 @@ namespace cubbase
 
     for (auto p : m_heap)
       {
+#if defined (SERVER_MODE)
+	shmem_heap_free (p);
+#else
 	delete[] p;
+#endif
       }
     m_heap.clear ();
 

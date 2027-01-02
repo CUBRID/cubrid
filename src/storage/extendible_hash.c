@@ -52,6 +52,7 @@
 #include "tz_support.h"
 #include "db_date.h"
 #include "thread_compat.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -480,7 +481,7 @@ ehash_allocate_recdes (RECDES * recdes_p, int size, short type)
 
   if (recdes_p->area_size > 0)
     {
-      recdes_p->data = (char *) malloc (recdes_p->area_size);
+      recdes_p->data = (char *) db_private_alloc (NULL, recdes_p->area_size);
       if (recdes_p->data == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) recdes_p->area_size);
@@ -500,7 +501,7 @@ ehash_free_recdes (RECDES * recdes_p)
 {
   if (recdes_p->data)
     {
-      free_and_init (recdes_p->data);
+      db_private_free_and_init (NULL, recdes_p->data);
     }
   recdes_p->area_size = recdes_p->length = 0;
 
@@ -4179,7 +4180,7 @@ ehash_hash_string_type (char *key_p, char *original_key_p)
 	      ;
 	    }
 	  length = (int) (p - key_p + 1);
-	  key_p = new_key_p = (char *) malloc (length + 1);	/* + 1 is for \0 */
+	  key_p = new_key_p = (char *) db_private_alloc (NULL, length + 1);	/* + 1 is for \0 */
 	  if (key_p == NULL)
 	    {
 	      return 0;
@@ -4212,7 +4213,7 @@ ehash_hash_string_type (char *key_p, char *original_key_p)
 
       if (new_key_p)
 	{
-	  free_and_init (new_key_p);
+	  db_private_free_and_init (NULL, new_key_p);
 	}
     }
 
@@ -4426,7 +4427,7 @@ ehash_apply_each (THREAD_ENTRY * thread_p, EHID * ehid_p, RECDES * recdes_p, DB_
 	  /* Short String */
 	  key_size = recdes_p->length - CAST_BUFLEN (bucket_record_p - recdes_p->data);
 
-	  str_next_key_p = (char *) malloc (key_size);
+	  str_next_key_p = (char *) db_private_alloc (NULL, key_size);
 	  if (str_next_key_p == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) key_size);
@@ -4500,7 +4501,7 @@ ehash_apply_each (THREAD_ENTRY * thread_p, EHID * ehid_p, RECDES * recdes_p, DB_
 
   if (key_type == DB_TYPE_STRING)
     {
-      free_and_init (key_p);
+      db_private_free_and_init (NULL, key_p);
     }
 
   return NO_ERROR;

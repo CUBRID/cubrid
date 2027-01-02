@@ -22,7 +22,11 @@
 #ifndef _COORDINATOR_HPP_
 #define _COORDINATOR_HPP_
 
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
+
 #include <thread>
+#include <optional>
 #include <vector>
 #include <utility>
 #include <unordered_set>
@@ -141,7 +145,7 @@ namespace cubconn::connection
 	  css_conn_entry *conn;
 
 	  /* RETURN_TO_POOL */
-	  std::vector<context *> resource;
+	  cubmem::vector<context *> resource { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 
 	  /* HANDOFF_REPLY */
 	  bool transferred;
@@ -155,7 +159,8 @@ namespace cubconn::connection
 	    uint64_t cpu_time_ns;
 	    uint64_t time_ns;
 	    std::pair<std::size_t, statistics::metrics<statistics::worker>> worker;
-	    std::vector<std::pair<uint64_t, statistics::metrics<statistics::context>>> contexts;
+	    using ctx_metric_pair = std::pair<uint64_t, statistics::metrics<statistics::context>>;
+	    cubmem::vector<ctx_metric_pair> contexts { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 	  } statistics;
       };
 
@@ -206,7 +211,10 @@ namespace cubconn::connection
       /* this is a multi-producer single-consumer queue, so */
       /* data can be put into the queue from anywhere, but  */
       /* consumption must happen from only one thread.	    */
-      tbb::concurrent_queue<message> m_queue;
+      /* shortcut: tbb::concurrent_queue stays broken when the OS itself gives no memory, as before;
+       * an intrusive queue whose push allocates nothing removes this. */
+      using message_queue = tbb::concurrent_queue<message, cubmem::heap_allocator<message>>;
+      message_queue m_queue;
       /* use a counter to ensure that the handler only processes	*/
       /* requests currently in the queue. this is essential to prevent	*/
       /* starvation.							*/
@@ -216,20 +224,24 @@ namespace cubconn::connection
       std::uint32_t m_max_worker;
 
       /* rebalancing, in flight client id set (hand-off - take over) */
-      std::unordered_set<uint64_t> m_migrating;
+      cubmem::unordered_set<uint64_t> m_migrating { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 
       /* statistics */
-      std::vector<worker_statistics> m_statistics;
+      cubmem::vector<worker_statistics> m_statistics;
 
       /* placement: each worker's connections, including one in flight from or to it */
-      std::vector<placement::connections> m_contexts;
+      cubmem::vector<placement::connections> m_contexts;
       placement::streaks m_streaks;
+      uint64_t m_last_bad_alloc_log_ns = 0;
+      std::optional<message> m_pending_retry;
+      bool m_retry_pending = false;
 
       /* --------------------------------------------------------------------------- */
       /* utility								     */
       /* --------------------------------------------------------------------------- */
       uint64_t get_monotonic_ns ();
       bool random_bit ();
+      void log_bad_alloc (const char *where) noexcept;
 
       /* --------------------------------------------------------------------------- */
       /* transfer								     */

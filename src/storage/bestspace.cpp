@@ -34,7 +34,12 @@
 #include <cstdlib>
 #include <chrono>
 #include <limits>
+#if !defined (WINDOWS)
+#include <pthread.h>
+#endif
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -1497,7 +1502,7 @@ namespace cubstorage
     bestspace_map::destroy (m_map);
     if (m_map_pages != nullptr)
       {
-	free_and_init (m_map_pages);
+	shmem_free_and_init (m_map_pages);
       }
   }
 
@@ -1522,7 +1527,11 @@ namespace cubstorage
   bestspace::shard *
   bestspace::create_shard ()
   {
+#if defined (SERVER_MODE)
+    void *area = shmem_heap_alloc_aligned_unlimited (SHMEM_ID_BESTSPACE, alignof (shard), sizeof (shard));
+#else
     void *area = cub_aligned_alloc (alignof (shard), sizeof (shard), __FILE__, __LINE__);
+#endif
 
     return area != nullptr ? placement_new (static_cast<shard *> (area), *this) : nullptr;
   }
@@ -1533,7 +1542,7 @@ namespace cubstorage
     if (s != nullptr)
       {
 	s->~shard ();
-	free (s);
+	shmem_free (s);
       }
   }
 
@@ -1740,7 +1749,7 @@ namespace cubstorage
   bestspace::map_grow_page_slots ()
   {
     std::size_t alloc = m_map_pages_alloc == 0 ? 4 : m_map_pages_alloc * 2;
-    VPID *pages = (VPID *) realloc (m_map_pages, alloc * sizeof (VPID));
+    VPID *pages = (VPID *) shmem_realloc_unlimited (SHMEM_ID_BESTSPACE, m_map_pages, alloc * sizeof (VPID));
 
     if (pages == nullptr)
       {
@@ -2104,7 +2113,7 @@ namespace cubstorage
     while (head)
       {
 	next = head->next;
-	delete head;
+	shmem_delete (SHMEM_ID_BESTSPACE, head);
 	head = next;
       }
   }
@@ -2143,8 +2152,8 @@ namespace cubstorage
     // the engine does not use exceptions, and in SERVER_MODE memory_wrapper.hpp turns 'new' into a macro that does not
     // take std::nothrow: malloc and construct in place (destroy_entry () undoes both)
     static_assert (alignof (bestspace) <= alignof (std::max_align_t), "malloc must align a bestspace");
-    registry_entry *node = (registry_entry *) malloc (sizeof (registry_entry));
-    void *area = malloc (sizeof (bestspace));
+    registry_entry *node = (registry_entry *) shmem_alloc_unlimited (SHMEM_ID_BESTSPACE, sizeof (registry_entry));
+    void *area = shmem_alloc_unlimited (SHMEM_ID_BESTSPACE, sizeof (bestspace));
 
     if (node == nullptr || area == nullptr)
       {
@@ -2152,15 +2161,15 @@ namespace cubstorage
 	bestspace_map::destroy (map);
 	if (map_pages != nullptr)
 	  {
-	    free_and_init (map_pages);
+	    shmem_free_and_init (map_pages);
 	  }
 	if (area != nullptr)
 	  {
-	    free_and_init (area);
+	    shmem_free_and_init (area);
 	  }
 	if (node != nullptr)
 	  {
-	    free_and_init (node);
+	    shmem_free_and_init (node);
 	  }
 	return nullptr;
       }
@@ -2174,8 +2183,8 @@ namespace cubstorage
     if (!node->entry->has_first_shard ())
       {
 	node->entry->~bestspace ();
-	free_and_init (node->entry);
-	free_and_init (node);
+	shmem_free_and_init (node->entry);
+	shmem_free_and_init (node);
 	return nullptr;
       }
     bestspace_count_bytes (static_cast<std::int64_t> (node->entry->get_memory_size ()));
@@ -2300,7 +2309,7 @@ namespace cubstorage
       {
 	return NO_ERROR;
       }
-    out = (pinned *) malloc (n * sizeof (pinned));
+    out = (pinned *) shmem_alloc_unlimited (SHMEM_ID_BESTSPACE, n * sizeof (pinned));
     if (out == nullptr)
       {
 	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, n * sizeof (pinned));
@@ -2330,7 +2339,7 @@ namespace cubstorage
     }
     if (pins != nullptr)
       {
-	free_and_init (pins);
+	shmem_free_and_init (pins);
       }
   }
 
@@ -2521,28 +2530,93 @@ namespace cubstorage
     return m_head == nullptr;
   }
 
+#if !defined (WINDOWS)
+  namespace
+  {
+    pthread_once_t bestspace_Tls_cache_once = PTHREAD_ONCE_INIT;
+    pthread_key_t bestspace_Tls_cache_key;
+    bool bestspace_Tls_cache_key_ready = false;
+  }
+
+  void
+  bestspace_registry::init_tls_cache_key (void)
+  {
+    if (pthread_key_create (&bestspace_Tls_cache_key, bestspace_registry::destroy_tls_cache) == 0)
+      {
+	bestspace_Tls_cache_key_ready = true;
+      }
+  }
+
+  void
+  bestspace_registry::destroy_tls_cache (void *ptr)
+  {
+    if (ptr != nullptr)
+      {
+	shmem_delete (SHMEM_ID_BESTSPACE, static_cast<registry_cache *> (ptr));
+      }
+  }
+#endif
+
+  /* Use pthread_key_t instead of thread_local to avoid __cxa_thread_atexit () -> operator new () in cpp_runtime
+   * on first use inside RV paths. */
+  bestspace_registry::registry_cache *
+  bestspace_registry::get_tls_cache (bool create)
+  {
+#if defined (WINDOWS)
+    (void) create;
+    return &TLS_cache;
+#else
+    pthread_once (&bestspace_Tls_cache_once, bestspace_registry::init_tls_cache_key);
+    if (!bestspace_Tls_cache_key_ready)
+      {
+	return nullptr;
+      }
+    registry_cache *cache = static_cast<registry_cache *> (pthread_getspecific (bestspace_Tls_cache_key));
+    if (cache == nullptr && create)
+      {
+	cache = shmem_new_unlimited (SHMEM_ID_BESTSPACE, registry_cache);
+	if (cache == nullptr)
+	  {
+	    return nullptr;
+	  }
+	if (pthread_setspecific (bestspace_Tls_cache_key, cache) != 0)
+	  {
+	    shmem_delete (SHMEM_ID_BESTSPACE, cache);
+	    return nullptr;
+	  }
+      }
+    return cache;
+#endif
+  }
+
   bestspace *
   bestspace_registry::find_from_cache (HFID *hfid)
   {
+    registry_cache *tls_cache = get_tls_cache (true);
     registry_entry *cache;
     std::uint64_t generation;
 
-    generation = m_generation.load ();
-    if (TLS_cache.generation != generation)
+    if (tls_cache == nullptr)
       {
-	TLS_cache.generation = generation;
-	invalidate_entries (TLS_cache.head);
 	return nullptr;
       }
 
-    cache = get_node_from_list (TLS_cache.head, hfid);
+    generation = m_generation.load ();
+    if (tls_cache->generation != generation)
+      {
+	tls_cache->generation = generation;
+	invalidate_entries (tls_cache->head);
+	return nullptr;
+      }
+
+    cache = get_node_from_list (tls_cache->head, hfid);
     if (!cache)
       {
 	return nullptr;
       }
 
     // make this cache the first (LRU)
-    insert_entry (TLS_cache.head, cache);
+    insert_entry (tls_cache->head, cache);
     return cache->entry;
   }
 
@@ -2552,6 +2626,7 @@ namespace cubstorage
     registry_entry *cache;
     bestspace *entry;
     std::size_t cache_count;
+    registry_cache *tls_cache;
 
     std::unique_lock<std::mutex> ulock (m_mutex);
 
@@ -2566,28 +2641,34 @@ namespace cubstorage
 
     ulock.unlock ();
 
-    // register in TLS list.
-    // the entries are recycled, never freed, so TLS_cache.size always matches the number of nodes in the list. once
-    // the size reaches the count the list cannot be empty, hence get_tail_from_list () cannot return null here.
-    if (TLS_cache.size < cache_count)
+    tls_cache = get_tls_cache (true);
+    if (tls_cache == nullptr)
       {
-	cache = new registry_entry;	// does not throw, see memory_wrapper.hpp
+	return entry;
+      }
+
+    // register in TLS list.
+    // the entries are recycled, never freed, so tls_cache->size always matches the number of nodes in the list. once
+    // the size reaches the count the list cannot be empty, hence get_tail_from_list () cannot return null here.
+    if (tls_cache->size < cache_count)
+      {
+	cache = shmem_new_unlimited (SHMEM_ID_BESTSPACE, registry_entry);	// does not throw, see memory_wrapper.hpp
 	if (cache == nullptr)
 	  {
 	    // the next call looks in the global list again
 	    return entry;
 	  }
-	TLS_cache.size++;
+	tls_cache->size++;
       }
     else
       {
-	cache = get_tail_from_list (TLS_cache.head);
+	cache = get_tail_from_list (tls_cache->head);
       }
     assert (cache != nullptr);
     cache->hfid = *hfid;
     cache->entry = entry;
 
-    insert_entry (TLS_cache.head, cache);
+    insert_entry (tls_cache->head, cache);
     return entry;
   }
 
@@ -2604,8 +2685,8 @@ namespace cubstorage
   {
     bestspace_count_bytes (-static_cast<std::int64_t> (entry->entry->get_memory_size ()));
     entry->entry->~bestspace ();
-    free_and_init (entry->entry);
-    free_and_init (entry);
+    shmem_free_and_init (entry->entry);
+    shmem_free_and_init (entry);
   }
 
   // a node already taken out of the global list: a pinned one stays until its last unpin

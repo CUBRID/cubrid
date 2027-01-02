@@ -34,6 +34,38 @@
 #include "variable_string.h"
 #include "error_code.h"
 #include "error_manager.h"
+#include "memory_segment.h"
+
+static inline void *
+vs_rt_malloc (size_t sz)
+{
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void *
+vs_rt_calloc (size_t n, size_t sz)
+{
+  return shmem_calloc_unlimited (SHMEM_ID_BOOT_CONFIG, n, sz);
+}
+
+static inline void *
+vs_rt_realloc (void *p, size_t sz)
+{
+  return shmem_realloc_unlimited (SHMEM_ID_BOOT_CONFIG, p, sz);
+}
+
+static inline char *
+vs_rt_strdup (const char *s)
+{
+  return shmem_strdup_unlimited (SHMEM_ID_BOOT_CONFIG, s);
+}
+
+static inline void
+vs_rt_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -80,7 +112,7 @@ vs_grow (varstring * vstr, int n)
       int size = CAST_STRLEN (vstr->limit - vstr->base);
       int length = CAST_STRLEN (vstr->end - vstr->start);
       int offset = CAST_STRLEN (vstr->start - vstr->base);
-      char *new_buf = (char *) malloc (sizeof (char) * (size + n));
+      char *new_buf = (char *) vs_rt_malloc (sizeof (char) * (size + n));
       if (new_buf == NULL)
 	{
 	  return ER_FAILED;
@@ -92,7 +124,7 @@ vs_grow (varstring * vstr, int n)
        * null-terminated.
        */
       memcpy (new_buf, vstr->base, size);
-      free (vstr->base);
+      vs_rt_free (vstr->base);
 
       vstr->base = new_buf;
       vstr->limit = new_buf + size + n;
@@ -101,7 +133,7 @@ vs_grow (varstring * vstr, int n)
     }
   else
     {
-      char *new_buf = (char *) malloc (sizeof (char) * n);
+      char *new_buf = (char *) vs_rt_malloc (sizeof (char) * n);
 
       if (new_buf == NULL)
 	{
@@ -220,7 +252,7 @@ vs_new (varstring * vstr)
 {
   if (vstr == NULL)
     {
-      vstr = (varstring *) malloc (sizeof (varstring));
+      vstr = (varstring *) vs_rt_malloc (sizeof (varstring));
       if (vstr == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (varstring));
@@ -257,13 +289,13 @@ vs_free (varstring * vstr)
 
   if (vstr->base)
     {
-      free (vstr->base);
+      vs_rt_free (vstr->base);
       vstr->base = NULL;
     }
 
   if (vstr->heap_allocated)
     {
-      free (vstr);
+      vs_rt_free (vstr);
     }
 }
 

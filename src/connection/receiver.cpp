@@ -32,6 +32,7 @@
 #include <sys/eventfd.h>
 #include <sys/epoll.h>
 
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -98,7 +99,7 @@ namespace cubconn
     m_result.clear ();
     for (std::byte *ptr : m_allocated)
       {
-	delete[] ptr;
+	shmem_heap_free (ptr);
       }
     m_allocated.clear ();
 
@@ -183,6 +184,15 @@ namespace cubconn
     er_log_conn (ARG_FILE_LINE, "receiver->parse_packet: remains = %d.\n", m_received);
   }
 
+  /* The memory of a request that does not fit into the receive buffer. shared_memory_limit does not refuse the request of
+   * a client that has a transaction: without the memory the connection ends, and the transaction with it. The request is
+   * read, and net_server_request () refuses it with an error. The size that a stranger sends is not trusted so far. */
+  std::byte *receiver::allocate_request (size_t size)
+  {
+    return static_cast<std::byte *> (m_has_transaction ? shmem_heap_alloc_never_refused (SHMEM_ID_COMM_BUF, size)
+				     : shmem_heap_alloc_unlimited (SHMEM_ID_COMM_BUF, size));
+  }
+
   result receiver::parse_size_in_tmpsize (size_t consumption, size_t limit)
   {
     cubbase::span<std::byte> mem, buffer;
@@ -197,7 +207,7 @@ namespace cubconn
 	assert_release (false);
       }
 
-    ptr = new std::byte[SIZE_HEADER + m_size];
+    ptr = this->allocate_request (SIZE_HEADER + m_size);
     if (!ptr)
       {
 	return result::Error;
@@ -282,7 +292,7 @@ namespace cubconn
 
     if (SIZE_HEADER + m_size > m_bufsize)
       {
-	ptr = new std::byte[SIZE_HEADER + m_size];
+	ptr = this->allocate_request (SIZE_HEADER + m_size);
 	if (!ptr)
 	  {
 	    return result::Error;
@@ -438,17 +448,19 @@ namespace cubconn
     return this->to_result (bytes, errno);
   }
 
-  result receiver::drain (int fd, size_t limit)
+  result receiver::drain (int fd, bool has_transaction, size_t limit)
   {
-    return this->drain (fd, limit, m_stats);
+    return this->drain (fd, has_transaction, limit, m_stats);
   }
 
-  result receiver::drain (int fd, size_t limit, statistics::metrics<statistics::context> *stats)
+  result receiver::drain (int fd, bool has_transaction, size_t limit,
+			  statistics::metrics<statistics::context> *stats)
   {
     std::lock_guard<std::mutex> lock (m_mutex);
     result status;
     size_t consumption;
 
+    m_has_transaction = has_transaction;
     consumption = 0;
     m_result.clear ();
     while (true)
@@ -552,11 +564,11 @@ namespace cubconn
 	  }
 	m_allocated.erase (it);
 
-	delete[] (ptr - (SIZE_HEADER + SIZE_HEADER_PADDING));
+	shmem_heap_free (ptr - (SIZE_HEADER + SIZE_HEADER_PADDING));
       }
   }
 
-  std::vector<cubbase::span<std::byte>> *receiver::get_result ()
+  cubmem::vector<cubbase::span<std::byte>> *receiver::get_result ()
   {
     return &m_result;
   }

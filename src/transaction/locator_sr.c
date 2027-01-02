@@ -85,6 +85,9 @@
 #include "es_posix.h"
 #include <optional>
 
+#include "alloc_error.hpp"
+#include "memory_segment.h"
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -398,7 +401,7 @@ static int locator_copy_reused_oos_stub (THREAD_ENTRY * thread_p, const OID * cl
 static int locator_repl_publish_reused_oos (THREAD_ENTRY * thread_p, int attrid);
 /* *INDENT-OFF* */
 static int locator_repl_discard_lob_chains (THREAD_ENTRY * thread_p, const HFID * hfid,
-					    const std::vector<OOS_REPL_LOB_CHAIN> & chains);
+					    const cubmem::vector<OOS_REPL_LOB_CHAIN> & chains);
 static LOG_RCVINDEX locator_oos_repl_rcvindex (const cubthread::entry::oos_published_ref & ref, bool is_internal_lob);
 /* *INDENT-ON* */
 
@@ -442,7 +445,8 @@ locator_initialize (THREAD_ENTRY * thread_p)
   else
     {
       locator_Mht_classnames =
-	mht_create ("Memory hash Classname to OID", CLASSNAME_CACHE_SIZE, mht_1strhash, mht_compare_strings_are_equal);
+	mht_create_on_heap (shmem_heap_id_unlimited (SHMEM_ID_HEAP_CACHE), "Memory hash Classname to OID",
+			    CLASSNAME_CACHE_SIZE, mht_1strhash, mht_compare_strings_are_equal);
     }
 
   if (locator_Mht_classnames == NULL)
@@ -474,17 +478,17 @@ locator_initialize (THREAD_ENTRY * thread_p)
       assert (classname != NULL);
       assert (strlen (classname) < DB_MAX_IDENTIFIER_LENGTH);
 
-      entry = ((LOCATOR_CLASSNAME_ENTRY *) malloc (sizeof (*entry)));
+      entry = ((LOCATOR_CLASSNAME_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (*entry)));
       if (entry == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*entry));
 	  goto error;
 	}
 
-      entry->e_name = strdup ((char *) classname);
+      entry->e_name = shmem_strdup_unlimited (SHMEM_ID_HEAP_CACHE, (char *) classname);
       if (entry->e_name == NULL)
 	{
-	  free_and_init (entry);
+	  shmem_free_and_init (entry);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (strlen (classname) + 1));
 	  goto error;
 	}
@@ -500,8 +504,8 @@ locator_initialize (THREAD_ENTRY * thread_p)
 
       if (mht_put (locator_Mht_classnames, entry->e_name, entry) == NULL)
 	{
-	  free_and_init (entry->e_name);
-	  free_and_init (entry);
+	  shmem_free_and_init (entry->e_name);
+	  shmem_free_and_init (entry);
 	  goto error;
 	}
     }
@@ -693,7 +697,8 @@ start:
 		   * There is a possibility of returning to this top LSA
 		   * (savepoint). Save the action.. just in case
 		   */
-		  old_action = (LOCATOR_CLASSNAME_ACTION *) malloc (sizeof (*old_action));
+		  old_action =
+		    (LOCATOR_CLASSNAME_ACTION *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
 
 		  if (old_action == NULL)
 		    {
@@ -762,7 +767,7 @@ start:
     }
   else
     {
-      entry = (LOCATOR_CLASSNAME_ENTRY *) malloc (sizeof (*entry));
+      entry = (LOCATOR_CLASSNAME_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (*entry));
       if (entry == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*entry));
@@ -770,10 +775,10 @@ start:
 	  return LC_CLASSNAME_ERROR;
 	}
 
-      entry->e_name = strdup ((char *) classname);
+      entry->e_name = shmem_strdup_unlimited (SHMEM_ID_HEAP_CACHE, (char *) classname);
       if (entry->e_name == NULL)
 	{
-	  free_and_init (entry);
+	  shmem_free_and_init (entry);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (strlen (classname) + 1));
 	  csect_exit (thread_p, CSECT_LOCATOR_SR_CLASSNAME_TABLE);
 	  return LC_CLASSNAME_ERROR;
@@ -798,8 +803,8 @@ start:
 
       if (mht_put (locator_Mht_classnames, entry->e_name, entry) == NULL)
 	{
-	  free_and_init (entry->e_name);
-	  free_and_init (entry);
+	  shmem_free_and_init (entry->e_name);
+	  shmem_free_and_init (entry);
 	  csect_exit (thread_p, CSECT_LOCATOR_SR_CLASSNAME_TABLE);
 	  return LC_CLASSNAME_ERROR;
 	}
@@ -838,14 +843,14 @@ start:
 
 	      (void) mht_rem (locator_Mht_classnames, entry->e_name, NULL, NULL);
 
-	      free_and_init (entry->e_name);
-	      free_and_init (entry);
+	      shmem_free_and_init (entry->e_name);
+	      shmem_free_and_init (entry);
 	    }
 	  else
 	    {
 	      old_action = entry->e_current.prev;
 	      entry->e_current = *old_action;
-	      free_and_init (old_action);
+	      shmem_free_and_init (old_action);
 	    }
 
 	  csect_exit (thread_p, CSECT_LOCATOR_SR_CLASSNAME_TABLE);
@@ -1013,7 +1018,8 @@ start:
 	       * There is a possibility of returning to this top LSA (savepoint).
 	       * Save the action.. just in case
 	       */
-	      old_action = (LOCATOR_CLASSNAME_ACTION *) malloc (sizeof (*old_action));
+	      old_action =
+		(LOCATOR_CLASSNAME_ACTION *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
 	      if (old_action == NULL)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*old_action));
@@ -1393,7 +1399,7 @@ locator_permoid_class_name (THREAD_ENTRY * thread_p, const char *classname, cons
 	   * There is a possibility of returning to this top LSA (savepoint).
 	   * Save the action.. just in case
 	   */
-	  old_action = (LOCATOR_CLASSNAME_ACTION *) malloc (sizeof (*old_action));
+	  old_action = (LOCATOR_CLASSNAME_ACTION *) shmem_alloc_unlimited (SHMEM_ID_HEAP_CACHE, sizeof (*old_action));
 	  if (old_action == NULL)
 	    {
 	      error_code = ER_OUT_OF_VIRTUAL_MEMORY;
@@ -1573,7 +1579,7 @@ locator_drop_class_name_entry (THREAD_ENTRY * thread_p, const char *classname, L
 	    {
 	      old_action = entry->e_current.prev;
 	      entry->e_current.prev = old_action->prev;
-	      free_and_init (old_action);
+	      shmem_free_and_init (old_action);
 	    }
 	  assert (entry->e_current.prev == NULL);
 
@@ -1614,7 +1620,7 @@ locator_drop_class_name_entry (THREAD_ENTRY * thread_p, const char *classname, L
 
 	      old_action = entry->e_current.prev;
 	      entry->e_current = *old_action;
-	      free_and_init (old_action);
+	      shmem_free_and_init (old_action);
 	    }
 
 	  if (savep_lsa == NULL	/* is rollback */
@@ -1759,13 +1765,13 @@ locator_force_drop_class_name_entry (const void *name, void *ent, void *args)
     {
       old_action = entry->e_current.prev;
       entry->e_current = *old_action;
-      free_and_init (old_action);
+      shmem_free_and_init (old_action);
     }
 
   (void) mht_rem (locator_Mht_classnames, name, NULL, NULL);
 
-  free_and_init (entry->e_name);
-  free_and_init (entry);
+  shmem_free_and_init (entry->e_name);
+  shmem_free_and_init (entry);
 
   (void) catcls_remove_entry (thread_p, &class_oid);
 
@@ -2081,7 +2087,7 @@ locator_check_class_on_heap (const void *name, void *ent, void *args)
       er_set (ER_FATAL_ERROR_SEVERITY, ARG_FILE_LINE, ER_LC_INCONSISTENT_CLASSNAME_TYPE1, 5, class_oid->volid,
 	      class_oid->pageid, class_oid->slotid, classname, heap_classname);
       *isvalid = DISK_INVALID;
-      free_and_init (heap_classname);
+      shmem_free_and_init (heap_classname);
     }
 
 error:
@@ -4017,7 +4023,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
       goto error;
     }
 
-  stack = (int *) malloc (sizeof (*stack) * max_stack);
+  stack = (int *) db_private_alloc (thread_p, sizeof (*stack) * max_stack);
   if (stack == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*stack) * max_stack);
@@ -4025,7 +4031,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
     }
 
   /* Use a hash table to speed up lockset verification when looking for cycles in the graph */
-  lc_ht_permoids = mht_create ("Memory hash lc_allrefs", LOCATOR_GUESS_HT_SIZE, oid_hash, oid_compare_equals);
+  lc_ht_permoids = mht_create_private ("Memory hash lc_allrefs", LOCATOR_GUESS_HT_SIZE, oid_hash, oid_compare_equals);
   if (lc_ht_permoids == NULL)
     {
       goto error;
@@ -4181,6 +4187,12 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
       number =
 	heap_get_referenced_by (thread_p, &class_oid, &lockset->objects[ref_num].oid, &peek_recdes, &oid_list_size,
 				&oid_list);
+      if (number < 0 && quit_on_errors && er_errid () == ER_OUT_OF_VIRTUAL_MEMORY)
+	{
+	  /* a large list can be refused at shared_memory_limit: without it the client would miss objects unseen */
+	  (void) heap_scancache_end (thread_p, &scan_cache);
+	  goto error;
+	}
       if (number <= 0)
 	{
 	  continue;
@@ -4228,20 +4240,13 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
 	       */
 	      if (stack_actual_size >= max_stack)
 		{
-		  /* Expand the stack */
-		  if (number > LOCATOR_GUESS_NUM_NESTED_REFERENCES)
-		    {
-		      max_stack += number;
-		    }
-		  else
-		    {
-		      max_stack += LOCATOR_GUESS_NUM_NESTED_REFERENCES;
-		    }
-		  new_ptr = realloc (stack, sizeof (*stack) * max_stack);
+		  /* Expand the stack. The loop can go on after a refusal: max_stack is what the stack really has */
+		  const int new_max_stack = max_stack + MAX (number, LOCATOR_GUESS_NUM_NESTED_REFERENCES);
+		  new_ptr = db_private_realloc (thread_p, stack, sizeof (*stack) * new_max_stack);
 		  if (new_ptr == NULL)
 		    {
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
-			      sizeof (*stack) * max_stack);
+			      sizeof (*stack) * new_max_stack);
 		      if (quit_on_errors == false)
 			{
 			  break;
@@ -4250,19 +4255,13 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
 		      goto error;
 		    }
 		  stack = (int *) new_ptr;
+		  max_stack = new_max_stack;
 		}
 
 	      if ((lockset->num_reqobjs + 1) > max_refs)
 		{
-		  if (number > LOCATOR_GUESS_NUM_NESTED_REFERENCES)
-		    {
-		      max_refs += number;
-		    }
-		  else
-		    {
-		      max_refs += LOCATOR_GUESS_NUM_NESTED_REFERENCES;
-		    }
-		  new_ptr = locator_reallocate_lockset (lockset, max_refs);
+		  const int new_max_refs = max_refs + MAX (number, LOCATOR_GUESS_NUM_NESTED_REFERENCES);
+		  new_ptr = locator_reallocate_lockset (lockset, new_max_refs);
 		  if (new_ptr == NULL)
 		    {
 		      if (quit_on_errors == false)
@@ -4273,6 +4272,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
 		      goto error;
 		    }
 		  lockset = (LC_LOCKSET *) new_ptr;
+		  max_refs = new_max_refs;
 		  /* Find the new locations since the structure was reallocated */
 		  reqobjs = lockset->objects + lockset->num_reqobjs;
 		  reqclasses = lockset->classes + lockset->num_classes_of_reqobjs;
@@ -4322,9 +4322,9 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
   /* Cleanup */
   if (oid_list != NULL)
     {
-      free_and_init (oid_list);
+      shmem_free_and_init (oid_list);
     }
-  free_and_init (stack);
+  db_private_free_and_init (thread_p, stack);
   (void) heap_scancache_end (thread_p, &scan_cache);
   db_destroy_ostk_heap (heap_id);
   mht_destroy (lc_ht_permoids);
@@ -4367,7 +4367,7 @@ locator_all_reference_lockset (THREAD_ENTRY * thread_p, OID * oid, int prune_lev
 error:
   if (oid_list != NULL)
     {
-      free_and_init (oid_list);
+      shmem_free_and_init (oid_list);
     }
   if (lc_ht_permoids != NULL)
     {
@@ -4376,7 +4376,7 @@ error:
     }
   if (stack != NULL)
     {
-      free_and_init (stack);
+      db_private_free_and_init (thread_p, stack);
     }
   if (lockset != NULL)
     {
@@ -8140,7 +8140,10 @@ locator_delete_moved_internal_lob_intermediates (THREAD_ENTRY * thread_p, const 
 						 const OID * oid, const RECDES * new_recdes,
 						 HEAP_SCANCACHE * scan_cache, bool is_prepared)
 {
-  HEAP_OOS_REFERENCE_VECTOR new_refs, old_refs;
+  const cubmem::heap_id ref_heap_id =
+    cubmem::req_heap_id (thread_p != NULL ? thread_p->private_heap_id : (HL_HEAPID) 0, SHMEM_ID_OOS_BESTSPACE);
+  HEAP_OOS_REFERENCE_VECTOR new_refs (ref_heap_id);
+  HEAP_OOS_REFERENCE_VECTOR old_refs (ref_heap_id);
   RECDES old_recdes = RECDES_INITIALIZER;
   HEAP_SCANCACHE local_cache;
   bool local_cache_started = false;
@@ -8257,7 +8260,7 @@ locator_delete_moved_internal_lob_intermediates (THREAD_ENTRY * thread_p, const 
 	    }
 	  /* at commit, as the LOB branch: a rollback must not re-insert into a slot another chain reused */
 	  error_code = oos_log_reclaim_intent (thread_p, oos_vfid, oid_Null_oid, 0, "partition move",
-					       std::vector < oos_chain_ref > (1, ref->ref));
+					       cubbase::span < const oos_chain_ref > (&ref->ref, 1));
 	  if (error_code != NO_ERROR)
 	    {
 	      goto end;
@@ -9095,7 +9098,7 @@ error:
 
   if (old_classname != NULL && old_classname != classname)
     {
-      free_and_init (old_classname);
+      shmem_free_and_init (old_classname);
     }
 
   if (cache_attr_copyarea != NULL)
@@ -10574,7 +10577,7 @@ locator_repl_report_mismatch (THREAD_ENTRY * thread_p, const char *what, const O
     }
   if (class_name != NULL)
     {
-      free_and_init (class_name);
+      shmem_free_and_init (class_name);
     }
 
   return error;
@@ -10637,7 +10640,7 @@ invalid:
 /* *INDENT-OFF* */
 static int
 locator_repl_discard_lob_chains (THREAD_ENTRY * thread_p, const HFID * hfid,
-				 const std::vector<OOS_REPL_LOB_CHAIN> & chains)
+				 const cubmem::vector<OOS_REPL_LOB_CHAIN> & chains)
 {
   VFID lob_vfid = VFID_INITIALIZER;
 
@@ -10708,7 +10711,7 @@ xlocator_repl_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, LC_COPYA
   LOG_TDES *repl_tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   HFID row_hfid = HFID_INITIALIZER;
   /* *INDENT-OFF* */
-  std::vector<OOS_REPL_LOB_CHAIN> row_lob_chains;
+  cubmem::vector<OOS_REPL_LOB_CHAIN> row_lob_chains (cubmem::req_heap_id (SHMEM_ID_OOS_BESTSPACE));
   /* *INDENT-ON* */
 
   thread_p->clear_oos_tracking ();
@@ -11138,7 +11141,7 @@ xlocator_force (THREAD_ENTRY * thread_p, LC_COPYAREA * force_area, int num_ignor
   int force_count;
   LOG_LSA lsa, oneobj_lsa;
   int error_code = NO_ERROR;
-  HEAP_OOS_REFERENCE_VECTOR orphan_refs;	/* chains of a refused client record, deleted after the abort */
+  HEAP_OOS_REFERENCE_VECTOR orphan_refs (cubmem::req_heap_id (thread_p != NULL ? thread_p->private_heap_id : (HL_HEAPID) 0, SHMEM_ID_OOS_BESTSPACE));	/* chains of a refused client record, deleted after the abort */
   OID orphan_class_oid = OID_INITIALIZER;
   int pruning_type = 0;
   int has_index;
@@ -11514,13 +11517,28 @@ locator_allocate_copy_area_by_attr_info (THREAD_ENTRY * thread_p, HEAP_CACHE_ATT
 
       copyarea_length = DB_ALIGN ((int) allocated_size, DB_PAGESIZE);
       copyarea = locator_allocate_copy_area_by_length (copyarea_length);
+      if (copyarea != NULL)
+	{
+	  std::memcpy (copyarea->mem, allocated_data, build_record.get_size ());
+	}
+
+#if defined (SERVER_MODE)
+      {
+	cubmem::block tmp_blk
+	{
+	allocated_size, allocated_data};
+	cubmem::CSTYLE_BLOCK_ALLOCATOR.m_dealloc_f (tmp_blk);
+      }
+#else
+      free (allocated_data);	// c-style allocator was used
+#endif
       if (copyarea == NULL)
 	{
+	  /* the area of the first try is gone */
+	  new_recdes->data = NULL;
+	  new_recdes->area_size = 0;
 	  return NULL;
 	}
-      std::memcpy (copyarea->mem, allocated_data, build_record.get_size ());
-
-      free (allocated_data);	// c-style allocator was used
     }
 
   *new_recdes = build_record.get_recdes ();
@@ -11975,7 +11993,7 @@ locator_wset_trace_key_source (THREAD_ENTRY * thread_p, LOG_TDES * tdes, const c
 			 key_class_oid, key_index_vfid);
   if (table_name != NULL)
     {
-      free_and_init (table_name);
+      shmem_free_and_init (table_name);
     }
 }
 
@@ -12787,7 +12805,7 @@ error:
 #if defined(ENABLE_SYSTEMTAP)
   if (classname != NULL && classname_was_alloced)
     {
-      free_and_init (classname);
+      shmem_free_and_init (classname);
     }
 #endif /* ENABLE_SYSTEMTAP */
 
@@ -12929,8 +12947,8 @@ locator_eval_filter_predicate (THREAD_ENTRY * thread_p, BTID * btid, OR_PREDICAT
 	  goto end;
 	}
 
-      /* use global heap for memory allocation */
-      old_pri_heap_id = db_change_private_heap (thread_p, 0);
+      /* use filter-predicate cache shared heap for memory allocation */
+      old_pri_heap_id = db_change_private_heap (thread_p, shmem_heap_id_unlimited (SHMEM_ID_FPCACHE_META));
       results[i] = (*filter_eval_func) (thread_p, pred_filter->pred, NULL, inst_oids[i]);
       if (results[i] == V_ERROR)
 	{
@@ -12948,7 +12966,7 @@ end:
     {
       heap_attrinfo_end (thread_p, pred_filter->cache_pred);
       /* Except for db_value regu variable, all regu variables from pred expression are cleared. */
-      old_pri_heap_id = db_change_private_heap (thread_p, 0);
+      old_pri_heap_id = db_change_private_heap (thread_p, shmem_heap_id_unlimited (SHMEM_ID_FPCACHE_META));
       qexec_clear_pred_context (thread_p, pred_filter, false);
       (void) db_change_private_heap (thread_p, old_pri_heap_id);
     }
@@ -13609,9 +13627,10 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 /* *INDENT-OFF* */
               /* Child record preparation and replication own separate publication state. Swap the whole queue
                * so its consumed-head position remains paired with the suspended parent's OOS references. */
-              decltype (thread_p->oos_oids) preserved_oos_oids;
-              decltype (thread_p->oos_attrids) preserved_oos_attrids;
-              decltype (thread_p->oos_is_internal_lob) preserved_oos_is_internal_lob;
+              decltype (thread_p->oos_oids) preserved_oos_oids (thread_p->oos_oids.get_heap_id ());
+              decltype (thread_p->oos_attrids) preserved_oos_attrids (thread_p->oos_attrids.get_heap_id ());
+              decltype (thread_p->oos_is_internal_lob) preserved_oos_is_internal_lob (
+                  thread_p->oos_is_internal_lob.get_heap_id ());
               LOG_LSA_QUEUE preserved_oos_insert_lsa_queue;
               preserved_oos_oids.swap (thread_p->oos_oids);
               preserved_oos_attrids.swap (thread_p->oos_attrids);
@@ -13701,7 +13720,7 @@ locator_update_index (THREAD_ENTRY * thread_p, RECDES * new_recdes, RECDES * old
 #if defined(ENABLE_SYSTEMTAP)
   if (classname != NULL)
     {
-      free_and_init (classname);
+      shmem_free_and_init (classname);
     }
 #endif /* ENABLE_SYSTEMTAP */
 
@@ -13750,7 +13769,7 @@ error:
     }
   if (classname != NULL)
     {
-      free_and_init (classname);
+      shmem_free_and_init (classname);
     }
 #endif /* ENABLE_SYSTEMTAP */
 
@@ -13788,7 +13807,7 @@ xlocator_remove_class_from_index (THREAD_ENTRY * thread_p, OID * class_oid, BTID
   char buf[DBVAL_BUFSIZE + MAX_ALIGNMENT], *aligned_buf;
   int error_code = NO_ERROR;
   OR_INDEX *index = NULL;
-  DB_LOGICAL ev_res;
+  DB_LOGICAL ev_res = V_UNKNOWN;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
 
   if (class_oid != NULL && !OID_IS_ROOTOID (class_oid))
@@ -13807,7 +13826,7 @@ xlocator_remove_class_from_index (THREAD_ENTRY * thread_p, OID * class_oid, BTID
 
   /* allocate memory space for copying an instance image. */
   copy_rec.area_size = DB_PAGESIZE;
-  copy_rec.data = (char *) malloc (copy_rec.area_size);
+  copy_rec.data = (char *) db_private_alloc (thread_p, copy_rec.area_size);
   if (copy_rec.data == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (copy_rec.area_size));
@@ -13818,7 +13837,7 @@ xlocator_remove_class_from_index (THREAD_ENTRY * thread_p, OID * class_oid, BTID
   error_code = heap_scancache_start (thread_p, &scan_cache, hfid, class_oid, false, mvcc_snapshot);
   if (error_code != NO_ERROR)
     {
-      free_and_init (copy_rec.data);
+      db_private_free_and_init (thread_p, copy_rec.data);
       return error_code;
     }
 
@@ -13831,7 +13850,7 @@ xlocator_remove_class_from_index (THREAD_ENTRY * thread_p, OID * class_oid, BTID
   if (num_found < 1)
     {
       (void) heap_scancache_end (thread_p, &scan_cache);
-      free_and_init (copy_rec.data);
+      db_private_free_and_init (thread_p, copy_rec.data);
       return ER_FAILED;
     }
 
@@ -13865,7 +13884,7 @@ xlocator_remove_class_from_index (THREAD_ENTRY * thread_p, OID * class_oid, BTID
 	      break;
 	    }
 
-	  new_area = (char *) realloc (copy_rec.data, -(copy_rec.length));
+	  new_area = (char *) db_private_realloc (thread_p, copy_rec.data, -(copy_rec.length));
 	  if (new_area == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) (-(copy_rec.length)));
@@ -13972,7 +13991,7 @@ xlocator_remove_class_from_index (THREAD_ENTRY * thread_p, OID * class_oid, BTID
 end:
   if (copy_rec.data != NULL)
     {
-      free_and_init (copy_rec.data);
+      db_private_free_and_init (thread_p, copy_rec.data);
     }
 
   if (dbvalue_ptr == &dbvalue)
@@ -14238,7 +14257,7 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
   KEY_VAL_RANGE key_val_range;
   int index_id;
   OR_INDEX *index = NULL;
-  DB_LOGICAL ev_res;
+  DB_LOGICAL ev_res = V_UNKNOWN;
   OR_CLASSREP *classrepr = NULL;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
   BTID btid_info;
@@ -14416,7 +14435,7 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 
 		      if (classname)
 			{
-			  free_and_init (classname);
+			  shmem_free_and_init (classname);
 			}
 
 		      if (isallvalid != DISK_INVALID)
@@ -14467,7 +14486,7 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 
   isid.oid_list = &oid_list;
   isid.oid_list->oid_cnt = 0;
-  isid.oid_list->oidp = (OID *) malloc (ISCAN_OID_BUFFER_CAPACITY);
+  isid.oid_list->oidp = (OID *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, ISCAN_OID_BUFFER_CAPACITY);
   if (isid.oid_list->oidp == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) ISCAN_OID_BUFFER_SIZE);
@@ -14564,7 +14583,7 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 
 		  if (classname)
 		    {
-		      free_and_init (classname);
+		      shmem_free_and_init (classname);
 		    }
 
 		  isallvalid = DISK_INVALID;
@@ -14607,7 +14626,7 @@ locator_check_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, HFID * hfid, 
 
       if (classname)
 	{
-	  free_and_init (classname);
+	  shmem_free_and_init (classname);
 	}
 
       isallvalid = DISK_INVALID;
@@ -14630,7 +14649,7 @@ end:
 
   if (isid.oid_list != NULL && isid.oid_list->oidp != NULL)
     {
-      free_and_init (isid.oid_list->oidp);
+      shmem_free_and_init (isid.oid_list->oidp);
     }
 
   /* free index key copy_buf */
@@ -14705,7 +14724,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
   char *classname = NULL;
   KEY_VAL_RANGE key_val_range;
   OR_INDEX *index;
-  DB_LOGICAL ev_res;
+  DB_LOGICAL ev_res = V_UNKNOWN;
   int partition_local_index = 0;
   MVCC_SNAPSHOT *mvcc_snapshot = NULL;
 #if defined(SERVER_MODE)
@@ -14739,12 +14758,12 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
     {
       if (class_oids != NULL)
 	{
-	  free_and_init (class_oids);
+	  shmem_free_and_init (class_oids);
 	}
 
       if (hfids != NULL)
 	{
-	  free_and_init (hfids);
+	  shmem_free_and_init (hfids);
 	}
 
       goto error;
@@ -14754,7 +14773,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
    * Step 1) Check if all instances of all the heaps are in the unique btree.
    */
 
-  scan_cache = (HEAP_SCANCACHE *) malloc (num_classes * sizeof (HEAP_SCANCACHE));
+  scan_cache = (HEAP_SCANCACHE *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, num_classes * sizeof (HEAP_SCANCACHE));
   if (scan_cache == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, num_classes * sizeof (HEAP_SCANCACHE));
@@ -14902,7 +14921,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 
 			  if (classname)
 			    {
-			      free_and_init (classname);
+			      shmem_free_and_init (classname);
 			    }
 
 			  if (isallvalid != DISK_INVALID)
@@ -14953,7 +14972,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 
   isid.oid_list = &oid_list;
   isid.oid_list->oid_cnt = 0;
-  isid.oid_list->oidp = (OID *) malloc (ISCAN_OID_BUFFER_CAPACITY);
+  isid.oid_list->oidp = (OID *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, ISCAN_OID_BUFFER_CAPACITY);
   if (isid.oid_list->oidp == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) ISCAN_OID_BUFFER_SIZE);
@@ -15046,7 +15065,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 
 		  if (classname)
 		    {
-		      free_and_init (classname);
+		      shmem_free_and_init (classname);
 		    }
 
 		  isallvalid = DISK_INVALID;
@@ -15093,7 +15112,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 
 		  if (classname)
 		    {
-		      free_and_init (classname);
+		      shmem_free_and_init (classname);
 		    }
 		  isallvalid = DISK_INVALID;
 		}
@@ -15102,7 +15121,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
     }
   while (!BTREE_END_OF_SCAN (&bt_scan));
 
-  free_and_init (isid.oid_list->oidp);
+  shmem_free_and_init (isid.oid_list->oidp);
   /* free index key copy_buf */
   if (isid.copy_buf)
     {
@@ -15149,7 +15168,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 
       if (classname)
 	{
-	  free_and_init (classname);
+	  shmem_free_and_init (classname);
 	}
 
       isallvalid = DISK_INVALID;
@@ -15174,7 +15193,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 
       if (classname)
 	{
-	  free_and_init (classname);
+	  shmem_free_and_init (classname);
 	}
 
       isallvalid = DISK_INVALID;
@@ -15198,7 +15217,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 
       if (classname)
 	{
-	  free_and_init (classname);
+	  shmem_free_and_init (classname);
 	}
       isallvalid = DISK_INVALID;
     }
@@ -15222,7 +15241,7 @@ locator_check_unique_btree_entries (THREAD_ENTRY * thread_p, BTID * btid, OID * 
 
       if (classname)
 	{
-	  free_and_init (classname);
+	  shmem_free_and_init (classname);
 	}
 
       isallvalid = DISK_INVALID;
@@ -15249,11 +15268,11 @@ end:
 
   if (scan_cache)
     {
-      free_and_init (scan_cache);
+      shmem_free_and_init (scan_cache);
     }
 
-  free_and_init (class_oids);
-  free_and_init (hfids);
+  shmem_free_and_init (class_oids);
+  shmem_free_and_init (hfids);
 
   return isallvalid;
 
@@ -15261,7 +15280,7 @@ error:
 
   if (isid.oid_list != NULL && isid.oid_list->oidp != NULL)
     {
-      free_and_init (isid.oid_list->oidp);
+      shmem_free_and_init (isid.oid_list->oidp);
     }
 
   /* free index key copy_buf */
@@ -15272,12 +15291,12 @@ error:
 
   if (class_oids)
     {
-      free_and_init (class_oids);
+      shmem_free_and_init (class_oids);
     }
 
   if (hfids)
     {
-      free_and_init (hfids);
+      shmem_free_and_init (hfids);
     }
 
   if (attrinfo_inited)
@@ -15292,7 +15311,7 @@ error:
 
   if (scan_cache)
     {
-      free_and_init (scan_cache);
+      shmem_free_and_init (scan_cache);
     }
 
   if (bt_checkscan_inited)
@@ -15356,7 +15375,7 @@ locator_check_class (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * peek, HF
 	  break;
 	}
 
-      attrids = (ATTR_ID *) malloc (n_attrs * sizeof (ATTR_ID));
+      attrids = (ATTR_ID *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, n_attrs * sizeof (ATTR_ID));
       if (attrids == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, n_attrs * sizeof (ATTR_ID));
@@ -15366,15 +15385,15 @@ locator_check_class (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * peek, HF
 
       if (heap_indexinfo_get_attrids (i, &attr_info, attrids) != NO_ERROR)
 	{
-	  free_and_init (attrids);
+	  shmem_free_and_init (attrids);
 	  isvalid = DISK_ERROR;
 	  break;
 	}
 
-      attrs_prefix_length = (int *) malloc (n_attrs * sizeof (int));
+      attrs_prefix_length = (int *) shmem_alloc_unlimited (SHMEM_ID_SCAN_OID_POOL, n_attrs * sizeof (int));
       if (attrs_prefix_length == NULL)
 	{
-	  free_and_init (attrids);
+	  shmem_free_and_init (attrids);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, n_attrs * sizeof (int));
 	  isvalid = DISK_ERROR;
 	  break;
@@ -15382,16 +15401,16 @@ locator_check_class (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * peek, HF
 
       if (heap_indexinfo_get_attrs_prefix_length (i, &attr_info, attrs_prefix_length, n_attrs) != NO_ERROR)
 	{
-	  free_and_init (attrids);
-	  free_and_init (attrs_prefix_length);
+	  shmem_free_and_init (attrids);
+	  shmem_free_and_init (attrs_prefix_length);
 	  isvalid = DISK_ERROR;
 	  break;
 	}
 
       if (heap_get_indexinfo_of_btid (thread_p, class_oid, btid, NULL, NULL, NULL, NULL, &btname, NULL) != NO_ERROR)
 	{
-	  free_and_init (attrids);
-	  free_and_init (attrs_prefix_length);
+	  shmem_free_and_init (attrids);
+	  shmem_free_and_init (attrs_prefix_length);
 	  isvalid = DISK_ERROR;
 	  break;
 	}
@@ -15411,14 +15430,14 @@ locator_check_class (THREAD_ENTRY * thread_p, OID * class_oid, RECDES * peek, HF
 	  isvalid = DISK_ERROR;
 	}
 
-      free_and_init (attrids);
+      shmem_free_and_init (attrids);
       if (attrs_prefix_length)
 	{
-	  free_and_init (attrs_prefix_length);
+	  shmem_free_and_init (attrs_prefix_length);
 	}
       if (btname)
 	{
-	  free_and_init (btname);
+	  shmem_free_and_init (btname);
 	}
     }
 
@@ -15689,14 +15708,14 @@ locator_guess_sub_classes (THREAD_ENTRY * thread_p, LC_LOCKHINT ** lockhint_subc
     }
   max_oid_list = max_stack;
 
-  stack = (int *) malloc (sizeof (*stack) * max_stack);
+  stack = (int *) db_private_alloc (thread_p, sizeof (*stack) * max_stack);
   if (stack == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*stack) * max_stack);
       error_code = ER_OUT_OF_VIRTUAL_MEMORY;
       goto error;
     }
-  oid_list = (OID *) malloc (sizeof (*oid_list) * max_oid_list);
+  oid_list = (OID *) shmem_alloc_unlimited (SHMEM_ID_CATALOG_REPR, sizeof (*oid_list) * max_oid_list);
   if (oid_list == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (*oid_list) * max_oid_list);
@@ -15862,7 +15881,7 @@ locator_guess_sub_classes (THREAD_ENTRY * thread_p, LC_LOCKHINT ** lockhint_subc
 		    {
 		      /* Expand the stack by two */
 		      max_stack = max_stack * 2;
-		      new_ptr = realloc (stack, sizeof (*stack) * max_stack);
+		      new_ptr = db_private_realloc (thread_p, stack, sizeof (*stack) * max_stack);
 		      if (new_ptr == NULL)
 			{
 			  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -15956,8 +15975,8 @@ locator_guess_sub_classes (THREAD_ENTRY * thread_p, LC_LOCKHINT ** lockhint_subc
 	}
     }
 
-  free_and_init (stack);
-  free_and_init (oid_list);
+  db_private_free_and_init (thread_p, stack);
+  shmem_free_and_init (oid_list);
   error_code = heap_scancache_end (thread_p, &scan_cache);
   if (error_code != NO_ERROR)
     {
@@ -15979,11 +15998,11 @@ error:
 
   if (stack)
     {
-      free_and_init (stack);
+      db_private_free_and_init (thread_p, stack);
     }
   if (oid_list)
     {
-      free_and_init (oid_list);
+      shmem_free_and_init (oid_list);
     }
   (void) heap_scancache_end (thread_p, &scan_cache);
 
@@ -19425,7 +19444,8 @@ locator_bulk_use_page_logging (THREAD_ENTRY * thread_p, OID * class_oid)
 // *INDENT-OFF*
 int
 locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid,
-			    std::vector<heap_pending_record> &recdes, int has_index, int op_type,
+			    cubmem::vector<heap_pending_record> &recdes,
+			    int has_index, int op_type,
 			    HEAP_SCANCACHE * scan_cache, int *force_count, int pruning_type, PRUNING_CONTEXT * pcontext,
 			    FUNC_PRED_UNPACK_INFO * func_preds, UPDATE_INPLACE_STYLE force_in_place, bool dont_check_fk)
 {
@@ -19434,8 +19454,8 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
   size_t accumulated_records_size = 0;
   size_t heap_max_page_size;
   OID dummy_oid;
-  std::vector<RECDES> recdes_array;
-  std::vector<VPID> heap_pages_array;
+  cubmem::vector<RECDES> recdes_array (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
+  HEAP_VPID_VECTOR heap_pages_array (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
   RECDES local_record;
   bool has_BU_lock = lock_has_lock_on_object (class_oid, oid_Root_class_oid, BU_LOCK);
   int force_flags = ((has_BU_lock ? LC_FORCE_FLAG_HAS_BU_LOCK : LC_FORCE_FLAG_NONE)
@@ -19457,37 +19477,130 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
     {
       pgbuf_ordered_unfix_and_init (thread_p, scan_cache->page_watcher.pgptr, &scan_cache->page_watcher);
     }
-  /* OOS lookup fixes the heap header; finish it before latching a bulk data page. */
-  for (auto &row : recdes)
-    {
-      RECDES pending = row.get_recdes ();
-      error_code = heap_oos_finalize_record (thread_p, class_oid, &pending, &row);
-      if (error_code != NO_ERROR)
-        {
-          return error_code;
-        }
-      row.record ().set_type (pending.type);
-    }
-  /* The OOS values of every row are logged before the first row's heap record and its supplemental record, so the
-   * supplemental log of a row must not point cdc back at them (LOG_SUPPLEMENT_OOS_REF): it copies them instead. */
-  for (cubthread::entry::oos_published_ref &published : thread_p->oos_oids)
-    {
-      LSA_SET_NULL (&published.log_lsa);
-    }
 
-  // Take into account the unfill factor of the heap file.
-  heap_max_page_size = heap_nonheader_page_capacity () * (1.0f - prm_get_float_value (PRM_ID_HF_UNFILL_FACTOR));
-
-  for (size_t i = 0; i < recdes.size (); i++)
+  PGBUF_WATCHER home_hint_p;
+  PGBUF_INIT_WATCHER (&home_hint_p, PGBUF_ORDERED_HEAP_NORMAL, hfid);
+  try
     {
-      local_record = recdes[i].get_recdes ();
-      // Loop until we insert all records.
+      /* OOS lookup fixes the heap header; finish it before latching a bulk data page. */
+      for (auto &row : recdes)
+	{
+	  RECDES pending = row.get_recdes ();
+	  error_code = heap_oos_finalize_record (thread_p, class_oid, &pending, &row);
+	  if (error_code != NO_ERROR)
+	    {
+	      return error_code;
+	    }
+	  row.record ().set_type (pending.type);
+	}
+      /* The OOS values of every row are logged before the first row's heap record and its supplemental record, so the
+       * supplemental log of a row must not point cdc back at them (LOG_SUPPLEMENT_OOS_REF): it copies them instead. */
+      for (cubthread::entry::oos_published_ref &published : thread_p->oos_oids)
+	{
+	  LSA_SET_NULL (&published.log_lsa);
+	}
 
-      if (heap_is_big_length (local_record.length))
+      // Take into account the unfill factor of the heap file.
+      heap_max_page_size = heap_nonheader_page_capacity () * (1.0f - prm_get_float_value (PRM_ID_HF_UNFILL_FACTOR));
+
+      for (size_t i = 0; i < recdes.size (); i++)
+	{
+	  local_record = recdes[i].get_recdes ();
+	  // Loop until we insert all records.
+
+	  if (heap_is_big_length (local_record.length))
+	    {
+	      scan_cache->cache_last_fix_page = false;
+	      // We insert other records normally.
+	      error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &local_record, has_index,
+						 op_type, scan_cache, force_count, pruning_type, pcontext, func_preds,
+						 force_in_place, NULL, force_flags);
+	      if (error_code != NO_ERROR)
+		{
+		  ASSERT_ERROR ();
+		  return error_code;
+		}
+	    }
+	  else
+	    {
+	      // get records until we fit the size of a page.
+	      if ((DB_ALIGN (local_record.length, HEAP_MAX_ALIGN) + record_overhead + accumulated_records_size)
+		  >= heap_max_page_size)
+		{
+		  VPID new_page_vpid;
+
+		  VPID_SET_NULL (&new_page_vpid);
+		  scan_cache->cache_last_fix_page = true;
+
+		  // First alloc a new empty heap page.
+		  error_code = heap_alloc_new_page (thread_p, hfid, *class_oid, &home_hint_p, &new_page_vpid);
+		  if (error_code != NO_ERROR)
+		    {
+		      ASSERT_ERROR ();
+		      return error_code;
+		    }
+
+		  for (size_t j = 0; j < recdes_array.size (); j++)
+		    {
+		      error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &recdes_array[j],
+							 has_index, op_type, scan_cache, force_count, pruning_type,
+							 pcontext, func_preds, force_in_place, &home_hint_p,
+							 force_flags | (use_page_logging ? LC_FORCE_FLAG_BULK_LOGGING
+									: LC_FORCE_FLAG_NONE));
+		      if (error_code != NO_ERROR)
+			{
+			  ASSERT_ERROR ();
+
+			  if (home_hint_p.pgptr)
+			    {
+			      pgbuf_ordered_unfix_and_init (thread_p, home_hint_p.pgptr, &home_hint_p);
+			    }
+
+			  if (scan_cache->page_watcher.pgptr)
+			    {
+			      pgbuf_ordered_unfix_and_init (thread_p, scan_cache->page_watcher.pgptr,
+							    &scan_cache->page_watcher);
+			    }
+
+			  assert (!pgbuf_is_page_fixed_by_thread (thread_p, &new_page_vpid));
+
+			  return error_code;
+			}
+
+		      pgbuf_replace_watcher (thread_p, &scan_cache->page_watcher, &home_hint_p);
+		    }
+
+		  if (use_page_logging)
+		    {
+		      // Now log the whole page. The rows themselves were not logged.
+		      pgbuf_log_redo_new_page (thread_p, home_hint_p.pgptr, DB_PAGESIZE, PAGE_HEAP);
+		    }
+
+		  // Unfix the page before heap_pages_array.push_back () can throw std::bad_alloc.
+		  pgbuf_ordered_unfix_and_init (thread_p, home_hint_p.pgptr, &home_hint_p);
+		  assert (!pgbuf_is_page_fixed_by_thread (thread_p, &new_page_vpid));
+
+		  // Add the new VPID to the VPID array.
+		  assert (!VPID_ISNULL (&new_page_vpid));
+		  heap_pages_array.push_back (new_page_vpid);
+
+		  // Clear the recdes array.
+		  recdes_array.clear ();
+		  accumulated_records_size = 0;
+		}
+
+	      // Add this record to the recdes array and increase the accumulated size.
+	      recdes_array.push_back (local_record);
+	      accumulated_records_size += DB_ALIGN (local_record.length, HEAP_MAX_ALIGN);
+	      accumulated_records_size += record_overhead;	// Add the slot overhead for the record.
+	    }
+	}
+
+      // We must check if we have records which did not fill an entire page.
+      for (size_t i = 0; i < recdes_array.size (); i++)
 	{
 	  scan_cache->cache_last_fix_page = false;
-	  // We insert other records normally.
-	  error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &local_record, has_index,
+	  error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &recdes_array[i], has_index,
 					     op_type, scan_cache, force_count, pruning_type, pcontext, func_preds,
 					     force_in_place, NULL, force_flags);
 	  if (error_code != NO_ERROR)
@@ -19496,99 +19609,22 @@ locator_multi_insert_force (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oi
 	      return error_code;
 	    }
 	}
-      else
-	{
-	  // get records until we fit the size of a page.
-	  if ((DB_ALIGN (local_record.length, HEAP_MAX_ALIGN) + record_overhead + accumulated_records_size)
-	      >= heap_max_page_size)
-	    {
-	      VPID new_page_vpid;
-	      PGBUF_WATCHER home_hint_p;
 
-	      VPID_SET_NULL (&new_page_vpid);
-	      scan_cache->cache_last_fix_page = true;
-
-	      // First alloc a new empty heap page.
-	      error_code = heap_alloc_new_page (thread_p, hfid, *class_oid, &home_hint_p, &new_page_vpid);
-	      if (error_code != NO_ERROR)
-		{
-		  ASSERT_ERROR ();
-		  return error_code;
-		}
-
-	      for (size_t j = 0; j < recdes_array.size (); j++)
-		{
-		  error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &recdes_array[j], has_index,
-						     op_type, scan_cache, force_count, pruning_type, pcontext,
-						     func_preds, force_in_place, &home_hint_p,
-						     force_flags | (use_page_logging ? LC_FORCE_FLAG_BULK_LOGGING
-								    : LC_FORCE_FLAG_NONE));
-		  if (error_code != NO_ERROR)
-		    {
-		      ASSERT_ERROR ();
-
-		      if (home_hint_p.pgptr)
-			{
-			  pgbuf_ordered_unfix_and_init (thread_p, home_hint_p.pgptr, &home_hint_p);
-			}
-
-		      if (scan_cache->page_watcher.pgptr)
-			{
-			  pgbuf_ordered_unfix_and_init (thread_p, scan_cache->page_watcher.pgptr,
-							&scan_cache->page_watcher);
-			}
-
-		      assert (!pgbuf_is_page_fixed_by_thread (thread_p, &new_page_vpid));
-
-		      return error_code;
-		    }
-
-		  pgbuf_replace_watcher (thread_p, &scan_cache->page_watcher, &home_hint_p);
-		}
-
-	      if (use_page_logging)
-		{
-		  // Now log the whole page. The rows themselves were not logged.
-		  pgbuf_log_redo_new_page (thread_p, home_hint_p.pgptr, DB_PAGESIZE, PAGE_HEAP);
-		}
-
-	      // Add the new VPID to the VPID array.
-	      assert (!VPID_ISNULL (&new_page_vpid));
-	      heap_pages_array.push_back (new_page_vpid);
-
-	      // Clear the recdes array.
-	      recdes_array.clear ();
-	      accumulated_records_size = 0;
-
-	      // Unfix the page.
-	      pgbuf_ordered_unfix_and_init (thread_p, home_hint_p.pgptr, &home_hint_p);
-
-	      assert (!pgbuf_is_page_fixed_by_thread (thread_p, &new_page_vpid));
-	    }
-
-	  // Add this record to the recdes array and increase the accumulated size.
-	  recdes_array.push_back (local_record);
-	  accumulated_records_size += DB_ALIGN (local_record.length, HEAP_MAX_ALIGN);
-	  accumulated_records_size += record_overhead;	// Add the slot overhead for the record.
-	}
+      // Log the postpone operation
+      heap_log_postpone_heap_append_pages (thread_p, hfid, class_oid, heap_pages_array);
     }
-
-  // We must check if we have records which did not fill an entire page.
-  for (size_t i = 0; i < recdes_array.size (); i++)
+  catch (const std::bad_alloc &)
     {
-      scan_cache->cache_last_fix_page = false;
-      error_code = locator_insert_force (thread_p, hfid, class_oid, &dummy_oid, &recdes_array[i], has_index, op_type,
-					 scan_cache, force_count, pruning_type, pcontext, func_preds, force_in_place,
-					 NULL, force_flags);
-      if (error_code != NO_ERROR)
+      if (home_hint_p.pgptr != NULL)
 	{
-	  ASSERT_ERROR ();
-	  return error_code;
+	  pgbuf_ordered_unfix_and_init (thread_p, home_hint_p.pgptr, &home_hint_p);
 	}
+      if (scan_cache->page_watcher.pgptr != NULL)
+	{
+	  pgbuf_ordered_unfix_and_init (thread_p, scan_cache->page_watcher.pgptr, &scan_cache->page_watcher);
+	}
+      return cubmem::ensure_out_of_memory_error ();
     }
-
-  // Log the postpone operation
-  heap_log_postpone_heap_append_pages (thread_p, hfid, class_oid, heap_pages_array);
 
   return error_code;
 }
@@ -19743,7 +19779,7 @@ locator_fixup_oos_oids_in_recdes (THREAD_ENTRY * thread_p, const OID * class_oid
   int next_entry = 0;
   int oos_oid_count = 0;
   int error = NO_ERROR;
-  std::vector < bool > oos_oid_consumed;
+  cubmem::vector < bool > oos_oid_consumed (cubmem::req_heap_id (SHMEM_ID_HEAP_CACHE));
   bool has_typed_oos = false;
   bool has_legacy_oos = false;
   LOG_TDES *repl_tdes = LOG_FIND_TDES (LOG_FIND_THREAD_TRAN_INDEX (thread_p));

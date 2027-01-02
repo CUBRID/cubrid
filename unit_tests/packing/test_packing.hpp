@@ -58,8 +58,8 @@ namespace test_packing
       int int_a[5];
       DB_VALUE values[10];
       char small_str[256];
-      std::string large_str;
-      std::string str1;
+      cubmem::string large_str { shmem_heap_id_unlimited (SHMEM_ID_NO_OWNER) };
+      cubmem::string str1 { shmem_heap_id_unlimited (SHMEM_ID_NO_OWNER) };
       char str2[300];
 
     public:

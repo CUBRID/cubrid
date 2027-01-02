@@ -28,7 +28,6 @@
 #endif /* !defined (SERVER_MODE) && !defined (SA_MODE) */
 
 #include <atomic>
-#include <queue>
 #include <mutex>
 #include <memory>
 
@@ -39,6 +38,7 @@
 #include "packer.hpp"
 #include "pl_file.h" /* pl_read_info() */
 #include "network_callback_sr.hpp"
+#include "sp_constants.hpp"
 
 namespace cubthread
 {
@@ -65,7 +65,7 @@ namespace cubpl
   {
     public:
       connection_pool () = delete;
-      explicit connection_pool (int pool_size, const std::string &db_name, int pl_port = PL_PORT_DISABLED,
+      explicit connection_pool (int pool_size, std::string_view db_name, int pl_port = PL_PORT_DISABLED,
 				bool is_for_sys = false);
       ~connection_pool ();
 
@@ -92,21 +92,21 @@ namespace cubpl
 
     private:
       explicit connection_pool (int pool_size);
-      void create_new_connection (int index);
+      bool create_new_connection (int index);
       connection_view get_connection_view (int index);
 
       void initialize_pool ();
       void cleanup_pool ();
 
-      std::vector <connection *> m_pool;
+      pl_vec <connection *> m_pool { pl_heap_id () };
       std::atomic<int> m_epoch; // Whenever PL server is restarted, server_manager increments this value
 
       // for connection
-      std::string m_db_name;
+      pl_str m_db_name { pl_heap_id () };
       int m_db_port;
 
-      // blocking queue
-      std::queue <int> m_queue;
+      // free slot stack, kept reserved to m_pool.size () so retire () never allocates
+      pl_vec <int> m_queue { pl_heap_id () };
       std::mutex m_mutex;
   };
 
@@ -119,6 +119,7 @@ namespace cubpl
 
     public:
       connection () = delete;
+      explicit connection (connection_pool *pool, int index);
       ~connection ();
 
       connection (const connection &copy) = delete; // Not CopyConstructible
@@ -143,7 +144,7 @@ namespace cubpl
       {
 	cubmem::block b = pack_data_block (std::forward<Args> (args)...);
 	int status = send_buffer (b);
-	b.freemem ();
+	cubmem::PL_SERVER_BLOCK_ALLOCATOR.m_dealloc_f (b);
 
 	return status;
       }
@@ -151,8 +152,6 @@ namespace cubpl
       void invalidate ();
 
     private:
-      explicit connection (connection_pool *pool, int index);
-
       void do_reconnect ();
       int do_handle_network_error (const char *file_name, const int line_no, int nbytes);
 

@@ -66,7 +66,7 @@
 #include "porting_inline.hpp"
 #include "memory_hash.h"
 #include "query_dump.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "string_opfunc.h"
 #include "system_parameter.h"
 #if !defined (CS_MODE)
@@ -80,6 +80,7 @@
 #include <sstream>
 #include <stack>
 #include <string_view>
+#include <vector>
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -96,8 +97,42 @@ struct JSON_RAW_STRING_DELETER
 };
 #endif // TODO_OPTIMIZE_JSON_BODY_STRING
 
+#if defined (SERVER_MODE)
+static inline HL_HEAPID
+db_json_req_heap_id ()
+{
+  THREAD_ENTRY *thread_p = cubthread::tl_Entry_p;
+  if (thread_p != NULL && thread_p->private_heap_id != 0)
+    {
+      return thread_p->private_heap_id;
+    }
+  return shmem_get_heap_id_unlimited (SHMEM_ID_VALUE_AREA);
+}
+
+template <typename T, typename... Args>
+static inline T *
+db_json_req_new (Args &&... args)
+{
+  return cubmem::alloc_new<T> (db_json_req_heap_id (), std::forward<Args> (args)...);
+}
+
+template <typename T>
+static inline void
+db_json_req_delete (T *ptr) noexcept
+{
+  if (ptr != nullptr)
+    {
+      ptr->~T ();
+      if (!memseg_try_free (ptr))
+	{
+	  (void) memseg_free (db_json_req_heap_id (), ptr);
+	}
+    }
+}
+#endif
+
 typedef rapidjson::GenericStringBuffer<JSON_ENCODING, JSON_PRIVATE_ALLOCATOR> JSON_STRING_BUFFER;
-typedef rapidjson::Writer<JSON_STRING_BUFFER, JSON_ENCODING, JSON_ENCODING, JSON_MALLOC_ALLOCATOR> JSON_STRING_WRITER;
+typedef rapidjson::Writer<JSON_STRING_BUFFER, JSON_ENCODING, JSON_ENCODING, JSON_STACK_ALLOCATOR> JSON_STRING_WRITER;
 typedef rapidjson::GenericDocument<JSON_ENCODING, rapidjson::MemoryPoolAllocator<JSON_MALLOC_ALLOCATOR>,
 	JSON_MALLOC_ALLOCATOR> JSON_SCHEMA_SOURCE;
 // in a pool: a schema that finds no memory halfway would free the same block two times one by one
@@ -130,7 +165,7 @@ namespace cubmem
   template <>
   void JSON_DOC_STORE::delete_mutable ()
   {
-    delete m_mutable_reference;
+    db_json_delete_doc (m_mutable_reference);
   }
 }
 
@@ -332,8 +367,7 @@ class JSON_VALIDATOR
 
     JSON_SCHEMA_SOURCE m_document;
     JSON_SCHEMA_DOC::AllocatorType m_schema_pool { 4096 };	// the memory of m_schema
-    JSON_SCHEMA_DOC *m_schema;
-    JSON_SCHEMA_VALIDATOR *m_validator;
+    JSON_SCHEMA_DOC *m_schema;	// only read after load (): threads share the validator of a cached domain
     char *m_schema_raw;
     bool m_is_loaded;
 };
@@ -494,7 +528,7 @@ class JSON_PATH_MAPPER : public JSON_WALKER
     int CallOnKeyIterate (const JSON_VALUE &key) override;
 
     map_func_type m_producer;
-    std::stack<unsigned int> m_index;
+    cubmem::stack<unsigned int> m_index;
     JSON_PATH m_current_path;
 };
 
@@ -608,8 +642,9 @@ class JSON_PRETTY_WRITER : public JSON_BASE_HANDLER
 {
   public:
     JSON_PRETTY_WRITER ()
-      : m_buffer ()
+      : m_buffer (db_json_container_heap_id ())
       , m_current_indent (0)
+      , m_level_stack (db_json_container_heap_id ())
     {
       // default ctor
     }
@@ -630,7 +665,7 @@ class JSON_PRETTY_WRITER : public JSON_BASE_HANDLER
     bool EndObject (SizeType memberCount) override;
     bool EndArray (SizeType elementCount) override;
 
-    std::string &ToString ()
+    db_json_string &ToString ()
     {
       return m_buffer;
     }
@@ -654,10 +689,10 @@ class JSON_PRETTY_WRITER : public JSON_BASE_HANDLER
       }
     };
 
-    std::string m_buffer;                         // the buffer that stores the json
+    db_json_string m_buffer;                         // the buffer that stores the json
     size_t m_current_indent;                      // number of white spaces for the current level
     static const size_t LEVEL_INDENT_UNIT = 2;    // number of white spaces of indent level
-    std::stack<level_context> m_level_stack;      // keep track of the current iterable (ARRAY/OBJECT)
+    cubmem::stack<level_context> m_level_stack;      // keep track of the current iterable (ARRAY/OBJECT)
 };
 
 const int JSON_DOC::MAX_CHUNK_SIZE = 64 * 1024; /* TODO does 64K serve our needs? */
@@ -688,8 +723,8 @@ static void db_json_merge_preserve_values (const JSON_VALUE &source, JSON_VALUE 
 static void db_json_merge_patch_values (const JSON_VALUE &source, JSON_VALUE &dest, JSON_PRIVATE_MEMPOOL &allocator);
 
 static void db_json_copy_doc (JSON_DOC &dest, const JSON_DOC *src);
-static void db_json_get_paths_helper (const JSON_VALUE &obj, const std::string &sql_path,
-				      std::vector<std::string> &paths);
+static void db_json_get_paths_helper (const JSON_VALUE &obj, const db_json_string &sql_path,
+				      db_json_vec<db_json_string> &paths);
 
 static void db_json_value_wrap_as_array (JSON_VALUE &value, JSON_PRIVATE_MEMPOOL &allocator);
 static const char *db_json_get_json_type_as_str (const DB_JSON_TYPE &json_type);
@@ -718,7 +753,7 @@ static void db_json_add_element_to_array (JSON_DOC *doc, const JSON_VALUE *value
 int
 JSON_DUPLICATE_KEYS_CHECKER::CallBefore (const JSON_VALUE &value)
 {
-  std::vector<const char *> inserted_keys;
+  db_json_vec<const char *> inserted_keys (db_json_container_heap_id ());
 
   if (value.IsObject ())
     {
@@ -744,6 +779,7 @@ JSON_DUPLICATE_KEYS_CHECKER::CallBefore (const JSON_VALUE &value)
 
 JSON_PATH_MAPPER::JSON_PATH_MAPPER (map_func_type func)
   : m_producer (func)
+  , m_index (db_json_container_heap_id ())
   , m_current_path ()
 {
 
@@ -797,9 +833,9 @@ int
 JSON_PATH_MAPPER::CallOnKeyIterate (const JSON_VALUE &key)
 {
   m_current_path.pop ();
-  std::string path_item = "\"";
+  db_json_string path_item (db_json_container_heap_id (), "\"");
 
-  std::string object_key = key.GetString ();
+  db_json_string object_key (db_json_container_heap_id (), key.GetString ());
   for (auto it = object_key.begin (); it != object_key.end (); ++it)
     {
       // todo: take care of all chars that need escaping during simple object key -> object key conversion
@@ -817,7 +853,6 @@ JSON_PATH_MAPPER::CallOnKeyIterate (const JSON_VALUE &key)
 
 JSON_VALIDATOR::JSON_VALIDATOR ()
   : m_schema (NULL),
-    m_validator (NULL),
     m_schema_raw (NULL),
     m_is_loaded (false)
 {
@@ -825,16 +860,15 @@ JSON_VALIDATOR::JSON_VALIDATOR ()
 
 JSON_VALIDATOR::JSON_VALIDATOR (const char *schema_raw)
   : m_schema (NULL),
-    m_validator (NULL),
     m_is_loaded (false)
 {
-  m_schema_raw = strdup (schema_raw);
+  m_schema_raw = shmem_strdup_unlimited (SHMEM_ID_DOMAIN_CACHE, schema_raw);
   if (m_schema_raw == NULL)
     {
       throw std::bad_alloc ();	// without the text it would be a validator that accepts everything
     }
   /*
-   * schema_raw_hash_code = std::hash<std::string>{}(std::string(schema_raw));
+   * schema_raw_hash_code = std::hash<db_json_string>{}(db_json_string(schema_raw));
    * TODO is it worth the hash code?
    */
 }
@@ -843,19 +877,13 @@ JSON_VALIDATOR::~JSON_VALIDATOR (void)
 {
   if (m_schema != NULL)
     {
-      delete m_schema;
+      shmem_delete (SHMEM_ID_DOMAIN_CACHE, m_schema);
       m_schema = NULL;
-    }
-
-  if (m_validator != NULL)
-    {
-      delete m_validator;
-      m_validator = NULL;
     }
 
   if (m_schema_raw != NULL)
     {
-      free (m_schema_raw);
+      shmem_free (m_schema_raw);
       m_schema_raw = NULL;
     }
 }
@@ -893,13 +921,13 @@ JSON_VALIDATOR::JSON_VALIDATOR (const JSON_VALIDATOR &copy)
   if (copy.m_document == NULL)
     {
       /* no schema actually */
-      assert (copy.m_schema == NULL && copy.m_validator == NULL && copy.m_schema_raw == NULL);
+      assert (copy.m_schema == NULL && copy.m_schema_raw == NULL);
 
       m_schema_raw = NULL;
     }
   else
     {
-      m_schema_raw = strdup (copy.m_schema_raw);
+      m_schema_raw = shmem_strdup_unlimited (SHMEM_ID_DOMAIN_CACHE, copy.m_schema_raw);
       if (m_schema_raw == NULL)
 	{
 	  throw std::bad_alloc ();
@@ -916,13 +944,13 @@ JSON_VALIDATOR::JSON_VALIDATOR (const JSON_VALIDATOR &copy)
 void
 JSON_VALIDATOR::generate_schema_validator (void)
 {
+#if defined (SERVER_MODE)
+  m_schema = cubmem::alloc_new<JSON_SCHEMA_DOC> (shmem_get_heap_id_unlimited (SHMEM_ID_DOMAIN_CACHE), m_document,
+	     (const char *) nullptr, (rapidjson::SizeType) 0, nullptr, &m_schema_pool);
+#else
   m_schema = new JSON_SCHEMA_DOC (m_document, 0, 0, 0, &m_schema_pool);
+#endif
   if (m_schema == NULL)
-    {
-      throw std::bad_alloc ();
-    }
-  m_validator = new JSON_SCHEMA_VALIDATOR (*m_schema);
-  if (m_validator == NULL)
     {
       throw std::bad_alloc ();
     }
@@ -937,7 +965,7 @@ JSON_VALIDATOR::validate (const JSON_DOC *doc) const
 {
   int error_code = NO_ERROR;
 
-  if (m_validator == NULL)
+  if (m_schema == NULL)
     {
       assert (m_schema_raw == NULL);
       return NO_ERROR;
@@ -945,24 +973,26 @@ JSON_VALIDATOR::validate (const JSON_DOC *doc) const
 
   try
     {
-      if (!doc->Accept (*m_validator))
+      // the state of one validation: rapidjson takes memory from CrtAllocator for each value of the document
+      json_request_scope scope;
+      JSON_SCHEMA_VALIDATOR validator (*m_schema);
+
+      if (!doc->Accept (validator))
 	{
 	  JSON_STRING_BUFFER sb1, sb2;
 
-	  m_validator->GetInvalidSchemaPointer ().StringifyUriFragment (sb1);
-	  m_validator->GetInvalidDocumentPointer ().StringifyUriFragment (sb2);
+	  validator.GetInvalidSchemaPointer ().StringifyUriFragment (sb1);
+	  validator.GetInvalidDocumentPointer ().StringifyUriFragment (sb2);
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_JSON_INVALIDATED_BY_SCHEMA, 3, sb1.GetString (),
-		  m_validator->GetInvalidSchemaKeyword (), sb2.GetString ());
+		  validator.GetInvalidSchemaKeyword (), sb2.GetString ());
 	  error_code = ER_JSON_INVALIDATED_BY_SCHEMA;
 	}
     }
   catch (const std::bad_alloc &)
     {
-      // shortcut: a nested validator that finds no memory in its constructor stays allocated, until rapidjson frees it
+      // shortcut: a nested validator that finds no memory in its constructor stays allocated, until the request ends
       error_code = db_json_out_of_memory ();
     }
-
-  m_validator->Reset ();
 
   return error_code;
 }
@@ -1019,11 +1049,19 @@ db_json_create_iterator (const DB_JSON_TYPE &type)
 {
   if (type == DB_JSON_TYPE::DB_JSON_OBJECT)
     {
+#if defined (SERVER_MODE)
+      return db_json_req_new<JSON_OBJECT_ITERATOR> ();
+#else
       return new JSON_OBJECT_ITERATOR ();
+#endif
     }
   else if (type == DB_JSON_TYPE::DB_JSON_ARRAY)
     {
+#if defined (SERVER_MODE)
+      return db_json_req_new<JSON_ARRAY_ITERATOR> ();
+#else
       return new JSON_ARRAY_ITERATOR ();
+#endif
     }
 
   return NULL;
@@ -1032,7 +1070,11 @@ db_json_create_iterator (const DB_JSON_TYPE &type)
 void
 db_json_delete_json_iterator (JSON_ITERATOR *&json_itr)
 {
+#if defined (SERVER_MODE)
+  db_json_req_delete (json_itr);
+#else
   delete json_itr;
+#endif
   json_itr = NULL;
 }
 
@@ -1192,11 +1234,12 @@ db_json_value_get_depth (const JSON_VALUE *doc)
 }
 
 int
-db_json_extract_document_from_path (const JSON_DOC *document, const std::string &path,
+db_json_extract_document_from_path (const JSON_DOC *document, const db_json_string &path,
 				    JSON_DOC_STORE &result, bool allow_wildcards)
 JSON_TRY
 {
-  return db_json_extract_document_from_path (document, std::vector<std::string> { path }, result, allow_wildcards);
+  return db_json_extract_document_from_path (document, db_json_vec<db_json_string> (db_json_container_heap_id (), { path }),
+  result, allow_wildcards);
 }
 JSON_CATCH (return db_json_out_of_memory ())
 
@@ -1257,7 +1300,7 @@ db_json_hash (const JSON_DOC &doc)
  * example                 : json_extract('{"a":["b", 123]}', '/a/1') yields 123
  */
 int
-db_json_extract_document_from_path (const JSON_DOC *document, const std::vector<std::string> &paths,
+db_json_extract_document_from_path (const JSON_DOC *document, const db_json_vec<db_json_string> &paths,
 				    JSON_DOC_STORE &result, bool allow_wildcards)
 JSON_TRY
 {
@@ -1272,9 +1315,9 @@ JSON_TRY
       return NO_ERROR;
     }
 
-  std::vector<JSON_PATH> json_paths;
+  db_json_vec<JSON_PATH> json_paths (db_json_container_heap_id ());
 
-  for (const std::string &path : paths)
+  for (const db_json_string &path : paths)
     {
       json_paths.emplace_back ();
       error_code = json_paths.back ().parse (path.c_str ());
@@ -1302,7 +1345,8 @@ JSON_TRY
       array_result = json_paths[0].contains_wildcard ();
     }
 
-  std::vector<std::vector<const JSON_VALUE *>> produced_array (json_paths.size ());
+  db_json_vec<db_json_vec<const JSON_VALUE *>> produced_array (db_json_container_heap_id (), json_paths.size (),
+      db_json_vec<const JSON_VALUE *> (db_json_container_heap_id ()));
   for (size_t i = 0; i < json_paths.size (); ++i)
     {
       produced_array[i] = json_paths[i].extract (*document);
@@ -1353,7 +1397,7 @@ JSON_CATCH (result.clear (); return db_json_out_of_memory ())
  * result (out)            : true/false
  */
 int
-db_json_contains_path (const JSON_DOC *document, const std::vector<std::string> &paths, bool find_all, bool &result)
+db_json_contains_path (const JSON_DOC *document, const db_json_vec<db_json_string> &paths, bool find_all, bool &result)
 JSON_TRY
 {
   int error_code = NO_ERROR;
@@ -1362,7 +1406,7 @@ JSON_TRY
       return false;
     }
 
-  std::vector<JSON_PATH> json_paths;
+  db_json_vec<JSON_PATH> json_paths (db_json_container_heap_id ());
   for (const auto &path : paths)
     {
       json_paths.emplace_back ();
@@ -1400,11 +1444,15 @@ JSON_TRY
       return NO_ERROR;
     }
 
+#if defined (SERVER_MODE)
+  cubmem::vector<char> found_set (cubmem::heap_id (db_json_req_heap_id ()), paths.size (), 0);
+#else
   std::unique_ptr<bool[]> found_set (new bool[paths.size ()]);
   for (std::size_t i = 0; i < paths.size (); ++i)
     {
       found_set[i] = false;
     }
+#endif
 
   const map_func_type &f_find = [&json_paths, &found_set, find_all] (const JSON_VALUE &v,
 				const JSON_PATH &accumulated_path, bool &stop) -> int
@@ -1471,7 +1519,7 @@ db_json_get_json_body_from_document (const JSON_DOC &doc)
 {
 #if TODO_OPTIMIZE_JSON_BODY_STRING
   /* TODO
-  std::string json_body (std::unique_ptr<char, JSON_RAW_STRING_DELETER>
+  db_json_string json_body (std::unique_ptr<char, JSON_RAW_STRING_DELETER>
   		 (db_json_get_raw_json_body_from_document (&doc), JSON_RAW_STRING_DELETER ()).get ());
 
   doc.SetJsonBody (json_body);
@@ -1742,8 +1790,7 @@ JSON_TRY
   err = db_json_get_json_from_str (json_raw, *doc, json_raw_length);
   if (err != NO_ERROR)
     {
-      delete doc;
-      doc = NULL;
+      db_json_delete_doc (doc);
     }
 
   return err;
@@ -1754,7 +1801,14 @@ JSON_DOC *
 db_json_get_copy_of_doc (const JSON_DOC *doc)
 JSON_TRY
 {
-  std::unique_ptr<JSON_DOC> new_doc (db_json_new_doc ());
+  struct JSON_DOC_DELETER
+  {
+    void operator() (JSON_DOC *p) const noexcept
+    {
+      db_json_delete_doc (p);
+    }
+  };
+  std::unique_ptr<JSON_DOC, JSON_DOC_DELETER> new_doc (db_json_new_doc ());
 
   new_doc->CopyFrom (*doc, new_doc->GetAllocator ());
 
@@ -2096,10 +2150,10 @@ JSON_CATCH (doc.SetNull (); return db_json_out_of_memory ())
  */
 int
 db_json_search_func (const JSON_DOC &doc, const DB_VALUE *pattern, const DB_VALUE *esc_char,
-		     std::vector<JSON_PATH> &paths, const std::vector<std::string> &patterns, bool find_all)
+		     db_json_vec<JSON_PATH> &paths, const db_json_vec<db_json_string> &patterns, bool find_all)
 JSON_TRY
 {
-  std::vector<JSON_PATH> json_paths;
+  db_json_vec<JSON_PATH> json_paths (db_json_container_heap_id ());
   for (const auto &path : patterns)
     {
       json_paths.emplace_back ();
@@ -2110,7 +2164,7 @@ JSON_TRY
 	}
     }
 
-  std::string raw_json_string = db_get_string (pattern);
+  db_json_string raw_json_string (db_json_container_heap_id (), db_get_string (pattern));
 
   char *quoted_str;
   size_t quoted_sz;
@@ -2123,7 +2177,7 @@ JSON_TRY
   raw_json_string = quoted_str;
   db_private_free (NULL, quoted_str);
 
-  const std::string encoded_pattern = db_json_json_string_as_utf8 (raw_json_string);
+  const db_json_string encoded_pattern = db_json_json_string_as_utf8 (raw_json_string);
 
   DB_VALUE encoded_pattern_dbval;
   db_make_string (&encoded_pattern_dbval, encoded_pattern.c_str ());
@@ -2494,7 +2548,7 @@ db_json_out_of_memory ()
     }
 #if !defined (CS_MODE)
   // a comparison or a hash cannot return the error, and some callers do not look
-  rtmem_set_no_memory (thread_get_thread_entry_info ()->private_heap_id);
+  workmem_set_no_memory (thread_get_thread_entry_info ()->private_heap_id);
 #endif
   return ER_OUT_OF_VIRTUAL_MEMORY;
 }
@@ -2505,7 +2559,11 @@ db_json_out_of_memory ()
 static JSON_DOC *
 db_json_new_doc ()
 {
+#if defined (SERVER_MODE)
+  JSON_DOC *doc = db_json_req_new<JSON_DOC> ();
+#else
   JSON_DOC *doc = new JSON_DOC ();
+#endif
   if (doc == NULL)
     {
       throw std::bad_alloc ();	// the operator new of the server returns NULL
@@ -2544,7 +2602,11 @@ JSON_CATCH (db_json_out_of_memory (); return NULL)
 void
 db_json_delete_doc (JSON_DOC *&doc)
 {
+#if defined (SERVER_MODE)
+  db_json_req_delete (doc);
+#else
   delete doc;
+#endif
   doc = NULL;
 }
 
@@ -2556,7 +2618,7 @@ JSON_TRY
 
   assert (validator == NULL);
 
-  validator = new JSON_VALIDATOR (json_schema_raw);
+  validator = shmem_new_unlimited (SHMEM_ID_DOMAIN_CACHE, JSON_VALIDATOR, json_schema_raw);
   if (validator == NULL)
     {
       return db_json_out_of_memory ();
@@ -2565,7 +2627,7 @@ JSON_TRY
   error_code = validator->load ();
   if (error_code != NO_ERROR)
     {
-      delete validator;
+      shmem_delete (SHMEM_ID_DOMAIN_CACHE, validator);
       validator = NULL;
       return error_code;
     }
@@ -2578,7 +2640,7 @@ JSON_VALIDATOR *
 db_json_copy_validator (JSON_VALIDATOR *validator)
 JSON_TRY
 {
-  JSON_VALIDATOR *copy = new JSON_VALIDATOR (*validator);
+  JSON_VALIDATOR *copy = shmem_new_unlimited (SHMEM_ID_DOMAIN_CACHE, JSON_VALIDATOR, *validator);
   if (copy == NULL)
     {
       db_json_out_of_memory ();
@@ -2596,7 +2658,7 @@ db_json_validate_doc (JSON_VALIDATOR *validator, JSON_DOC *doc)
 void
 db_json_delete_validator (JSON_VALIDATOR *&validator)
 {
-  delete validator;
+  shmem_delete (SHMEM_ID_DOMAIN_CACHE, validator);
   validator = NULL;
 }
 
@@ -2995,7 +3057,7 @@ db_json_er_set_expected_other_type (const char *file_name, const int line_no, co
 				    const DB_JSON_TYPE &expected_type_optional)
 {
   const char *found_type_str = db_json_get_json_type_as_str (found_type);
-  std::string expected_type_str = db_json_get_json_type_as_str (expected_type);
+  db_json_string expected_type_str (db_json_container_heap_id (), db_json_get_json_type_as_str (expected_type));
 
   if (expected_type_optional != DB_JSON_NULL)
     {
@@ -3010,7 +3072,7 @@ db_json_er_set_expected_other_type (const char *file_name, const int line_no, co
 }
 
 int
-db_json_normalize_path_string (const char *pointer_path, std::string &output)
+db_json_normalize_path_string (const char *pointer_path, db_json_string &output)
 JSON_TRY
 {
   JSON_PATH jp;
@@ -3028,10 +3090,12 @@ JSON_TRY
 JSON_CATCH (return db_json_out_of_memory ())
 
 int
-db_json_path_unquote_object_keys_external (std::string &sql_path)
+db_json_path_unquote_object_keys_external (db_json_string &sql_path)
+JSON_TRY
 {
   return db_json_path_unquote_object_keys (sql_path);
 }
+JSON_CATCH (return db_json_out_of_memory ())
 
 /*
  * db_json_path_contains_wildcard () - Check whether a given sql_path contains wildcards
@@ -3080,7 +3144,7 @@ db_json_path_contains_wildcard (const char *sql_path)
  * paths (in/out)          : vector where we will store all the paths
  */
 static void
-db_json_get_paths_helper (const JSON_VALUE &obj, const std::string &sql_path, std::vector<std::string> &paths)
+db_json_get_paths_helper (const JSON_VALUE &obj, const db_json_string &sql_path, db_json_vec<db_json_string> &paths)
 {
   // iterate through the array or object and call recursively the function until we reach a single object
   if (obj.IsArray ())
@@ -3089,18 +3153,25 @@ db_json_get_paths_helper (const JSON_VALUE &obj, const std::string &sql_path, st
 
       for (auto it = obj.GetArray ().begin (); it != obj.GetArray ().end (); ++it)
 	{
-	  std::stringstream ss;
-	  ss << sql_path << "[" << count++ << "]";
-	  db_json_get_paths_helper (*it, ss.str (), paths);
+	  char idx_buf[32];
+	  int idx_len = snprintf (idx_buf, sizeof (idx_buf), "[%d]", count++);
+	  db_json_string next_path (db_json_container_heap_id (), sql_path);
+	  if (idx_len > 0)
+	    {
+	      next_path.append (idx_buf, static_cast<size_t> (idx_len));
+	    }
+	  db_json_get_paths_helper (*it, next_path, paths);
 	}
     }
   else if (obj.IsObject ())
     {
       for (auto it = obj.MemberBegin (); it != obj.MemberEnd (); ++it)
 	{
-	  std::stringstream ss;
-	  ss << sql_path << '.' << '"' << it->name.GetString () << '"';
-	  db_json_get_paths_helper (it->value, ss.str (), paths);
+	  db_json_string next_path (db_json_container_heap_id (), sql_path);
+	  next_path.append (".\"");
+	  next_path.append (it->name.GetString ());
+	  next_path.push_back ('"');
+	  db_json_get_paths_helper (it->value, next_path, paths);
 	}
     }
 
@@ -3120,10 +3191,10 @@ JSON_TRY
 {
   JSON_PATH p;
   const JSON_VALUE *head = p.get (doc);
-  std::vector<std::string> paths;
+  db_json_vec<db_json_string> paths (db_json_container_heap_id ());
 
   // call the helper to get the paths
-  db_json_get_paths_helper (*head, "$", paths);
+  db_json_get_paths_helper (*head, db_json_string (db_json_container_heap_id (), "$"), paths);
 
   result_json->SetArray ();
 
@@ -3161,19 +3232,33 @@ JSON_TRY
 JSON_CATCH (return db_json_out_of_memory ())
 
 // for the JSON module: it throws std::bad_alloc
-std::string
-db_json_json_string_as_utf8 (std::string raw_json_string)
+db_json_string
+db_json_json_string_as_utf8 (const db_json_string &raw_json_string)
 {
   assert (raw_json_string.length () >= 2 && raw_json_string[0] == '"');
+
+  // a path asks for each key and row: without an escape or a control character no document is necessary
+  const std::size_t length = raw_json_string.length ();
+  std::size_t end = 1;
+  while (end < length && raw_json_string[end] != '"' && raw_json_string[end] != '\\'
+	 && static_cast<unsigned char> (raw_json_string[end]) >= 0x20)
+    {
+      ++end;
+    }
+  if (end < length && raw_json_string[end] == '"'
+      && raw_json_string.find_first_not_of (' ', end + 1) == db_json_string::npos)
+    {
+      return db_json_string (db_json_container_heap_id (), raw_json_string.c_str () + 1, end - 1);
+    }
 
   JSON_DOC doc;
   if (db_json_get_json_from_str (raw_json_string.c_str (), doc, raw_json_string.length ()) != NO_ERROR)
     {
       assert (false);
-      return "";
+      return db_json_string (db_json_container_heap_id (), "");
     }
 
-  return doc.IsString () ? doc.GetString () : "";
+  return db_json_string (db_json_container_heap_id (), doc.IsString () ? doc.GetString () : "");
 }
 
 /*
@@ -3434,7 +3519,7 @@ db_json_doc_is_uncomparable (const JSON_DOC *doc)
 // path_str (out)  : path string
 //
 int
-db_value_to_json_path (const DB_VALUE &path_value, FUNC_CODE fcode, std::string &path_str)
+db_value_to_json_path (const DB_VALUE &path_value, FUNC_CODE fcode, db_json_string &path_str)
 JSON_TRY
 {
   if (!TP_IS_CHAR_TYPE (db_value_domain_type (&path_value)))
@@ -3443,7 +3528,7 @@ JSON_TRY
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error_code, 2, fcode_get_uppercase_name (fcode), "STRING");
       return error_code;
     }
-  path_str = { db_get_string (&path_value), (size_t) db_get_string_size (&path_value) };
+  path_str.assign (db_get_string (&path_value), (size_t) db_get_string_size (&path_value));
   return NO_ERROR;
 }
 JSON_CATCH (return db_json_out_of_memory ())
@@ -3591,7 +3676,7 @@ db_value_to_json_value (const DB_VALUE &db_val, JSON_DOC_STORE &json_doc)
 }
 
 int
-db_value_to_json_key (const DB_VALUE &db_val, std::string &key_str)
+db_value_to_json_key (const DB_VALUE &db_val, db_json_string &key_str)
 JSON_TRY
 {
   DB_VALUE cnv_to_str;
@@ -3613,7 +3698,7 @@ JSON_TRY
 	}
       str_valp = &cnv_to_str;
     }
-  key_str = { db_get_string (str_valp), (size_t) db_get_string_size (str_valp) };
+  key_str.assign (db_get_string (str_valp), (size_t) db_get_string_size (str_valp));
   pr_clear_value (&cnv_to_str);
 
   return NO_ERROR;
@@ -4085,9 +4170,11 @@ JSON_PRETTY_WRITER::Bool (bool b)
 bool
 JSON_PRETTY_WRITER::Int (int i)
 {
+  char buf[32];
   WriteDelimiters ();
 
-  m_buffer.append (std::to_string (i));
+  std::snprintf (buf, sizeof (buf), "%d", i);
+  m_buffer.append (buf);
 
   return true;
 }
@@ -4095,9 +4182,11 @@ JSON_PRETTY_WRITER::Int (int i)
 bool
 JSON_PRETTY_WRITER::Uint (unsigned i)
 {
+  char buf[32];
   WriteDelimiters ();
 
-  m_buffer.append (std::to_string (i));
+  std::snprintf (buf, sizeof (buf), "%u", i);
+  m_buffer.append (buf);
 
   return true;
 }
@@ -4105,9 +4194,11 @@ JSON_PRETTY_WRITER::Uint (unsigned i)
 bool
 JSON_PRETTY_WRITER::Int64 (std::int64_t i)
 {
+  char buf[32];
   WriteDelimiters ();
 
-  m_buffer.append (std::to_string (i));
+  std::snprintf (buf, sizeof (buf), "%lld", (long long) i);
+  m_buffer.append (buf);
 
   return true;
 }
@@ -4115,9 +4206,11 @@ JSON_PRETTY_WRITER::Int64 (std::int64_t i)
 bool
 JSON_PRETTY_WRITER::Uint64 (std::uint64_t i)
 {
+  char buf[32];
   WriteDelimiters ();
 
-  m_buffer.append (std::to_string (i));
+  std::snprintf (buf, sizeof (buf), "%llu", (unsigned long long) i);
+  m_buffer.append (buf);
 
   return true;
 }
@@ -4125,9 +4218,11 @@ JSON_PRETTY_WRITER::Uint64 (std::uint64_t i)
 bool
 JSON_PRETTY_WRITER::Double (double d)
 {
+  char buf[360];
   WriteDelimiters ();
 
-  m_buffer.append (std::to_string (d));
+  std::snprintf (buf, sizeof (buf), "%f", d);
+  m_buffer.append (buf);
 
   return true;
 }

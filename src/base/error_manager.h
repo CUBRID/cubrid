@@ -298,6 +298,8 @@ extern "C"
   extern void er_final_sub_client_context (void);
 #endif
   extern bool er_is_initialized (void);
+  extern bool er_has_error_context (void);
+  extern int er_get_msglog_fd (void);
   extern void er_set_print_property (int print_console);
   extern void er_final (ER_FINAL_CODE do_global_final);
   extern void er_event_final (void);

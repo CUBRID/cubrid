@@ -610,12 +610,13 @@ enum param_id
 
   PRM_ID_HA_APPLY_WORKER_COUNT,
 
-  PRM_ID_RUNTIME_MEMORY_TARGET,
-  PRM_ID_RUNTIME_MEMORY_LIMIT,
+  PRM_ID_WORK_MEMORY_TARGET,
+  PRM_ID_WORK_MEMORY_LIMIT,
   PRM_ID_WORK_MEMORY_POLICY,
+  PRM_ID_SHARED_MEMORY_LIMIT,
 
   /* change PRM_LAST_ID when adding new system parameters */
-  PRM_LAST_ID = PRM_ID_WORK_MEMORY_POLICY
+  PRM_LAST_ID = PRM_ID_SHARED_MEMORY_LIMIT
 };
 typedef enum param_id PARAM_ID;
 
@@ -680,9 +681,10 @@ typedef enum
 #define SYSPRM_LOAD_IS_IGNORE_HA(flags) ((flags) & SYSPRM_IGNORE_HA)
 #define SYSPRM_LOAD_IS_IGNORE_INTL(flags) ((flags) & SYSPRM_IGNORE_INTL_PARAMS)
 
-#define PRM_RUNTIME_MEMORY_TARGET_MIN_BYTES ((UINT64) 10ULL * 1024ULL * 1024ULL)
-#define PRM_RUNTIME_MEMORY_LIMIT_MIN_BYTES  ((UINT64) 64ULL * 1024ULL * 1024ULL)
-#define PRM_RUNTIME_MEMORY_LIMIT_AUTO       UINT64_MAX
+#define PRM_WORK_MEMORY_TARGET_MIN_BYTES ((UINT64) 10ULL * 1024ULL * 1024ULL)
+#define PRM_WORK_MEMORY_LIMIT_MIN_BYTES  ((UINT64) 64ULL * 1024ULL * 1024ULL)
+#define PRM_WORK_MEMORY_LIMIT_AUTO       UINT64_MAX
+#define PRM_SHARED_MEMORY_LIMIT_UNLIMITED ((UINT64) -1)
 
 #ifdef __cplusplus
 extern "C"
@@ -869,7 +871,7 @@ extern "C"
   extern SYSPRM_ERR sysprm_check_server_assignments (const SYSPRM_ASSIGN_VALUE * assignments, bool * need_dba);
 #endif
   extern void xsysprm_change_server_parameters (const SYSPRM_ASSIGN_VALUE * assignments);
-  extern void xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values);
+  extern int xsysprm_obtain_server_parameters (SYSPRM_ASSIGN_VALUE * prm_values);
   extern SYSPRM_ASSIGN_VALUE *xsysprm_get_force_server_parameters (void);
   extern void xsysprm_dump_server_parameters (FILE * fp, unsigned int in_flags, SYSPRM_DUMP_CONDITION if_cond,
 					      unsigned int out_flags, SYSPRM_DUMP_CONDITION of_cond, bool old_style);

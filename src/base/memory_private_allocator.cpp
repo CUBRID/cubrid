@@ -35,18 +35,30 @@ namespace cubmem
   no_refusal::set_check_interrupt (bool flag)
   {
 #if defined (SERVER_MODE)
-    return logtb_set_check_interrupt (NULL, flag);
+    if (cubthread::tl_Entry_p == NULL)
+      {
+	return true;	/* no statement: nothing is refused to it */
+      }
+    return logtb_set_check_interrupt (cubthread::tl_Entry_p, flag);
 #else // not SERVER_MODE
     (void) flag;    // not used; nothing is refused
     return true;
 #endif // not SERVER_MODE
   }
 
+#if defined (SERVER_MODE) && !defined (NDEBUG)
+  thread_local int library_new_scope::tl_depth = 0;
+#endif
+
   static void private_block_deallocate (block &b);
 
   void
   private_block_allocate (block &b, size_t size)
   {
+    if (size == 0)
+      {
+	return;
+      }
     no_refusal scope (2 * size);
 
     if (b.ptr == NULL || b.dim == 0)

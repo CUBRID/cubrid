@@ -205,6 +205,8 @@ extern void logwr_set_tde_algorithm (THREAD_ENTRY * thread_p, LOG_PAGE * log_pgp
 #endif
 
 #if defined(SERVER_MODE)
+extern void logwr_init_spare_logpg_area (void);
+extern void logwr_finalize_spare_logpg_area (void);
 int xlogwr_get_log_pages (THREAD_ENTRY * thread_p, LOG_PAGEID first_pageid, LOGWR_MODE mode);
 extern LOG_PAGEID logwr_get_min_copied_fpageid (void);
 

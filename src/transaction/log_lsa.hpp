@@ -27,6 +27,8 @@
 #define Wrong module
 #endif
 
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 #include "porting.h"
 
 #include <vector>
@@ -129,7 +131,7 @@ void lsa_to_string (char *buf, int buf_size, const log_lsa *lsa);
 // log_lsa_queue
 struct log_lsa_queue
 {
-  std::vector<LOG_LSA> m_queue;
+  cubmem::vector<LOG_LSA> m_queue = cubmem::vector<LOG_LSA> (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE));
   std::size_t m_head = 0;
 
   inline void push (const LOG_LSA &lsa)

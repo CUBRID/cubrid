@@ -73,8 +73,11 @@ string_buffer::hex_dump (const char *ptr, const size_t length, const size_t line
 
 	  if (i % line_size != (line_size - 1))
 	    {
-	      std::string spaces (3 * (line_size - 1 - (i % line_size)), ' ');
-	      this->operator() ("%s", spaces.c_str ());
+	      size_t n_spaces = 3 * (line_size - 1 - (i % line_size));
+	      for (size_t s = 0; s < n_spaces; s++)
+		{
+		  this->operator() (" ");
+		}
 	    }
 
 	  for (ptr_print = ptr_line; ptr_print < ptr; ptr_print++)

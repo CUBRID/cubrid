@@ -42,6 +42,7 @@
 #include "object_representation.h"
 #include "slotted_page.h"
 #include "btree_sort.h"
+#include "memory_segment.h"
 
 /* Forward declarations for filter predicate and XASL unpack types */
 typedef struct pred_expr_with_context PRED_EXPR_WITH_CONTEXT;
@@ -394,14 +395,85 @@ struct sort_args
 
   /* for parallel processing */
   /* *INDENT-OFF* */
-  std::vector<ftab_set> *ftab_sets;
+  cubmem::vector<ftab_set> *ftab_sets;
   FILE_PARTIAL_SECTOR curr_sec;
   int curr_pgoffset;
   /* *INDENT-ON* */
+#if defined (SERVER_MODE)
+  workmem_query_ctx_t *qctx;
+#endif
+  HL_HEAPID qctx_hid;
 };
 
+static inline HL_HEAPID
+bt_load_effective_hid (HL_HEAPID qctx_hid)
+{
+#if defined (SERVER_MODE)
+  return (qctx_hid != 0) ? qctx_hid : shmem_get_heap_id_inline_unlimited (SHMEM_ID_FILE_MGR);
+#else
+  return qctx_hid;
+#endif
+}
+
+static inline void *
+bt_load_alloc (HL_HEAPID qctx_hid, size_t size)
+{
+#if defined (SERVER_MODE)
+  return memseg_alloc (bt_load_effective_hid (qctx_hid), size);
+#else
+  (void) qctx_hid;
+  return malloc (size);
+#endif
+}
+
+static inline void *
+bt_load_calloc (HL_HEAPID qctx_hid, size_t num, size_t size)
+{
+#if defined (SERVER_MODE)
+  if (num != 0 && size > SIZE_MAX / num)
+    {
+      return NULL;
+    }
+  size_t total = num * size;
+  void *p = memseg_alloc (bt_load_effective_hid (qctx_hid), total);
+  if (p != NULL && total > 0)
+    {
+      memset (p, 0, total);
+    }
+  return p;
+#else
+  (void) qctx_hid;
+  return calloc (num, size);
+#endif
+}
+
+static inline void *
+bt_load_realloc (HL_HEAPID qctx_hid, void *ptr, size_t new_size)
+{
+#if defined (SERVER_MODE)
+  return memseg_realloc (bt_load_effective_hid (qctx_hid), ptr, new_size);
+#else
+  (void) qctx_hid;
+  return realloc (ptr, new_size);
+#endif
+}
+
+static inline void
+bt_load_free (HL_HEAPID qctx_hid, void *ptr)
+{
+#if defined (SERVER_MODE)
+  if (ptr != NULL)
+    {
+      (void) memseg_free (bt_load_effective_hid (qctx_hid), ptr);
+    }
+#else
+  (void) qctx_hid;
+  free (ptr);
+#endif
+}
+
 extern int bt_load_provider_open (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER ** out, const BTID * btid, int n_workers,
-				  int est_main_pages, int est_ovf_pages, bool need_ovf_file);
+				  int est_main_pages, int est_ovf_pages, bool need_ovf_file, HL_HEAPID qctx_hid);
 extern int bt_load_provider_service_loop (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provider);
 extern int bt_load_provider_reconcile (THREAD_ENTRY * thread_p, BT_LOAD_PROVIDER * provider, bool skip_ovf_file);
 extern void bt_load_provider_close (BT_LOAD_PROVIDER * provider);

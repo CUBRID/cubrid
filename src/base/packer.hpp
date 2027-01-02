@@ -28,6 +28,8 @@
 
 #include "dbtype_def.h"
 #include "mem_block.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 #include <functional>
 #include <vector>
@@ -74,8 +76,29 @@ namespace cubpacking
       size_t get_packed_db_value_size (const db_value &value, size_t curr_offset);
       void pack_db_value (const db_value &value);
 
+#if !defined (SERVER_MODE)
       size_t get_packed_string_size (const std::string &str, const size_t curr_offset);
       void pack_string (const std::string &str);
+      template <typename Alloc>
+      size_t get_packed_string_size (const std::basic_string<char, std::char_traits<char>, Alloc> &str,
+				     const size_t curr_offset)
+      {
+	return get_packed_c_string_size (str.data (), str.size (), curr_offset);
+      }
+      template <typename Alloc>
+      void pack_string (const std::basic_string<char, std::char_traits<char>, Alloc> &str)
+      {
+	pack_c_string (str.data (), str.size ());
+      }
+#endif
+      size_t get_packed_string_size (const cubmem::string &str, const size_t curr_offset)
+      {
+	return get_packed_c_string_size (str.data (), str.size (), curr_offset);
+      }
+      void pack_string (const cubmem::string &str)
+      {
+	pack_c_string (str.data (), str.size ());
+      }
 
       size_t get_packed_c_string_size (const char *str, const size_t str_size, const size_t curr_offset);
       void pack_c_string (const char *str, const size_t str_size);
@@ -154,8 +177,29 @@ namespace cubpacking
       size_t get_packed_size_overloaded (const db_value &value, size_t curr_offset);
       void pack_overloaded (const db_value &value);
 
+#if !defined (SERVER_MODE)
       size_t get_packed_size_overloaded (const std::string &value, size_t curr_offset);
       void pack_overloaded (const std::string &str);
+      template <typename Alloc>
+      size_t get_packed_size_overloaded (const std::basic_string<char, std::char_traits<char>, Alloc> &value,
+					 size_t curr_offset)
+      {
+	return get_packed_c_string_size (value.data (), value.size (), curr_offset);
+      }
+      template <typename Alloc>
+      void pack_overloaded (const std::basic_string<char, std::char_traits<char>, Alloc> &str)
+      {
+	pack_c_string (str.data (), str.size ());
+      }
+#endif
+      size_t get_packed_size_overloaded (const cubmem::string &value, size_t curr_offset)
+      {
+	return get_packed_c_string_size (value.data (), value.size (), curr_offset);
+      }
+      void pack_overloaded (const cubmem::string &str)
+      {
+	pack_c_string (str.data (), str.size ());
+      }
 
       size_t get_packed_size_overloaded (const char *value, size_t curr_offset);
       void pack_overloaded (const char *str);
@@ -171,10 +215,10 @@ namespace cubpacking
       template <typename T>
       void pack_overloaded (const std::reference_wrapper<T> &wrapper);
 
-      template <typename T>
-      size_t get_packed_size_overloaded (const std::vector<T> &container, const size_t curr_offset);
-      template <typename T>
-      void pack_overloaded (const std::vector<T> &container);
+      template <typename T, typename Alloc>
+      size_t get_packed_size_overloaded (const std::vector<T, Alloc> &container, const size_t curr_offset);
+      template <typename T, typename Alloc>
+      void pack_overloaded (const std::vector<T, Alloc> &container);
 
       size_t get_packed_size_overloaded (const cubmem::block &blk, size_t curr_offset);
       void pack_overloaded (const cubmem::block &blk);
@@ -214,7 +258,35 @@ namespace cubpacking
       void unpack_bigint (std::int64_t &value);
       void unpack_bigint (std::uint64_t &value);
 
+#if !defined (SERVER_MODE)
       void unpack_string (std::string &str);
+      template <typename Alloc>
+      void unpack_string (std::basic_string<char, std::char_traits<char>, Alloc> &str)
+      {
+	const char *data = nullptr;
+	size_t len = 0;
+	if (unpack_string_view (data, len) && data != nullptr)
+	  {
+	    str.assign (data, len);
+	  }
+      }
+#endif
+      void unpack_string (cubmem::string &str)
+      {
+	const char *data = nullptr;
+	size_t len = 0;
+	if (unpack_string_view (data, len))
+	  {
+	    if (len == 0)
+	      {
+		str.clear ();
+	      }
+	    else if (data != nullptr)
+	      {
+		str.assign (data, len);
+	      }
+	  }
+      }
       void unpack_c_string (char *str, const size_t max_str_size);
       void unpack_string_to_memblock (cubmem::extensible_block &blk);
 
@@ -254,20 +326,34 @@ namespace cubpacking
 
     private:
       void peek_unpack_int (int &value);
+      bool unpack_string_view (const char *&data, size_t &len);
+#if !defined (SERVER_MODE)
       void unpack_large_string (std::string &str);
+#endif
 
       void unpack_overloaded (int &value);
       void unpack_overloaded (bool &value);
       void unpack_overloaded (short &value);
       void unpack_overloaded (std::int64_t &value);
       void unpack_overloaded (std::uint64_t &value);
+#if !defined (SERVER_MODE)
       void unpack_overloaded (std::string &str);
+      template <typename Alloc>
+      void unpack_overloaded (std::basic_string<char, std::char_traits<char>, Alloc> &str)
+      {
+	unpack_string (str);
+      }
+#endif
+      void unpack_overloaded (cubmem::string &str)
+      {
+	unpack_string (str);
+      }
       void unpack_overloaded (db_value &value);
       void unpack_overloaded (packable_object &po);
       void unpack_overloaded (cubmem::block &blk);
       void unpack_overloaded (OID &oid);
-      template <typename T>
-      void unpack_overloaded (std::vector<T> &container);
+      template <typename T, typename Alloc>
+      void unpack_overloaded (std::vector<T, Alloc> &container);
 
       void unpack_string_size (size_t &len);
 
@@ -312,9 +398,9 @@ namespace cubpacking
     return get_packed_size_overloaded (wrapper.get(), curr_offset);
   }
 
-  template <typename T>
+  template <typename T, typename Alloc>
   size_t
-  packer::get_packed_size_overloaded (const std::vector<T> &container, const size_t curr_offset)
+  packer::get_packed_size_overloaded (const std::vector<T, Alloc> &container, const size_t curr_offset)
   {
     size_t size = get_packed_bigint_size (curr_offset);
     if (size > 0)
@@ -328,9 +414,9 @@ namespace cubpacking
     return size;
   }
 
-  template <typename T>
+  template <typename T, typename Alloc>
   void
-  packer::pack_overloaded (const std::vector<T> &container)
+  packer::pack_overloaded (const std::vector<T, Alloc> &container)
   {
     const size_t count = container.size ();
     pack_bigint (count);
@@ -443,15 +529,27 @@ namespace cubpacking
   // unpacker
   //
 
-  template <typename T>
+  template <typename T, typename Alloc>
   void
-  unpacker::unpack_overloaded (std::vector<T> &container)
+  unpacker::unpack_overloaded (std::vector<T, Alloc> &container)
   {
     int64_t count;
     unpack_bigint (count);
     if (count > 0)
       {
-	container.resize (count);
+	if constexpr (std::is_default_constructible<T>::value)
+	  {
+	    container.resize (count);
+	  }
+	else
+	  {
+	    container.clear ();
+	    container.reserve (static_cast<size_t> (count));
+	    for (int64_t i = 0; i < count; i++)
+	      {
+		container.emplace_back (cubmem::heap_id_of (container.get_allocator ()));
+	      }
+	  }
 	for (int i = 0; i < count && !has_error (); i++)
 	  {
 	    unpack_overloaded (container[i]);

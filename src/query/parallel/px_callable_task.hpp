@@ -28,6 +28,10 @@
 
 #include "thread_task.hpp"
 #include "thread_entry.hpp"
+#if defined (SERVER_MODE)
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
+#endif
 #include <functional>
 
 namespace parallel_query
@@ -71,7 +75,7 @@ namespace parallel_query
   {
     if (delete_on_retire)
       {
-	m_retire_f = [this] { delete this; };
+	m_retire_f = [this] { shmem_delete (SHMEM_ID_THREAD_MGR, this); };
       }
     else
       {
@@ -86,7 +90,7 @@ namespace parallel_query
   {
     if (delete_on_retire)
       {
-	m_retire_f = [this] { delete this; };
+	m_retire_f = [this] { shmem_delete (SHMEM_ID_THREAD_MGR, this); };
       }
     else
       {

@@ -31,6 +31,7 @@
 #include "vacuum.h"
 
 #include <cstring>  // for std::strcpy
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 //
@@ -44,7 +45,7 @@
 tx_transient_class_entry::tx_transient_class_entry (const char *class_name, const OID &class_oid, const LOG_LSA &lsa)
   : m_class_oid (class_oid)
   , m_last_modified_lsa (lsa)
-  , m_class_name (class_name)
+  , m_class_name (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE), class_name)
 {
 }
 
@@ -163,7 +164,7 @@ struct lob_locator_entry
   lob_savepoint_entry *top;
   /* key_hash is used to reduce the number of strcmp. see the comment of lob_locator_cmp for more information */
   int key_hash;
-  std::string m_key;
+  tx_transient_string m_key = tx_transient_string (shmem_heap_id_unlimited (SHMEM_ID_TRAN_TABLE));
 };
 
 static bool lob_locator_key_is_system_generated (const char *key);
@@ -196,8 +197,19 @@ xtx_add_lob_locator (cubthread::entry *thread_p, const char *locator, LOB_LOCATO
       return ER_LOG_UNKNOWN_TRANINDEX;
     }
 
-  entry = new lob_locator_entry ();
-  savept = new lob_savepoint_entry ();
+  entry = shmem_new_unlimited (SHMEM_ID_TRAN_TABLE, lob_locator_entry);
+  if (entry == NULL)
+    {
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (lob_locator_entry));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
+  savept = shmem_new_unlimited (SHMEM_ID_TRAN_TABLE, lob_savepoint_entry);
+  if (savept == NULL)
+    {
+      shmem_delete (SHMEM_ID_TRAN_TABLE, entry);
+      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (lob_savepoint_entry));
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   entry->top = savept;
   lob_locator_set_tree_key (*entry, locator);
@@ -325,7 +337,12 @@ xtx_change_state_of_locator (cubthread::entry *thread_p, const char *locator, co
       /* if it is created prior to current savepoint, push the previous state in the savepoint list */
       if (LSA_LT (&entry->top->savept_lsa, &last_lsa))
 	{
-	  lob_savepoint_entry *savept = new lob_savepoint_entry ();
+	  lob_savepoint_entry *savept = shmem_new_unlimited (SHMEM_ID_TRAN_TABLE, lob_savepoint_entry);
+	  if (savept == NULL)
+	    {
+	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (lob_savepoint_entry));
+	      return ER_OUT_OF_VIRTUAL_MEMORY;
+	    }
 
 	  /* copy structure (avoid redundant memory copy) */
 	  savept->state = entry->top->state;
@@ -466,10 +483,10 @@ lob_locator_free (lob_locator_entry *&entry)
 
       savept = entry->top;
       entry->top = savept->prev;
-      delete savept;
+      shmem_delete (SHMEM_ID_TRAN_TABLE, savept);
     }
 
-  delete entry;
+  shmem_delete (SHMEM_ID_TRAN_TABLE, entry);
   entry = NULL;
 }
 
@@ -589,7 +606,7 @@ tx_lob_locator_clear (cubthread::entry *thread_p, log_tdes *tdes, bool at_commit
 		  tmp = entry->top;
 		  entry->top = savept;
 		  savept = savept->prev;
-		  delete tmp;
+		  shmem_delete (SHMEM_ID_TRAN_TABLE, tmp);
 		}
 	    }
 

@@ -38,8 +38,8 @@ namespace cubload
   {
     public:
       attribute () = delete; // Not DefaultConstructible
-      attribute (const std::string &name, std::size_t index, const or_attribute *repr);
-      attribute (const std::string &name, std::size_t index, const tp_domain *domain, bool is_not_null,
+      attribute (const load_str &name, std::size_t index, const or_attribute *repr);
+      attribute (const load_str &name, std::size_t index, const tp_domain *domain, bool is_not_null,
 		 int repr_id);
 
       attribute (attribute &&other) = delete; // Not MoveConstructible
@@ -55,7 +55,7 @@ namespace cubload
       int get_repr_id () const;
 
     private:
-      const std::string m_name;
+      const load_str m_name;
       const std::size_t m_index;
       const tp_domain *m_domain;
       const bool m_is_not_null;
@@ -66,9 +66,9 @@ namespace cubload
   {
     public:
       class_entry () = delete; // Not DefaultConstructible
-      class_entry (std::string &class_name, OID &class_oid, class_id clsid, std::vector<const attribute *> &attributes,
-		   const OID &first_partition_oid);
-      class_entry (std::string &class_name, class_id clsid, bool is_ignored);
+      class_entry (load_str &class_name, OID &class_oid, class_id clsid, load_vec<const attribute *> &attributes,
+		   const OID &first_partition_oid, cubmem::heap_id heap_id);
+      class_entry (load_str &class_name, class_id clsid, bool is_ignored, cubmem::heap_id heap_id);
       ~class_entry ();
 
       class_entry (class_entry &&other) = delete; // Not MoveConstructible
@@ -84,20 +84,21 @@ namespace cubload
       bool is_ignored () const;
 
     private:
+      cubmem::heap_id m_heap_id;
       class_id m_clsid;
       OID m_class_oid;
       // with --repartitioning, the partition of the class whose name the rows are loaded under, which is checked
       // first when the rows are routed to the partitions of the class (see server_object_loader::init); null otherwise
       OID m_first_partition_oid;
-      std::string m_class_name;
-      std::vector<const attribute *> m_attributes;
+      load_str m_class_name;
+      load_vec<const attribute *> m_attributes;
       const bool m_is_ignored;
   };
 
   class class_registry
   {
     public:
-      class_registry ();
+      explicit class_registry (cubmem::heap_id heap_id);
       ~class_registry ();
 
       class_registry (class_registry &&other) = delete; // Not MoveConstructible
@@ -107,14 +108,15 @@ namespace cubload
       class_registry &operator= (const class_registry &copy) = delete; // Not CopyAssignable
 
       const class_entry *get_class_entry (class_id clsid);
-      void get_all_class_entries (std::vector<const class_entry *> &entries) const;
+      void get_all_class_entries (load_vec<const class_entry *> &entries) const;
       void register_class (const char *class_name, class_id clsid, OID class_oid,
-			   std::vector<const attribute *> &attributes, const OID &first_partition_oid);
+			   load_vec<const attribute *> &attributes, const OID &first_partition_oid);
       void register_ignored_class (class_entry *cls_entry, class_id cls_id);
 
     private:
-      using class_map = std::map<class_id, const class_entry *, std::greater<class_id>>;
+      using class_map = load_map<class_id, const class_entry *, std::greater<class_id>>;
 
+      cubmem::heap_id m_heap_id;
       std::mutex m_mutex;
       class_map m_class_by_id;
 

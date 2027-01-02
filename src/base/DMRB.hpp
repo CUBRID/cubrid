@@ -28,7 +28,8 @@
 #include "error_manager.h"
 
 #include <atomic>
-#include <string>
+#include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <cstdint>
 #include <cstddef>
@@ -109,7 +110,7 @@ namespace cubbase
       virtual cubbase::span<const std::byte> peek () const = 0;
 
     private:
-      std::string generate_unique_name ();
+      void generate_unique_name (char *buf, std::size_t buf_size);
 
     protected:
       alignas (ThreadSafe ? 64 : alignof (std::uint64_t)) type_t m_head { 0 };
@@ -157,7 +158,7 @@ namespace cubbase
   template <bool T>
   bool DMRB<T>::prepare ()
   {
-    std::string name;
+    char name[64];
     long page;
 
     assert (m_fd < 0 && m_base == nullptr);
@@ -170,14 +171,14 @@ namespace cubbase
       }
 
     /* make virtual descriptor */
-    name = generate_unique_name ();
-    m_fd = ::shm_open (name.c_str (), O_RDWR | O_CREAT | O_EXCL, 0600);
+    generate_unique_name (name, sizeof (name));
+    m_fd = ::shm_open (name, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (m_fd < 0)
       {
 	_er_log_debug (ARG_FILE_LINE, "shm_open failed: %s.\n", strerror (errno));
 	return false;
       }
-    if (::shm_unlink (name.c_str ()) < 0)
+    if (::shm_unlink (name) < 0)
       {
 	_er_log_debug (ARG_FILE_LINE, "shm_unlink failed: %s.\n", strerror (errno));
 	return false;
@@ -259,11 +260,11 @@ namespace cubbase
   }
 
   template <bool T>
-  std::string DMRB<T>::generate_unique_name ()
+  void DMRB<T>::generate_unique_name (char *buf, std::size_t buf_size)
   {
     static std::atomic<std::uint32_t> counter { 0 };
 
-    return "/cubbase_dmrb_" + std::to_string (getpid ()) + "_" + std::to_string (counter++);
+    std::snprintf (buf, buf_size, "/cubbase_dmrb_%ld_%u", (long) getpid (), counter++);
   }
 }
 

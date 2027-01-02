@@ -127,6 +127,9 @@ extern int mht_compare_jsons_are_identical (const void *key1, const void *key2);
 extern MHT_TABLE *mht_create_private (const char *name, int est_size,
 				      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
 				      int (*cmp_func) (const void *key1, const void *key2));
+extern MHT_TABLE *mht_create_on_heap (HL_HEAPID parent_heap_id, const char *name, int est_size,
+				      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
+				      int (*cmp_func) (const void *key1, const void *key2));
 extern MHT_TABLE *mht_create (const char *name, int est_size,
 			      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
 			      int (*cmp_func) (const void *key1, const void *key2));
@@ -197,6 +200,7 @@ struct mht_hls_table
   unsigned int size;		/* power of two */
   unsigned int nentries;	/* Actual number of entries */
   unsigned int ncollisions;	/* Number of collisions in HT */
+  HL_HEAPID parent_heap_id;	/* owner heap for the header and slot array */
   HL_HEAPID heap_id;		/* obstack (arena) for the entry payloads (tuple copy / position) */
   bool build_lru_list;		/* true if LRU list must be built */
 };
@@ -204,6 +208,9 @@ struct mht_hls_table
 extern const void *mht_put_hls (MHT_HLS_TABLE * ht, const void *key, MHT_HLS_ENTRY * entry);
 extern MHT_HLS_ENTRY *mht_get_hls (const MHT_HLS_TABLE * ht, const void *key, MHT_HLS_ENTRY ** last);
 extern MHT_HLS_ENTRY *mht_get_next_hls (const MHT_HLS_TABLE * ht, const void *key, MHT_HLS_ENTRY ** last);
+extern MHT_HLS_TABLE *mht_create_hls_on_heap (HL_HEAPID parent_heap_id, const char *name, int est_size,
+					      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
+					      int (*cmp_func) (const void *key1, const void *key2));
 extern MHT_HLS_TABLE *mht_create_hls (const char *name, int est_size,
 				      unsigned int (*hash_func) (const void *key, unsigned int ht_size),
 				      int (*cmp_func) (const void *key1, const void *key2));

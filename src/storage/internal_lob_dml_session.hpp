@@ -21,6 +21,7 @@
 #include "internal_lob_file.hpp"
 #include "internal_lob_dml_protocol.hpp"
 #include "log_lsa.hpp"
+#include "memory_private_allocator.hpp"
 #include "thread_entry.hpp"
 #include "stream_session.hpp"
 #include "internal_lob_stream_kind.h"
@@ -39,8 +40,8 @@
  */
 struct internal_lob_repl_tracking
 {
-  std::vector<cubthread::entry::oos_published_ref> oids;
-  std::vector<LOG_LSA> lsas;
+  cubmem::vector<cubthread::entry::oos_published_ref> oids { shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE) };
+  cubmem::vector<LOG_LSA> lsas { shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE) };
   std::size_t oid_start = 0;
   std::size_t lsa_start = 0;
 };
@@ -68,10 +69,12 @@ class internal_lob_dml_context
  * insertion resolves a DML-slot marker from this context directly.  A slot whose target class is not known up
  * front (multi-table UPDATE) is spooled to a temp file, keeping server memory bounded by one chunk.
  */
+using internal_lob_dml_slot_config_vec = cubmem::vector<internal_lob_dml_slot_config>;
+
 class internal_lob_dml_staging_context : public internal_lob_dml_context
 {
   public:
-    explicit internal_lob_dml_staging_context (const std::vector<internal_lob_dml_slot_config> &slot_configs);
+    explicit internal_lob_dml_staging_context (const internal_lob_dml_slot_config_vec &slot_configs);
     ~internal_lob_dml_staging_context () override;
 
     int init (THREAD_ENTRY *thread_p);
@@ -106,7 +109,7 @@ class internal_lob_dml_staging_context : public internal_lob_dml_context
     void unlock_direct_classes (THREAD_ENTRY *thread_p);
     void clear ();
 
-    std::vector<slot_state> m_slots;
+    cubmem::vector<slot_state> m_slots { shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE) };
     internal_lob_temp_spool m_spool;	/* non-direct payloads, one slot after another */
     bool m_initialized;
     bool m_finished;

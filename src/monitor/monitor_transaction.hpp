@@ -37,6 +37,8 @@
 #define _MONITOR_TRANSACTION_HPP_
 
 #include "monitor_statistic.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 #include <limits>
 #include <mutex>
@@ -145,7 +147,7 @@ namespace cubmonitor
   template <class S>
   transaction_statistic<S>::~transaction_statistic (void)
   {
-    delete [] m_sheet_stats;
+    shmem_delete_array (SHMEM_ID_PERFMON, m_sheet_stats);
   }
 
   template <class S>
@@ -170,7 +172,11 @@ namespace cubmonitor
       }
 
     // allocate new buffer
-    statistic_type *new_collectors = new statistic_type[to];
+    statistic_type *new_collectors = shmem_new_array_unlimited (SHMEM_ID_PERFMON, statistic_type, to);
+    if (new_collectors == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
     if (m_sheet_stats_count != 0)
       {
 	// copy old buffer
@@ -181,7 +187,7 @@ namespace cubmonitor
       }
 
     // delete old buffer
-    delete [] m_sheet_stats;
+    shmem_delete_array (SHMEM_ID_PERFMON, m_sheet_stats);
 
     // update buffer
     m_sheet_stats = new_collectors;

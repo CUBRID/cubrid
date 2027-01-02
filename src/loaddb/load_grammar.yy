@@ -50,6 +50,7 @@
 %code requires {
 // This code will be copied into loader grammar header file
 #include "load_common.hpp"
+#include <new>
 
 namespace cubload
 {
@@ -62,6 +63,8 @@ namespace cubload
 // This code will be copied into loader grammar source file
 #include "dbtype.h"
 #include "load_driver.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 #include <cstdlib>
 
@@ -347,7 +350,7 @@ class_command :
     string_type name_buf (const_cast<char *> (name.c_str ()), name.size (), false);
     m_driver.get_class_installer ().install_class (&name_buf, $5);
 
-    delete $5;
+    load_delete (m_driver.get_heap_id (), $5);
     $5 = NULL;
     if (m_driver.is_stopped ())
       {
@@ -359,7 +362,7 @@ class_command :
   {
     m_driver.get_class_installer ().install_class ($2, $3);
 
-    delete $3;
+    load_delete (m_driver.get_heap_id (), $3);
     $3 = NULL;
     if (m_driver.is_stopped ())
       {
@@ -395,22 +398,38 @@ format_error :
 class_command_spec :
   attribute_list
   {
-    $$ = new class_command_spec_type (LDR_ATTRIBUTE_ANY, $1, NULL);
+    $$ = load_new (m_driver.get_heap_id (), class_command_spec_type, LDR_ATTRIBUTE_ANY, $1, nullptr);
+    if ($$ == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
   }
   |
   attribute_list constructor_spec
   {
-    $$ = new class_command_spec_type (LDR_ATTRIBUTE_ANY, $1, $2);
+    $$ = load_new (m_driver.get_heap_id (), class_command_spec_type, LDR_ATTRIBUTE_ANY, $1, $2);
+    if ($$ == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
   }
   |
   attribute_list_type attribute_list
   {
-    $$ = new class_command_spec_type ($1, $2, NULL);
+    $$ = load_new (m_driver.get_heap_id (), class_command_spec_type, $1, $2, nullptr);
+    if ($$ == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
   }
   |
   attribute_list_type attribute_list constructor_spec
   {
-    $$ = new class_command_spec_type ($1, $2, $3);
+    $$ = load_new (m_driver.get_heap_id (), class_command_spec_type, $1, $2, $3);
+    if ($$ == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
   }
   ;
 
@@ -470,7 +489,11 @@ attribute_name :
 constructor_spec :
   CMD_CONSTRUCTOR IDENTIFIER constructor_argument_list
   {
-    $$ = new constructor_spec_type ($2, $3);
+    $$ = load_new (m_driver.get_heap_id (), constructor_spec_type, $2, $3);
+    if ($$ == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
   }
   ;
 
@@ -698,12 +721,20 @@ internal_lob_reference :
 class_identifier:
   INT_LIT
   {
-    $$ = new object_ref_type ($1, NULL);
+    $$ = load_new (m_driver.get_heap_id (), object_ref_type, $1, nullptr);
+    if ($$ == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
   }
   |
   IDENTIFIER
   {
-    $$ = new object_ref_type (NULL, $1);
+    $$ = load_new (m_driver.get_heap_id (), object_ref_type, nullptr, $1);
+    if ($$ == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
   }
   ;
 

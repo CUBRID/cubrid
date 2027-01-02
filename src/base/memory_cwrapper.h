@@ -26,10 +26,10 @@
 
 /* ***IMPORTANT!!***
  * memory_wrapper.hpp has a restriction that it must locate at the end of including section
- * because its macros (new, malloc, calloc, realloc, strdup and free) also change these names in every
+ * because its macros (new, malloc, calloc, realloc, strdup, strndup and free) also change these names in every
  * header that is included after them.
  * So memory_wrapper.hpp cannot be included in header file, but memory_cwrapper.h can be included:
- * it defines only the cub_* functions that the macros call.
+ * it defines no macros (only audited cub_sys_* helpers and non-server cub_aligned_alloc).
  * The macros do not work in a header file, so define a function that allocates or frees in a source file.
  *                        HEADER FILE(.h/.hpp)    |   SOURCE FILE(.c/.cpp)    |   INCLUDE LOCATION
  * memory_cwrapper.h          CAN INCLUDE         |     CAN INCLUDE           |       ANYWHERE
@@ -39,175 +39,86 @@
 #if !defined(WINDOWS)
 #include <stdlib.h>		/* posix_memalign (), size_t */
 #include <stdint.h>		/* SIZE_MAX */
+#include <string.h>		/* strdup (), strndup () */
 #include <assert.h>
 
+/* Explicit permitted system-allocator API (short audited allowlist only).
+ * Every call names why it must use glibc malloc/free instead of an owner heap. */
+static inline void *
+cub_sys_malloc (size_t size, const char *reason)
+{
+  (void) reason;
+  return (malloc) (size);
+}
+
+static inline void *
+cub_sys_calloc (size_t num, size_t size, const char *reason)
+{
+  (void) reason;
+  return (calloc) (num, size);
+}
+
+static inline void *
+cub_sys_realloc (void *ptr, size_t size, const char *reason)
+{
+  (void) reason;
+  return (realloc) (ptr, size);
+}
+
+static inline char *
+cub_sys_strdup (const char *str, const char *reason)
+{
+  (void) reason;
+  return (strdup) (str);
+}
+
+static inline char *
+cub_sys_strndup (const char *str, size_t size, const char *reason)
+{
+  (void) reason;
+  return (strndup) (str, size);
+}
+
+static inline void
+cub_sys_free (void *ptr, const char *reason)
+{
+  (void) reason;
+  (free) (ptr);
+}
+
+static inline void *
+cub_sys_aligned_alloc (size_t alignment, size_t size, const char *reason)
+{
+  void *p = NULL;
+  (void) reason;
+  if (posix_memalign (&p, alignment, size) != 0)
+    {
+      return NULL;
+    }
+  return p;
+}
+
 #ifdef SERVER_MODE
-#include <string.h>
+#ifdef __cplusplus
+extern "C"
+{
+#endif
+  extern void cub_malloc_guard_init (void);
+  extern void cub_log_backtrace_once_fd (const char *tag, const char *op, size_t size);
+#if !defined (NDEBUG)
+  [[noreturn]] extern void cub_forbidden_alloc_abort (const char *op, const char *file, int line, size_t size);
+#endif
+#ifdef __cplusplus
+}
+#endif
 
 #include "memory_monitor_sr.hpp"
+#endif				// SERVER_MODE
 
-#if defined(__SVR4)
-// *INDENT-OFF*
-extern "C" size_t malloc_usable_size (void *);
-// *INDENT-ON*
-#elif defined(__APPLE__)
-#include <malloc/malloc.h>
-
-#ifndef HAVE_USR_INCLUDE_MALLOC_H
-#define HAVE_USR_INCLUDE_MALLOC_H
-#endif
-#elif defined(__linux__)
-#include <malloc.h>
-
-#ifndef HAVE_USR_INCLUDE_MALLOC_H
-#define HAVE_USR_INCLUDE_MALLOC_H
-#endif
-#endif
-
-inline size_t
-get_allocated_size (void *ptr)
-{
-  if (ptr == NULL)
-    {
-      return 0;
-    }
-  else
-    {
-      return mmon_get_allocated_size ((char *) ptr);
-    }
-}
-
-inline void
-cub_free (void *ptr)
-{
-  if (mmon_is_memory_monitor_enabled () && ptr != NULL)
-    {
-      assert (malloc_usable_size (ptr) != 0);
-      mmon_sub_stat ((char *) ptr);
-    }
-  free (ptr);
-}
-
-inline void *
-cub_alloc (size_t size, const char *file, const int line)
-{
-  void *p = NULL;
-
-  if (mmon_is_memory_monitor_enabled ())
-    {
-      if (size > SIZE_MAX - cubmem::MMON_METAINFO_SIZE)
-	{
-	  return NULL;
-	}
-      p = malloc (size + cubmem::MMON_METAINFO_SIZE);
-      if (p != NULL)
-	{
-	  mmon_add_stat ((char *) p, malloc_usable_size (p), file, line);
-	}
-    }
-  else
-    {
-      p = malloc (size);
-    }
-
-  return p;
-}
-
-inline void *
-cub_calloc (size_t num, size_t size, const char *file, const int line)
-{
-  void *p = NULL;
-
-  if (mmon_is_memory_monitor_enabled ())
-    {
-      if (size != 0 && num > (SIZE_MAX - cubmem::MMON_METAINFO_SIZE) / size)
-	{
-	  return NULL;
-	}
-      p = malloc (num * size + cubmem::MMON_METAINFO_SIZE);
-      if (p != NULL)
-	{
-	  memset (p, 0, num * size + cubmem::MMON_METAINFO_SIZE);
-	  mmon_add_stat ((char *) p, malloc_usable_size (p), file, line);
-	}
-    }
-  else
-    {
-      p = calloc (num, size);
-    }
-
-  return p;
-}
-
-inline void *
-cub_realloc (void *ptr, size_t size, const char *file, const int line)
-{
-  void *new_ptr = NULL;
-
-  if (mmon_is_memory_monitor_enabled ())
-    {
-      /* Realloc spec.: Realloc should work same as malloc if ptr == NULL */
-      if (ptr == NULL)
-	{
-	  return cub_alloc (size, file, line);
-	}
-
-      /* Realloc spec.: ptr is left as it is on failure */
-      if (size > SIZE_MAX - cubmem::MMON_METAINFO_SIZE)
-	{
-	  return NULL;
-	}
-
-      /* Realloc spec.: If input size is zero, just free ptr */
-      if (size == 0)
-	{
-	  cub_free (ptr);
-	}
-      else
-	{
-	  new_ptr = malloc (size + cubmem::MMON_METAINFO_SIZE);
-	  if (new_ptr != NULL)
-	    {
-	      mmon_add_stat ((char *) new_ptr, malloc_usable_size (new_ptr), file, line);
-
-	      size_t old_size = get_allocated_size (ptr);
-	      size_t copy_size = old_size < size ? old_size : size;
-	      memcpy (new_ptr, ptr, copy_size);
-	      cub_free (ptr);
-	    }
-	}
-    }
-  else
-    {
-      new_ptr = realloc (ptr, size);
-    }
-
-  return new_ptr;
-}
-
-inline char *
-cub_strdup (const char *str, const char *file, const int line)
-{
-  void *p = NULL;
-
-  p = cub_alloc (strlen (str) + 1, file, line);
-  if (p != NULL)
-    {
-      memcpy (p, str, strlen (str) + 1);
-    }
-
-  return (char *) p;
-}
-#endif // SERVER_MODE
-
-/* cub_aligned_alloc () - over-aligned allocation usable in every build mode
- * (SERVER_MODE, SA_MODE, ...). It is implemented with posix_memalign () rather
- * than C11 aligned_alloc (): the older glibc CUBRID links against for binary
- * portability does not export the aligned_alloc symbol (added in glibc 2.16),
- * so referencing it makes executables fail to link, whereas posix_memalign ()
- * has existed since glibc 2.1.91. In SERVER_MODE the block is tracked by the
- * memory monitor exactly like cub_alloc (); the returned pointer is released
- * with free () / cub_free () as usual. */
+/* cub_aligned_alloc () - over-aligned allocation for non-server builds
+ * (SA_MODE, CS_MODE). SERVER_MODE must use an owner allocator (db_private_*,
+ * workmem_qctx_*, workmem_session_*, shmem_*). */
+#if !defined (SERVER_MODE)
 static inline void *
 cub_aligned_alloc (size_t alignment, size_t size, const char *file, const int line)
 {
@@ -215,20 +126,6 @@ cub_aligned_alloc (size_t alignment, size_t size, const char *file, const int li
 
   /* alignment must be a non-zero power of two (posix_memalign () contract). */
   assert (alignment != 0 && (alignment & (alignment - 1)) == 0);
-
-#ifdef SERVER_MODE
-  if (mmon_is_memory_monitor_enabled ())
-    {
-      /* reserve room for the metainfo at the tail, same as cub_alloc () */
-      if (size > SIZE_MAX - cubmem::MMON_METAINFO_SIZE
-	  || posix_memalign (&p, alignment, size + cubmem::MMON_METAINFO_SIZE) != 0)
-	{
-	  return NULL;
-	}
-      mmon_add_stat ((char *) p, malloc_usable_size (p), file, line);
-      return p;
-    }
-#endif // SERVER_MODE
 
   (void) file;
   (void) line;
@@ -238,6 +135,7 @@ cub_aligned_alloc (size_t alignment, size_t size, const char *file, const int li
     }
   return p;
 }
+#endif // !SERVER_MODE
 #endif // !WINDOWS
 
 #endif // _MEMORY_CWRAPPER_H_

@@ -30,13 +30,20 @@
 #include <atomic>
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <ios>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 #include "string_opfunc.h"
+#if defined (SERVER_MODE)
+#include "memory_segment.h"
+#endif
 
 #define NUM_LDR_TYPES (LDR_TYPE_MAX + 1)
 #define NUM_DB_TYPES (DB_TYPE_LAST + 1)
@@ -51,8 +58,98 @@
 #define INTERNAL_LOB_SIDECAR_COMPRESS_NONE 'N'
 #define INTERNAL_LOB_SIDECAR_COMPRESS_LZ4 'L'
 
+#include "memory_private_allocator.hpp"
+
 namespace cubload
 {
+
+#if defined (SERVER_MODE)
+  extern cubmem::heap_id load_current_session_heap_id () noexcept;
+#endif
+
+  inline cubmem::heap_id
+  load_heap_id () noexcept
+  {
+#if defined (SERVER_MODE)
+    cubmem::heap_id hid = load_current_session_heap_id ();
+    return (hid.value != 0) ? hid : shmem_heap_id_unlimited (SHMEM_ID_LOADDB);
+#else
+    return cubmem::heap_id (0);
+#endif
+  }
+
+  inline cubmem::heap_id
+  load_effective_heap_id (cubmem::heap_id hid) noexcept
+  {
+#if defined (SERVER_MODE)
+    return (hid.value != 0) ? hid : shmem_heap_id_unlimited (SHMEM_ID_LOADDB);
+#else
+    (void) hid;
+    return cubmem::heap_id (0);
+#endif
+  }
+
+#if defined (SERVER_MODE)
+  inline void *
+  load_alloc (cubmem::heap_id hid, size_t size)
+  {
+    return memseg_alloc (load_effective_heap_id (hid).value, size);
+  }
+
+  inline void *
+  load_realloc (cubmem::heap_id hid, void *ptr, size_t size)
+  {
+    return memseg_realloc (load_effective_heap_id (hid).value, ptr, size);
+  }
+
+  inline void
+  load_free (cubmem::heap_id hid, void *ptr) noexcept
+  {
+    if (ptr != nullptr)
+      {
+	(void) memseg_free (load_effective_heap_id (hid).value, ptr);
+      }
+  }
+
+#define load_new(hid, T, ...)       cubmem::alloc_new<T> (cubload::load_effective_heap_id (hid), ##__VA_ARGS__)
+#define load_delete(hid, p)         cubmem::alloc_delete (cubload::load_effective_heap_id (hid), (p))
+#define load_new_array(hid, T, n)   cubmem::alloc_new_array<T> (cubload::load_effective_heap_id (hid), (n))
+#define load_delete_array(hid, p)   cubmem::alloc_delete_array (cubload::load_effective_heap_id (hid), (p))
+#else /* !SERVER_MODE */
+  inline void *
+  load_alloc (cubmem::heap_id, size_t size)
+  {
+    return std::malloc (size);
+  }
+
+  inline void *
+  load_realloc (cubmem::heap_id, void *ptr, size_t size)
+  {
+    return std::realloc (ptr, size);
+  }
+
+  inline void
+  load_free (cubmem::heap_id, void *ptr) noexcept
+  {
+    std::free (ptr);
+  }
+
+#define load_new(hid, T, ...)       new T (__VA_ARGS__)
+#define load_delete(hid, p)         delete (p)
+#define load_new_array(hid, T, n)   new T[n] ()
+#define load_delete_array(hid, p)   delete[] (p)
+#endif /* !SERVER_MODE */
+
+  using load_str = cubmem::string;
+  template <typename T>
+  using load_vec = cubmem::vector<T>;
+  template <typename K, typename V, typename Cmp = std::less<K>>
+  using load_map = cubmem::map<K, V, Cmp>;
+  template <typename T, typename Cmp = std::less<T>>
+  using load_set = cubmem::set<T, Cmp>;
+  using load_str_hash = std::hash<cubmem::string>;
+  template <typename K, typename V, typename Hash = std::hash<K>, typename Eq = std::equal_to<K>>
+  using load_umap = cubmem::unordered_map<K, V, Hash, Eq>;
 
   using batch_id = int64_t;
   using class_id = int;
@@ -66,7 +163,7 @@ namespace cubload
   {
     public:
       batch ();
-      batch (batch_id id, class_id clsid, std::string &content, int64_t line_offset, int64_t rows);
+      batch (batch_id id, class_id clsid, load_str &content, int64_t line_offset, int64_t rows);
 
       batch (batch &&other) noexcept; // MoveConstructible
       batch &operator= (batch &&other) noexcept; // MoveAssignable
@@ -77,7 +174,7 @@ namespace cubload
       batch_id get_id () const;
       class_id get_class_id () const;
       int64_t get_line_offset () const;
-      const std::string &get_content () const;
+      const load_str &get_content () const;
       int64_t get_rows_number () const;
 
       void pack (cubpacking::packer &serializator) const override;
@@ -87,7 +184,7 @@ namespace cubload
     private:
       batch_id m_id;
       class_id m_clsid;
-      std::string m_content;
+      load_str m_content;
       int64_t m_line_offset;
       int64_t m_rows;
   };
@@ -103,12 +200,12 @@ namespace cubload
     std::streamoff body_offset = 0; /* first body byte: hex digits in format 1, blocks in format 2 */
     DB_BIGINT stored_length = 0;    /* bytes the body occupies in the file (format 2 only) */
     char compression = INTERNAL_LOB_SIDECAR_COMPRESS_NONE; /* format 1 hex; format 2 LZ4 */
-    std::shared_ptr<const std::string> path;	/* one sidecar file name shared by all of its entries */
+    std::shared_ptr<const load_str> path;	/* one sidecar file name shared by all of its entries */
   };
 
-  using internal_lob_sidecar_map = std::unordered_map<std::string, internal_lob_sidecar_entry>;
+  using internal_lob_sidecar_map = load_umap<load_str, internal_lob_sidecar_entry, load_str_hash>;
 
-  int load_internal_lob_sidecar (const std::string &object_file_name, internal_lob_sidecar_map &sidecar,
+  int load_internal_lob_sidecar (const load_str &object_file_name, internal_lob_sidecar_map &sidecar,
 				 bool &sidecar_available);
   int internal_lob_sidecar_read_raw_chunk (const internal_lob_sidecar_entry &entry, DB_BIGINT byte_offset, char *buf,
       int buf_size, int *nread);
@@ -126,10 +223,10 @@ namespace cubload
 
     int parse_ignore_class_file ();
 
-    std::string volume;
-    std::string input_file;
-    std::string user_name;
-    std::string password;
+    load_str volume;
+    load_str input_file;
+    load_str user_name;
+    load_str password;
     bool syntax_check;
     bool load_only;
     int estimated_size;
@@ -138,29 +235,29 @@ namespace cubload
     int periodic_commit;
     bool verbose_commit;
     bool no_oid_hint;
-    std::string schema_file;
-    std::string index_file;
-    std::string trigger_file;
-    std::string object_file;
-    std::string error_file;
+    load_str schema_file;
+    load_str index_file;
+    load_str trigger_file;
+    load_str object_file;
+    load_str error_file;
     bool ignore_logging;
     bool compare_storage_order;
-    std::string table_name;
-    std::string ignore_class_file;
-    std::vector<std::string> ignore_classes;
-    std::vector<int> m_ignored_errors;
+    load_str table_name;
+    load_str ignore_class_file;
+    load_vec<load_str> ignore_classes;
+    load_vec<int> m_ignored_errors;
     static const int PERIODIC_COMMIT_DEFAULT_VALUE = 10240;
     bool no_user_specified_name;
-    std::string schema_file_list;
+    load_str schema_file_list;
     bool cs_mode;
     // --repartitioning: a row named after a partition, or after a missing partition, is loaded into the table of
     // the target database that holds it (see server_class_installer::locate_class and ldr_find_class)
     bool repartitioning;
     // the tables --repartitioning applies to, by the names the target database gives them
-    std::vector<std::string> repartition_tables;
+    load_vec<load_str> repartition_tables;
     // the partition names (<table>__p__<partition>) of the object file --repartitioning applies to, each named after
     // the class of the target database its table part names; with repartition_tables empty too, it applies to all
-    std::vector<std::string> repartition_partitions;
+    load_vec<load_str> repartition_partitions;
   };
 
   /*
@@ -235,6 +332,7 @@ namespace cubload
     ~string_type ();
 
     void destroy ();
+    void destroy (cubmem::heap_id heap_id);
 
     string_type *next;
     string_type *last;
@@ -332,6 +430,7 @@ namespace cubload
       size_t m_size;
 
       // for monetary, if the assembled text did not fit in m_buf, then m_heap is allocated and used instead
+      cubmem::heap_id m_heap_id;
       char *m_heap;			/* set only when the assembled text did not fit m_buf */
       // numeric size(amount's digits) + grammar currency symbol(the longest ISO currency escape) + string terminator
       char m_buf[NUM_BUF_SIZE + 3 + 1];
@@ -343,8 +442,8 @@ namespace cubload
     std::atomic<int64_t> current_line;
     int64_t last_committed_line;
     int rows_failed; // // equivalent of 'errors' from SA_MODE
-    std::string error_message;
-    std::string log_message;
+    load_str error_message;
+    load_str log_message;
 
     // Default constructor
     stats ();
@@ -364,7 +463,7 @@ namespace cubload
   {
     public:
       load_status ();
-      load_status (int load_client_type, bool is_load_completed, bool is_session_failed, std::vector<stats> &load_stats);
+      load_status (int load_client_type, bool is_load_completed, bool is_session_failed, load_vec<stats> &load_stats);
 
       load_status (load_status &&other) noexcept;
       load_status &operator= (load_status &&other) noexcept;
@@ -375,7 +474,7 @@ namespace cubload
       int get_load_client_type ();
       bool is_load_completed ();
       bool is_load_failed ();
-      std::vector<stats> &get_load_stats ();
+      load_vec<stats> &get_load_stats ();
 
       void pack (cubpacking::packer &serializator) const override;
       void unpack (cubpacking::unpacker &deserializator) override;
@@ -385,7 +484,7 @@ namespace cubload
       int m_load_client_type;	/* ADMIN_LOADDB_COMPAT_UNDER_11_2 or ADMIN_LOADDB_COMPAT_UNDER_11_4 or LOADDB_UTILITY */
       bool m_load_completed;
       bool m_load_failed;
-      std::vector<stats> m_load_stats;
+      load_vec<stats> m_load_stats;
   };
 
   /*
@@ -519,7 +618,7 @@ namespace cubload
    *    b_handler(in)       : a function for handling/process a batch of objects
    *    check_only(in)      : --data-file-check-only: Internal LOB references are checked, their payload is not sent
    */
-  int split (int batch_size, const std::string &object_file_name, class_handler &c_handler,
+  int split (int batch_size, const load_str &object_file_name, class_handler &c_handler,
 	     batch_handler &b_handler, bool check_only);
 
 } // namespace cubload

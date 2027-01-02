@@ -42,6 +42,8 @@
 #include "count_registry.hpp"
 #include "porting_inline.hpp"
 #include "base_flag.hpp"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
 #include <type_traits>
 #include <mutex>
@@ -247,13 +249,16 @@ namespace cubthread
       // private type aliases
       using entry_dispatcher = resource_shared_pool<entry>;
 
+      template <typename T>
+      using mgr_vec = cubmem::vector<T>;
+
       // generic implementation to create and destroy resources (specialize through daemon and worker pool)
       template <typename Res, typename Base, typename ... CtArgs>
-      Res *create_and_track_resource (std::vector<Base *> &tracker, size_t entries_count, CtArgs &&... args);
+      Res *create_and_track_resource (mgr_vec<Base *> &tracker, size_t entries_count, CtArgs &&... args);
       template <typename Res>
-      void destroy_and_untrack_resource (std::vector<Res *> &tracker, Res *&res, std::size_t entries_count);
+      void destroy_and_untrack_resource (mgr_vec<Res *> &tracker, Res *&res, std::size_t entries_count);
       template <typename Res>
-      void destroy_and_untrack_all_resources (std::vector<Res *> &tracker);
+      void destroy_and_untrack_all_resources (mgr_vec<Res *> &tracker);
 
       // private members
 
@@ -263,11 +268,11 @@ namespace cubthread
       // guard for thread resources
       std::mutex m_entries_mutex;
       // worker pools
-      std::vector<worker_pool *> m_worker_pools;
+      mgr_vec<worker_pool *> m_worker_pools { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       // daemons
-      std::vector<daemon *> m_daemons;
+      mgr_vec<daemon *> m_daemons { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
       // daemons without entries
-      std::vector<daemon *> m_daemons_without_entries;
+      mgr_vec<daemon *> m_daemons_without_entries { shmem_heap_id_unlimited (SHMEM_ID_THREAD_MGR) };
 
       // entries
       entry *m_all_entries;
@@ -386,7 +391,15 @@ namespace cubthread
 		 pool_size, core_count, std::forward<CtArgs> (args)...);
     if (workerpool)
       {
-	workerpool->initialize (pool_size, core_count);
+	try
+	  {
+	    workerpool->initialize (pool_size, core_count);
+	  }
+	catch (...)
+	  {
+	    destroy_worker_pool (workerpool);
+	    throw;
+	  }
       }
     return workerpool;
 #else // not SERVER_MODE = SA_MODE
@@ -436,7 +449,7 @@ namespace cubthread
 
   template <typename Res, typename Base, typename ... CtArgs>
   Res *
-  manager::create_and_track_resource (std::vector<Base *> &tracker, size_t entries_count, CtArgs &&... args)
+  manager::create_and_track_resource (mgr_vec<Base *> &tracker, size_t entries_count, CtArgs &&... args)
   {
     check_not_single_thread ();
 
@@ -451,18 +464,46 @@ namespace cubthread
     ulock.unlock ();
 
     // this doesn't need to hold the lock
-    Res *new_res = new Res (std::forward<CtArgs> (args)...);
+    Res *new_res = nullptr;
+    try
+      {
+	new_res = shmem_new_unlimited (SHMEM_ID_THREAD_MGR, Res, std::forward<CtArgs> (args)...);
+      }
+    catch (...)
+      {
+	ulock.lock ();
+	m_available_entries_count += entries_count;
+	throw;
+      }
 
     ulock.lock ();
 
-    tracker.push_back (new_res);
+    if (new_res == nullptr)
+      {
+	m_available_entries_count += entries_count;
+	return nullptr;
+      }
+
+    try
+      {
+	tracker.push_back (new_res);
+      }
+    catch (...)
+      {
+	ulock.unlock ();
+	new_res->stop_execution ();
+	shmem_delete (SHMEM_ID_THREAD_MGR, new_res);
+	ulock.lock ();
+	m_available_entries_count += entries_count;
+	throw;
+      }
 
     return new_res;
   }
 
   template<typename Res>
   void
-  manager::destroy_and_untrack_resource (std::vector<Res *> &tracker, Res *&res, std::size_t entries_count)
+  manager::destroy_and_untrack_resource (mgr_vec<Res *> &tracker, Res *&res, std::size_t entries_count)
   {
     check_not_single_thread ();
 
@@ -479,7 +520,7 @@ namespace cubthread
 
 	    // stop resource and delete
 	    res->stop_execution ();
-	    delete res;
+	    shmem_delete (SHMEM_ID_THREAD_MGR, res);
 	    res = NULL;
 
 	    ulock.lock ();
@@ -496,7 +537,7 @@ namespace cubthread
 
   template<typename Res>
   void
-  manager::destroy_and_untrack_all_resources (std::vector<Res *> &tracker)
+  manager::destroy_and_untrack_all_resources (mgr_vec<Res *> &tracker)
   {
     assert (tracker.empty ());
 
@@ -505,7 +546,7 @@ namespace cubthread
       {
 	const auto iter = tracker.begin ();
 	(*iter)->stop_execution ();
-	delete *iter;
+	shmem_delete (SHMEM_ID_THREAD_MGR, *iter);
 	tracker.erase (iter);
       }
 #endif // SERVER_MODE

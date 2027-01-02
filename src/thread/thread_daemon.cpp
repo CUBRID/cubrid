@@ -77,7 +77,7 @@ namespace cubthread
     // thread must be stopped
     stop_execution ();
 
-    delete &m_stats;
+    cubperf::statset_definition::destroy_statset (&m_stats);
   }
 
   void
@@ -210,9 +210,11 @@ namespace cubthread
 			     entry_task *exec_arg, const char *name)
   {
     // its purpose is to help visualize daemon thread stacks
-    if (!std::string (name).empty ())
+    if (name != nullptr && name[0] != '\0')
       {
-	pthread_setname_np (pthread_self (), std::string (name).substr (0, TASK_COMM_LEN - 1).c_str ());
+	char comm[TASK_COMM_LEN];
+	std::snprintf (comm, sizeof (comm), "%s", name);
+	pthread_setname_np (pthread_self (), comm);
       }
     else
       {
@@ -226,7 +228,7 @@ namespace cubthread
 
     while (!daemon_arg->m_looper.is_stopped ())
       {
-	// execute task
+	// execute task. as in the worker pool, a std::bad_alloc that leaves it ends the server.
 	exec_arg->execute (context);
 	daemon_arg->register_stat_execute ();
 
@@ -248,9 +250,11 @@ namespace cubthread
   daemon::loop_without_context (daemon *daemon_arg, task_without_context *exec_arg, const char *name)
   {
     // its purpose is to help visualize daemon thread stacks
-    if (!std::string (name).empty ())
+    if (name != nullptr && name[0] != '\0')
       {
-	pthread_setname_np (pthread_self (), std::string (name).substr (0, TASK_COMM_LEN - 1).c_str ());
+	char comm[TASK_COMM_LEN];
+	std::snprintf (comm, sizeof (comm), "%s", name);
+	pthread_setname_np (pthread_self (), comm);
       }
     else
       {

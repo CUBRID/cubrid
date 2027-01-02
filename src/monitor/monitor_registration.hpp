@@ -40,8 +40,10 @@
 #if !defined _MONITOR_REGISTRATION_HPP_
 #define _MONITOR_REGISTRATION_HPP_
 
+#include "memory_private_allocator.hpp"
 #include "monitor_definition.hpp"
 #include "monitor_transaction.hpp"
+#include "memory_segment.h"
 
 #include <functional>
 #include <string>
@@ -62,6 +64,9 @@ namespace cubmonitor
   //
   //      1. name
   //
+  using perf_string = cubmem::string;
+  using perf_string_vec = cubmem::vector<perf_string>;
+
   class monitor
   {
     public:
@@ -74,17 +79,17 @@ namespace cubmonitor
 
       // register a statistics by providing fetch function
       void register_statistics (std::size_t statistics_count, const fetch_function &fetch_f,
-				const std::vector<std::string> &names);
+				const perf_string_vec &names);
 
       template <class S>
-      void register_statistics (const S &statistics, std::vector<std::string> &names);
+      void register_statistics (const S &statistics, perf_string_vec &names);
 
       // getters
       // get the total count of registered statistics
       std::size_t get_statistics_count (void) const;
       std::size_t get_registered_count (void) const;
       // get name
-      const std::string &get_statistic_name (std::size_t index) const;
+      const perf_string &get_statistic_name (std::size_t index) const;
       // memory size
       std::size_t get_statistic_values_memsize (void) const;
       std::size_t get_registrations_memsize (void) const;
@@ -119,9 +124,9 @@ namespace cubmonitor
       // total number of statistics
       std::size_t m_total_statistics_count;
       // vector with statistic names
-      std::vector<std::string> m_all_names;
+      perf_string_vec m_all_names;
       // registrations
-      std::vector<registration> m_registrations;
+      cubmem::vector<registration> m_registrations;
   };
 
   monitor &get_global_monitor (void);
@@ -132,7 +137,7 @@ namespace cubmonitor
 
   template <class S>
   void
-  monitor::register_statistics (const S &statistics, std::vector<std::string> &names)
+  monitor::register_statistics (const S &statistics, perf_string_vec &names)
   {
     fetch_function fetch_f = [&] (statistic_value * destination, fetch_mode mode)
     {

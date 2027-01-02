@@ -44,6 +44,11 @@ namespace parallel_index_scan
     m_indx_info = indx_info;
     m_use_desc_index = (indx_info->use_desc_index != 0);
     m_key_val_ranges.clear ();
+    if (vd != nullptr && vd->xasl_state != nullptr && vd->xasl_state->qctx != nullptr)
+      {
+	cubmem::vector<key_val_range> (cubmem::qctx_heap_id (vd->xasl_state->qctx, SHMEM_ID_QUERY_MGR)).swap (
+		m_key_val_ranges);
+      }
     m_part_key_desc = false;
 
     VPID root_vpid;
@@ -231,5 +236,6 @@ namespace parallel_index_scan
 	pr_clear_value (&kvr.key2);
       }
     m_key_val_ranges.clear ();
+    cubmem::vector<key_val_range> (cubmem::heap_id_of (m_key_val_ranges.get_allocator ())).swap (m_key_val_ranges);
   }
 }

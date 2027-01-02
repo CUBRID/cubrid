@@ -23,7 +23,10 @@
 #include "perf.hpp"
 
 #include "error_manager.h"
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
 
+#include <new>
 #include <stdexcept>
 
 #include <cstring>
@@ -77,10 +80,14 @@ namespace cubperf
     : m_stat_count (defs.size ())
     , m_value_count (0)
     , m_stat_defs (nullptr)
-    , m_value_names (nullptr)
+    , m_value_names (shmem_heap_id_unlimited (SHMEM_ID_PERFMON))
   {
     // copy definitions
-    m_stat_defs = new stat_definition[defs.size ()];
+    m_stat_defs = shmem_new_array_unlimited (SHMEM_ID_PERFMON, stat_definition, defs.size ());
+    if (m_stat_defs == nullptr && defs.size () > 0)
+      {
+	throw std::bad_alloc ();
+      }
     std::size_t stat_index = 0;
     for (auto &def_it : defs)
       {
@@ -100,7 +107,16 @@ namespace cubperf
       }
 
     // names for all values
-    m_value_names = new std::string[m_value_count];
+    try
+      {
+	m_value_names.reserve (m_value_count);
+      }
+    catch (...)
+      {
+	shmem_delete_array (SHMEM_ID_PERFMON, m_stat_defs);
+	m_stat_defs = nullptr;
+	throw;
+      }
     std::size_t value_index = 0;
     for (stat_index = 0; stat_index < m_stat_count; stat_index++)
       {
@@ -108,27 +124,50 @@ namespace cubperf
 	for (std::size_t def_name_index = 0; def_name_index < m_stat_defs[stat_index].get_value_count ();
 	     def_name_index++)
 	  {
-	    m_value_names[value_index++] = m_stat_defs[stat_index].m_names[def_name_index];
+	    const char *nm = m_stat_defs[stat_index].m_names[def_name_index];
+	    m_value_names.emplace_back (shmem_heap_id_unlimited (SHMEM_ID_PERFMON), nm != nullptr ? nm : "");
+	    value_index++;
 	  }
       }
   }
 
   statset_definition::~statset_definition (void)
   {
-    delete [] m_stat_defs;
-    delete [] m_value_names;
+    shmem_delete_array (SHMEM_ID_PERFMON, m_stat_defs);
   }
 
   statset *
   statset_definition::create_statset (void) const
   {
-    return new statset (get_value_count ());
+    statset *s = shmem_new_unlimited (SHMEM_ID_PERFMON, statset, get_value_count ());
+    if (s == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+    return s;
   }
 
   atomic_statset *
   statset_definition::create_atomic_statset (void) const
   {
-    return new atomic_statset (get_value_count ());
+    atomic_statset *s = shmem_new_unlimited (SHMEM_ID_PERFMON, atomic_statset, get_value_count ());
+    if (s == nullptr)
+      {
+	throw std::bad_alloc ();
+      }
+    return s;
+  }
+
+  void
+  statset_definition::destroy_statset (statset *s)
+  {
+    shmem_delete (SHMEM_ID_PERFMON, s);
+  }
+
+  void
+  statset_definition::destroy_atomic_statset (atomic_statset *s)
+  {
+    shmem_delete (SHMEM_ID_PERFMON, s);
   }
 
   std::size_t

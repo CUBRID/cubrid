@@ -32,10 +32,13 @@
 #define _VACUUM_OOS_RETRY_FILTER_HPP_
 
 #include "file_manager.h"
+#include "oos_file.hpp"
+#include "memory_segment.h"
 #include "storage_common.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <new>
@@ -46,13 +49,14 @@ class vacuum_oos_retry_filter
 {
   public:
     using blockid_type = std::int64_t;	/* VACUUM_LOG_BLOCKID */
+    using shared_vfid_vec = cubmem::vector<VFID>;
 
     static constexpr std::size_t MAX_TRACKED_BLOCKS = 4096;
     static constexpr std::size_t MAX_HEAPS_PER_BLOCK = 256;
 
     /* Returns true iff vfid is non-null and present in heaps. */
     static bool
-    contains (const std::vector<VFID> &heaps, const VFID &vfid) noexcept
+    contains (const oos_vfid_vec &heaps, const VFID &vfid) noexcept
     {
       if (VFID_ISNULL (&vfid))
 	{
@@ -70,7 +74,7 @@ class vacuum_oos_retry_filter
 
     /* Appends vfid to heaps if non-null, deduplicated, and within MAX_HEAPS_PER_BLOCK. */
     static bool
-    add_heap (std::vector<VFID> &heaps, const VFID &vfid) noexcept
+    add_heap (oos_vfid_vec &heaps, const VFID &vfid) noexcept
     {
       if (VFID_ISNULL (&vfid))
 	{
@@ -97,7 +101,7 @@ class vacuum_oos_retry_filter
 
     /* Copies the deferred heap list for blockid into out. Returns false when untracked or on OOM. */
     bool
-    get_heaps (blockid_type blockid, std::vector<VFID> &out) const noexcept
+    get_heaps (blockid_type blockid, oos_vfid_vec &out) const noexcept
     {
       out.clear ();
       std::lock_guard<std::mutex> lock (m_mutex);
@@ -108,7 +112,7 @@ class vacuum_oos_retry_filter
 	}
       try
 	{
-	  out = it->second;
+	  out.assign (it->second.begin (), it->second.end ());
 	  return true;
 	}
       catch (const std::bad_alloc &)
@@ -120,7 +124,7 @@ class vacuum_oos_retry_filter
 
     /* Records or narrows the deferred heap list for blockid. Invalid inputs keep existing state untouched. */
     void
-    on_deferred (blockid_type blockid, std::vector<VFID> &&deferred_heaps) noexcept
+    on_deferred (blockid_type blockid, oos_vfid_vec &&deferred_heaps) noexcept
     {
       if (deferred_heaps.empty () || deferred_heaps.size () > MAX_HEAPS_PER_BLOCK)
 	{
@@ -134,12 +138,22 @@ class vacuum_oos_retry_filter
 	    }
 	}
 
+      shared_vfid_vec copy (shmem_heap_id_unlimited (SHMEM_ID_VACUUM));
+      try
+	{
+	  copy.assign (deferred_heaps.begin (), deferred_heaps.end ());
+	}
+      catch (const std::bad_alloc &)
+	{
+	  return;
+	}
+
       std::lock_guard<std::mutex> lock (m_mutex);
       auto it = m_blocks.lower_bound (blockid);
       if (it != m_blocks.end () && it->first == blockid)
 	{
 	  /* In-place replacement is noexcept even under memory pressure. */
-	  it->second.swap (deferred_heaps);
+	  it->second.swap (copy);
 	  return;
 	}
       if (m_blocks.size () >= MAX_TRACKED_BLOCKS)
@@ -148,7 +162,7 @@ class vacuum_oos_retry_filter
 	}
       try
 	{
-	  m_blocks.emplace_hint (it, blockid, std::move (deferred_heaps));
+	  m_blocks.emplace_hint (it, blockid, std::move (copy));
 	}
       catch (const std::bad_alloc &)
 	{
@@ -179,7 +193,8 @@ class vacuum_oos_retry_filter
 
   private:
     mutable std::mutex m_mutex;
-    std::map<blockid_type, std::vector<VFID>> m_blocks;
+    cubmem::map<blockid_type, shared_vfid_vec> m_blocks =
+	    cubmem::map<blockid_type, shared_vfid_vec> (shmem_heap_id_unlimited (SHMEM_ID_VACUUM));
 };
 
 #endif /* _VACUUM_OOS_RETRY_FILTER_HPP_ */

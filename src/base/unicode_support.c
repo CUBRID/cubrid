@@ -35,6 +35,20 @@
 #include "environment_variable.h"
 #include "system_parameter.h"
 #include "unicode_support.h"
+#include "memory_segment.h"
+
+static inline void *
+uni_rt_malloc (size_t sz)
+{
+  return shmem_alloc_unlimited (SHMEM_ID_BOOT_CONFIG, sz);
+}
+
+static inline void
+uni_rt_free (void *p)
+{
+  shmem_free (p);
+}
+
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -399,7 +413,7 @@ load_unicode_data (const LOCALE_DATA * ld)
 
   unicode_free_data ();
 
-  unicode_data = (UNICODE_CHAR *) malloc (MAX_UNICODE_CHARS * sizeof (UNICODE_CHAR));
+  unicode_data = (UNICODE_CHAR *) uni_rt_malloc (MAX_UNICODE_CHARS * sizeof (UNICODE_CHAR));
   if (unicode_data == NULL)
     {
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -566,7 +580,7 @@ unicode_free_data (void)
 {
   if (unicode_data != NULL)
     {
-      free (unicode_data);
+      uni_rt_free (unicode_data);
       unicode_data = NULL;
     }
 
@@ -607,8 +621,8 @@ create_alphabet (ALPHABET_DATA * a, const int max_letters, const int lower_multi
 
   if (max_letters > 0)
     {
-      a->lower_cp = (uint32 *) malloc (max_letters * lower_multiplier * sizeof (uint32));
-      a->upper_cp = (uint32 *) malloc (max_letters * upper_multiplier * sizeof (uint32));
+      a->lower_cp = (uint32 *) uni_rt_malloc (max_letters * lower_multiplier * sizeof (uint32));
+      a->upper_cp = (uint32 *) uni_rt_malloc (max_letters * upper_multiplier * sizeof (uint32));
 
       if (a->lower_cp == NULL || a->upper_cp == NULL)
 	{
@@ -630,13 +644,13 @@ create_alphabet (ALPHABET_DATA * a, const int max_letters, const int lower_multi
 er_exit:
   if (a->lower_cp != NULL)
     {
-      free (a->lower_cp);
+      uni_rt_free (a->lower_cp);
       a->lower_cp = NULL;
     }
 
   if (a->upper_cp != NULL)
     {
-      free (a->upper_cp);
+      uni_rt_free (a->upper_cp);
       a->upper_cp = NULL;
     }
 
@@ -732,7 +746,7 @@ unicode_process_normalization (LOCALE_DATA * ld, bool is_verbose)
       goto exit;
     }
 
-  unicode_decomp_map_count = (int *) malloc (MAX_UNICODE_CHARS * sizeof (int));
+  unicode_decomp_map_count = (int *) uni_rt_malloc (MAX_UNICODE_CHARS * sizeof (int));
   if (unicode_decomp_map_count == NULL)
     {
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -770,7 +784,7 @@ unicode_process_normalization (LOCALE_DATA * ld, bool is_verbose)
 
   /* Prepare the generation of all decomposition steps for all codepoints */
   temp_list_unicode_decomp_maps =
-    (UNICODE_CP_MAPPING *) malloc (norm->unicode_mappings_count * sizeof (UNICODE_CP_MAPPING));
+    (UNICODE_CP_MAPPING *) uni_rt_malloc (norm->unicode_mappings_count * sizeof (UNICODE_CP_MAPPING));
   if (temp_list_unicode_decomp_maps == NULL)
     {
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -789,7 +803,7 @@ unicode_process_normalization (LOCALE_DATA * ld, bool is_verbose)
 	  um = &(temp_list_unicode_decomp_maps[orig_mapping_count]);
 	  um->cp = cp;
 	  um->size = unicode_data[cp].unicode_mapping_cp_count;
-	  um->map = (uint32 *) malloc (um->size * sizeof (uint32));
+	  um->map = (uint32 *) uni_rt_malloc (um->size * sizeof (uint32));
 	  if (um->map == NULL)
 	    {
 	      LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -822,7 +836,7 @@ unicode_process_normalization (LOCALE_DATA * ld, bool is_verbose)
 	    {
 	      new_map->size = um->size - 1 + unicode_data[um->map[0]].unicode_mapping_cp_count;
 	      new_map->cp = um->cp;
-	      new_map->map = (uint32 *) malloc (new_map->size * sizeof (uint32));
+	      new_map->map = (uint32 *) uni_rt_malloc (new_map->size * sizeof (uint32));
 	      if (new_map->map == NULL)
 		{
 		  LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -873,7 +887,7 @@ unicode_process_normalization (LOCALE_DATA * ld, bool is_verbose)
 	 comp_func_grouping_unicode_cp_mapping);
 
   /* Build starting indexes for each cp which is the first cp in a compact group of mappings */
-  norm->unicode_mapping_index = (int *) malloc ((MAX_UNICODE_CHARS + 1) * sizeof (int));
+  norm->unicode_mapping_index = (int *) uni_rt_malloc ((MAX_UNICODE_CHARS + 1) * sizeof (int));
   if (norm->unicode_mapping_index == NULL)
     {
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -930,7 +944,7 @@ unicode_process_normalization (LOCALE_DATA * ld, bool is_verbose)
 exit:
   if (unicode_decomp_map_count != NULL)
     {
-      free (unicode_decomp_map_count);
+      uni_rt_free (unicode_decomp_map_count);
       unicode_decomp_map_count = NULL;
     }
 
@@ -941,11 +955,11 @@ exit:
 	  um = &(temp_list_unicode_decomp_maps[i]);
 	  if (um->map != NULL)
 	    {
-	      free (um->map);
+	      uni_rt_free (um->map);
 	      /* um->map = NULL not necessary, list_unicode_decomp_maps is freed afterwards. */
 	    }
 	}
-      free (temp_list_unicode_decomp_maps);
+      uni_rt_free (temp_list_unicode_decomp_maps);
       temp_list_unicode_decomp_maps = NULL;
     }
 
@@ -1044,7 +1058,7 @@ unicode_make_normalization_data (UNICODE_CP_MAPPING * decomp_maps, LOCALE_DATA *
 
   /* Prepare the unicode_mappings array for storing the data from decomp_maps as utf8 buffers + length + original
    * codepoint. */
-  norm->unicode_mappings = (UNICODE_MAPPING *) malloc (norm->unicode_mappings_count * sizeof (UNICODE_MAPPING));
+  norm->unicode_mappings = (UNICODE_MAPPING *) uni_rt_malloc (norm->unicode_mappings_count * sizeof (UNICODE_MAPPING));
   if (norm->unicode_mappings == NULL)
     {
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);
@@ -1054,7 +1068,7 @@ unicode_make_normalization_data (UNICODE_CP_MAPPING * decomp_maps, LOCALE_DATA *
   memset (norm->unicode_mappings, 0, norm->unicode_mappings_count * sizeof (UNICODE_MAPPING));
 
   /* Prepare the index list for fully decomposed mappings */
-  norm->list_full_decomp = (int *) malloc (MAX_UNICODE_CHARS * sizeof (int));
+  norm->list_full_decomp = (int *) uni_rt_malloc (MAX_UNICODE_CHARS * sizeof (int));
   if (norm->list_full_decomp == NULL)
     {
       LOG_LOCALE_ERROR ("memory allocation failed", ER_LOC_GEN, true);

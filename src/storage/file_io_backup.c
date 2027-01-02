@@ -84,10 +84,53 @@
 #if defined (SERVER_MODE) || defined (SA_MODE)
 #include "thread_manager.hpp"	// for thread_get_thread_entry_info and thread_sleep
 #endif // SERVER_MODE || SA_MODE
-#include "fault_injection.h"
+#if defined (SERVER_MODE)
+#include <stdarg.h>
+#include "memory_private_allocator.hpp"
+#include "memory_segment.h"
+#endif
 #include "alloc_error.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
+
+#if defined (SERVER_MODE)
+static int fileio_asprintf (char **out, const char *fmt, ...) __attribute__ ((format (printf, 2, 3)));
+
+static int
+fileio_asprintf (char **out, const char *fmt, ...)
+{
+  va_list ap, ap_copy;
+  int len;
+  char *buf;
+
+  *out = NULL;
+  va_start (ap, fmt);
+  va_copy (ap_copy, ap);
+  len = vsnprintf (NULL, 0, fmt, ap);
+  va_end (ap);
+  if (len < 0)
+    {
+      va_end (ap_copy);
+      return -1;
+    }
+  buf = (char *) shmem_heap_alloc_unlimited (SHMEM_ID_FILE_IO, (size_t) len + 1);
+  if (buf == NULL)
+    {
+      va_end (ap_copy);
+      return -1;
+    }
+  vsnprintf (buf, (size_t) len + 1, fmt, ap_copy);
+  va_end (ap_copy);
+  *out = buf;
+  return len;
+}
+
+#define FILEIO_ASPRINTF fileio_asprintf
+#define FILEIO_ASPRINTF_FREE(p) shmem_heap_free (p)
+#else
+#define FILEIO_ASPRINTF asprintf
+#define FILEIO_ASPRINTF_FREE(p) free (p)
+#endif
 
 /*
  * Message id in the set MSGCAT_SET_IO
@@ -686,7 +729,22 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
 
   size = MAX (io_page_size + FILEIO_BACKUP_PAGE_OVERHEAD, FILEIO_BACKUP_FILE_HEADER_PAGE_SIZE);
 
-  session_p->bkup.buffer = (char *) malloc (session_p->bkup.iosize);
+#if defined (SERVER_MODE)
+  {
+    /* Check all startup backup buffers together before allocating any of them. */
+    size_t est_backup_bytes = (size_t) session_p->bkup.iosize + (size_t) size + FILEIO_BACKUP_HEADER_IO_SIZE;
+    if (num_threads > 0)
+      {
+	est_backup_bytes += (size_t) num_threads *((size_t) size + sizeof (FILEIO_NODE));
+      }
+    if (!shmem_admit_request_limited (est_backup_bytes))
+      {
+	goto error;
+      }
+  }
+#endif /* SERVER_MODE */
+
+  session_p->bkup.buffer = (char *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, session_p->bkup.iosize);
   if (session_p->bkup.buffer == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, session_p->bkup.iosize);
@@ -694,7 +752,7 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
       goto error;
     }
 
-  session_p->dbfile.area = (FILEIO_BACKUP_PAGE *) malloc (size);
+  session_p->dbfile.area = (FILEIO_BACKUP_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, size);
   if (session_p->dbfile.area == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
@@ -702,7 +760,8 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
       goto error;
     }
 
-  session_p->bkup.bkuphdr = (FILEIO_BACKUP_HEADER *) malloc (FILEIO_BACKUP_HEADER_IO_SIZE);
+  session_p->bkup.bkuphdr =
+    (FILEIO_BACKUP_HEADER *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, FILEIO_BACKUP_HEADER_IO_SIZE);
   if (session_p->bkup.bkuphdr == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, FILEIO_BACKUP_HEADER_IO_SIZE);
@@ -777,15 +836,15 @@ fileio_initialize_backup (const char *db_full_name_p, const char *backup_destina
 error:
   if (session_p->bkup.buffer != NULL)
     {
-      free_and_init (session_p->bkup.buffer);
+      shmem_free_and_init (session_p->bkup.buffer);
     }
   if (session_p->dbfile.area != NULL)
     {
-      free_and_init (session_p->dbfile.area);
+      shmem_free_and_init (session_p->dbfile.area);
     }
   if (session_p->bkup.bkuphdr != NULL)
     {
-      free_and_init (session_p->bkup.bkuphdr);
+      shmem_free_and_init (session_p->bkup.bkuphdr);
     }
   if (session_p->verbose_fp != NULL)
     {
@@ -855,7 +914,7 @@ fileio_finalize_backup_thread (FILEIO_BACKUP_SESSION * session_p, FILEIO_ZIP_MET
 	case FILEIO_ZIP_LZ4_METHOD:
 	  if (node->zip_info != NULL)
 	    {
-	      free_and_init (node->zip_info);
+	      shmem_free_and_init (node->zip_info);
 	    }
 	  break;
 	case FILEIO_ZIP_LZO1X_METHOD:
@@ -868,12 +927,12 @@ fileio_finalize_backup_thread (FILEIO_BACKUP_SESSION * session_p, FILEIO_ZIP_MET
 
       if (node->area != NULL)
 	{
-	  free_and_init (node->area);
+	  shmem_free_and_init (node->area);
 	}
 
       if (node != NULL)
 	{
-	  free_and_init (node);
+	  shmem_free_and_init (node);
 	}
     }
 
@@ -947,17 +1006,17 @@ fileio_abort_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p,
   /* Deallocate memory space */
   if (session_p->bkup.buffer != NULL)
     {
-      free_and_init (session_p->bkup.buffer);
+      shmem_free_and_init (session_p->bkup.buffer);
     }
 
   if (session_p->dbfile.area != NULL)
     {
-      free_and_init (session_p->dbfile.area);
+      shmem_free_and_init (session_p->dbfile.area);
     }
 
   if (session_p->bkup.bkuphdr != NULL)
     {
-      free_and_init (session_p->bkup.bkuphdr);
+      shmem_free_and_init (session_p->bkup.bkuphdr);
     }
 
   fileio_finalize_backup_info (FILEIO_FIRST_BACKUP_VOL_INFO);
@@ -1258,15 +1317,17 @@ fileio_finish_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p
 
   /* Tell user that current backup volume just completed */
 #if defined(SERVER_MODE) && !defined(WINDOWS)
-  if (asprintf (&msg_area, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_BACKUP_LABEL_INFO),
-		session_p->bkup.bkuphdr->level, session_p->bkup.bkuphdr->unit_num,
-		fileio_get_base_file_name (session_p->bkup.bkuphdr->db_fullname),
-		fileio_ctime (&session_p->bkup.bkuphdr->start_time, io_time_val)) < 0)
+  if (FILEIO_ASPRINTF
+      (&msg_area, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_BACKUP_LABEL_INFO),
+       session_p->bkup.bkuphdr->level, session_p->bkup.bkuphdr->unit_num,
+       fileio_get_base_file_name (session_p->bkup.bkuphdr->db_fullname),
+       fileio_ctime (&session_p->bkup.bkuphdr->start_time, io_time_val)) < 0)
 #else /* SERVER_MODE && !WINDOWS */
-  if (asprintf (&msg_area, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_BACKUP_LABEL_INFO),
-		session_p->bkup.bkuphdr->level, session_p->bkup.bkuphdr->unit_num,
-		fileio_get_base_file_name (session_p->bkup.bkuphdr->db_fullname),
-		fileio_ctime (&session_p->bkup.bkuphdr->start_time, io_time_val)) < 0)
+  if (FILEIO_ASPRINTF
+      (&msg_area, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_BACKUP_LABEL_INFO),
+       session_p->bkup.bkuphdr->level, session_p->bkup.bkuphdr->unit_num,
+       fileio_get_base_file_name (session_p->bkup.bkuphdr->db_fullname),
+       fileio_ctime (&session_p->bkup.bkuphdr->start_time, io_time_val)) < 0)
 #endif /* SERVER_MODE && !WINDOWS */
     {
       /* Note: we do not know the exact malloc size that failed */
@@ -1278,7 +1339,7 @@ fileio_finish_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p
       (void) fileio_request_user_response (thread_p, FILEIO_PROMPT_DISPLAY_ONLY, msg_area, NULL, NULL, -1, -1, NULL,
 					   -1);
       /* Note: Not free_and_init */
-      free (msg_area);
+      FILEIO_ASPRINTF_FREE (msg_area);
     }
 
   /*
@@ -1399,7 +1460,7 @@ fileio_allocate_node (FILEIO_QUEUE * queue_p, FILEIO_BACKUP_HEADER * backup_head
     }
 
   /* at here, need to alloc */
-  node_p = (FILEIO_NODE *) malloc (sizeof (FILEIO_NODE));
+  node_p = (FILEIO_NODE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, sizeof (FILEIO_NODE));
   if (node_p == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (FILEIO_NODE));
@@ -1409,7 +1470,7 @@ fileio_allocate_node (FILEIO_QUEUE * queue_p, FILEIO_BACKUP_HEADER * backup_head
   node_p->area = NULL;
   node_p->zip_info = NULL;
   size = FILEIO_DBVOLS_IO_PAGE_SIZE (backup_header_p);
-  node_p->area = (FILEIO_BACKUP_PAGE *) malloc (size);
+  node_p->area = (FILEIO_BACKUP_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, size);
   if (node_p->area == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
@@ -1424,7 +1485,7 @@ fileio_allocate_node (FILEIO_QUEUE * queue_p, FILEIO_BACKUP_HEADER * backup_head
       buf_size = cubcompress::bound<cubcompress::LZ4> (size);
       // *INDENT-ON*
       zip_info_size = offsetof (FILEIO_ZIP_INFO, zip_page) + sizeof (int) + buf_size;
-      node_p->zip_info = (FILEIO_ZIP_INFO *) malloc (zip_info_size);
+      node_p->zip_info = (FILEIO_ZIP_INFO *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, zip_info_size);
       if (node_p->zip_info == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, zip_info_size);
@@ -1450,15 +1511,15 @@ exit_on_error:
     {
       if (node_p->zip_info)
 	{
-	  free_and_init (node_p->zip_info);
+	  shmem_free_and_init (node_p->zip_info);
 	}
 
       if (node_p->area)
 	{
-	  free_and_init (node_p->area);
+	  shmem_free_and_init (node_p->area);
 	}
 
-      free_and_init (node_p);
+      shmem_free_and_init (node_p);
     }
 
   node_p = NULL;
@@ -2062,7 +2123,8 @@ fileio_create_backup_read_tasks (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION 
   cubthread::entry_callable_task **read_tasks = NULL;
   int i;
 
-  read_tasks = (cubthread::entry_callable_task **) malloc ((size_t) n_threads * sizeof (*read_tasks));
+  read_tasks = (cubthread::entry_callable_task **) shmem_alloc_unlimited (SHMEM_ID_FILE_IO,
+								(size_t) n_threads * sizeof (*read_tasks));
   if (read_tasks == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -2080,19 +2142,23 @@ fileio_create_backup_read_tasks (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION 
         }
       else
         {
-          read_tasks[i] = cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE,
-            [session_p] (cubthread::entry &thread_ref)
+          auto exec_f = [session_p] (cubthread::entry &thread_ref)
             {
               fileio_read_backup_volume (&thread_ref, session_p);
-            });
+            };
+          read_tasks[i] = shmem_new_unlimited (SHMEM_ID_FILE_IO, cubthread::entry_callable_task, exec_f);
+          if (read_tasks[i] == NULL)
+            {
+              er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (**read_tasks));
+            }
         }
       if (read_tasks[i] == NULL)
         {
           while (--i >= 0)
             {
-              delete read_tasks[i];
+              shmem_delete (SHMEM_ID_FILE_IO, read_tasks[i]);
             }
-          free_and_init (read_tasks);
+          shmem_free_and_init (read_tasks);
           return NULL;
         }
     }
@@ -2141,7 +2207,7 @@ fileio_start_backup_thread (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
 	{
 	  logpb_push_backup_read_task (read_tasks[i]);
 	}
-      free_and_init (read_tasks);
+      shmem_free_and_init (read_tasks);
     }
 
   /* work as write thread */
@@ -3294,24 +3360,24 @@ fileio_make_error_message (THREAD_ENTRY * thread_p, char *error_message_p)
   char *header_message_p = NULL;
   char *remote_message_p = NULL;
 
-  if (asprintf (&header_message_p, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO,
-							 MSGCAT_FILEIO_INCORRECT_BKVOLUME)) < 0)
+  if (FILEIO_ASPRINTF (&header_message_p, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO,
+								MSGCAT_FILEIO_INCORRECT_BKVOLUME)) < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       return ER_FAILED;
     }
 
-  if (asprintf (&remote_message_p, "%s%s", header_message_p, error_message_p) < 0)
+  if (FILEIO_ASPRINTF (&remote_message_p, "%s%s", header_message_p, error_message_p) < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-      free (header_message_p);
+      FILEIO_ASPRINTF_FREE (header_message_p);
       return ER_FAILED;
     }
 
   (void) fileio_request_user_response (thread_p, FILEIO_PROMPT_DISPLAY_ONLY, remote_message_p, NULL, NULL, -1, -1, NULL,
 				       -1);
-  free (header_message_p);
-  free (remote_message_p);
+  FILEIO_ASPRINTF_FREE (header_message_p);
+  FILEIO_ASPRINTF_FREE (remote_message_p);
   return NO_ERROR;
 }
 
@@ -3435,9 +3501,9 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 	    }
 	  else
 	    {
-	      if (asprintf (&error_message_p,
-			    msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_MAGIC_MISMATCH),
-			    session_p->bkup.vlabel) < 0)
+	      if (FILEIO_ASPRINTF (&error_message_p,
+				   msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_MAGIC_MISMATCH),
+				   session_p->bkup.vlabel) < 0)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 		  return NULL;
@@ -3445,11 +3511,11 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 
 	      if (fileio_make_error_message (thread_p, error_message_p) != NO_ERROR)
 		{
-		  free (error_message_p);
+		  FILEIO_ASPRINTF_FREE (error_message_p);
 		  return NULL;
 		}
 
-	      free (error_message_p);
+	      FILEIO_ASPRINTF_FREE (error_message_p);
 	      is_need_retry = true;
 	      goto retry_newvol;
 	    }
@@ -3477,9 +3543,9 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 
 	  if (level != backup_header_p->level)
 	    {
-	      if (asprintf (&error_message_p,
-			    msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_LEVEL_MISMATCH),
-			    session_p->bkup.vlabel, backup_header_p->level, level) < 0)
+	      if (FILEIO_ASPRINTF (&error_message_p,
+				   msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_LEVEL_MISMATCH),
+				   session_p->bkup.vlabel, backup_header_p->level, level) < 0)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 		  return NULL;
@@ -3487,11 +3553,11 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 
 	      if (fileio_make_error_message (thread_p, error_message_p) != NO_ERROR)
 		{
-		  free (error_message_p);
+		  FILEIO_ASPRINTF_FREE (error_message_p);
 		  return NULL;
 		}
 
-	      free (error_message_p);
+	      FILEIO_ASPRINTF_FREE (error_message_p);
 	      is_need_retry = true;
 	      goto retry_newvol;
 	    }
@@ -3506,9 +3572,10 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 	      strcpy (save_time1, io_timeval);
 
 	      fileio_ctime (&match_backup_creation_time, io_timeval);
-	      if (asprintf (&error_message_p,
-			    msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_BACKUP_TIME_MISMATCH),
-			    session_p->bkup.vlabel, save_time1, io_timeval) < 0)
+	      if (FILEIO_ASPRINTF (&error_message_p,
+				   msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO,
+						   MSGCAT_FILEIO_BACKUP_TIME_MISMATCH), session_p->bkup.vlabel,
+				   save_time1, io_timeval) < 0)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 		  return NULL;
@@ -3516,11 +3583,11 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 
 	      if (fileio_make_error_message (thread_p, error_message_p) != NO_ERROR)
 		{
-		  free (error_message_p);
+		  FILEIO_ASPRINTF_FREE (error_message_p);
 		  return NULL;
 		}
 
-	      free (error_message_p);
+	      FILEIO_ASPRINTF_FREE (error_message_p);
 	      is_need_retry = true;
 	      goto retry_newvol;
 	    }
@@ -3528,9 +3595,10 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 	  /* Need to match the expected unit_num */
 	  if (unit_num != backup_header_p->unit_num)
 	    {
-	      if (asprintf (&error_message_p,
-			    msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_UNIT_NUM_MISMATCH),
-			    session_p->bkup.vlabel, backup_header_p->unit_num, unit_num) < 0)
+	      if (FILEIO_ASPRINTF (&error_message_p,
+				   msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO,
+						   MSGCAT_FILEIO_UNIT_NUM_MISMATCH), session_p->bkup.vlabel,
+				   backup_header_p->unit_num, unit_num) < 0)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 		  return NULL;
@@ -3538,11 +3606,11 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 
 	      if (fileio_make_error_message (thread_p, error_message_p) != NO_ERROR)
 		{
-		  free (error_message_p);
+		  FILEIO_ASPRINTF_FREE (error_message_p);
 		  return NULL;
 		}
 
-	      free (error_message_p);
+	      FILEIO_ASPRINTF_FREE (error_message_p);
 	      is_need_retry = true;
 	      goto retry_newvol;
 	    }
@@ -3551,9 +3619,9 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 	  expect_page_id = (is_first_time) ? FILEIO_BACKUP_START_PAGE_ID : FILEIO_BACKUP_VOL_CONT_PAGE_ID;
 	  if (backup_header_p->iopageid != expect_page_id)
 	    {
-	      if (asprintf (&error_message_p,
-			    msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_MAGIC_MISMATCH),
-			    session_p->bkup.vlabel) < 0)
+	      if (FILEIO_ASPRINTF (&error_message_p,
+				   msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_MAGIC_MISMATCH),
+				   session_p->bkup.vlabel) < 0)
 		{
 		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 		  return NULL;
@@ -3561,10 +3629,10 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 
 	      if (fileio_make_error_message (thread_p, error_message_p) != NO_ERROR)
 		{
-		  free (error_message_p);
+		  FILEIO_ASPRINTF_FREE (error_message_p);
 		  return NULL;
 		}
-	      free (error_message_p);
+	      FILEIO_ASPRINTF_FREE (error_message_p);
 	      is_need_retry = true;
 	      goto retry_newvol;
 	    }
@@ -3591,9 +3659,9 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 	      else
 		{
 		  fileio_ctime (&backup_header_p->db_creation, io_timeval);
-		  if (asprintf (&error_message_p,
-				msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_DB_MISMATCH),
-				session_p->bkup.vlabel, backup_header_p->db_fullname, io_timeval) < 0)
+		  if (FILEIO_ASPRINTF (&error_message_p,
+				       msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_DB_MISMATCH),
+				       session_p->bkup.vlabel, backup_header_p->db_fullname, io_timeval) < 0)
 		    {
 		      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
 		      return NULL;
@@ -3601,11 +3669,11 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 
 		  if (fileio_make_error_message (thread_p, error_message_p) != NO_ERROR)
 		    {
-		      free (error_message_p);
+		      FILEIO_ASPRINTF_FREE (error_message_p);
 		      return NULL;
 		    }
 
-		  free (error_message_p);
+		  FILEIO_ASPRINTF_FREE (error_message_p);
 		  is_need_retry = true;
 		  goto retry_newvol;
 		}
@@ -3640,11 +3708,15 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
    */
   if (backup_header_p->bkup_iosize > session_p->bkup.iosize)
     {
-      session_p->bkup.buffer = (char *) realloc (session_p->bkup.buffer, backup_header_p->bkup_iosize);
-      if (session_p->bkup.buffer == NULL)
-	{
-	  return NULL;
-	}
+      {
+	char *new_buf = (char *) shmem_realloc_unlimited (SHMEM_ID_FILE_IO, session_p->bkup.buffer,
+							  backup_header_p->bkup_iosize);
+	if (new_buf == NULL)
+	  {
+	    return NULL;
+	  }
+	session_p->bkup.buffer = new_buf;
+      }
       session_p->bkup.ptr = session_p->bkup.buffer;	/* reinit in case it moved */
     }
   /* Always use the saved size from the backup to restore with */
@@ -3662,8 +3734,8 @@ fileio_continue_restore (THREAD_ENTRY * thread_p, const char *db_full_name_p, IN
 	    }
 
 	  size = MAX (io_pagesize + FILEIO_BACKUP_PAGE_OVERHEAD, FILEIO_BACKUP_FILE_HEADER_PAGE_SIZE);
-	  free_and_init (session_p->dbfile.area);
-	  session_p->dbfile.area = (FILEIO_BACKUP_PAGE *) malloc (size);
+	  shmem_free_and_init (session_p->dbfile.area);
+	  session_p->dbfile.area = (FILEIO_BACKUP_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, size);
 	  if (session_p->dbfile.area == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) size);
@@ -4040,7 +4112,7 @@ fileio_fill_hole_during_restore (THREAD_ENTRY * thread_p, int *next_page_id_p, i
 
   if (malloc_io_pgptr == NULL)
     {
-      malloc_io_pgptr = (FILEIO_PAGE *) malloc (IO_PAGESIZE);
+      malloc_io_pgptr = (FILEIO_PAGE *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, IO_PAGESIZE);
       if (malloc_io_pgptr == NULL)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) IO_PAGESIZE);
@@ -4068,7 +4140,7 @@ fileio_fill_hole_during_restore (THREAD_ENTRY * thread_p, int *next_page_id_p, i
 
   if (malloc_io_pgptr != NULL)
     {
-      free_and_init (malloc_io_pgptr);
+      shmem_free_and_init (malloc_io_pgptr);
     }
 
   return NO_ERROR;
@@ -4470,8 +4542,13 @@ fileio_restore_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_
 		      // *INDENT-OFF*
 		      if (cubmem::catch_alloc_error ([&]
 			{
-			  unlinked_volinfo[volid] =
-			    std::make_pair (std::string (to_vol_label_p), std::string (prev_vol_label_p));
+			  unlinked_volinfo.emplace (volid,
+						    std::make_pair (FILEIO_UNLINKED_VOLINFO_STR
+								    (shmem_heap_id_unlimited (SHMEM_ID_FILE_IO),
+								     to_vol_label_p),
+								    FILEIO_UNLINKED_VOLINFO_STR
+								    (shmem_heap_id_unlimited (SHMEM_ID_FILE_IO),
+								     prev_vol_label_p)));
 			}, 2 * PATH_MAX) != NO_ERROR)
 			{
 			  goto error;
@@ -4671,23 +4748,24 @@ fileio_find_restore_volume (THREAD_ENTRY * thread_p, const char *db_name_p, char
   FILEIO_RELOCATION_VOLUME rval;
 
   /* Try to build up the outgoing message */
-  if (asprintf (&ptr1, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_STARTS)) < 0
-      || asprintf (&ptr2, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, reason)) < 0
-      || asprintf (&ptr3, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_REST_RELO_NEEDED),
-		   db_name_p, to_vol_name_p, unit_num, level, fileio_get_backup_level_string (level)) < 0
-      || asprintf (&ptr4, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_REST_RELO_OPTIONS),
-		   FILEIO_RELOCATION_QUIT, FILEIO_RELOCATION_RETRY, FILEIO_RELOCATION_ALTERNATE) < 0)
+  if (FILEIO_ASPRINTF (&ptr1, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_STARTS)) < 0
+      || FILEIO_ASPRINTF (&ptr2, "%s", msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, reason)) < 0
+      || FILEIO_ASPRINTF (&ptr3, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_REST_RELO_NEEDED),
+			  db_name_p, to_vol_name_p, unit_num, level, fileio_get_backup_level_string (level)) < 0
+      || FILEIO_ASPRINTF (&ptr4, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_REST_RELO_OPTIONS),
+			  FILEIO_RELOCATION_QUIT, FILEIO_RELOCATION_RETRY, FILEIO_RELOCATION_ALTERNATE) < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       rval = FILEIO_RELOCATION_QUIT;
       goto end;
     }
 
-  if (asprintf (&fail_prompt_p, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_INPUT_RANGE_ERROR),
-		(int) FILEIO_RELOCATION_FIRST, (int) FILEIO_RELOCATION_LAST) < 0
-      || asprintf (&reprompt_p, "%s",
-		   msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_NEWLOCATION)) < 0
-      || asprintf (&full_message_p, "%s%s%s%s%s", ptr1, ptr2, ptr3, ptr4, ptr1) < 0)
+  if (FILEIO_ASPRINTF
+      (&fail_prompt_p, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_INPUT_RANGE_ERROR),
+       (int) FILEIO_RELOCATION_FIRST, (int) FILEIO_RELOCATION_LAST) < 0
+      || FILEIO_ASPRINTF (&reprompt_p, "%s",
+			  msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_NEWLOCATION)) < 0
+      || FILEIO_ASPRINTF (&full_message_p, "%s%s%s%s%s", ptr1, ptr2, ptr3, ptr4, ptr1) < 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
       rval = FILEIO_RELOCATION_QUIT;
@@ -4720,37 +4798,37 @@ fileio_find_restore_volume (THREAD_ENTRY * thread_p, const char *db_name_p, char
 end:
   if (ptr1)
     {
-      free (ptr1);
+      FILEIO_ASPRINTF_FREE (ptr1);
     }
 
   if (ptr2)
     {
-      free (ptr2);
+      FILEIO_ASPRINTF_FREE (ptr2);
     }
 
   if (ptr3)
     {
-      free (ptr3);
+      FILEIO_ASPRINTF_FREE (ptr3);
     }
 
   if (ptr4)
     {
-      free (ptr4);
+      FILEIO_ASPRINTF_FREE (ptr4);
     }
 
   if (fail_prompt_p)
     {
-      free (fail_prompt_p);
+      FILEIO_ASPRINTF_FREE (fail_prompt_p);
     }
 
   if (reprompt_p)
     {
-      free (reprompt_p);
+      FILEIO_ASPRINTF_FREE (reprompt_p);
     }
 
   if (full_message_p)
     {
-      free (full_message_p);
+      FILEIO_ASPRINTF_FREE (full_message_p);
     }
 
   return rval;
@@ -4822,9 +4900,10 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
   session_p->bkup.voltotalio = 0;
   /* Tell user that current backup volume just completed */
   fileio_ctime (&session_p->bkup.bkuphdr->start_time, io_timeval);
-  if (asprintf (&message_area_p, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_BACKUP_LABEL_INFO),
-		session_p->bkup.bkuphdr->level, session_p->bkup.bkuphdr->unit_num,
-		fileio_get_base_file_name (session_p->bkup.bkuphdr->db_fullname), io_timeval) < 0)
+  if (FILEIO_ASPRINTF
+      (&message_area_p, msgcat_message (MSGCAT_CATALOG_CUBRID, MSGCAT_SET_IO, MSGCAT_FILEIO_BACKUP_LABEL_INFO),
+       session_p->bkup.bkuphdr->level, session_p->bkup.bkuphdr->unit_num,
+       fileio_get_base_file_name (session_p->bkup.bkuphdr->db_fullname), io_timeval) < 0)
     {
       /* Note: we do not know the exact malloc size that failed */
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) FILEIO_MAX_USER_RESPONSE_SIZE);
@@ -4834,7 +4913,8 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
     {
       (void) fileio_request_user_response (thread_p, FILEIO_PROMPT_DISPLAY_ONLY, message_area_p, NULL, NULL, -1, -1,
 					   NULL, -1);
-      free_and_init (message_area_p);
+      FILEIO_ASPRINTF_FREE (message_area_p);
+      message_area_p = NULL;
     }
 
   /* Some initializations for start of next backup volume. */
@@ -4902,11 +4982,12 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
 	{
 
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, session_p->bkup.vlabel);
-	  if (asprintf (&message_area_p, "%s\n", er_msg ()) >= 0)
+	  if (FILEIO_ASPRINTF (&message_area_p, "%s\n", er_msg ()) >= 0)
 	    {
 	      fileio_request_user_response (thread_p, FILEIO_PROMPT_DISPLAY_ONLY, message_area_p, NULL, NULL, -1, -1,
 					    NULL, -1);
-	      free_and_init (message_area_p);
+	      FILEIO_ASPRINTF_FREE (message_area_p);
+	      message_area_p = NULL;
 	    }
 	}
 
@@ -5211,7 +5292,8 @@ fileio_allocate_backup_info (int which_bkvinf)
   else
     {
       /* allocate one */
-      temp_entry_p = ((FILEIO_BACKUP_INFO_ENTRY *) malloc (sizeof (FILEIO_BACKUP_INFO_ENTRY)));
+      temp_entry_p =
+	((FILEIO_BACKUP_INFO_ENTRY *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, sizeof (FILEIO_BACKUP_INFO_ENTRY)));
       if (temp_entry_p != NULL)
 	{
 	  temp_entry_p->link = NULL;
@@ -5258,7 +5340,7 @@ fileio_clear_backup_info_level (int level, bool is_dealloc, int which_bkvinf)
 	  next_p = (*data_p).anchors[i]->link;
 	  if (is_dealloc)
 	    {
-	      free_and_init ((*data_p).anchors[i]);
+	      shmem_free_and_init ((*data_p).anchors[i]);
 	    }
 	  else
 	    {
@@ -5276,7 +5358,7 @@ fileio_clear_backup_info_level (int level, bool is_dealloc, int which_bkvinf)
       while ((*data_p).free)
 	{
 	  next_p = (*data_p).free->link;
-	  free_and_init ((*data_p).free);
+	  shmem_free_and_init ((*data_p).free);
 	  (*data_p).free = next_p;
 	}
     }
@@ -5535,7 +5617,7 @@ fileio_restore_format_unrestored_pages (THREAD_ENTRY * thread_p, FILEIO_RESTORE_
 
       if (format_pages == NULL)
 	{
-	  format_pages = (char *) malloc ((size_t) max_run_pages * IO_PAGESIZE);
+	  format_pages = (char *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, (size_t) max_run_pages * IO_PAGESIZE);
 	  if (format_pages == NULL)
 	    {
 	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
@@ -5596,7 +5678,7 @@ fileio_restore_format_unrestored_pages (THREAD_ENTRY * thread_p, FILEIO_RESTORE_
 
   if (format_pages != NULL)
     {
-      free_and_init (format_pages);
+      shmem_free_and_init (format_pages);
     }
 
   return error_code;
@@ -5628,7 +5710,8 @@ fileio_page_bitmap_create (int vol_id, int total_pages, const char *vol_label)
   FILEIO_RESTORE_PAGE_BITMAP *page_bitmap;
   int page_bitmap_size;
 
-  page_bitmap = (FILEIO_RESTORE_PAGE_BITMAP *) malloc (sizeof (FILEIO_RESTORE_PAGE_BITMAP));
+  page_bitmap =
+    (FILEIO_RESTORE_PAGE_BITMAP *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, sizeof (FILEIO_RESTORE_PAGE_BITMAP));
   if (page_bitmap == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (FILEIO_RESTORE_PAGE_BITMAP));
@@ -5642,10 +5725,10 @@ fileio_page_bitmap_create (int vol_id, int total_pages, const char *vol_label)
   page_bitmap->size = page_bitmap_size;
   page_bitmap->npages = total_pages;
   strncpy_bufsize (page_bitmap->vol_label, vol_label);
-  page_bitmap->bitmap = (unsigned char *) malloc (page_bitmap_size);
+  page_bitmap->bitmap = (unsigned char *) shmem_alloc_unlimited (SHMEM_ID_FILE_IO, page_bitmap_size);
   if (page_bitmap->bitmap == NULL)
     {
-      free_and_init (page_bitmap);
+      shmem_free_and_init (page_bitmap);
 
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) page_bitmap_size);
       return NULL;
@@ -5751,8 +5834,8 @@ fileio_page_bitmap_list_destroy (FILEIO_RESTORE_PAGE_BITMAP_LIST * page_bitmap_l
 
       page_bitmap->vol_id = 0;
       page_bitmap->size = 0;
-      free_and_init (page_bitmap->bitmap);
-      free_and_init (page_bitmap);
+      shmem_free_and_init (page_bitmap->bitmap);
+      shmem_free_and_init (page_bitmap);
 
       page_bitmap = page_bitmap_next;
     }

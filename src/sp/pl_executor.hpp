@@ -47,13 +47,13 @@ namespace cubpl
 
     int tran_id;
 
-    std::string signature;
-    std::string compile_id;
-    std::string auth;
+    pl_str signature { pl_heap_id () };
+    pl_str compile_id { pl_heap_id () };
+    pl_str auth { pl_heap_id () };
     int lang;
     int num_args;
-    std::vector<int> arg_mode;
-    std::vector<int> arg_type;
+    pl_vec<int> arg_mode { pl_heap_id () };
+    pl_vec<int> arg_type { pl_heap_id () };
     int result_type;
 
     bool transaction_control; // TODO: wrap it with proper structs
@@ -81,24 +81,24 @@ namespace cubpl
       // args
       int fetch_args_peek (regu_variable_list_node *val_list_p, VAL_DESCR *val_desc_p, OID *obj_oid_p,
 			   QFILE_TUPLE_RECORD *tplrec, int num_default_args); // QUERY
-      int fetch_args_peek (std::vector <std::reference_wrapper <DB_VALUE>> args); // CALL
+      int fetch_args_peek (pl_vec <std::reference_wrapper <DB_VALUE>> args); // CALL
 
       // execute
       int execute (DB_VALUE &value);
 
       // getter
-      std::vector <DB_VALUE> &get_out_args ();
+      pl_vec <DB_VALUE> &get_out_args ();
       execution_stack *get_stack ();
 
     private:
-      execution_stack *m_stack;
+      execution_stack *m_stack = nullptr;
       const pl_signature &m_sig;	// read-only: px workers share the caller's signature
 
-      std::vector <std::reference_wrapper <DB_VALUE>> m_args;
-      std::vector <DB_VALUE> m_out_args;
+      pl_vec <std::reference_wrapper <DB_VALUE>> m_args { pl_heap_id () };
+      pl_vec <DB_VALUE> m_out_args { pl_heap_id () };
 
       // the rights of the callers of the routines this one called directly (see callback_change_exec_rights ())
-      std::vector <std::string> m_caller_auths;
+      pl_vec <pl_str> m_caller_auths { pl_heap_id () };
 
       // check
       int check_unsupported_dbtype ();

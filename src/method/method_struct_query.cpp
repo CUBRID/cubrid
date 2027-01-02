@@ -32,6 +32,8 @@
 #if defined (CS_MODE)
 #include "method_schema_info.hpp"
 #endif
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -115,7 +117,7 @@ namespace cubmethod
   }
 
   column_info::column_info (int db_type, int set_type, short scale, int prec, char charset,
-			    std::string col_name)
+			    std::string_view col_name)
   {
     this->db_type = db_type;
     this->set_type = set_type;
@@ -142,10 +144,11 @@ namespace cubmethod
   }
 
   column_info::column_info (int db_type, int set_type, short scale, int prec, char charset,
-			    std::string col_name, std::string written_col_name, std::string default_value,
+			    std::string_view col_name, std::string_view written_col_name,
+			    std::string_view default_value,
 			    char auto_increment,
 			    char unique_key, char primary_key, char reverse_index, char reverse_unique,
-			    char foreign_key, char shared, std::string attr_name, std::string class_name,
+			    char foreign_key, char shared, std::string_view attr_name, std::string_view class_name,
 			    char is_non_null)
   {
     this->db_type = db_type;
@@ -387,7 +390,7 @@ namespace cubmethod
   }
 
   int
-  prepare_call_info::set_is_first_out (std::string &sql_stmt)
+  prepare_call_info::set_is_first_out (pl_str &sql_stmt)
   {
     /* skip leading whitespace/comments before detecting the out parameter */
     std::size_t pos = skip_leading_whitespace_and_comment (sql_stmt, 0);
@@ -708,7 +711,7 @@ namespace cubmethod
     // call_info is only allocated by unpack() in cub_server
     if (call_info != nullptr)
       {
-	delete call_info;
+	cubmem::alloc_delete (shmem_get_heap_id_unlimited (SHMEM_ID_PL_SERVER), call_info);
       }
 #endif
     call_info = nullptr;
@@ -768,7 +771,11 @@ namespace cubmethod
     deserializator.unpack_bool (has_call_info);
     if (has_call_info)
       {
-	call_info = new prepare_call_info (); // need to be freed;
+	call_info = shmem_new_unlimited (SHMEM_ID_PL_SERVER, prepare_call_info);	// need to be freed;
+	if (call_info == nullptr)
+	  {
+	    throw std::bad_alloc ();
+	  }
       }
     else
       {
@@ -835,7 +842,7 @@ namespace cubmethod
     index = 0;
   }
 
-  result_tuple_info::result_tuple_info (int idx, std::vector<DB_VALUE> &attr)
+  result_tuple_info::result_tuple_info (int idx, pl_vec<DB_VALUE> &attr)
   {
     index = idx;
     attributes.resize (attr.size());
@@ -846,7 +853,7 @@ namespace cubmethod
     oid = OID_INITIALIZER;
   }
 
-  result_tuple_info::result_tuple_info (int idx, std::vector<DB_VALUE> &attr, OID &oid_val)
+  result_tuple_info::result_tuple_info (int idx, pl_vec<DB_VALUE> &attr, OID &oid_val)
     : result_tuple_info (idx, attr)
   {
     COPY_OID (&oid, &oid_val);

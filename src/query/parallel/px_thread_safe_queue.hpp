@@ -29,6 +29,7 @@
 #include <mutex>
 #include <condition_variable>
 #include "px_interrupt.hpp"
+#include "memory_segment.h"
 
 namespace parallel_query
 {
@@ -45,7 +46,8 @@ namespace parallel_query
   class thread_safe_queue
   {
     public:
-      explicit thread_safe_queue (std::size_t capacity = 1024);
+      explicit thread_safe_queue (std::size_t capacity = 1024,
+				  cubmem::heap_id heap_id = shmem_heap_id_unlimited (SHMEM_ID_QUERY_MGR));
       ~thread_safe_queue ();
 
       thread_safe_queue (const thread_safe_queue &) = delete;
@@ -66,7 +68,7 @@ namespace parallel_query
       void reset_queue ();
 
     private:
-      std::vector<slot<T>> m_slots;
+      cubmem::vector<slot<T>> m_slots;
       std::size_t m_capacity;
       std::size_t m_mask;
 

@@ -34,12 +34,18 @@ namespace
     vfid.fileid = fileid;
     return vfid;
   }
+
+  cubmem::vector<VFID>
+  make_heaps (std::initializer_list<VFID> init = {})
+  {
+    return cubmem::vector<VFID> (shmem_heap_id_unlimited (SHMEM_ID_VACUUM), init);
+  }
 }
 
 TEST (OosVacuumRetryFilter, UntrackedBlockReturnsFalse)
 {
   vacuum_oos_retry_filter filter;
-  std::vector<VFID> out = { make_vfid (0, 10) };
+  cubmem::vector<VFID> out = make_heaps ({ make_vfid (0, 10) });
 
   EXPECT_EQ (filter.tracked_block_count (), 0U);
   EXPECT_FALSE (filter.get_heaps (100, out));
@@ -48,7 +54,7 @@ TEST (OosVacuumRetryFilter, UntrackedBlockReturnsFalse)
 
 TEST (OosVacuumRetryFilter, AddHeapRejectsNullDeduplicatesAndEnforcesCap)
 {
-  std::vector<VFID> heaps;
+  cubmem::vector<VFID> heaps = make_heaps ();
   VFID null_vfid = VFID_INITIALIZER;
   VFID_SET_NULL (&null_vfid);
 
@@ -79,14 +85,14 @@ TEST (OosVacuumRetryFilter, OnDeferredStoresAndContainsMatchesOnlyDeferredHeaps)
   VFID null_vfid = VFID_INITIALIZER;
   VFID_SET_NULL (&null_vfid);
 
-  std::vector<VFID> deferred;
+  cubmem::vector<VFID> deferred = make_heaps ();
   ASSERT_TRUE (vacuum_oos_retry_filter::add_heap (deferred, h1));
   ASSERT_TRUE (vacuum_oos_retry_filter::add_heap (deferred, h2));
 
   filter.on_deferred (42, std::move (deferred));
   EXPECT_EQ (filter.tracked_block_count (), 1U);
 
-  std::vector<VFID> got = { make_vfid (0, 999) };
+  cubmem::vector<VFID> got = make_heaps ({ make_vfid (0, 999) });
   ASSERT_TRUE (filter.get_heaps (42, got));
   EXPECT_EQ (got.size (), 2U);
   EXPECT_FALSE (vacuum_oos_retry_filter::contains (got, make_vfid (0, 999)));
@@ -102,10 +108,10 @@ TEST (OosVacuumRetryFilter, ProgressiveNarrowingReplacesInPlaceAndOnVacuumedEras
   const VFID h1 = make_vfid (0, 10);
   const VFID h2 = make_vfid (0, 20);
 
-  filter.on_deferred (7, std::vector<VFID> { h1, h2 });
-  filter.on_deferred (7, std::vector<VFID> { h2 });
+  filter.on_deferred (7, make_heaps ({ h1, h2 }));
+  filter.on_deferred (7, make_heaps ({ h2 }));
 
-  std::vector<VFID> got;
+  cubmem::vector<VFID> got = make_heaps ();
   ASSERT_TRUE (filter.get_heaps (7, got));
   ASSERT_EQ (got.size (), 1U);
   EXPECT_TRUE (VFID_EQ (&got[0], &h2));
@@ -126,26 +132,26 @@ TEST (OosVacuumRetryFilter, InvalidOnDeferredDoesNotOverwriteExistingOrTrackNewB
   VFID null_vfid = VFID_INITIALIZER;
   VFID_SET_NULL (&null_vfid);
 
-  std::vector<VFID> over_cap;
+  cubmem::vector<VFID> over_cap = make_heaps ();
   for (FILEID id = 1; over_cap.size () <= vacuum_oos_retry_filter::MAX_HEAPS_PER_BLOCK; id++)
     {
       over_cap.push_back (make_vfid (0, id));
     }
   ASSERT_GT (over_cap.size (), vacuum_oos_retry_filter::MAX_HEAPS_PER_BLOCK);
 
-  filter.on_deferred (10, std::vector<VFID> {});
-  filter.on_deferred (11, std::vector<VFID> { h1, null_vfid });
-  filter.on_deferred (12, std::vector<VFID> (over_cap));
+  filter.on_deferred (10, make_heaps ({}));
+  filter.on_deferred (11, make_heaps ({ h1, null_vfid }));
+  filter.on_deferred (12, cubmem::vector<VFID> (over_cap));
   EXPECT_EQ (filter.tracked_block_count (), 0U);
 
-  std::vector<VFID> got;
+  cubmem::vector<VFID> got = make_heaps ();
   EXPECT_FALSE (filter.get_heaps (10, got));
   EXPECT_FALSE (filter.get_heaps (11, got));
   EXPECT_FALSE (filter.get_heaps (12, got));
 
-  filter.on_deferred (9, std::vector<VFID> { h1 });
-  filter.on_deferred (9, std::vector<VFID> {});
-  filter.on_deferred (9, std::vector<VFID> { h1, null_vfid });
+  filter.on_deferred (9, make_heaps ({ h1 }));
+  filter.on_deferred (9, make_heaps ({}));
+  filter.on_deferred (9, make_heaps ({ h1, null_vfid }));
   filter.on_deferred (9, std::move (over_cap));
   EXPECT_EQ (filter.tracked_block_count (), 1U);
 
@@ -157,14 +163,14 @@ TEST (OosVacuumRetryFilter, InvalidOnDeferredDoesNotOverwriteExistingOrTrackNewB
 TEST (OosVacuumRetryFilter, ClearDropsAllTrackedBlocks)
 {
   vacuum_oos_retry_filter filter;
-  filter.on_deferred (1, std::vector<VFID> { make_vfid (0, 10) });
-  filter.on_deferred (2, std::vector<VFID> { make_vfid (0, 20) });
+  filter.on_deferred (1, make_heaps ({ make_vfid (0, 10) }));
+  filter.on_deferred (2, make_heaps ({ make_vfid (0, 20) }));
   EXPECT_EQ (filter.tracked_block_count (), 2U);
 
   filter.clear ();
   EXPECT_EQ (filter.tracked_block_count (), 0U);
 
-  std::vector<VFID> got;
+  cubmem::vector<VFID> got = make_heaps ();
   EXPECT_FALSE (filter.get_heaps (1, got));
   EXPECT_FALSE (filter.get_heaps (2, got));
 }
@@ -177,22 +183,22 @@ TEST (OosVacuumRetryFilter, MaxTrackedBlocksCapFallsBackSafely)
   for (vacuum_oos_retry_filter::blockid_type b = 0;
        b < static_cast<vacuum_oos_retry_filter::blockid_type> (vacuum_oos_retry_filter::MAX_TRACKED_BLOCKS); b++)
     {
-      filter.on_deferred (b, std::vector<VFID> { h1 });
+      filter.on_deferred (b, make_heaps ({ h1 }));
     }
   EXPECT_EQ (filter.tracked_block_count (), vacuum_oos_retry_filter::MAX_TRACKED_BLOCKS);
 
   /* A new block past MAX_TRACKED_BLOCKS is left untracked so it falls back to full-block rerun. */
   const vacuum_oos_retry_filter::blockid_type overflow_block =
 	  static_cast<vacuum_oos_retry_filter::blockid_type> (vacuum_oos_retry_filter::MAX_TRACKED_BLOCKS);
-  filter.on_deferred (overflow_block, std::vector<VFID> { h1 });
+  filter.on_deferred (overflow_block, make_heaps ({ h1 }));
   EXPECT_EQ (filter.tracked_block_count (), vacuum_oos_retry_filter::MAX_TRACKED_BLOCKS);
 
-  std::vector<VFID> got;
+  cubmem::vector<VFID> got = make_heaps ();
   EXPECT_FALSE (filter.get_heaps (overflow_block, got));
 
   /* Existing tracked blocks can still narrow in place even when at capacity. */
   const VFID h2 = make_vfid (0, 20);
-  filter.on_deferred (0, std::vector<VFID> { h2 });
+  filter.on_deferred (0, make_heaps ({ h2 }));
   ASSERT_TRUE (filter.get_heaps (0, got));
   ASSERT_EQ (got.size (), 1U);
   EXPECT_TRUE (VFID_EQ (&got[0], &h2));

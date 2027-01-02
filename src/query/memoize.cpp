@@ -21,7 +21,7 @@
 #include "error_code.h"
 #include "memory_alloc.h"
 #include "memory_hash.h"
-#include "runtime_memory.h"
+#include "memory_segment.h"
 #include "work_memory.h"
 #include "object_primitive.h"
 #include "query_evaluator.h"
@@ -212,9 +212,10 @@ namespace memoize
    * chosen at XASL generation (plan_generation.c) must hold it. */
   struct key_census
   {
-    std::vector<DB_VALUE *> m_outer_slots;
-    std::vector<regu_variable_node *> m_regus;
-    std::vector<XASL_NODE *> m_visited;
+    cubmem::vector<DB_VALUE *> m_outer_slots = cubmem::vector<DB_VALUE *> (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    cubmem::vector<regu_variable_node *> m_regus =
+	    cubmem::vector<regu_variable_node *> (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
+    cubmem::vector<XASL_NODE *> m_visited = cubmem::vector<XASL_NODE *> (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
 
     void collect (regu_variable_node *regu)
     {
@@ -482,7 +483,7 @@ namespace memoize
     VAL_LIST *val_list = xasl->val_list;
     const SQ_KEY *memoize_key = xasl->memoize_key;
     int key_cnt, value_cnt;
-    std::vector<DB_VALUE *> key_ptr_src;
+    cubmem::vector<DB_VALUE *> key_ptr_src (cubmem::req_heap_id (SHMEM_ID_QUERY_MGR));
 
     /* the key and the reuse check were decided at XASL generation (CBRD-27993); an inner without a key, or whose
      * terms a reuse must not replay, is not memoized. An empty key (the inner reads no outer value) is one key. */
@@ -509,10 +510,10 @@ namespace memoize
 	return nullptr;
       }
 
-    rtmem_query_ctx_t *qctx = qmgr_get_query_ctx (thread_p, query_id);
-    rtmem_qctx_attach (qctx);
-    const HL_HEAPID heap_id = rtmem_qctx_to_heap_id (qctx);
-    storage *storage_p = (storage *) rtmem_alloc_for (heap_id, sizeof (storage), "memoize storage");
+    workmem_query_ctx_t *qctx = qmgr_get_query_ctx (thread_p, query_id);
+    workmem_qctx_attach (qctx);
+    const HL_HEAPID heap_id = workmem_qctx_to_heap_id (qctx);
+    storage *storage_p = (storage *) memseg_alloc_for (heap_id, sizeof (storage), "memoize storage");
     HL_HEAPID entry_heap_id = 0;
     bool constructed = false;
 
@@ -545,27 +546,27 @@ namespace memoize
     db_destroy_ostk_heap (entry_heap_id);
     if (storage_p != nullptr)
       {
-	(void) rtmem_free (heap_id, storage_p);
+	(void) memseg_free (heap_id, storage_p);
       }
-    rtmem_qctx_detach (qctx);
+    workmem_qctx_detach (qctx);
     return nullptr;
   }
 
   void storage::delete_storage (storage *storage_p)
   {
-    rtmem_query_ctx_t *qctx = storage_p->m_qctx;
+    workmem_query_ctx_t *qctx = storage_p->m_qctx;
 
     storage_p->~storage ();
-    (void) rtmem_free (rtmem_qctx_to_heap_id (qctx), storage_p);
-    rtmem_qctx_detach (qctx);
+    (void) memseg_free (workmem_qctx_to_heap_id (qctx), storage_p);
+    workmem_qctx_detach (qctx);
   }
 
-  storage::storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, rtmem_query_ctx_t *qctx, HL_HEAPID entry_heap_id,
+  storage::storage (THREAD_ENTRY *thread_p, QUERY_ID query_id, workmem_query_ctx_t *qctx, HL_HEAPID entry_heap_id,
 		    size_t max_storage_size, int key_cnt, int value_cnt, VAL_LIST *val_list, bool match_only)
     : hit (0)
     , miss (0)
     , m_qctx (qctx)
-    , m_heap_id (rtmem_qctx_to_heap_id (qctx))
+    , m_heap_id (workmem_qctx_to_heap_id (qctx))
     , m_query_id (query_id)
     , m_max_storage_size (max_storage_size)
     , m_key_cnt (key_cnt)
@@ -599,7 +600,7 @@ namespace memoize
     memset (&m_wm_area, 0, sizeof (m_wm_area));
     if (m_max_storage_size > 0)
       {
-	workmem_query_account_t *acc = (thread_p != nullptr) ? rtmem_heap_get_account (thread_p->private_heap_id) : nullptr;
+	workmem_query_account_t *acc = (thread_p != nullptr) ? workmem_heap_get_account (thread_p->private_heap_id) : nullptr;
 	m_max_storage_size = workmem_area_acquire (&m_wm_area, m_qctx != nullptr, false, 0, m_max_storage_size, acc);
 	if (m_max_storage_size == 0)
 	  {
@@ -640,7 +641,7 @@ namespace memoize
     TSC_ADD_TIMEVAL (m_elapsed_time, tv_diff);
   }
 
-  void storage::init (std::vector<DB_VALUE *> &arg_key_ptr_src)
+  void storage::init (cubmem::vector<DB_VALUE *> &arg_key_ptr_src)
   {
     m_lookup_key.resize (m_key_cnt);
     for (auto &dbval : arg_key_ptr_src)
@@ -1127,7 +1128,7 @@ extern "C"
       }
 
     xasl->memoize_storage = storage::new_storage (thread_p, query_id, (size_t)storage_size, xasl, match_only);
-    if (xasl->memoize_storage == nullptr && !rtmem_heap_must_fail (thread_p->private_heap_id))
+    if (xasl->memoize_storage == nullptr && !workmem_heap_must_fail (thread_p->private_heap_id))
       {
 	er_clear ();		/* the join runs without it */
       }

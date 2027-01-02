@@ -33,6 +33,7 @@
 #include "storage_common.h"
 #include "memory_alloc.h"
 #include "perf_monitor.h"
+#include "memory_segment.h"
 // XXX: SHOULD BE THE LAST INCLUDE HEADER
 #include "memory_wrapper.hpp"
 
@@ -278,12 +279,28 @@ log_zip_realloc_if_needed (LOG_ZIP & log_zip, LOG_ZIP_SIZE_T new_size)
       const LOG_ZIP_SIZE_T buf_size = LOG_ZIP_BUF_SIZE (LZ4, new_size);
       assert (buf_size <= LZ4_MAX_INPUT_SIZE);
 
-      char *log_data = (char *) realloc (log_zip.log_data, buf_size);
+#if defined (SERVER_MODE)
+      const UINTPTR heap_id = (log_zip.heap_id != 0) ? log_zip.heap_id : shmem_heap_id_unlimited (SHMEM_ID_LOG_MGR);
+#if !defined (NDEBUG)
+      assert (workmem_thread_heap_owned_by_self (heap_id));
+#endif
+      char *log_data = (char *) memseg_realloc (heap_id, log_zip.log_data, buf_size);
       if (log_data == nullptr)
 	{
 	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buf_size);
-	  free (log_zip.log_data);
+	  if (log_zip.log_data != nullptr)
+	    {
+	      memseg_free (heap_id, log_zip.log_data);
+	    }
 	}
+#else
+      char *log_data = (char *) shmem_realloc_unlimited (SHMEM_ID_LOG_MGR, log_zip.log_data, buf_size);
+      if (log_data == nullptr)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, (size_t) buf_size);
+	  shmem_free (log_zip.log_data);
+	}
+#endif
       log_zip.log_data = log_data;
       log_zip.buf_size = buf_size;
     }
@@ -299,20 +316,26 @@ log_zip_realloc_if_needed (LOG_ZIP & log_zip, LOG_ZIP_SIZE_T new_size)
 }
 
 /*
- * log_zip_alloc - allocate LOG_ZIP structure
+ * log_zip_alloc_on - allocate LOG_ZIP structure on the given heap
  *   return: LOG_ZIP structure or NULL if error
- *   length(in): log_zip data buffer to be allocated
- *
- * Note:
+ *   heap_id(in): owning heap id in SERVER_MODE (0 defaults to SHMEM_ID_LOG_MGR)
+ *   size(in): log_zip data buffer to be allocated
  */
 LOG_ZIP *
-log_zip_alloc (LOG_ZIP_SIZE_T size)
+log_zip_alloc_on (UINTPTR heap_id, LOG_ZIP_SIZE_T size)
 {
   LOG_ZIP *log_zip = NULL;
 
   assert (size <= LZ4_MAX_INPUT_SIZE);
 
-  log_zip = (LOG_ZIP *) malloc (sizeof (LOG_ZIP));
+#if defined (SERVER_MODE)
+  const UINTPTR owner_heap = (heap_id != 0) ? heap_id : shmem_heap_id_unlimited (SHMEM_ID_LOG_MGR);
+  log_zip = (LOG_ZIP *) memseg_alloc (owner_heap, sizeof (LOG_ZIP));
+#else
+  (void) heap_id;
+  const UINTPTR owner_heap = 0;
+  log_zip = (LOG_ZIP *) shmem_alloc_unlimited (SHMEM_ID_LOG_MGR, sizeof (LOG_ZIP));
+#endif
   if (log_zip == NULL)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1, sizeof (LOG_ZIP));
@@ -320,6 +343,7 @@ log_zip_alloc (LOG_ZIP_SIZE_T size)
       return NULL;
     }
   placement_new (log_zip);
+  log_zip->heap_id = owner_heap;
 
   if (!log_zip_realloc_if_needed (*log_zip, size))
     {
@@ -330,12 +354,34 @@ log_zip_alloc (LOG_ZIP_SIZE_T size)
   return log_zip;
 }
 
+/*
+ * log_zip_alloc - allocate LOG_ZIP structure on shared LOG_MGR heap
+ *   return: LOG_ZIP structure or NULL if error
+ *   size(in): log_zip data buffer to be allocated
+ */
+LOG_ZIP *
+log_zip_alloc (LOG_ZIP_SIZE_T size)
+{
+  return log_zip_alloc_on (shmem_heap_id_unlimited (SHMEM_ID_LOG_MGR), size);
+}
+
 void
 log_zip_free_data (LOG_ZIP & log_zip)
 {
   if (log_zip.log_data != nullptr)
     {
-      free_and_init (log_zip.log_data);
+#if defined (SERVER_MODE)
+      const UINTPTR heap_id = (log_zip.heap_id != 0) ? log_zip.heap_id : shmem_heap_id_unlimited (SHMEM_ID_LOG_MGR);
+#if !defined (NDEBUG)
+      assert (workmem_thread_heap_owned_by_self (heap_id));
+#endif
+      memseg_free (heap_id, log_zip.log_data);
+      log_zip.log_data = nullptr;
+#else
+      shmem_free_and_init (log_zip.log_data);
+#endif
+      log_zip.buf_size = 0;
+      log_zip.data_length = 0;
     }
 }
 
@@ -348,9 +394,21 @@ void
 log_zip_free (LOG_ZIP * log_zip)
 {
   assert (log_zip != NULL);
+#if defined (SERVER_MODE)
+  const UINTPTR heap_id = (log_zip->heap_id != 0) ? log_zip->heap_id : shmem_heap_id_unlimited (SHMEM_ID_LOG_MGR);
   log_zip_free_data (*log_zip);
   // *INDENT-OFF*
   log_zip->~log_zip ();
   // *INDENT-ON*
-  free_and_init (log_zip);
+#if !defined (NDEBUG)
+  assert (workmem_thread_heap_owned_by_self (heap_id));
+#endif
+  memseg_free (heap_id, log_zip);
+#else
+  log_zip_free_data (*log_zip);
+  // *INDENT-OFF*
+  log_zip->~log_zip ();
+  // *INDENT-ON*
+  shmem_free_and_init (log_zip);
+#endif
 }

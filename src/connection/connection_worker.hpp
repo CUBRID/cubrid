@@ -22,6 +22,9 @@
 #ifndef _CONNECTION_WORKER_HPP_
 #define _CONNECTION_WORKER_HPP_
 
+#include "memory_segment.h"
+#include "memory_private_allocator.hpp"
+
 #include <atomic>
 #include <thread>
 #include <array>
@@ -221,7 +224,7 @@ namespace cubconn::connection
       bool m_stop;
 
       cubthread::entry *m_entry;
-      std::unordered_set<context *> m_context;
+      cubmem::unordered_set<context *> m_context { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 
       std::size_t m_index;
 
@@ -248,26 +251,32 @@ namespace cubconn::connection
       /* this is a multi-producer single-consumer queue, so */
       /* data can be put into the queue from anywhere, but  */
       /* consumption must happen from only one thread.	    */
-      tbb::concurrent_queue<message> m_queue[static_cast<std::size_t> (queue_type::TYPE_COUNT)];
+      /* shortcut: tbb::concurrent_queue stays broken when the OS itself gives no memory, as before;
+       * an intrusive queue whose push allocates nothing removes this. */
+      using message_queue = tbb::concurrent_queue<message, cubmem::heap_allocator<message>>;
+      message_queue m_queue[static_cast<std::size_t> (queue_type::TYPE_COUNT)];
       /* use a counter to ensure that the handler only processes	*/
       /* requests currently in the queue. this is essential to prevent	*/
       /* starvation.							*/
       std::atomic<uint64_t> m_queue_size[static_cast<std::size_t> (queue_type::TYPE_COUNT)];
 
-      std::vector<context *> m_removed_context;
+      cubmem::vector<context *> m_removed_context { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 
       /* limiter */
       size_t m_recv_budget;
       size_t m_send_budget;
-      std::unordered_map<uint64_t, exhausted_context> m_exhausted;
+      cubmem::unordered_map<uint64_t, exhausted_context> m_exhausted { shmem_heap_id_unlimited (SHMEM_ID_CONN_TABLE) };
 
       /* statistics */
       statistics::metrics<statistics::worker> m_stats;
+      uint64_t m_last_bad_alloc_log_ns = 0;
 
       /* --------------------------------------------------------------------------- */
       /* utility								     */
       /* --------------------------------------------------------------------------- */
       uint64_t get_time_ns (clockid_t type);
+      void log_bad_alloc (const char *where) noexcept;
+      void close_on_bad_alloc (context *ctx) noexcept;
 
       void push_task_into_worker_pool (context *ctx);
       void purge_stale_contexts ();
@@ -306,11 +315,12 @@ namespace cubconn::connection
       bool eventfd_register (int fd);
       bool eventfd_clear (int fd);
 
-      bool eventfd_settimer (int fd, uint64_t sec, uint64_t nsec);
-      bool eventfd_settimer (int fd, timer_latency latency);
+      bool eventfd_settimer (int fd, uint64_t sec, uint64_t nsec) noexcept;
+      bool eventfd_settimer (int fd, timer_latency latency) noexcept;
 
       bool eventfd_stoptimer ();
       bool eventfd_addtimer (timer_type type, timer_latency latency, std::function<bool ()> handle);
+      bool eventfd_arm_queue_timer () noexcept;
       bool eventfd_removetimer (timer_type type);
 
       bool eventfd_handler (bool *eventfds);

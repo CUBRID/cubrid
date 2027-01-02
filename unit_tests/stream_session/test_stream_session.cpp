@@ -46,6 +46,9 @@
 #include <thread>
 #include <vector>
 
+/* Outside the server the containers of the registry use the standard allocator, whatever the heap is. */
+static const cubmem::heap_id TEST_HEAP_ID = shmem_heap_id_unlimited (SHMEM_ID_SESSION_TABLE);
+
 /* The registry reports refusals through the engine's error stack, which a unit
  * test has no use for; record the last code so the cases can assert on it.
  * Atomic, as the cases with several workers refuse from more than one thread. */
@@ -540,7 +543,7 @@ TEST_CASE_METHOD (registry_fixture, "the client half answers who may open a kind
 
 TEST_CASE_METHOD (registry_fixture, "a handle resolves only where it was issued", "[stream_handle]")
 {
-  stream_handle_table table, other_session;
+  stream_handle_table table (TEST_HEAP_ID), other_session (TEST_HEAP_ID);
   std::int64_t download = 0, refused = -1;
   int error_code = NO_ERROR;
 
@@ -578,7 +581,9 @@ TEST_CASE_METHOD (registry_fixture, "a handle resolves only where it was issued"
 TEST_CASE_METHOD (registry_fixture, "handle numbers are positive and never repeat across sessions", "[stream_handle]")
 {
   std::set<std::int64_t> seen;
-  stream_handle_table tables[3];
+  stream_handle_table tables[3] { stream_handle_table (TEST_HEAP_ID), stream_handle_table (TEST_HEAP_ID),
+				  stream_handle_table (TEST_HEAP_ID)
+				};
 
   for (int round = 0; round < 100; round++)
     {
@@ -596,7 +601,7 @@ TEST_CASE_METHOD (registry_fixture, "handle numbers are positive and never repea
 
 TEST_CASE_METHOD (registry_fixture, "a pin is exclusive", "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t download = 0;
   int error_code = NO_ERROR;
 
@@ -616,7 +621,7 @@ TEST_CASE_METHOD (registry_fixture, "a pin is exclusive", "[stream_handle]")
 TEST_CASE_METHOD (registry_fixture, "a release during a pin waits for the put and refuses new pins",
 		  "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t download = 0;
   int error_code = NO_ERROR;
 
@@ -639,7 +644,7 @@ TEST_CASE_METHOD (registry_fixture, "a release during a pin waits for the put an
 
 TEST_CASE_METHOD (registry_fixture, "a transaction end releases only that transaction's handles", "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t d1 = 0, d2 = 0;
   int error_code = NO_ERROR;
 
@@ -667,7 +672,7 @@ TEST_CASE_METHOD (registry_fixture, "a transaction end releases only that transa
 TEST_CASE_METHOD (registry_fixture, "a connection's close leaves the handles another connection issued",
 		  "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t download = 0;
   int error_code = NO_ERROR;
 
@@ -684,7 +689,7 @@ TEST_CASE_METHOD (registry_fixture, "a connection's close leaves the handles ano
 
 TEST_CASE_METHOD (registry_fixture, "a connection's close releases its handles", "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t mine = 0, pinned = 0, reused = 0;
   int error_code = NO_ERROR;
 
@@ -713,7 +718,7 @@ TEST_CASE_METHOD (registry_fixture, "a connection's close releases its handles",
 
 TEST_CASE_METHOD (registry_fixture, "the limits refuse an issue and close what was refused", "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::vector<std::int64_t> handles;
   std::int64_t h = 0;
   int error_code = NO_ERROR;
@@ -764,7 +769,7 @@ namespace
 
 TEST_CASE_METHOD (registry_fixture, "a transaction end waits for a read another worker is running", "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t download = 0;
   int error_code = NO_ERROR;
   std::atomic<bool> ended (false);
@@ -794,7 +799,7 @@ TEST_CASE_METHOD (registry_fixture, "a transaction end waits for a read another 
 TEST_CASE_METHOD (registry_fixture, "a transaction end waits for an open another worker is running",
 		  "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t download = 0;
   int error_code = NO_ERROR;
   std::atomic<bool> ended (false);
@@ -822,7 +827,7 @@ TEST_CASE_METHOD (registry_fixture, "a transaction end waits for an open another
 TEST_CASE_METHOD (registry_fixture, "a transaction end waits neither for its own thread nor for another transaction",
 		  "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t d1 = 0, d2 = 0;
   int error_code = NO_ERROR;
 
@@ -847,7 +852,7 @@ TEST_CASE_METHOD (registry_fixture, "a transaction end waits neither for its own
 TEST_CASE_METHOD (registry_fixture, "a session's end waits for the reads and opens of every transaction",
 		  "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t download = 0;
   int error_code = NO_ERROR;
   std::atomic<bool> ended (false);
@@ -886,7 +891,7 @@ TEST_CASE_METHOD (registry_fixture, "a session's end waits for the reads and ope
 
 TEST_CASE_METHOD (registry_fixture, "a session's end does not wait for a stuck worker", "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t download = 0;
   int error_code = NO_ERROR;
 
@@ -919,7 +924,7 @@ namespace
 
 TEST_CASE_METHOD (registry_fixture, "a transaction end does not wait for a deadlock victim", "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t download = 0, other = 0;
   int error_code = NO_ERROR;
   std::atomic<bool> ended (false);
@@ -956,7 +961,7 @@ TEST_CASE_METHOD (registry_fixture, "a transaction end does not wait for a deadl
 TEST_CASE_METHOD (registry_fixture, "a handle does not resolve in the next transaction of its index",
 		  "[stream_handle]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::int64_t download = 0;
   int error_code = NO_ERROR;
 
@@ -979,7 +984,7 @@ TEST_CASE_METHOD (registry_fixture, "reads, releases and a transaction end on se
 
   for (int round = 0; round < ROUNDS; round++)
     {
-      stream_handle_table table;
+      stream_handle_table table (TEST_HEAP_ID);
       std::vector<std::int64_t> handles (HANDLES);
       int closed_before = test_Closed;
 
@@ -1042,7 +1047,7 @@ TEST_CASE_METHOD (registry_fixture, "reads, releases and a transaction end on se
 TEST_CASE_METHOD (registry_fixture, "a value within one read comes back with the open and leaves no handle",
 		  "[stream_download]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::vector<char> buf (stream_read_bound (64));
   int nread = 0, reply_flags = 0;
   std::int64_t handle = -1;
@@ -1073,7 +1078,7 @@ TEST_CASE_METHOD (registry_fixture, "a value within one read comes back with the
 TEST_CASE_METHOD (registry_fixture, "a larger value reads to eof and releases at eof when asked",
 		  "[stream_download]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::string value (10000, 'x');
   std::vector<char> buf (stream_read_bound (4096));
   int nread = 0, reply_flags = 0;
@@ -1111,7 +1116,7 @@ TEST_CASE_METHOD (registry_fixture, "a larger value reads to eof and releases at
 
 TEST_CASE_METHOD (registry_fixture, "an unbundled open issues a handle and reads nothing", "[stream_download]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   int nread = -1, reply_flags = -1;
   std::int64_t handle = 0;
 
@@ -1127,7 +1132,7 @@ TEST_CASE_METHOD (registry_fixture, "an unbundled open issues a handle and reads
 
 TEST_CASE_METHOD (registry_fixture, "a failed read releases its handle", "[stream_download]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::vector<char> buf (16);
   int nread = 0, reply_flags = 0;
   std::int64_t handle = 0;
@@ -1151,7 +1156,7 @@ TEST_CASE_METHOD (registry_fixture, "a failed read releases its handle", "[strea
 TEST_CASE_METHOD (registry_fixture, "the core holds a source to its read contract and its own bound",
 		  "[stream_download]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::vector<char> buf (16);
   int nread = 0, reply_flags = 0;
   std::int64_t handle = 0;
@@ -1177,7 +1182,7 @@ TEST_CASE_METHOD (registry_fixture, "the core holds a source to its read contrac
 
 TEST_CASE_METHOD (registry_fixture, "an open refused by its factory or its kind issues nothing", "[stream_download]")
 {
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   int nread = 0, reply_flags = 0;
   std::int64_t handle = -1;
 
@@ -1295,7 +1300,7 @@ TEST_CASE_METHOD (echo_fixture, "the echo download comes through the table byte 
 {
   const long long length = 3 * 1024 * 1024 + 123;
   const int seed = 7;
-  stream_handle_table table;
+  stream_handle_table table (TEST_HEAP_ID);
   std::vector<char> buf (stream_read_bound (STREAM_READ_MAX_CHUNK));
   int nread = 0, reply_flags = 0;
   std::int64_t handle = 0;

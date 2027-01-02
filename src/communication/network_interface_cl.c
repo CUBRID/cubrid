@@ -8234,7 +8234,8 @@ qmgr_execute_query (const XASL_ID * xasl_id, QUERY_ID * query_idp, int dbval_cnt
   /* emptied before the request, because a stored procedure it calls closes queries of its own meanwhile.
    * The queries stay for a request that will not run: one of a statement that has to fail is not sent
    * (net_client_check_stmt_fail ()), and the server refuses one of a prepared transaction
-   * (net_server_request_is_refused_when_prepared ()). */
+   * (net_server_request_is_refused_when_prepared ()). One that shared_memory_limit refuses still ends them on the
+   * server (sqmgr_end_queries_of_refused_execute ()). */
   if (n_end_queries > 0 && !IS_QUERY_EXECUTE_WITH_COMMIT (flag) && !er_stmt_fail_blocks_request ()
       && !tran_is_2pc_prepared ())
     {
@@ -10734,10 +10735,10 @@ cleanup:
   return rc;
 #else /* CS_MODE */
   THREAD_ENTRY *thread_p = enter_server ();
-  xsysprm_obtain_server_parameters (*prm_values_ptr);
+  int err = xsysprm_obtain_server_parameters (*prm_values_ptr);
   exit_server (*thread_p);
 
-  return PRM_ERR_NO_ERROR;
+  return (err == NO_ERROR) ? PRM_ERR_NO_ERROR : PRM_ERR_NO_MEM_FOR_PRM;
 #endif /* !CS_MODE */
 }
 
@@ -12925,7 +12926,7 @@ error:
       if (data_reply_size > 0)
 	{
 	  unpacker.unpack_all (error_code, error_msg);
-	  cubmethod::handle_method_error (error_code, error_msg);
+	  cubmethod::handle_method_error (error_code, cubpl::pl_str (cubpl::pl_heap_id (), error_msg));
 	  req_error = error_code;
 	}
     }
@@ -12950,7 +12951,9 @@ error:
     req_error = xtran_refuse_in_prepared_tran (thread_p);
     if (req_error == NO_ERROR)
       {
-	req_error = executor.fetch_args_peek (args);
+	req_error =
+	  executor.fetch_args_peek (cubpl::pl_vec < std::reference_wrapper <
+				    DB_VALUE >> (cubpl::pl_heap_id (), args.begin (), args.end ()));
       }
     if (req_error == NO_ERROR)
       {
@@ -13008,7 +13011,7 @@ error:
       int error_code;
       std::string error_msg;
       unpacker.unpack_all (error_code, error_msg);
-      cubmethod::handle_method_error (error_code, error_msg);
+      cubmethod::handle_method_error (error_code, cubpl::pl_str (cubpl::pl_heap_id (), error_msg));
     }
 
   return req_error;
@@ -13345,18 +13348,22 @@ error:
  *   server_info(in/out): save memory usage information of the server
  */
 int
-mmon_get_server_info (MMON_SERVER_INFO & server_info)
+mmon_get_server_info (MMON_SERVER_INFO & server_info, int top_n, bool raw_bytes)
 {
 #if defined(CS_MODE)
   char *buffer, *ptr, *temp_str;
   int bufsize = 0;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_request;
+  char *request = OR_ALIGNED_BUF_START (a_request);
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE) a_reply;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   int req_error, dummy;
   int error = NO_ERROR;
 
+  ptr = or_pack_int (request, top_n);
+  (void) or_pack_int (ptr, raw_bytes ? 1 : 0);
   req_error =
-    net_client_request2 (NET_SERVER_MMON_GET_SERVER_INFO, NULL, 0, reply,
+    net_client_request2 (NET_SERVER_MMON_GET_SERVER_INFO, request, OR_ALIGNED_BUF_SIZE (a_request), reply,
 			 OR_ALIGNED_BUF_SIZE (a_reply), NULL, 0, &buffer, &bufsize);
 
   if (req_error)
@@ -13383,21 +13390,25 @@ mmon_get_server_info (MMON_SERVER_INFO & server_info)
       // unpack metainfo total memory usage
       ptr = or_unpack_int64 (ptr, (int64_t *) & (server_info.total_metainfo_mem_usage));
 
-      // unpack the number of stat
+      // unpack the number of stat (-1 signals always-on formatted summary)
       ptr = or_unpack_int (ptr, (int *) &(server_info.num_stat));
-
-      // unpack file name and its memory usage
-      server_info.stat_info.resize (server_info.num_stat);
-
-      // *INDENT-OFF*
-      // unpack memory usage entry info
-      for (auto &s_info : server_info.stat_info)
-        {
-          ptr = or_unpack_string_nocopy (ptr, &temp_str);
-          s_info.first = temp_str;
-          ptr = or_unpack_int64 (ptr, (int64_t *) &(s_info.second));
-        }
-      // *INDENT-ON*
+      if (server_info.num_stat == -1)
+	{
+	  ptr = or_unpack_string_nocopy (ptr, &temp_str);
+	  server_info.summary_text = temp_str;
+	}
+      else
+	{
+	  server_info.stat_info.resize (server_info.num_stat);
+	  // *INDENT-OFF*
+	  for (auto &s_info : server_info.stat_info)
+	    {
+	      ptr = or_unpack_string_nocopy (ptr, &temp_str);
+	      s_info.first = temp_str;
+	      ptr = or_unpack_int64 (ptr, (int64_t *) &(s_info.second));
+	    }
+	  // *INDENT-ON*
+	}
     }
   free_and_init (buffer);
 
