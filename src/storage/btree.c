@@ -28326,12 +28326,43 @@ btree_check_valid_record (THREAD_ENTRY * thread_p, BTID_INT * btid, RECDES * rec
 #endif
 
 /*
+ * btree_set_fk_invalid_error () - set the error for a foreign key value that has no parent
+ *   return: ER_FK_INVALID
+ *   key(in/out): value of the foreign key; a multi-column one is left with key_type as its domain
+ *   key_type(in): domain the key was built with, that of the foreign key and not of the parent index
+ *   fk_name(in):
+ *
+ * Note: The search of the parent index gives a multi-column key the domain of that index. Its NUMERIC precision and
+ *	 scale can differ from those the values are stored with, so the key must not be printed in that domain.
+ */
+int
+btree_set_fk_invalid_error (THREAD_ENTRY * thread_p, DB_VALUE * key, TP_DOMAIN * key_type, const char *fk_name)
+{
+  char *val_print;
+
+  if (DB_VALUE_TYPE (key) == DB_TYPE_MIDXKEY && key_type != NULL)
+    {
+      key->data.midxkey.domain = key_type;
+    }
+
+  val_print = pr_valstring (key);
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, fk_name, (val_print ? val_print : "unknown value"));
+  if (val_print)
+    {
+      db_private_free (thread_p, val_print);
+    }
+
+  return ER_FK_INVALID;
+}
+
+/*
  * btree_check_foreign_key () -
  *   return: NO_ERROR
  *   cls_oid(in):
  *   hfid(in):
  *   oid(in):
  *   keyval(in):
+ *   key_type(in): domain of keyval
  *   n_attrs(in):
  *   pk_cls_oid(in):
  *   pk_btid(in):
@@ -28339,7 +28370,7 @@ btree_check_valid_record (THREAD_ENTRY * thread_p, BTID_INT * btid, RECDES * rec
  */
 int
 btree_check_foreign_key (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid, OID * oid, DB_VALUE * keyval,
-			 int n_attrs, OID * pk_cls_oid, BTID * pk_btid, const char *fk_name)
+			 TP_DOMAIN * key_type, int n_attrs, OID * pk_cls_oid, BTID * pk_btid, const char *fk_name)
 {
   OID unique_oid;
   bool has_null;
@@ -28418,15 +28449,7 @@ btree_check_foreign_key (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid, OI
     : xbtree_find_unique (thread_p, &local_btid, S_SELECT_WITH_LOCK, keyval, &part_oid, &unique_oid, true);
   if (ret_search == BTREE_KEY_NOTFOUND)
     {
-      char *val_print = NULL;
-
-      val_print = pr_valstring (keyval);
-      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, fk_name, (val_print ? val_print : "unknown value"));
-      if (val_print)
-	{
-	  db_private_free (thread_p, val_print);
-	}
-      ret = ER_FK_INVALID;
+      ret = btree_set_fk_invalid_error (thread_p, keyval, key_type, fk_name);
       goto exit_on_error;
     }
   else if (ret_search == BTREE_ERROR_OCCURRED)

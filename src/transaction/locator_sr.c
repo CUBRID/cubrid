@@ -4854,25 +4854,13 @@ locator_check_foreign_key (THREAD_ENTRY * thread_p, HFID * hfid, OID * class_oid
 	    : xbtree_find_unique_fk_existence (thread_p, &local_btid, key_dbvalue, &part_oid, &unique_oid, true);
 	  if (ret == BTREE_KEY_NOTFOUND)
 	    {
-	      char *val_print = NULL;
 	      TP_DOMAIN *key_type = NULL;
 
-	      /* the search gave a multi-column key the domain of the parent index, whose NUMERIC precision and
-	       * scale can differ, so print it in the domain of its own index */
-	      if (DB_VALUE_TYPE (key_dbvalue) == DB_TYPE_MIDXKEY
-		  && xbtree_get_key_type (thread_p, btid, &key_type) == NO_ERROR)
+	      if (DB_VALUE_TYPE (key_dbvalue) == DB_TYPE_MIDXKEY)
 		{
-		  key_dbvalue->data.midxkey.domain = key_type;
+		  (void) xbtree_get_key_type (thread_p, btid, &key_type);
 		}
-
-	      val_print = pr_valstring (key_dbvalue);
-	      er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_FK_INVALID, 2, index->fk->fkname,
-		      (val_print ? val_print : "unknown value"));
-	      error_code = ER_FK_INVALID;
-	      if (val_print)
-		{
-		  db_private_free (thread_p, val_print);
-		}
+	      error_code = btree_set_fk_invalid_error (thread_p, key_dbvalue, key_type, index->fk->fkname);
 
 	      if (key_dbvalue == &dbvalue)
 		{
@@ -16795,7 +16783,8 @@ xlocator_check_fk_validity (THREAD_ENTRY * thread_p, OID * cls_oid, HFID * hfid,
 	}
 
       error_code =
-	btree_check_foreign_key (thread_p, cls_oid, hfid, &oid, key_val, n_attrs, pk_cls_oid, pk_btid, fk_name);
+	btree_check_foreign_key (thread_p, cls_oid, hfid, &oid, key_val, key_type, n_attrs, pk_cls_oid, pk_btid,
+				 fk_name);
 
       if (key_val == &tmpval)
 	{
