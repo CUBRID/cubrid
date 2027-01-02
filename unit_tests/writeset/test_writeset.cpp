@@ -581,6 +581,20 @@ TEST_CASE ("a NUMERIC key hashes the number it stands for", "[writeset]")
     REQUIRE (numeric_coerce_string_to_num (text, (int) strlen (text), INTL_CODESET_UTF8, v) == NO_ERROR);
   };
 
+  /* digits x 10^-scale kept with that scale, as a column without a declared precision keeps it */
+  auto scaled_numeric_of = [&numeric_of] (DB_VALUE *v, const char *digits, int scale)
+  {
+    DB_VALUE coefficient;
+    bool is_negative = (digits[0] == '-');
+    int precision = (int) strlen (digits) - (is_negative ? 1 : 0);
+    bool is_float_numeric = false;
+
+    numeric_of (&coefficient, digits);
+    REQUIRE (db_make_numeric (v, db_get_numeric (&coefficient), precision, scale, DB_NUMERIC_BUF_SIZE, is_negative,
+			      precision, true) == NO_ERROR);
+    REQUIRE (db_get_numeric_scale (v, &is_float_numeric) == scale);
+  };
+
   SECTION ("WRITE of one number in two scales and a REF share one hash")
   {
     TP_DOMAIN *domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
@@ -631,6 +645,54 @@ TEST_CASE ("a NUMERIC key hashes the number it stands for", "[writeset]")
     REQUIRE (write_key_hash (&class_oid, &a) != write_key_hash (&class_oid, &b));
   }
 
+  SECTION ("a negative scale does not split a key, nor merge it with its coefficient")
+  {
+    DB_VALUE plain;
+    DB_VALUE scaled;
+    DB_VALUE coefficient;
+
+    scaled_numeric_of (&plain, "1200", 0);
+    scaled_numeric_of (&scaled, "12", -2);
+    scaled_numeric_of (&coefficient, "12", 0);
+    REQUIRE (write_key_hash (&class_oid, &plain) == write_key_hash (&class_oid, &scaled));
+    REQUIRE (write_key_hash (&class_oid, &coefficient) != write_key_hash (&class_oid, &scaled));
+
+    scaled_numeric_of (&plain, "-1200", 0);
+    REQUIRE (write_key_hash (&class_oid, &plain) != write_key_hash (&class_oid, &scaled));
+    scaled_numeric_of (&scaled, "-12", -2);
+    REQUIRE (write_key_hash (&class_oid, &plain) == write_key_hash (&class_oid, &scaled));
+
+    /* past the digits a coefficient can hold, both forms have a negative scale */
+    scaled_numeric_of (&plain, "10", -49);
+    scaled_numeric_of (&scaled, "1", -50);
+    REQUIRE (write_key_hash (&class_oid, &plain) == write_key_hash (&class_oid, &scaled));
+  }
+
+  SECTION ("composite key: a NUMERIC element of a negative scale gives the hash of the plain number")
+  {
+    TP_DOMAIN *element_domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
+    TP_DOMAIN *key_domain;
+    DB_VALUE value;
+    DB_VALUE key_plain;
+    DB_VALUE key_scaled;
+    DB_VALUE key_coefficient;
+
+    REQUIRE (element_domain != NULL);
+    scaled_numeric_of (&value, "1200", 0);
+    make_value_int_key (&key_plain, &key_domain, element_domain, &value, 1);
+    scaled_numeric_of (&value, "12", -2);
+    make_value_int_key (&key_scaled, &key_domain, element_domain, &value, 1);
+    scaled_numeric_of (&value, "12", 0);
+    make_value_int_key (&key_coefficient, &key_domain, element_domain, &value, 1);
+
+    REQUIRE (write_key_hash (&class_oid, &key_plain) == write_key_hash (&class_oid, &key_scaled));
+    REQUIRE (write_key_hash (&class_oid, &key_plain) != write_key_hash (&class_oid, &key_coefficient));
+
+    pr_clear_value (&key_plain);
+    pr_clear_value (&key_scaled);
+    pr_clear_value (&key_coefficient);
+  }
+
   SECTION ("composite key: NUMERIC elements in two scales give one hash")
   {
     TP_DOMAIN *element_domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
@@ -656,10 +718,10 @@ TEST_CASE ("a NUMERIC key hashes the number it stands for", "[writeset]")
     pr_clear_value (&key_other);
   }
 
-  SECTION ("the longest text leaves no private memory behind")
+  SECTION ("hashing a number of 252 fraction digits leaves no private memory behind")
   {
-    /* "-0." and 252 fraction digits are 255 bytes, long enough for the string packing to compress. The server
-     * asserts on private memory still held at the end of a request (debug build only), as is done here. */
+    /* "-0." and 252 fraction digits are 255 bytes, which a string packing would compress into private memory. The
+     * server asserts on private memory still held at the end of a request (debug build only), as is done here. */
     TP_DOMAIN *element_domain = tp_domain_resolve_default (DB_TYPE_NUMERIC);
     TP_DOMAIN *key_domain;
     const std::string text = "-0." + std::string (212, '0') + std::string (40, '9');

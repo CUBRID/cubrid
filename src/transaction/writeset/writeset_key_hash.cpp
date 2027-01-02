@@ -55,7 +55,7 @@ static DB_VALUE *wset_strip_zone (DB_VALUE *v, DB_VALUE *scratch);
 static DB_VALUE *wset_unsign_zero (DB_VALUE *v, DB_VALUE *scratch);
 static DB_VALUE *wset_strip_currency (DB_VALUE *v, DB_VALUE *scratch);
 static DB_VALUE *wset_round_bit_length (DB_VALUE *v, DB_VALUE *scratch);
-static DB_VALUE *wset_canonical_numeric (DB_VALUE *v, DB_VALUE *scratch, char *text);
+static DB_VALUE *wset_reduce_numeric (DB_VALUE *v, DB_VALUE *scratch);
 static bool wset_value_is_nan (const DB_VALUE *v);
 static int wset_midxkey_hash (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool *has_nan);
 
@@ -387,96 +387,28 @@ wset_round_bit_length (DB_VALUE *v, DB_VALUE *scratch)
 }
 
 /*
- * wset_canonical_numeric - the value hashed for a NUMERIC key value, as the number it stands for
+ * wset_reduce_numeric - the value hashed for a NUMERIC key value, whatever its precision and scale
  *
  *   v(in): key value
  *   scratch(out): holds the value returned when v is a NUMERIC value
- *   text(out): NUMERIC_MAX_STRING_SIZE bytes that scratch refers to
  *
- * return: scratch holding the decimal text of a NUMERIC value, or v itself for any other value
+ * return: scratch holding numeric_db_value_hash of a NUMERIC value as a BIGINT, or v itself for any other value
  *
  * Note: The index compares NUMERIC values as numbers (mr_cmpval_numeric, numeric_db_value_compare), so 1.00
  *       stored as NUMERIC(10,2) and 1.000 stored as NUMERIC(12,3) are one key and must hash alike. A column
- *       declared without a precision keeps each value with the precision and scale it arrived with, and a
- *       packed NUMERIC carries both, so the value is hashed as its decimal text instead: the sign, the integer
- *       digits without leading zeros and the fraction digits without trailing zeros (1.000 -> "1",
- *       1.50 -> "1.5", -0.0 -> "0").
+ *       declared without a precision keeps each value with the precision and scale it arrived with, a negative
+ *       scale too (1200 as 12 with scale -2), and a packed NUMERIC carries both, so the hash of the number is
+ *       packed instead of the value.
  */
 static DB_VALUE *
-wset_canonical_numeric (DB_VALUE *v, DB_VALUE *scratch, char *text)
+wset_reduce_numeric (DB_VALUE *v, DB_VALUE *scratch)
 {
-  char digits[NUMERIC_MAX_STRING_SIZE];
-  const char *p;
-  const char *int_end;
-  const char *frac_end;
-  int scale;
-  int len;
-  bool negative;
-  bool is_float_numeric = false;
-  char *out = text;
-
   if (DB_IS_NULL (v) || DB_VALUE_DOMAIN_TYPE (v) != DB_TYPE_NUMERIC)
     {
       return v;
     }
 
-  /* an optional '-' and then the coefficient digits, zero padded on the left */
-  numeric_coerce_num_to_dec_str (v, digits);
-  p = digits;
-  negative = (*p == '-');
-  if (negative)
-    {
-      p++;
-    }
-  len = (int) strlen (p);
-  /* a value a column without a declared precision keeps carries its own scale in the value itself */
-  scale = db_get_numeric_scale (v, &is_float_numeric);
-  if (scale < 0)
-    {
-      scale = 0;
-    }
-  if (scale > len)
-    {
-      scale = len;
-    }
-  int_end = p + len - scale;
-  frac_end = p + len;
-
-  while (p < int_end - 1 && *p == '0')
-    {
-      p++;
-    }
-  while (frac_end > int_end && frac_end[-1] == '0')
-    {
-      frac_end--;
-    }
-
-  /* zero has no sign and no fraction */
-  if (negative && ! (int_end - p == 1 && *p == '0' && frac_end == int_end))
-    {
-      *out++ = '-';
-    }
-  if (int_end == p)
-    {
-      *out++ = '0';
-    }
-  else
-    {
-      memcpy (out, p, (size_t) (int_end - p));
-      out += int_end - p;
-    }
-  if (frac_end > int_end)
-    {
-      *out++ = '.';
-      memcpy (out, int_end, (size_t) (frac_end - int_end));
-      out += frac_end - int_end;
-    }
-  *out = '\0';
-
-  db_make_string (scratch, text);
-  /* the callers do not clear scratch, which only refers to text; mark it as not compressible, or packing a text of
-   * 255 bytes ("-0." and 252 fraction digits) allocates a compression buffer in it that nobody frees */
-  db_set_compressed_string (scratch, NULL, DB_UNCOMPRESSABLE, false);
+  db_make_bigint (scratch, (DB_BIGINT) numeric_db_value_hash (v));
 
   return scratch;
 }
@@ -619,7 +551,6 @@ wset_midxkey_hash (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool
 	      DB_VALUE currency_free;
 	      DB_VALUE bytes_free;
 	      DB_VALUE numeric_free;
-	      char numeric_text[NUMERIC_MAX_STRING_SIZE];
 	      DB_VALUE *hashed;
 
 	      if (wset_value_is_nan (&element))
@@ -631,7 +562,7 @@ wset_midxkey_hash (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool
 	      hashed = wset_unsign_zero (hashed, &sign_free);
 	      hashed = wset_strip_currency (hashed, &currency_free);
 	      hashed = wset_round_bit_length (hashed, &bytes_free);
-	      hashed = wset_canonical_numeric (hashed, &numeric_free, numeric_text);
+	      hashed = wset_reduce_numeric (hashed, &numeric_free);
 
 	      /* 0xC1 tag followed by the packed element in its aligned size, so the layout does not depend on
 	       * how much of that size the packer used. or_pack_mem_value aligns its start and its value to
@@ -691,7 +622,7 @@ wset_midxkey_hash (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool
  * Note: Keys the index compares as equal get one hash. A character key is hashed through its collation pseudo
  *       key (wset_string_hash), a composite key element by element (wset_midxkey_hash), and any other value over
  *       its packed bytes after wset_strip_zone, wset_unsign_zero, wset_strip_currency, wset_round_bit_length and
- *       wset_canonical_numeric.
+ *       wset_reduce_numeric.
  */
 int
 wset_hash_key (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool *is_nan_out)
@@ -701,7 +632,6 @@ wset_hash_key (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool *is
   DB_VALUE currency_free;
   DB_VALUE bytes_free;
   DB_VALUE numeric_free;
-  char numeric_text[NUMERIC_MAX_STRING_SIZE];
   DB_VALUE *hashed;
   char *buf;
   int buf_len;
@@ -745,7 +675,7 @@ wset_hash_key (const VFID *index_vfid, DB_VALUE *key, UINT64 *hash_out, bool *is
   hashed = wset_unsign_zero (hashed, &sign_free);
   hashed = wset_strip_currency (hashed, &currency_free);
   hashed = wset_round_bit_length (hashed, &bytes_free);
-  hashed = wset_canonical_numeric (hashed, &numeric_free, numeric_text);
+  hashed = wset_reduce_numeric (hashed, &numeric_free);
 
   buf_len = OR_VALUE_ALIGNED_SIZE (hashed);
   buf = (char *) malloc ((size_t) buf_len);
