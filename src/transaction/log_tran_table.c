@@ -3192,6 +3192,38 @@ logtb_interrupt_session_sleepers (THREAD_ENTRY * caller_thread, SESSION_ID sessi
 }
 #endif /* SERVER_MODE */
 
+#if defined (SA_MODE)
+/*
+ * logtb_set_interrupt_in_signal_handler - interrupt the current transaction from a signal handler
+ *
+ * return: nothing
+ *
+ * Note: The signal can stop this thread anywhere, even in er_set () with the mutex of the error log. So this function
+ *       only sets flags, and does not call er_set () or allocate memory as logtb_set_tran_index_interrupt () does.
+ */
+void
+logtb_set_interrupt_in_signal_handler (void)
+{
+  LOG_TDES *tdes;
+
+  if (log_Gl.trantable.area == NULL || log_Tran_index <= LOG_SYSTEM_TRAN_INDEX)
+    {
+      return;
+    }
+
+  tdes = LOG_FIND_TDES (log_Tran_index);
+  if (tdes != NULL && tdes->trid != NULL_TRANID)
+    {
+      if (!tdes->interrupt)
+	{
+	  tdes->interrupt = true;
+	  ATOMIC_INC_32 (&log_Gl.trantable.num_interrupts, 1);
+	}
+      pgbuf_force_to_check_for_interrupts ();
+    }
+}
+#endif /* SA_MODE */
+
 /*
  * logtb_set_tran_index_interrupt - indicate interrupt to a future caller for an
  *                               specific transaction index

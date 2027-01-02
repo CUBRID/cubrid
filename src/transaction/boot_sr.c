@@ -1421,6 +1421,7 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 #endif
   int error_code;
   void (*old_ctrl_c_handler) (int sig_no) = SIG_ERR;
+  void (*old_sigterm_handler) (int sig_no) = SIG_ERR;
   struct stat stat_buf;
   bool is_exist_volume;
   const char *db_path, *log_path, *lobfile_path;
@@ -1802,6 +1803,7 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 
   boot_Init_server_is_canceled = 0;
   old_ctrl_c_handler = os_set_signal_handler (SIGINT, boot_ctrl_c_in_init_server);
+  old_sigterm_handler = os_set_signal_handler (SIGTERM, boot_ctrl_c_in_init_server);
 
   tran_index =
     boot_create_all_volumes (thread_p, client_credential, db_path_info->db_comments, db_npages, file_addmore_vols,
@@ -1930,6 +1932,10 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
     {
       (void) os_set_signal_handler (SIGINT, old_ctrl_c_handler);
     }
+  if (old_sigterm_handler != SIG_ERR)
+    {
+      (void) os_set_signal_handler (SIGTERM, old_sigterm_handler);
+    }
 
   return tran_index;
 
@@ -1938,6 +1944,10 @@ exit_on_error:
   if (old_ctrl_c_handler != SIG_ERR)
     {
       (void) os_set_signal_handler (SIGINT, old_ctrl_c_handler);
+    }
+  if (old_sigterm_handler != SIG_ERR)
+    {
+      (void) os_set_signal_handler (SIGTERM, old_sigterm_handler);
     }
 
   /* Destroy everything */

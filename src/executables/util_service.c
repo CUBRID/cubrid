@@ -31,7 +31,11 @@
 #include <fcntl.h>
 #include <assert.h>
 #if !defined(WINDOWS)
+#include <signal.h>
 #include <sys/wait.h>
+#endif
+#if defined(LINUX)
+#include <sys/prctl.h>
 #endif
 #if defined(WINDOWS)
 #include <io.h>
@@ -304,7 +308,7 @@ static int process_heartbeat_util (HA_CONF * ha_conf, int command_type, int argc
 static int process_heartbeat_replication (HA_CONF * ha_conf, int argc, const char **argv);
 
 static int proc_execute_internal (const char *file, const char *args[], bool wait_child, bool close_output,
-				  bool close_err, bool hide_cmd_args, int *pid);
+				  bool close_err, bool hide_cmd_args, bool forward_signals, int *pid);
 static int proc_execute (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
 			 int *pid);
 static int proc_execute_hide_cmd_args (const char *file, const char *args[], bool wait_child, bool close_output,
@@ -481,6 +485,11 @@ print_message (FILE * output, int message_id, ...)
   fflush (output);
 }
 
+#if !defined(WINDOWS)
+/* true after this process got SIGINT while it waited for cub_admin */
+static volatile sig_atomic_t signal_Is_interrupted = 0;
+#endif
+
 /*
  * process_admin() - process admin utility
  *
@@ -625,6 +634,14 @@ main (int argc, char *argv[])
       util_log_write_command (argc, argv, util_name_pos);
       status = process_admin (argc, argv);
       util_log_write_result (status);
+#if !defined(WINDOWS)
+      if (signal_Is_interrupted)
+	{
+	  /* A shell stops its script on Ctrl+C only if the command itself was ended by SIGINT. */
+	  (void) os_set_signal_handler (SIGINT, SIG_DFL);
+	  (void) raise (SIGINT);
+	}
+#endif
 
       return status;
     }
@@ -785,7 +802,7 @@ util_service_version (const char *argv0)
 static int
 proc_execute (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err, int *out_pid)
 {
-  return proc_execute_internal (file, args, wait_child, close_output, close_err, false, out_pid);
+  return proc_execute_internal (file, args, wait_child, close_output, close_err, false, false, out_pid);
 }
 
 /*
@@ -797,13 +814,13 @@ static int
 proc_execute_hide_cmd_args (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
 			    int *out_pid)
 {
-  return proc_execute_internal (file, args, wait_child, close_output, close_err, true, out_pid);
+  return proc_execute_internal (file, args, wait_child, close_output, close_err, true, true, out_pid);
 }
 
 #if defined(WINDOWS)
 static int
 proc_execute_internal (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
-		       bool hide_cmd_args, int *out_pid)
+		       bool hide_cmd_args, bool forward_signals, int *out_pid)
 {
   STARTUPINFO si;
   PROCESS_INFORMATION pi;
@@ -887,12 +904,58 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
 }
 
 #else
+/* the child that SIGINT and SIGTERM are forwarded to, or 0 */
+static volatile sig_atomic_t signal_Forward_pid = 0;
+
+/*
+ * proc_forward_signal - signal handler that passes the signal on to the child
+ *    return: void
+ *    sig(in): signal number
+ *
+ * NOTE: This process does not end here. It waits for the child to stop. Then it returns the exit status of the child, or
+ *       after SIGINT, main () ends it by SIGINT.
+ */
+static void
+proc_forward_signal (int sig)
+{
+  int saved_errno = errno;
+
+  if (signal_Forward_pid > 0)
+    {
+      (void) kill ((pid_t) signal_Forward_pid, sig);
+    }
+  if (sig == SIGINT)
+    {
+      signal_Is_interrupted = 1;
+    }
+
+  errno = saved_errno;
+}
+
+/*
+ * proc_set_forward_handler - forward a signal to the child unless this process was started to ignore it
+ *    return: void
+ *    sig(in): signal number
+ */
+static void
+proc_set_forward_handler (int sig)
+{
+  if (os_set_signal_handler (sig, proc_forward_signal) == SIG_IGN)
+    {
+      (void) os_set_signal_handler (sig, SIG_IGN);
+    }
+}
+
 static int
 proc_execute_internal (const char *file, const char *args[], bool wait_child, bool close_output, bool close_err,
-		       bool hide_cmd_args, int *out_pid)
+		       bool hide_cmd_args, bool forward_signals, int *out_pid)
 {
   pid_t pid, tmp;
   char executable_path[PATH_MAX];
+  sigset_t forward_mask, saved_mask;
+#if defined(LINUX)
+  pid_t parent_pid = getpid ();
+#endif
 
   if (out_pid)
     {
@@ -911,16 +974,44 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
       signal (SIGCHLD, SIG_IGN);
     }
 
+  if (forward_signals)
+    {
+      /* Hold the signals until the handlers know the pid of the child. One that arrives before that would end this
+       * process and leave the child running. */
+      sigemptyset (&forward_mask);
+      sigaddset (&forward_mask, SIGINT);
+      sigaddset (&forward_mask, SIGTERM);
+      sigprocmask (SIG_BLOCK, &forward_mask, &saved_mask);
+    }
+
   pid = fork ();
   if (pid == -1)
     {
       perror ("fork");
+      if (forward_signals)
+	{
+	  sigprocmask (SIG_SETMASK, &saved_mask, NULL);
+	}
       return ER_GENERIC_ERROR;
     }
   else if (pid == 0)
     {
       /* a child process handle SIGCHLD to SIG_DFL */
       signal (SIGCHLD, SIG_DFL);
+      if (forward_signals)
+	{
+#if defined(LINUX)
+	  /* This process cannot forward SIGKILL, so let the kernel end the child when the parent dies. */
+	  prctl (PR_SET_PDEATHSIG, SIGTERM);
+	  if (getppid () != parent_pid)
+	    {
+	      /* the parent died before prctl () */
+	      _exit (EXIT_FAILURE);
+	    }
+#endif
+	  sigprocmask (SIG_SETMASK, &saved_mask, NULL);
+	}
+
       if (close_output)
 	{
 	  close (STDOUT_FILENO);
@@ -941,6 +1032,14 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
     {
       int status = 0;
 
+      if (forward_signals)
+	{
+	  signal_Forward_pid = pid;
+	  proc_set_forward_handler (SIGINT);
+	  proc_set_forward_handler (SIGTERM);
+	  sigprocmask (SIG_SETMASK, &saved_mask, NULL);
+	}
+
       if (hide_cmd_args == true)
 	{
 	  /* for hide password */
@@ -950,11 +1049,27 @@ proc_execute_internal (const char *file, const char *args[], bool wait_child, bo
       /* sleep (0); */
       if (wait_child)
 	{
+	  if (forward_signals)
+	    {
+	      siginfo_t info;
+
+	      /* Stop forwarding before the child is reaped, because its pid can be reused after that. */
+	      while (waitid (P_PID, pid, &info, WEXITED | WNOWAIT) == -1 && errno == EINTR)
+		{
+		  ;
+		}
+	      signal_Forward_pid = 0;
+	    }
+
 	  do
 	    {
 	      tmp = waitpid (-1, &status, 0);
 	      if (tmp == -1)
 		{
+		  if (errno == EINTR)
+		    {
+		      continue;
+		    }
 		  perror ("waitpid");
 		  return ER_GENERIC_ERROR;
 		}

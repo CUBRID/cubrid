@@ -606,11 +606,8 @@ cfg_write_directory (const DB_INFO * databases)
     {
 
 #if !defined(WINDOWS)
+      /* a signal that ends the process must wait: a half-written file loses the entries of other databases */
       sigfillset (&new_mask);
-      sigdelset (&new_mask, SIGINT);
-      sigdelset (&new_mask, SIGQUIT);
-      sigdelset (&new_mask, SIGTERM);
-      sigdelset (&new_mask, SIGHUP);
       sigdelset (&new_mask, SIGABRT);
       sigprocmask (SIG_SETMASK, &new_mask, &old_mask);
 #endif /* !WINDOWS */
@@ -696,11 +693,8 @@ cfg_write_directory_ex (int vdes, const DB_INFO * databases)
 #endif /* DONT_USE_MANDATORY_LOCK_IN_WINDOWS */
 
 #if !defined(WINDOWS)
+  /* a signal that ends the process must wait: a half-written file loses the entries of other databases */
   sigfillset (&new_mask);
-  sigdelset (&new_mask, SIGINT);
-  sigdelset (&new_mask, SIGQUIT);
-  sigdelset (&new_mask, SIGTERM);
-  sigdelset (&new_mask, SIGHUP);
   sigdelset (&new_mask, SIGABRT);
   sigprocmask (SIG_SETMASK, &new_mask, &old_mask);
 #endif /* !WINDOWS */

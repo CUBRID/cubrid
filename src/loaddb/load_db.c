@@ -29,6 +29,7 @@
 #include "load_object.h"
 #if defined (SA_MODE)
 #include "load_sa_loader.hpp"
+#include "log_impl.h"
 #endif // SA_MODE
 #include "network_interface_cl.h"
 #include "parser.h"
@@ -1079,7 +1080,11 @@ ldr_exec_query_interrupt_handler (void)
 {
   interrupt_query = true;
 
+#if defined (SA_MODE)
+  logtb_set_interrupt_in_signal_handler ();
+#else /* !SA_MODE */
   log_set_interrupt (true);
+#endif /* !SA_MODE */
 }
 
 /*
@@ -1695,7 +1700,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
   int load_client_type = client_type;
 
   error_code = load_object_file (args, exit_status);
-  if (error_code != NO_ERROR)
+  if (error_code != NO_ERROR && !load_interrupted)
     {
       loaddb_interrupt ();
       print_er_msg ();
@@ -1711,6 +1716,7 @@ ldr_server_load (load_args * args, int *exit_status, bool * interrupted)
     {
       if (load_interrupted)
 	{
+	  loaddb_interrupt ();
 	  *interrupted = true;
 	  *exit_status = 3;
 	  break;
@@ -1837,12 +1843,12 @@ register_signal_handlers ()
   /* *INDENT-OFF* */
   static SIG_HANDLER sig_handler = [] ()
   {
+    // the signal can come while a request is being sent, so the request to interrupt is sent outside the handler
     load_interrupted = true;
-    loaddb_interrupt ();
   };
   /* *INDENT-ON* */
 
-  // register handlers for SIGINT and SIGQUIT signals
+  // register handlers for SIGINT, SIGTERM and SIGQUIT signals
   util_arm_signal_handlers (sig_handler, sig_handler);
 }
 
@@ -1905,6 +1911,11 @@ load_object_file (load_args * args, int *exit_status)
     bool is_batch_accepted = false;
     do
       {
+	if (load_interrupted)
+	  {
+	    return ER_INTERRUPTED;
+	  }
+
 	load_status status;
 	error_code = loaddb_load_batch (batch, use_temp_batch, is_batch_accepted, status);
 	if (error_code != NO_ERROR)

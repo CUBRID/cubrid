@@ -62,6 +62,11 @@
 #include "memory_wrapper.hpp"
 
 ///////////////////// Function declarations /////////////////////
+#if defined (CS_MODE)
+/* set by the signal handler of loaddb, see load_db.c */
+extern bool load_interrupted;
+#endif
+
 namespace cubload
 {
 
@@ -1396,6 +1401,12 @@ namespace cubload
 	DB_BIGINT start = end - size;
 	INT64 offset_value = (INT64) start;
 	int nread = 0;
+
+	if (load_interrupted)
+	  {
+	    error = ER_INTERRUPTED;
+	    goto cleanup;
+	  }
 
 	error = internal_lob_sidecar_read_raw_chunk (entry, start, payload, size, &nread);
 	if (error != NO_ERROR)
