@@ -41,18 +41,7 @@
  * The default YYLTYPE structure is extended so that locations can hold
  * context information
  */
-typedef struct YYLTYPE
-{
-
-  int first_line;
-  int first_column;
-  int last_line;
-  int last_column;
-  int buffer_pos; /* position in the buffer being parsed */
-  int start_line; /* line of the first token in the symbol, 0 if the symbol is empty */
-  int buffer_pos_start; /* position in the buffer being parsed where the first token starts, buffer_pos if empty */
-
-} YYLTYPE;
+typedef PARSER_LOCATION YYLTYPE;
 #define YYLTYPE_IS_DECLARED 1
 
 typedef struct
@@ -24904,36 +24893,56 @@ parser_init_yydebug (void)
 }
 #endif
 
+static void
+parser_main_restore_position (const PARSER_MAIN_SAVE * save)
+{
+  // parser_main can be reentered while executing statements loaded by loaddb -s.
+  // During the loaddb -s, the yybuffer_pos must not be currupted.
+  yybuffer_pos = save->yybuffer_pos;
+  yyline_start_pos = save->yyline_start_pos;
+  yylineno_prev = save->yylineno_prev;
+  csql_yyset_lineno(save->yylineno);
+  csql_yylloc = save->yylloc;
+  yytoken_start_line = save->yytoken_start_line;
+  yytoken_start_column = save->yytoken_start_column;
+}
+
+/*
+ * parser_main () - parse the input of a parser
+ *   return: the statements, or NULL
+ *   parser(in/out): the parser context
+ *   save(out): what this call changes and gives back at its end
+ *
+ * Note: the action of a SHOW statement parses the query that it makes, and that parse can read the next SHOW statement
+ *       of the input, so each running call needs its own save. The caller has it, because parser_main_abort () reads it
+ *       after an exception left this function.
+ */
 PT_NODE **
-parser_main (PARSER_CONTEXT * parser)
+parser_main (PARSER_CONTEXT * parser, PARSER_MAIN_SAVE * save)
 {
   long desc_index = 0;
   long i, top;
-  int rv, yybuffer_pos_save, yyline_start_pos_save, yylineno_prev_save, yylineno_save; 
-  int yytoken_start_line_save, yytoken_start_column_save;
-  YYLTYPE yylloc_save;
-
-  PARSER_CONTEXT *this_parser_saved;
+  int rv;
 
   if (!parser)
     return 0;
 
   parser_output_host_index = parser_input_host_index = desc_index = 0;
 
-  this_parser_saved = this_parser;
+  save->this_parser = this_parser;
 
   this_parser = parser;
 
   dbcs_start_input ();
    
-  yybuffer_pos_save = yybuffer_pos;
-  yyline_start_pos_save = yyline_start_pos; 
-  yylineno_prev_save = yylineno_prev;
-  yylineno_save = csql_yyget_lineno();
+  save->yybuffer_pos = yybuffer_pos;
+  save->yyline_start_pos = yyline_start_pos;
+  save->yylineno_prev = yylineno_prev;
+  save->yylineno = csql_yyget_lineno();
   yybuffer_pos=0;
-  yylloc_save = csql_yylloc; 
-  yytoken_start_line_save = yytoken_start_line;
-  yytoken_start_column_save = yytoken_start_column;
+  save->yylloc = csql_yylloc;
+  save->yytoken_start_line = yytoken_start_line;
+  save->yytoken_start_column = yytoken_start_column;
 
   is_dblink_query_string = 0;
   expecting_pl_lang_spec = 0;
@@ -24952,15 +24961,7 @@ parser_main (PARSER_CONTEXT * parser)
 #endif
   rv = yyparse ();
 
-  // parser_main can be reentered while executing statements loaded by loaddb -s.
-  // During the loaddb -s, the yybuffer_pos must not be currupted.
-  yybuffer_pos = yybuffer_pos_save;
-  yyline_start_pos = yyline_start_pos_save;
-  yylineno_prev = yylineno_prev_save;
-  csql_yyset_lineno(yylineno_save);
-  csql_yylloc = yylloc_save;
-  yytoken_start_line = yytoken_start_line_save;
-  yytoken_start_column = yytoken_start_column_save;
+  parser_main_restore_position (save);
 
   pt_cleanup_hint (parser, parser_hint_table);
 
@@ -25030,8 +25031,25 @@ parser_main (PARSER_CONTEXT * parser)
     }
 
 end:
-  this_parser = this_parser_saved;
+  this_parser = save->this_parser;
   return parser->statements;
+}
+
+/*
+ * parser_main_abort () - give back the state of the lexer and the parser after an exception left parser_main ()
+ *   return: none
+ *   parser(in): parser context of that parser_main ()
+ *   save(in): what that parser_main () saved
+ *
+ * Note: the state is global. Without this, the next statement would begin in the rest of this one.
+ */
+void
+parser_main_abort (PARSER_CONTEXT * parser, const PARSER_MAIN_SAVE * save)
+{
+  csql_yyreset ();
+  parser_main_restore_position (save);
+  pt_cleanup_hint (parser, parser_hint_table);
+  this_parser = save->this_parser;
 }
 
 

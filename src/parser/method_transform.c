@@ -244,9 +244,8 @@ meth_translate (PARSER_CONTEXT * parser, PT_NODE * volatile node)
       goto exit_on_done;
     }
 
-  /* set up an environment for longjump to return to if there is an out of memory error in pt_memory.c. DO NOT RETURN
-   * unless PT_CLEAR_JMP_ENV is called to clear the environment. */
-  PT_SET_JMP_ENV (parser);
+  /* an out of memory error ends the work in PT_CATCH_ALLOC (), which returns NULL. DO NOT RETURN before it. */
+  PT_TRY_ALLOC (parser);
 
   /* save next link */
   next = node->next;
@@ -265,7 +264,7 @@ meth_translate (PARSER_CONTEXT * parser, PT_NODE * volatile node)
 	}
     }
 
-  PT_CLEAR_JMP_ENV (parser);
+  PT_CATCH_ALLOC (parser);
 
 exit_on_done:
 

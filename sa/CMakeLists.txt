@@ -752,6 +752,10 @@ SET_SOURCE_FILES_PROPERTIES(
   ${CSQL_LEXER_OUTPUT}
   PROPERTIES LANGUAGE C
   )
+if(UNIX)
+  # a failed allocation of parser memory throws std::bad_alloc through these C files (PT_TRY_ALLOC, parse_tree.h)
+  set_source_files_properties(${CSQL_GRAMMAR_OUTPUT} ${CSQL_LEXER_OUTPUT} PROPERTIES COMPILE_FLAGS -fexceptions)
+endif(UNIX)
 
 add_library(cubridsa SHARED
   ${EXECUTABLE_SOURCES}
