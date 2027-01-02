@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <queue>
@@ -117,6 +118,9 @@ typedef struct flashback_loginfo_context
   // *INDENT-OFF*
   std::unordered_set<OID> classoid_set;
   std::queue<CDC_LOGINFO_ENTRY *> loginfo_queue;
+  /* what the partial rollbacks of the transaction undid; shared with the session. Its verdicts do not change once
+   * made; only the index of parent ranges is built at the first lookup, and a session serves one request at a time */
+  std::shared_ptr<cdc_rollback_ranges> undone;
   // *INDENT-ON*
 } FLASHBACK_LOGINFO_CONTEXT;
 

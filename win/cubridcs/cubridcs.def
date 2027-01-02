@@ -979,9 +979,11 @@ EXPORTS
   cubrid_log_set_all_in_cond
   cubrid_log_set_extraction_table
   cubrid_log_set_extraction_user
+  cubrid_log_set_partial_rollback
   cubrid_log_connect_server
   cubrid_log_find_lsa
   cubrid_log_extract
+  cubrid_log_get_item_position
   cubrid_log_get_column_data_length
   cubrid_log_clear_log_item
   cubrid_log_finalize

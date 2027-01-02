@@ -115,6 +115,7 @@ int g_connection_timeout = 300;	/* min/max: -1/360 (sec) */
 int g_extraction_timeout = 300;	/* min/max: -1/360 (sec) */
 int g_max_log_item = 512;	/* min/max: 1/1024 */
 bool g_all_in_cond = false;
+bool g_partial_rollback = false;
 
 uint64_t *g_extraction_table;
 int g_extraction_table_count = 0;
@@ -142,6 +143,8 @@ int g_log_infos_size = 0;
 
 CUBRID_LOG_ITEM *g_log_items = NULL;
 int g_log_items_count = 0;
+/* cubrid_log_get_item_position: g_log_item_positions[i] is the one of g_log_items[i] */
+uint64_t *g_log_item_positions = NULL;
 static int g_log_items_capacity = 0;
 
 /* An Internal LOB value a DML item names (CDC_PACK_LOB), put together from the CDC_LOB_PIECE items after the item:
@@ -557,6 +560,32 @@ cubrid_log_set_all_in_cond (int retrieve_all)
 }
 
 /*
+ * cubrid_log_set_partial_rollback () - ask for the position of each item and the partial rollbacks of the transactions
+ *   return:
+ *   notify(in): 1 to ask, 0 not to
+ *
+ * NOTE: A server that can not tell them refuses the connection (CUBRID_LOG_UNSUPPORTED_PARTIAL_ROLLBACK), since
+ *       without them the items a statement error or a ROLLBACK TO SAVEPOINT undid look committed.
+ */
+int
+cubrid_log_set_partial_rollback (int notify)
+{
+  if (g_stage != CUBRID_LOG_STAGE_CONFIGURATION)
+    {
+      return CUBRID_LOG_INVALID_FUNC_CALL_STAGE;
+    }
+
+  if (notify < 0 || notify > 1)
+    {
+      return CUBRID_LOG_INVALID_PARTIAL_ROLLBACK;
+    }
+
+  g_partial_rollback = notify;
+
+  return CUBRID_LOG_SUCCESS;
+}
+
+/*
  * cubrid_log_set_extraction_table () -
  *   return:
  *   classoid_arr(in):
@@ -791,11 +820,12 @@ cubrid_log_send_configurations (void)
   unsigned short rid = 0;
 
   char *a_request;
-  OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
+  OR_ALIGNED_BUF (OR_INT_SIZE * 2) a_reply;
   char *request, *ptr;
   char *reply = OR_ALIGNED_BUF_START (a_reply);
   int request_size, i;
   int reply_size = OR_ALIGNED_BUF_SIZE (a_reply), reply_code;
+  int capabilities = CDC_CLIENT_LOB_IN_PIECES, granted = 0;
 
   char *recv_data = NULL;
   int recv_data_size;
@@ -813,6 +843,11 @@ cubrid_log_send_configurations (void)
 
   request_size += (OR_BIGINT_SIZE * g_extraction_table_count);
   request_size += OR_INT_SIZE;	/* what this library can do */
+
+  if (g_partial_rollback)
+    {
+      capabilities |= CDC_CLIENT_PARTIAL_ROLLBACK;
+    }
 
   a_request = (char *) malloc (request_size + MAX_ALIGNMENT);
   if (a_request == NULL)
@@ -841,8 +876,8 @@ cubrid_log_send_configurations (void)
       ptr = or_pack_int64 (ptr, (INT64) g_extraction_table[i]);
     }
 
-  /* this library puts an Internal LOB value together from the pieces the server sends it in */
-  ptr = or_pack_int (ptr, CDC_CLIENT_LOB_IN_PIECES);
+  /* this library always puts an Internal LOB value together from the pieces the server sends it in */
+  ptr = or_pack_int (ptr, capabilities);
 
   request_size = (int) (ptr - request);
 
@@ -862,14 +897,20 @@ cubrid_log_send_configurations (void)
 				 g_connection_timeout);
     }
 
-  if (recv_data == NULL || recv_data_size != sizeof (int))
+  /* the error code, and what the server granted if we asked for the partial rollbacks and it can tell them */
+  if (recv_data == NULL
+      || !(recv_data_size == OR_INT_SIZE || (g_partial_rollback && recv_data_size == OR_INT_SIZE * 2)))
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
 				 "recv_data is %s, receive data size : %d (should be %llu)\n",
 				 recv_data ? "not null" : "null", recv_data_size, (unsigned long long) sizeof (int));
     }
 
-  or_unpack_int (recv_data, &reply_code);
+  ptr = or_unpack_int (recv_data, &reply_code);
+  if (recv_data_size == OR_INT_SIZE * 2)
+    {
+      or_unpack_int (ptr, &granted);
+    }
 
   if (reply_code == ER_CDC_NOT_AVAILABLE)
     {
@@ -880,6 +921,12 @@ cubrid_log_send_configurations (void)
     {
       CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT,
 				 "Failed to connect to the server. reply code from server is %d\n", reply_code);
+    }
+
+  if (g_partial_rollback && (granted & CDC_CLIENT_PARTIAL_ROLLBACK) == 0)
+    {
+      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_UNSUPPORTED_PARTIAL_ROLLBACK,
+				 "The server can not tell the partial rollbacks (granted %d)\n", granted);
     }
 
   free_and_init (a_request);
@@ -1413,9 +1460,12 @@ cubrid_log_connect_server (char *host, int port, char *dbname, char *user, char 
       CUBRID_LOG_ERROR_HANDLING (err_code, NULL);
     }
 
-  if (cubrid_log_send_configurations () != CUBRID_LOG_SUCCESS)
+  err_code = cubrid_log_send_configurations ();
+  if (err_code != CUBRID_LOG_SUCCESS)
     {
-      CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_CONNECT, NULL);
+      /* an application that asked for partial rollbacks has to know the server can not tell them */
+      CUBRID_LOG_ERROR_HANDLING (err_code == CUBRID_LOG_UNSUPPORTED_PARTIAL_ROLLBACK ? err_code
+				 : CUBRID_LOG_FAILED_CONNECT, NULL);
     }
 
   g_stage = CUBRID_LOG_STAGE_PREPARATION;
@@ -2409,6 +2459,22 @@ cubrid_log_error:
   return err_code;
 }
 
+/*
+ * cubrid_log_lsa_order () - turn an lsa from the server into a value whose integer order is the log order
+ *
+ * NOTE: The null lsa (a partial rollback back to the start of the transaction) is 0.
+ */
+static uint64_t
+cubrid_log_lsa_order (const LOG_LSA * lsa)
+{
+  if (LSA_ISNULL (lsa))
+    {
+      return 0;
+    }
+
+  return ((uint64_t) lsa->pageid << 16) | (uint16_t) lsa->offset;
+}
+
 inline static int
 cubrid_log_make_dcl (char **data_info, DCL * dcl)
 {
@@ -2418,6 +2484,34 @@ cubrid_log_make_dcl (char **data_info, DCL * dcl)
 
   ptr = or_unpack_int (ptr, &dcl->dcl_type);
   ptr = or_unpack_int64 (ptr, &dcl->timestamp);
+
+  dcl->rollback_start_lsa = 0;
+  dcl->num_kept_ranges = 0;
+  dcl->kept_ranges = NULL;
+  if (dcl->dcl_type == CUBRID_LOG_DCL_ROLLBACK_TO)
+    {
+      LOG_LSA lsa;
+      int num_kept, i;
+
+      ptr = or_unpack_log_lsa (ptr, &lsa);
+      dcl->rollback_start_lsa = cubrid_log_lsa_order (&lsa);
+
+      ptr = or_unpack_int (ptr, &num_kept);
+      if (num_kept > 0)
+	{
+	  dcl->kept_ranges = (uint64_t *) malloc (sizeof (uint64_t) * 2 * num_kept);
+	  if (dcl->kept_ranges == NULL)
+	    {
+	      return CUBRID_LOG_FAILED_MALLOC;
+	    }
+	  for (i = 0; i < 2 * num_kept; i++)
+	    {
+	      ptr = or_unpack_log_lsa (ptr, &lsa);
+	      dcl->kept_ranges[i] = cubrid_log_lsa_order (&lsa);
+	    }
+	  dcl->num_kept_ranges = num_kept;
+	}
+    }
 
   *data_info = ptr;
 
@@ -2494,7 +2588,7 @@ cubrid_log_error:
 }
 
 static int
-cubrid_log_make_log_item (char **log_info, CUBRID_LOG_ITEM * log_item)
+cubrid_log_make_log_item (char **log_info, CUBRID_LOG_ITEM * log_item, uint64_t * position)
 {
   char *ptr;
 
@@ -2524,6 +2618,17 @@ cubrid_log_make_log_item (char **log_info, CUBRID_LOG_ITEM * log_item)
       CUBRID_LOG_SUCCESS)
     {
       CUBRID_LOG_ERROR_HANDLING (rc, NULL);
+    }
+
+  *position = 0;
+  if (g_partial_rollback)
+    {
+      LOG_LSA item_lsa;
+
+      /* the server puts it after the item, aligned, for a session that asked for the partial rollbacks; a LOB piece
+       * has none */
+      ptr = or_unpack_log_lsa (PTR_ALIGN (ptr, MAX_ALIGNMENT), &item_lsa);
+      *position = cubrid_log_lsa_order (&item_lsa);
     }
 
   *log_info = ptr;
@@ -2573,6 +2678,7 @@ cubrid_log_take_reply (int num_infos, int total_length, int *item_count, bool * 
   if (g_log_items_capacity < *item_count + num_infos)
     {
       CUBRID_LOG_ITEM *tmp_log_items = NULL;
+      uint64_t *tmp_positions = NULL;
 
       tmp_log_items =
 	(CUBRID_LOG_ITEM *) realloc ((void *) g_log_items, sizeof (CUBRID_LOG_ITEM) * (*item_count + num_infos));
@@ -2583,6 +2689,17 @@ cubrid_log_take_reply (int num_infos, int total_length, int *item_count, bool * 
 				     (unsigned long long) (sizeof (CUBRID_LOG_ITEM) * (*item_count + num_infos)));
 	}
       g_log_items = tmp_log_items;
+
+      tmp_positions =
+	(uint64_t *) realloc ((void *) g_log_item_positions, sizeof (uint64_t) * (*item_count + num_infos));
+      if (tmp_positions == NULL)
+	{
+	  CUBRID_LOG_ERROR_HANDLING (CUBRID_LOG_FAILED_MALLOC,
+				     "Malloc failed for storing temporary log item positions (size : %llu)\n",
+				     (unsigned long long) (sizeof (uint64_t) * (*item_count + num_infos)));
+	}
+      g_log_item_positions = tmp_positions;
+
       g_log_items_capacity = *item_count + num_infos;
     }
 
@@ -2590,7 +2707,7 @@ cubrid_log_take_reply (int num_infos, int total_length, int *item_count, bool * 
 
   for (i = 0; i < num_infos; i++)
     {
-      rc = cubrid_log_make_log_item (&ptr, &g_log_items[*item_count]);
+      rc = cubrid_log_make_log_item (&ptr, &g_log_items[*item_count], &g_log_item_positions[*item_count]);
       if (rc == CUBRID_LOG_SUCCESS)
 	{
 	  (*item_count)++;
@@ -2767,7 +2884,11 @@ cubrid_log_clear_data_item (DATA_ITEM_TYPE data_item_type, CUBRID_DATA_ITEM * da
       break;
 
     case DATA_ITEM_TYPE_DCL:
-      /* nothing to do */
+      if (data_item->dcl.kept_ranges != NULL)
+	{
+	  free_and_init (data_item->dcl.kept_ranges);
+	}
+      data_item->dcl.num_kept_ranges = 0;
       break;
 
     case DATA_ITEM_TYPE_TIMER:
@@ -2777,6 +2898,40 @@ cubrid_log_clear_data_item (DATA_ITEM_TYPE data_item_type, CUBRID_DATA_ITEM * da
     default:
       assert (0);
     }
+
+  return CUBRID_LOG_SUCCESS;
+}
+
+/*
+ * cubrid_log_get_item_position () - give the position a CUBRID_LOG_DCL_ROLLBACK_TO judges an item by
+ *   return: CUBRID_LOG_SUCCESS, or an error code
+ *   log_item(in): an item of the list cubrid_log_extract gave last
+ *   position(out): in log order as an integer, to compare with rollback_start_lsa and kept_ranges of DCL
+ *
+ * NOTE: It is where the item was logged, but for a serial value ("SELECT SERIAL_NEXT_VALUE") where the transaction
+ *       created the serial, or 0 when it did not, as the value stays then. It is not the lsa cubrid_log_extract takes.
+ *       Only after cubrid_log_set_partial_rollback (1).
+ */
+int
+cubrid_log_get_item_position (CUBRID_LOG_ITEM * log_item, uint64_t * position)
+{
+  if (g_stage != CUBRID_LOG_STAGE_EXTRACTION)
+    {
+      return CUBRID_LOG_INVALID_FUNC_CALL_STAGE;
+    }
+
+  if (!g_partial_rollback)
+    {
+      return CUBRID_LOG_INVALID_PARTIAL_ROLLBACK;
+    }
+
+  if (log_item == NULL || position == NULL || g_log_items == NULL || log_item < g_log_items
+      || log_item >= g_log_items + g_log_items_count)
+    {
+      return CUBRID_LOG_INVALID_LOGITEM_LIST;
+    }
+
+  *position = g_log_item_positions[log_item - g_log_items];
 
   return CUBRID_LOG_SUCCESS;
 }
@@ -2906,6 +3061,7 @@ cubrid_log_reset_globals (void)
   g_extraction_timeout = 300;
   g_max_log_item = 512;
   g_all_in_cond = false;
+  g_partial_rollback = false;
 
   if (g_extraction_table != NULL)
     {
