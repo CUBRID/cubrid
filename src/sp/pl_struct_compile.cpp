@@ -99,7 +99,8 @@ namespace cubpl
 	deserializator.unpack_all (body_code, owner, mode);
 	break;
       default:
-	assert (false);
+	/* the type comes from the request: an unknown one is an input error */
+	deserializator.set_error ();
 	break;
       }
   }
@@ -170,7 +171,7 @@ namespace cubpl
 
 	    int dependencies_size = 0;
 	    deserializator.unpack_int (dependencies_size);
-	    if (dependencies_size > 0)
+	    if (deserializator.check_count (dependencies_size, 1) && dependencies_size > 0)
 	      {
 		dependencies.resize (dependencies_size);
 		for (int i = 0; i < dependencies_size; i++)
@@ -182,7 +183,7 @@ namespace cubpl
 	    // correlation_uses: filled only when the request has correlation_names
 	    int correlation_uses_size = 0;
 	    deserializator.unpack_int (correlation_uses_size);
-	    if (correlation_uses_size > 0)
+	    if (deserializator.check_count (correlation_uses_size, 1) && correlation_uses_size > 0)
 	      {
 		correlation_uses.resize (correlation_uses_size);
 		for (int i = 0; i < correlation_uses_size; i++)
@@ -200,7 +201,7 @@ namespace cubpl
 	    // dependencies
 	    int dependencies_size = 0;
 	    deserializator.unpack_int (dependencies_size);
-	    if (dependencies_size > 0)
+	    if (deserializator.check_count (dependencies_size, 1) && dependencies_size > 0)
 	      {
 		dependencies.resize (dependencies_size);
 		for (int i = 0; i < dependencies_size; i++)
@@ -212,7 +213,7 @@ namespace cubpl
 	    // sp
 	    int sp_size = 0;
 	    deserializator.unpack_int (sp_size);
-	    if (sp_size > 0)
+	    if (deserializator.check_count (sp_size, 1) && sp_size > 0)
 	      {
 		sp.resize (sp_size);
 		for (int i = 0; i < sp_size; i++)
@@ -224,7 +225,7 @@ namespace cubpl
 	    // var
 	    int var_size = 0;
 	    deserializator.unpack_int (var_size);
-	    if (var_size > 0)
+	    if (deserializator.check_count (var_size, 1) && var_size > 0)
 	      {
 		var.resize (var_size);
 		for (int i = 0; i < var_size; i++)
@@ -236,7 +237,7 @@ namespace cubpl
 	    // exception
 	    int exception_size = 0;
 	    deserializator.unpack_int (exception_size);
-	    if (exception_size > 0)
+	    if (deserializator.check_count (exception_size, 1) && exception_size > 0)
 	      {
 		exception.resize (exception_size);
 		for (int i = 0; i < exception_size; i++)
@@ -248,7 +249,7 @@ namespace cubpl
 	    // cursor
 	    int cursor_size = 0;
 	    deserializator.unpack_int (cursor_size);
-	    if (cursor_size > 0)
+	    if (deserializator.check_count (cursor_size, 1) && cursor_size > 0)
 	      {
 		cursor.resize (cursor_size);
 		for (int i = 0; i < cursor_size; i++)
@@ -260,7 +261,7 @@ namespace cubpl
 	    // rec_type
 	    int rec_type_size = 0;
 	    deserializator.unpack_int (rec_type_size);
-	    if (rec_type_size > 0)
+	    if (deserializator.check_count (rec_type_size, 1) && rec_type_size > 0)
 	      {
 		rec_type.resize (rec_type_size);
 		for (int i = 0; i < rec_type_size; i++)
@@ -277,7 +278,9 @@ namespace cubpl
 	    break;
 
 	  default:
-	    assert (false);
+	    /* the type comes from the response: an unknown one is an input error */
+	    deserializator.set_error ();
+	    break;
 	  }
       }
   }
@@ -477,6 +480,12 @@ namespace cubpl
       {
 	// current implementation only asks one by one.
 	er_log_debug (ARG_FILE_LINE, "note: size of SQL semantics request %d\n", size);
+      }
+
+    /* each SQL is packed as a string, a length byte at least; check before pushing size strings */
+    if (!deserializator.check_count (size, 1))
+      {
+	return;
       }
 
     std::string s;
@@ -887,7 +896,7 @@ namespace cubpl
 
     int args_size = 0;
     deserializator.unpack_int (args_size);
-    if (args_size > 0)
+    if (deserializator.check_count (args_size, 1) && args_size > 0)
       {
 	args.resize (args_size);
 	for (int i = 0; i < args_size; i++)
@@ -966,7 +975,7 @@ namespace cubpl
     deserializator.unpack_all (name, record_type, comment);
     int parameters_size = 0;
     deserializator.unpack_int (parameters_size);
-    if (parameters_size > 0)
+    if (deserializator.check_count (parameters_size, 1) && parameters_size > 0)
       {
 	std::string s;
 	for (int i = 0; i < parameters_size; i++)
@@ -1000,7 +1009,7 @@ namespace cubpl
     deserializator.unpack_all (name, comment);
     int fields_size = 0;
     deserializator.unpack_int (fields_size);
-    if (fields_size > 0)
+    if (deserializator.check_count (fields_size, 1) && fields_size > 0)
       {
 	std::string s;
 	for (int i = 0; i < fields_size; i++)

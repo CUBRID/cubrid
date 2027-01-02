@@ -4589,8 +4589,16 @@ sboot_register_client (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   unpacker.unpack_all (client_credential, client_lock_wait, xint);
   client_isolation = (TRAN_ISOLATION) xint;
 
-  tran_index = xboot_register_client (thread_p, &client_credential, client_lock_wait, client_isolation, &tran_state,
-				      &server_credential);
+  if (unpacker.has_error ())
+    {
+      /* a malformed request: the error is set, answer it like a failed registration */
+      tran_index = NULL_TRAN_INDEX;
+    }
+  else
+    {
+      tran_index = xboot_register_client (thread_p, &client_credential, client_lock_wait, client_isolation,
+					  &tran_state, &server_credential);
+    }
   if (tran_index == NULL_TRAN_INDEX)
     {
       (void) return_error_to_client (thread_p, rid);
@@ -12789,13 +12797,21 @@ sloaddb_init (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqle
 
   args.unpack (unpacker);
 
-  load_session *session = new load_session (args);
-  session->set_client_type (thread_p->conn_entry->client_type);
-
-  int error_code = session_set_load_session (thread_p, session);
-  if (error_code != NO_ERROR)
+  int error_code;
+  if (unpacker.has_error ())
     {
-      delete session;
+      error_code = er_errid ();
+    }
+  else
+    {
+      load_session *session = new load_session (args);
+      session->set_client_type (thread_p->conn_entry->client_type);
+
+      error_code = session_set_load_session (thread_p, session);
+      if (error_code != NO_ERROR)
+	{
+	  delete session;
+	}
     }
 
   OR_ALIGNED_BUF (OR_INT_SIZE) a_reply;
@@ -12815,7 +12831,8 @@ sloaddb_install_class (THREAD_ENTRY *thread_p, unsigned int rid, char *request, 
   batch.unpack (unpacker);
 
   load_session *session = NULL;
-  int error_code = session_get_load_session (thread_p, session);
+  /* a malformed request fails like a missing session: the error is set and returned below */
+  int error_code = unpacker.has_error () ? er_errid () : session_get_load_session (thread_p, session);
   std::string cls_name;
   if (error_code == NO_ERROR)
     {
@@ -12884,7 +12901,18 @@ sloaddb_load_batch (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int
   bool is_batch_accepted = false;
   load_session *session = NULL;
 
-  int error_code = session_get_load_session (thread_p, session);
+  int error_code;
+  if (unpacker.has_error ())
+    {
+      /* a malformed request fails like a missing session: the error is set and returned below */
+      delete batch;
+      batch = NULL;
+      error_code = er_errid ();
+    }
+  else
+    {
+      error_code = session_get_load_session (thread_p, session);
+    }
   if (error_code == NO_ERROR)
     {
       assert (session != NULL);
@@ -13153,8 +13181,9 @@ spl_call (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int reqlen)
   unpacker.unpack_all (sig, args, query_timeout);
   if (unpacker.has_error ())
     {
-      /* the procedure must not run with an argument that could not be read */
-      error_code = er_errid ();
+      /* the procedure must not run with an argument that could not be read; the unpacker's error, as the error of the
+       * thread may have been cleared since */
+      error_code = unpacker.get_error_code ();
     }
 
   std::vector < std::reference_wrapper < DB_VALUE >> ref_args (args.begin (), args.end ());
@@ -15037,14 +15066,25 @@ splcsql_compile (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int re
   unpacker.unpack_all (compile_request);
 
   cubmem::extensible_block ext_blk;
-  {
-    cubpl::compile_handler compile_handler;
-    error = compile_handler.compile (compile_request, ext_blk);
-  }
-  if (error == ER_LK_UNILATERALLY_ABORTED)
+  if (unpacker.has_error ())
     {
-      /* the deferred abort the compile failed on: done here, its stack popped, and its error sent as by any request */
+      /* a malformed request: the error is set, sent as by any request and in the response */
+      error = unpacker.get_error_code ();
       (void) return_error_to_client (thread_p, rid);
+      cubpl::compile_handler::create_error_response (ext_blk, error);
+    }
+  else
+    {
+      {
+	cubpl::compile_handler compile_handler;
+	error = compile_handler.compile (compile_request, ext_blk);
+      }
+      if (error == ER_LK_UNILATERALLY_ABORTED)
+	{
+	  /* the deferred abort the compile failed on: done here, its stack popped, and its error sent as by any
+	   * request */
+	  (void) return_error_to_client (thread_p, rid);
+	}
     }
 
   OR_ALIGNED_BUF (3 * OR_INT_SIZE) a_reply;

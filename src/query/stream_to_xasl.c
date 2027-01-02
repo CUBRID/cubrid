@@ -3532,9 +3532,20 @@ stx_build_pl_sig (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_TYPE * sig)
 {
   int size, offset;
 
-  ptr = or_unpack_int (ptr, (int *) &size);
+  /* the size is the end of the unpacker: check it against the end of the stream */
+  (void) or_unpack_int (ptr, &size);
+  if (!stx_check_stream_range (thread_p, ptr, size < 0 ? size : OR_INT_SIZE + (INT64) size))
+    {
+      return NULL;
+    }
+  ptr += OR_INT_SIZE;
   packing_unpacker unpacker (ptr, size);
   unpacker.unpack_all (*sig);
+  if (unpacker.has_error ())
+    {
+      stx_set_xasl_errcode (thread_p, unpacker.get_error_code ());
+      return NULL;
+    }
 
   return (char *) unpacker.get_curr_ptr ();
 }
@@ -3545,9 +3556,20 @@ stx_build_pl_sig_array (THREAD_ENTRY * thread_p, char *ptr, PL_SIGNATURE_ARRAY_T
 {
   int size, offset;
 
-  ptr = or_unpack_int (ptr, (int *) &size);
+  /* the size is the end of the unpacker: check it against the end of the stream */
+  (void) or_unpack_int (ptr, &size);
+  if (!stx_check_stream_range (thread_p, ptr, size < 0 ? size : OR_INT_SIZE + (INT64) size))
+    {
+      return NULL;
+    }
+  ptr += OR_INT_SIZE;
   packing_unpacker unpacker (ptr, size);
   unpacker.unpack_all (*sig_array);
+  if (unpacker.has_error ())
+    {
+      stx_set_xasl_errcode (thread_p, unpacker.get_error_code ());
+      return NULL;
+    }
 
   return (char *) unpacker.get_curr_ptr ();
 }

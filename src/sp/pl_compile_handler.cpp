@@ -70,6 +70,7 @@ namespace cubpl
 	cubpacking::unpacker unpacker (response_blk);
 	unpacker.unpack_int (code);
 	(void) m_stack->read_payload_block (unpacker);
+	error_code = unpacker.get_error_code ();
       }
 
     return error_code;
@@ -143,6 +144,19 @@ namespace cubpl
 	      {
 		if (payload_blk.dim > 0)
 		  {
+		    /* the client registers the routine from this response: do not pass one that ends early */
+		    plcsql_compile_response response;
+		    packing_unpacker unpacker (payload_blk);
+		    unpacker.unpack_all (response);
+		    error_code = unpacker.get_error_code ();
+		  }
+
+		if (error_code != NO_ERROR)
+		  {
+		    create_error_response (out_blk, error_code);
+		  }
+		else if (payload_blk.dim > 0)
+		  {
 		    out_blk.extend_to (payload_blk.dim);
 		    std::memcpy (out_blk.get_ptr (), payload_blk.ptr, payload_blk.dim);
 		  }
@@ -158,16 +172,32 @@ namespace cubpl
 		packing_unpacker respone_unpacker (payload_blk);
 		sql_semantics_request request;
 		respone_unpacker.unpack_all (request);
-
-		error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		if (respone_unpacker.has_error ())
+		  {
+		    /* a malformed request from the Java side: end the compile and send the error */
+		    error_code = respone_unpacker.get_error_code ();
+		    create_error_response (out_blk, error_code);
+		  }
+		else
+		  {
+		    error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		  }
 	      }
 	    else if (code == METHOD_REQUEST_GLOBAL_SEMANTICS)
 	      {
 		packing_unpacker respone_unpacker (payload_blk);
 		global_semantics_request request;
 		respone_unpacker.unpack_all (request);
-
-		error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		if (respone_unpacker.has_error ())
+		  {
+		    /* a malformed request from the Java side: end the compile and send the error */
+		    error_code = respone_unpacker.get_error_code ();
+		    create_error_response (out_blk, error_code);
+		  }
+		else
+		  {
+		    error_code = m_stack->send_data_to_client_recv (bypass_block, request);
+		  }
 	      }
 	    else
 	      {

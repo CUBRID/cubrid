@@ -590,6 +590,12 @@ namespace cubmethod
 	DB_DATE date;
 	cubmem::extensible_block blk { cubmem::PRIVATE_BLOCK_ALLOCATOR };
 	deserializator.unpack_string_to_memblock (blk);
+	if (deserializator.has_error ())
+	  {
+	    /* the string is empty because the input ended: keep that error, do not convert */
+	    db_make_null (v);
+	    return;
+	  }
 	if (db_string_to_date (blk.get_ptr (), &date) != NO_ERROR)
 	  {
 	    assert (false);
@@ -607,6 +613,12 @@ namespace cubmethod
 	DB_TIME time;
 	cubmem::extensible_block blk { cubmem::PRIVATE_BLOCK_ALLOCATOR };
 	deserializator.unpack_string_to_memblock (blk);
+	if (deserializator.has_error ())
+	  {
+	    /* the string is empty because the input ended: keep that error, do not convert */
+	    db_make_null (v);
+	    return;
+	  }
 	if (db_string_to_time (blk.get_ptr (), &time) != NO_ERROR)
 	  {
 	    assert (false);
@@ -624,6 +636,12 @@ namespace cubmethod
 	DB_TIMESTAMP timestamp;
 	cubmem::extensible_block blk { cubmem::PRIVATE_BLOCK_ALLOCATOR };
 	deserializator.unpack_string_to_memblock (blk);
+	if (deserializator.has_error ())
+	  {
+	    /* the string is empty because the input ended: keep that error, do not convert */
+	    db_make_null (v);
+	    return;
+	  }
 	if (db_string_to_timestamp (blk.get_ptr (), &timestamp) != NO_ERROR)
 	  {
 	    assert (false);
@@ -641,6 +659,12 @@ namespace cubmethod
 	DB_DATETIME datetime;
 	cubmem::extensible_block blk { cubmem::PRIVATE_BLOCK_ALLOCATOR };
 	deserializator.unpack_string_to_memblock (blk);
+	if (deserializator.has_error ())
+	  {
+	    /* the string is empty because the input ended: keep that error, do not convert */
+	    db_make_null (v);
+	    return;
+	  }
 	if (db_string_to_datetime (blk.get_ptr (), &datetime) != NO_ERROR)
 	  {
 	    assert (false);
@@ -657,15 +681,23 @@ namespace cubmethod
       case DB_TYPE_MULTISET:
       case DB_TYPE_SEQUENCE:
       {
-	int ncol;
+	int ncol = 0;
 	deserializator.unpack_int (ncol);
+	/* each element starts with its type, an int; check before set_create () allocates for ncol elements */
+	if (!deserializator.check_count (ncol, OR_INT_SIZE))
+	  {
+	    db_make_null (v);
+	    break;
+	  }
 
 	// what follows the set in the stream must be read from its place
 	cubmem::no_refusal scope (SIZE_MAX);
 	DB_SET *set = set_create ((DB_TYPE) type, ncol);
 	DB_VALUE elem;
-	for (int i = 0; i < ncol; i++)
+	for (int i = 0; i < ncol && !deserializator.has_error (); i++)
 	  {
+	    /* some branches return without setting the value (e.g. a date string that does not convert) */
+	    db_make_null (&elem);
 	    unpack_value_interanl (deserializator, &elem);
 	    if (set_add_element (set, &elem) != NO_ERROR)
 	      {

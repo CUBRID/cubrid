@@ -151,14 +151,15 @@ namespace cubmethod
 	  if (status == METHOD_SUCCESS)
 	    {
 	      unpacker.unpack_db_value (result);
-	      if (unpacker.has_error ())
-		{
-		  e = er_errid ();
-		}
 	    }
 	  else
 	    {
 	      unpacker.unpack_int (e);	/* er_errid */
+	    }
+	  if (unpacker.has_error ())
+	    {
+	      /* a malformed reply from the client: its error is set, do not take it as success */
+	      e = er_errid ();
 	    }
 	  return e;
 	};

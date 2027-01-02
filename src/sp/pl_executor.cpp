@@ -480,8 +480,6 @@ exit:
 	value_unpacker.value = &returnval;
 	value_unpacker.unpack (unpacker);
 
-	handle_type_resultset (returnval);
-
 	for (int i = 0; i < m_sig.arg.arg_size; i++)
 	  {
 	    DB_VALUE out_val;
@@ -491,9 +489,19 @@ exit:
 		value_unpacker.value = &out_val;
 		value_unpacker.unpack (unpacker);
 		m_out_args.emplace_back (out_val);
-
-		handle_type_resultset (out_val);
 	      }
+	  }
+	if (unpacker.has_error ())
+	  {
+	    /* a malformed result: the values read as 0 or NULL are not what the procedure returned */
+	    return unpacker.get_error_code ();
+	  }
+
+	/* the cursors outlive this call only when it succeeds */
+	handle_type_resultset (returnval);
+	for (DB_VALUE &out_arg : m_out_args)
+	  {
+	    handle_type_resultset (out_arg);
 	  }
 	return NO_ERROR;
       }
@@ -530,6 +538,11 @@ exit:
 
     int code;
     unpacker.unpack_int (code);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     switch (code)
       {
@@ -676,6 +689,11 @@ exit:
     std::vector<int> closed_handlers; // of the statements closed since the last prepare
 
     unpacker.unpack_all (sql, flag, closed_handlers);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     error = m_stack->release_query_handlers (closed_handlers);
     if (error != NO_ERROR)
@@ -694,6 +712,11 @@ exit:
 	{
 	  prepare_info info;
 	  info.unpack (unpacker);
+	  if (unpacker.has_error ())
+	    {
+	      /* a malformed reply from the client: register nothing from it, the Java side gets it as it is */
+	      return m_stack->send_data_to_java (b);
+	    }
 
 	  m_stack->add_query_handler (info.handle_id);
 	}
@@ -715,6 +738,12 @@ exit:
     execute_request request;
 
     unpacker.unpack_all (request);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	request.clear ();
+	return unpacker.get_error_code ();
+      }
     request.has_parameter = 1;
 
     auto get_execute_info = [&] (const cubmem::block & b)
@@ -728,6 +757,11 @@ exit:
 	{
 	  execute_info info;
 	  info.unpack (unpacker);
+	  if (unpacker.has_error ())
+	    {
+	      /* a malformed reply from the client: register nothing from it, the Java side gets it as it is */
+	      return m_stack->send_data_to_java (b);
+	    }
 
 	  query_result_info &current_result_info = info.qresult_info;
 	  int stmt_type = current_result_info.stmt_type;
@@ -778,6 +812,11 @@ exit:
     int fetch_flag;
 
     unpacker.unpack_all (qid, pos, fetch_count, fetch_flag);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     /* find query cursor */
     query_cursor *cursor = m_stack->get_cursor (qid);
@@ -865,6 +904,11 @@ exit:
     int code = METHOD_CALLBACK_OID_GET;
     oid_get_request request;
     request.unpack (unpacker);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     auto java_lambda = [&] (const cubmem::block & b)
     {
@@ -883,6 +927,11 @@ exit:
     oid_put_request request;
     request.is_compatible_java = true;
     request.unpack (unpacker);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
     request.is_compatible_java = false;
 
     auto java_lambda = [&] (const cubmem::block & b)
@@ -902,6 +951,11 @@ exit:
     int command;
     OID oid;
     unpacker.unpack_all (command, oid);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     auto java_lambda = [&] (const cubmem::block & b)
     {
@@ -921,6 +975,11 @@ exit:
     collection_cmd_request request;
     request.is_compatible_java = true;
     request.unpack (unpacker);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     request.is_compatible_java = false;
 
@@ -941,6 +1000,11 @@ exit:
     int code = METHOD_CALLBACK_MAKE_OUT_RS;
     uint64_t query_id;
     unpacker.unpack_all (query_id);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     auto get_make_outresult_info = [&] (const cubmem::block & b)
     {
@@ -953,6 +1017,11 @@ exit:
 	{
 	  make_outresult_info info;
 	  info.unpack (unpacker);
+	  if (unpacker.has_error ())
+	    {
+	      /* a malformed reply from the client */
+	      return er_errid ();
+	    }
 
 	  const query_result_info &current_result_info = info.qresult_info;
 	  query_cursor *cursor = m_stack->get_cursor (current_result_info.query_id);
@@ -985,6 +1054,11 @@ exit:
     int code = METHOD_CALLBACK_GET_GENERATED_KEYS;
     int handler_id;
     unpacker.unpack_all (handler_id);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     auto java_lambda = [&] (const cubmem::block & b)
     {
@@ -1003,6 +1077,11 @@ exit:
     int command; // commit=1 or abort=2
 
     unpacker.unpack_all (command);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
     if (command == 2)
       {
 	cubpl::session *pl_session = cubpl::get_session ();
@@ -1036,6 +1115,11 @@ exit:
     DB_VALUE res;
     db_make_null (&res);
     unpacker.unpack_all (attr_name);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     const OID *code_oid = &m_sig.ext.sp.code_oid;
     if (OID_ISNULL (code_oid))
@@ -1082,6 +1166,11 @@ exit:
 
     std::string class_name;
     unpacker.unpack_all (class_name);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     auto relay_result = [&] (const cubmem::block & b)
     {
@@ -1099,6 +1188,11 @@ exit:
 
     std::string unique_name;
     unpacker.unpack_all (unique_name);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     auto relay_result = [&] (const cubmem::block & b)
     {
@@ -1132,6 +1226,15 @@ exit:
     if (command == EXEC_RIGHTS_PUSH)
       {
 	unpacker.unpack_string (owner_name);
+      }
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
+
+    if (command == EXEC_RIGHTS_PUSH)
+      {
 	m_caller_auths.push_back (m_stack->m_client_auth);
 	m_stack->m_client_auth = owner_name;
       }
@@ -1168,6 +1271,11 @@ exit:
 
     std::vector<sys_param> params;
     unpacker.unpack_all (params);
+    if (unpacker.has_error ())
+      {
+	/* a malformed request from the Java side: do not act on its values */
+	return unpacker.get_error_code ();
+      }
 
     for (const auto &prm : params)
       {
