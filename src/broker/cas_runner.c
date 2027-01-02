@@ -770,6 +770,9 @@ cas_runner (FILE * fp, FILE * result_fp, double *ret_exec_time, double *ret_prep
 
       if (linebuf[0] == 'Q')
 	{
+	  /* values left here belong to an execution without an E line: its CAS died before it logged the result */
+	  FREE_BIND_INFO (num_bind, bind_info);
+
 	  FREE_MEM (sql_stmt);
 	  sql_stmt = make_sql_stmt (linebuf + 2);
 	  if (sql_stmt == NULL)
