@@ -74,6 +74,12 @@
 #include "xasl_predicate.hpp"
 #include "xasl_regu_alloc.hpp"
 #include "xasl_to_stream.h"
+#if !defined (NDEBUG)
+#include "xasl_iteration.hpp"
+
+#include <algorithm>
+#include <vector>
+#endif /* !NDEBUG */
 
 #if defined(WINDOWS)
 #include "wintcp.h"
@@ -378,6 +384,7 @@ typedef struct uncorr_info
 {
   XASL_NODE *xasl;
   int level;
+  int root_corr;		/* correlation level of the query whose aptr list is built */
   PT_NODE *cte_list;		/* CTEs of the query whose aptr list is built; its aptr list runs them */
 } UNCORR_INFO;
 
@@ -728,7 +735,6 @@ static int pt_get_mvcc_reev_range_data (PARSER_CONTEXT * parser, TABLE_INFO * ta
 					REGU_VARIABLE_LIST * regu_attributes_range, HEAP_CACHE_ATTRINFO ** cache_range);
 
 int pt_prepare_corr_subquery_hash_result_cache (PARSER_CONTEXT * parser, PT_NODE * node, XASL_NODE * xasl);
-static int pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type);
 static bool pt_sq_cache_key_visits (XASL_NODE * xasl, const XASL_NODE * target);
 static PT_NODE *pt_find_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
 							int *continue_walk);
@@ -19343,6 +19349,21 @@ pt_append_scan (const XASL_NODE * to, const XASL_NODE * from)
 }
 
 /*
+ * pt_uncorr_lands_with_root () - whether a query read by the query whose aptr list is built would go to the aptr
+ *   list that query goes to, where that query can be precomputed before it runs (qexec_execute_mainblock_internal ())
+ *   return:
+ *   info(in):
+ *   query(in): a derived table or set operand under the query whose aptr list is built
+ */
+static bool
+pt_uncorr_lands_with_root (const UNCORR_INFO * info, const PT_NODE * query)
+{
+  int corr = query->info.query.correlation_level;
+
+  return info->root_corr >= 2 && corr > info->level && corr - info->level == info->root_corr - 1;
+}
+
+/*
  * pt_uncorr_pre () - builds xasl list of locally correlated (level 1) queries
  *   return:
  *   parser(in):
@@ -19356,6 +19377,14 @@ pt_uncorr_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue
   UNCORR_INFO *info = (UNCORR_INFO *) arg;
 
   *continue_walk = PT_CONTINUE_WALK;
+
+  if (node->node_type == PT_SPEC && node->info.spec.derived_table_type == PT_IS_SUBQUERY
+      && node->info.spec.derived_table != NULL && PT_IS_QUERY (node->info.spec.derived_table)
+      && pt_uncorr_lands_with_root (info, node->info.spec.derived_table))
+    {
+      /* the query whose aptr list is built reads this derived table: keep it there */
+      node->info.spec.derived_table->info.query.correlation_level = info->level;
+    }
 
   if (!PT_IS_QUERY_NODE_TYPE (node->node_type) && node->node_type != PT_CTE)
     {
@@ -19423,6 +19452,11 @@ pt_uncorr_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continu
 	       * parallel-executable status) before generating again */
 	      node->info.query.correlation_level = info->level;
 	      node->info.query.flag.uncorr_hoisted = 1;
+	    }
+	  else if (node->info.query.is_subquery == PT_IS_UNION_SUBQUERY && pt_uncorr_lands_with_root (info, node))
+	    {
+	      /* the query whose aptr list is built reads this set operand: keep it there */
+	      node->info.query.correlation_level = info->level;
 	    }
 	  else if (node->info.query.correlation_level > info->level && info->cte_list != NULL)
 	    {
@@ -19557,6 +19591,7 @@ pt_to_uncorr_subquery_list (PARSER_CONTEXT * parser, PT_NODE * node)
 
   info.xasl = NULL;
   info.level = 2;
+  info.root_corr = node->info.query.correlation_level;
   info.cte_list = node->info.query.with ? node->info.query.with->info.with_clause.cte_definition_list : NULL;
 
   node = parser_walk_leaves (parser, node, pt_uncorr_pre, &info, pt_uncorr_post, &info);
@@ -25452,13 +25487,19 @@ parser_generate_xasl_proc (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE * qu
 	}
 
       /* a rewrite after name resolution can remove the names that made the query read the enclosing block (a folded
-       * predicate, a column replaced by the constant it equals): the level is the one this generation found. A level
-       * beyond the enclosing block stays as the rewrite that wrote it counted it: the list the query is put on
-       * follows that count (a pushed predicate gives the arms of a union the level of the union) */
-      if (PT_IS_QUERY (node) && node->info.query.correlation_level == 1 && parser->symbols != NULL
-	  && parser->symbols->query_node == node)
+       * predicate, a column replaced by the constant it equals), or move into it names of a block nearer than the
+       * level it wrote (a pushed predicate): a query at the enclosing block takes the level this generation found,
+       * and one beyond it is lowered to that level, the nearest block it reads. The operands of a set operation keep
+       * the level the rewrite gave them: the list an operand is put on follows that count */
+      if (PT_IS_QUERY (node) && parser->symbols != NULL && parser->symbols->query_node == node)
 	{
-	  node->info.query.correlation_level = parser->symbols->correlation_level;
+	  if (node->info.query.correlation_level == 1
+	      || (parser->symbols->correlation_level != 0
+		  && parser->symbols->correlation_level < node->info.query.correlation_level
+		  && node->info.query.is_subquery != PT_IS_UNION_SUBQUERY))
+	    {
+	      node->info.query.correlation_level = parser->symbols->correlation_level;
+	    }
 	}
 
       /* set as zero correlation-level; this uncorrelated subquery need to be executed at most one time */
@@ -38569,13 +38610,13 @@ struct sq_cache_dblink_info
 };
 
 /*
- * pt_sq_cache_key_visits () - whether pt_make_sq_cache_key_struct () reaches target from xasl
+ * pt_sq_cache_key_visits () - whether target is xasl or a block on its scan_ptr and aptr lists
  *   return: true when it does
  *   xasl (in): the subquery to cache, or a block under it
  *   target (in): a query under the subquery
  *
- * Note: it must not follow a list that pt_make_sq_cache_key_struct () does not. A query counted as
- *       visited by mistake would be cached with a key that misses its outer values.
+ * Note: a cursor-rewind DBLink query outside these lists is refused; it must not follow another list, so a query
+ *       counted as visited by mistake is not cached past this check.
  */
 static bool
 pt_sq_cache_key_visits (XASL_NODE * xasl, const XASL_NODE * target)
@@ -38657,12 +38698,371 @@ pt_is_dblink_missing_in_sq_cache_key (PARSER_CONTEXT * parser, PT_NODE * node, X
   return info.found;
 }
 
+/* CBRD-29090: the cache key of a correlated subquery, the slots of the enclosing queries' columns it reads */
+typedef struct pt_sq_key_slots PT_SQ_KEY_SLOTS;
+struct pt_sq_key_slots
+{
+  DB_VALUE **slots;		/* malloc'ed */
+  int n_slots;
+  int max_slots;
+  bool failed;			/* a name without a slot, or out of memory */
+};
+
+/*
+ * pt_collect_sq_key_slot () - parser_walk_tree pre function: a name of an enclosing query's spec, wherever it sits in
+ *   the subquery (also in a derived table or a set operand whose XASL went to an enclosing block's aptr list), is read
+ *   through the slot pt_attribute_to_regu () points a correlated name at: the enclosing scopes are searched in the same
+ *   order; a name of the subquery's own specs is in no enclosing scope
+ */
+static PT_NODE *
+pt_collect_sq_key_slot (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_SQ_KEY_SLOTS *key = (PT_SQ_KEY_SLOTS *) arg;
+  SYMBOL_INFO *symbols;
+  TABLE_INFO *table_info = NULL;
+  DB_VALUE *dbval;
+  int i;
+
+  if (node->node_type != PT_NAME || node->info.name.spec_id == 0 || key->failed)
+    {
+      return node;
+    }
+
+  /* the subquery's scope is already popped: its enclosing query is parser->symbols */
+  for (symbols = parser->symbols; symbols != NULL && table_info == NULL; symbols = symbols->stack)
+    {
+      table_info = pt_find_table_info (node->info.name.spec_id, symbols->table_info);
+    }
+  if (table_info == NULL)
+    {
+      return node;
+    }
+
+  /* an enclosing scope is read through its value list even in a listfile context, as a correlated name is */
+  dbval = pt_index_value (table_info->value_list, pt_find_attribute (parser, node, table_info->attribute_list));
+  if (dbval == NULL)
+    {
+      /* e.g. the OID of an enclosing scan (TYPE_OID): no slot holds it */
+      key->failed = true;
+      *continue_walk = PT_STOP_WALK;
+      return node;
+    }
+  for (i = 0; i < key->n_slots && key->slots[i] != dbval; i++)
+    ;
+  if (i < key->n_slots)
+    {
+      return node;
+    }
+  if (key->n_slots == key->max_slots)
+    {
+      int max_slots = key->max_slots == 0 ? 8 : key->max_slots * 2;
+      DB_VALUE **slots = (DB_VALUE **) realloc (key->slots, max_slots * sizeof (DB_VALUE *));
+      if (slots == NULL)
+	{
+	  key->failed = true;
+	  *continue_walk = PT_STOP_WALK;
+	  return node;
+	}
+      key->slots = slots;
+      key->max_slots = max_slots;
+    }
+  key->slots[key->n_slots++] = dbval;
+
+  return node;
+}
+
+#if !defined (NDEBUG)
+/* CBRD-29090: the debug census of a subquery cache key, after memoize_check_key (): every value of an enclosing scope
+ * that the XASL of the subquery reads, its derived tables and set operands included wherever they were moved, is a key */
+typedef struct pt_sq_census PT_SQ_CENSUS;
+/* *INDENT-OFF* */
+struct pt_sq_census
+{
+  std::vector<DB_VALUE *> outer_slots;
+  std::vector<XASL_NODE *> visited;
+  const PT_SQ_KEY_SLOTS *key;
+};
+/* *INDENT-ON* */
+
+static void pt_sq_census_node (PT_SQ_CENSUS * census, XASL_NODE * node);
+static void pt_sq_census_pred (PT_SQ_CENSUS * census, PRED_EXPR * pred);
+
+static void
+pt_sq_census_tree (PT_SQ_CENSUS * census, XASL_NODE * xasl)
+{
+  /* *INDENT-OFF* */
+  cubxasl::iterate_xasl_tree<bool> (xasl, [census] (XASL_NODE * node)
+  {
+    pt_sq_census_node (census, node);
+    return true;
+  }, true);
+  /* *INDENT-ON* */
+}
+
+static void
+pt_sq_census_regu (PT_SQ_CENSUS * census, REGU_VARIABLE * regu)
+{
+  REGU_VARIABLE_LIST list;
+  REGU_VALUE_ITEM *item;
+  int i;
+
+  if (regu == NULL)
+    {
+      return;
+    }
+  if (regu->xasl != NULL)
+    {
+      pt_sq_census_tree (census, regu->xasl);
+    }
+  switch (regu->type)
+    {
+    case TYPE_CONSTANT:
+      if (std::find (census->outer_slots.begin (), census->outer_slots.end (), regu->value.dbvalptr)
+	  != census->outer_slots.end ())
+	{
+	  for (i = 0; i < census->key->n_slots && census->key->slots[i] != regu->value.dbvalptr; i++)
+	    ;
+	  assert (i < census->key->n_slots);
+	}
+      break;
+    case TYPE_INARITH:
+    case TYPE_OUTARITH:
+      pt_sq_census_regu (census, regu->value.arithptr->leftptr);
+      pt_sq_census_regu (census, regu->value.arithptr->rightptr);
+      pt_sq_census_regu (census, regu->value.arithptr->thirdptr);
+      pt_sq_census_pred (census, regu->value.arithptr->pred);
+      break;
+    case TYPE_FUNC:
+      for (list = regu->value.funcp->operand; list != NULL; list = list->next)
+	{
+	  pt_sq_census_regu (census, &list->value);
+	}
+      break;
+    case TYPE_REGUVAL_LIST:
+      for (item = regu->value.reguval_list->regu_list; item != NULL; item = item->next)
+	{
+	  pt_sq_census_regu (census, item->value);
+	}
+      break;
+    case TYPE_REGU_VAR_LIST:
+      for (list = regu->value.regu_var_list; list != NULL; list = list->next)
+	{
+	  pt_sq_census_regu (census, &list->value);
+	}
+      break;
+    case TYPE_SP:
+      for (list = regu->value.sp_ptr->args; list != NULL; list = list->next)
+	{
+	  pt_sq_census_regu (census, &list->value);
+	}
+      break;
+    default:
+      break;
+    }
+}
+
+static void
+pt_sq_census_regu_list (PT_SQ_CENSUS * census, REGU_VARIABLE_LIST list)
+{
+  for (; list != NULL; list = list->next)
+    {
+      pt_sq_census_regu (census, &list->value);
+    }
+}
+
+static void
+pt_sq_census_pred (PT_SQ_CENSUS * census, PRED_EXPR * pred)
+{
+  if (pred == NULL)
+    {
+      return;
+    }
+  switch (pred->type)
+    {
+    case T_PRED:
+      pt_sq_census_pred (census, pred->pe.m_pred.lhs);
+      pt_sq_census_pred (census, pred->pe.m_pred.rhs);
+      break;
+    case T_EVAL_TERM:
+      switch (pred->pe.m_eval_term.et_type)
+	{
+	case T_COMP_EVAL_TERM:
+	  pt_sq_census_regu (census, pred->pe.m_eval_term.et.et_comp.lhs);
+	  pt_sq_census_regu (census, pred->pe.m_eval_term.et.et_comp.rhs);
+	  break;
+	case T_ALSM_EVAL_TERM:
+	  pt_sq_census_regu (census, pred->pe.m_eval_term.et.et_alsm.elem);
+	  pt_sq_census_regu (census, pred->pe.m_eval_term.et.et_alsm.elemset);
+	  break;
+	case T_LIKE_EVAL_TERM:
+	  pt_sq_census_regu (census, pred->pe.m_eval_term.et.et_like.src);
+	  pt_sq_census_regu (census, pred->pe.m_eval_term.et.et_like.pattern);
+	  pt_sq_census_regu (census, pred->pe.m_eval_term.et.et_like.esc_char);
+	  break;
+	case T_RLIKE_EVAL_TERM:
+	  pt_sq_census_regu (census, pred->pe.m_eval_term.et.et_rlike.src);
+	  pt_sq_census_regu (census, pred->pe.m_eval_term.et.et_rlike.pattern);
+	  pt_sq_census_regu (census, pred->pe.m_eval_term.et.et_rlike.case_sensitive);
+	  break;
+	}
+      break;
+    case T_NOT_TERM:
+      pt_sq_census_pred (census, pred->pe.m_not_term);
+      break;
+    }
+}
+
+static void
+pt_sq_census_spec (PT_SQ_CENSUS * census, ACCESS_SPEC_TYPE * spec)
+{
+  pt_sq_census_pred (census, spec->where_key);
+  pt_sq_census_pred (census, spec->where_pred);
+  pt_sq_census_pred (census, spec->where_range);
+  if (spec->indexptr != NULL)
+    {
+      KEY_INFO *key_info = &spec->indexptr->key_info;
+      for (int i = 0; i < key_info->key_cnt; i++)
+	{
+	  pt_sq_census_regu (census, key_info->key_ranges[i].key1);
+	  pt_sq_census_regu (census, key_info->key_ranges[i].key2);
+	}
+      pt_sq_census_regu (census, key_info->key_limit_l);
+      pt_sq_census_regu (census, key_info->key_limit_u);
+    }
+  switch (spec->type)
+    {
+    case TARGET_LIST:
+      /* the producer of the list, also when it was moved out of the subquery (pt_uncorr_pre ()) */
+      pt_sq_census_tree (census, ACCESS_SPEC_XASL_NODE (spec));
+      break;
+    case TARGET_SET:
+      pt_sq_census_regu (census, ACCESS_SPEC_SET_PTR (spec));
+      break;
+    case TARGET_JSON_TABLE:
+      pt_sq_census_regu (census, ACCESS_SPEC_JSON_TABLE_REGU_VAR (spec));
+      break;
+    case TARGET_REGUVAL_LIST:
+      if (ACCESS_SPEC_RLIST_VALPTR_LIST (spec) != NULL)
+	{
+	  pt_sq_census_regu_list (census, ACCESS_SPEC_RLIST_VALPTR_LIST (spec)->valptrp);
+	}
+      break;
+    case TARGET_METHOD:
+      pt_sq_census_regu_list (census, ACCESS_SPEC_METHOD_REGU_LIST (spec));
+      pt_sq_census_tree (census, ACCESS_SPEC_METHOD_XASL_NODE (spec));
+      break;
+    default:
+      break;
+    }
+}
+
+static void
+pt_sq_census_node (PT_SQ_CENSUS * census, XASL_NODE * node)
+{
+  ACCESS_SPEC_TYPE *spec;
+  AGGREGATE_TYPE *agg;
+
+  /* PRIOR, CONNECT_BY_ROOT and SYS_CONNECT_BY_PATH point at the block they are in */
+  if (std::find (census->visited.begin (), census->visited.end (), node) != census->visited.end ())
+    {
+      return;
+    }
+  census->visited.push_back (node);
+
+  for (spec = node->spec_list; spec != NULL; spec = spec->next)
+    {
+      pt_sq_census_spec (census, spec);
+    }
+  pt_sq_census_pred (census, node->if_pred);
+  pt_sq_census_pred (census, node->during_join_pred);
+  pt_sq_census_pred (census, node->after_join_pred);
+  pt_sq_census_pred (census, node->instnum_pred);
+  pt_sq_census_pred (census, node->ordbynum_pred);
+  if (node->outptr_list != NULL)
+    {
+      pt_sq_census_regu_list (census, node->outptr_list->valptrp);
+    }
+  if (node->ordby_post_outptr_list != NULL)
+    {
+      pt_sq_census_regu_list (census, node->ordby_post_outptr_list->valptrp);
+    }
+  if (node->type == BUILDVALUE_PROC)
+    {
+      for (agg = node->proc.buildvalue.agg_list; agg != NULL; agg = agg->next)
+	{
+	  pt_sq_census_regu_list (census, agg->operands);
+	}
+      pt_sq_census_pred (census, node->proc.buildvalue.having_pred);
+    }
+  else if (node->type == BUILDLIST_PROC)
+    {
+      BUILDLIST_PROC_NODE *buildlist = &node->proc.buildlist;
+
+      for (agg = buildlist->g_agg_list; agg != NULL; agg = agg->next)
+	{
+	  pt_sq_census_regu_list (census, agg->operands);
+	}
+      pt_sq_census_pred (census, buildlist->g_having_pred);
+      pt_sq_census_pred (census, buildlist->g_grbynum_pred);
+      if (buildlist->g_outptr_list != NULL)
+	{
+	  pt_sq_census_regu_list (census, buildlist->g_outptr_list->valptrp);
+	}
+      for (ANALYTIC_EVAL_TYPE * eval = buildlist->a_eval_list; eval != NULL; eval = eval->next)
+	{
+	  for (ANALYTIC_TYPE * func = eval->head; func != NULL; func = func->next)
+	    {
+	      pt_sq_census_regu (census, &func->operand);
+	    }
+	}
+      if (buildlist->a_outptr_list != NULL)
+	{
+	  pt_sq_census_regu_list (census, buildlist->a_outptr_list->valptrp);
+	}
+    }
+  else if (node->type == CONNECTBY_PROC)
+    {
+      pt_sq_census_pred (census, node->proc.connect_by.start_with_pred);
+      pt_sq_census_pred (census, node->proc.connect_by.after_connect_by_pred);
+    }
+}
+
+/*
+ * pt_sq_check_key () - debug: assert that key holds every value of an enclosing scope that xasl reads
+ *   parser(in): its symbols are the scopes enclosing the subquery
+ *   xasl(in): the subquery
+ *   key(in): the slots pt_collect_sq_key_slot () found
+ */
+static void
+pt_sq_check_key (PARSER_CONTEXT * parser, XASL_NODE * xasl, const PT_SQ_KEY_SLOTS * key)
+{
+  PT_SQ_CENSUS census;
+  SYMBOL_INFO *symbols;
+  TABLE_INFO *table_info;
+  QPROC_DB_VALUE_LIST slot;
+
+  census.key = key;
+  for (symbols = parser->symbols; symbols != NULL; symbols = symbols->stack)
+    {
+      for (table_info = symbols->table_info; table_info != NULL; table_info = table_info->next)
+	{
+	  for (slot = table_info->value_list != NULL ? table_info->value_list->valp : NULL; slot != NULL;
+	       slot = slot->next)
+	    {
+	      census.outer_slots.push_back (slot->val);
+	    }
+	}
+    }
+  pt_sq_census_tree (&census, xasl);
+}
+#endif /* !NDEBUG */
+
 /*
  * pt_prepare_corr_subquery_hash_result_cache ()
- * - Checks if the provided XASL node and its subqueries can be cached based on certain conditions related to predicates
- * and other flags within the structure.
+ * - Checks if the result of a correlated subquery can be cached, and if so sets its cache key: the slots of the
+ * enclosing queries' columns that the subquery reads.
  *
- * return : bool - Returns true if the XASL node and its subqueries satisfy the conditions for caching, false otherwise.
+ * return : bool - Returns true if the subquery result can be cached, false otherwise.
  * parser (in): PARSER_CONTEXT* - Pointer to the parser context, provides contextual information necessary for processing the node.
  * node (in): PT_NODE* - Pointer to the query node being checked. This node can represent various query elements such as expressions.
  * xasl (in) : XASL_NODE* - Pointer to the XASL node being checked for caching compatibility.
@@ -38673,7 +39073,8 @@ pt_prepare_corr_subquery_hash_result_cache (PARSER_CONTEXT * parser, PT_NODE * n
 {
   int n_elements, i;
   SQ_KEY *sq_key_struct;
-  QPROC_DB_VALUE_LIST dbv_list;
+  PT_SQ_KEY_SLOTS key = { NULL, 0, 0, false };
+  PT_NODE *next;
 
   if (XASL_IS_FLAGED (xasl, XASL_USES_SQ_CACHE))
     {
@@ -38695,494 +39096,38 @@ pt_prepare_corr_subquery_hash_result_cache (PARSER_CONTEXT * parser, PT_NODE * n
       return false;
     }
 
-  regu_alloc (dbv_list);
-  dbv_list->val = NULL;
-  dbv_list->next = NULL;
-
-  n_elements = pt_make_sq_cache_key_struct (dbv_list, (void *) xasl, SQ_TYPE_XASL);
-
-  if (n_elements == 0 || n_elements == ER_FAILED)
+  /* CBRD-29090: the key is taken from the subquery's tree, not from its XASL: a derived table or a set operand
+   * hoisted to an enclosing block's aptr list (pt_uncorr_pre ()) is in the tree only */
+  next = node->next;
+  node->next = NULL;
+  (void) parser_walk_tree (parser, node, pt_collect_sq_key_slot, &key, NULL, NULL);
+  node->next = next;
+  n_elements = key.n_slots;
+  if (key.failed || n_elements == 0)
     {
+      /* a value no slot holds, or an uncorrelated subquery, which runs once anyway */
+      free_and_init (key.slots);
       return false;
     }
+
+#if !defined (NDEBUG)
+  pt_sq_check_key (parser, xasl, &key);
+#endif /* !NDEBUG */
 
   sq_key_struct = (SQ_KEY *) pt_alloc_packing_buf (sizeof (SQ_KEY));
   sq_key_struct->dbv_array = (DB_VALUE **) pt_alloc_packing_buf (n_elements * sizeof (DB_VALUE *));
   for (i = 0; i < n_elements; i++)
     {
-      sq_key_struct->dbv_array[i] = dbv_list->val;
-      dbv_list = dbv_list->next;
+      sq_key_struct->dbv_array[i] = key.slots[i];
     }
   sq_key_struct->n_elements = n_elements;
+  free_and_init (key.slots);
 
   xasl->sq_cache = (SQ_CACHE *) pt_alloc_packing_buf (sizeof (SQ_CACHE));
   SQ_CACHE_KEY_STRUCT (xasl) = sq_key_struct;
   return true;
 }
 
-/*
- * pt_make_sq_cache_key_struct () - Generates a key structure for caching by recursively evaluating elements within
- * the provided XASL or predicate expressions. It constructs a complex key based on various types of elements involved in
- * the query processing, like subqueries, predicates, and regular variables.
- *
- * return : int - Returns the count of elements added to the key structure.
- * key_struct (in/out) : DB_VALUE** - Pointer to the array where generated keys are stored.
- * p (in) : void* - Generic pointer to the element being processed, which can be a XASL node, predicate, or regular variable.
- * type (in) : int - Integer representing the type of element being processed, used to determine how to handle the element.
- */
-
-int
-pt_make_sq_cache_key_struct (QPROC_DB_VALUE_LIST key_struct, void *p, int type)
-{
-  int cnt = 0;
-  int ret;
-  int i;
-  XASL_NODE *xasl_src;
-  XASL_NODE *scan_ptr, *aptr;
-  ACCESS_SPEC_TYPE *spec;
-  PRED_EXPR *pred_src;
-  REGU_VARIABLE *regu_src;
-  REGU_VARIABLE_LIST regu_var_list_p;
-  if (!p)
-    {
-      return 0;
-    }
-
-  switch (type)
-    {
-    case SQ_TYPE_XASL:
-      xasl_src = (XASL_NODE *) p;
-      if (xasl_src->bptr_list || xasl_src->dptr_list || xasl_src->fptr_list || xasl_src->connect_by_ptr)
-	{
-	  return ER_FAILED;
-	}
-      if (xasl_src->ordby_post_outptr_list)
-	{
-	  /* the items evaluated after the sort are not in outptr_list, and they hold a subquery correlated to the block,
-	   * which is in a dptr_list and is refused anyway */
-	  return ER_FAILED;
-	}
-      spec = xasl_src->spec_list;
-      for (spec = xasl_src->spec_list; spec; spec = spec->next)
-	{
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) spec->where_key, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) spec->where_pred, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) spec->where_range, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-
-	  /* outer values that no predicate holds: the set or the JSON document that the scan reads, and a ROWNUM or
-	   * ORDERBY_NUM () bound that became the key limit of an index scan (pt_instnum_to_key_limit ()) */
-	  REGU_VARIABLE *scan_regus[2] = { NULL, NULL };
-
-	  if (spec->type == TARGET_SET)
-	    {
-	      scan_regus[0] = ACCESS_SPEC_SET_PTR (spec);
-	    }
-	  else if (spec->type == TARGET_JSON_TABLE)
-	    {
-	      scan_regus[0] = ACCESS_SPEC_JSON_TABLE_REGU_VAR (spec);
-	    }
-	  else if (spec->indexptr != NULL)
-	    {
-	      scan_regus[0] = spec->indexptr->key_info.key_limit_l;
-	      scan_regus[1] = spec->indexptr->key_info.key_limit_u;
-	    }
-	  for (i = 0; i < 2; i++)
-	    {
-	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) scan_regus[i], SQ_TYPE_REGU_VAR);
-	      if (ret == ER_FAILED)
-		{
-		  return ER_FAILED;
-		}
-	      cnt += ret;
-	    }
-	}
-      if (xasl_src->scan_ptr)
-	{
-	  for (scan_ptr = xasl_src->scan_ptr; scan_ptr != NULL; scan_ptr = scan_ptr->next)
-	    {
-	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) scan_ptr, SQ_TYPE_XASL);
-	      if (ret == ER_FAILED)
-		{
-		  return ER_FAILED;
-		}
-	      else
-		{
-		  cnt += ret;
-		}
-	    }
-	}
-      if (xasl_src->aptr_list)
-	{
-	  for (aptr = xasl_src->aptr_list; aptr != NULL; aptr = aptr->next)
-	    {
-	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) aptr, SQ_TYPE_XASL);
-	      if (ret == ER_FAILED)
-		{
-		  return ER_FAILED;
-		}
-	      else
-		{
-		  cnt += ret;
-		}
-	    }
-	}
-      if (xasl_src->if_pred)
-	{
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->if_pred, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	}
-      if (xasl_src->during_join_pred)
-	{
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->during_join_pred, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	}
-      if (xasl_src->after_join_pred)
-	{
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->after_join_pred, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	}
-      /* a ROWNUM or ORDERBY_NUM () condition can hold outer columns too. Those of a GROUPBY_NUM () condition are items
-       * of outptr_list, which the groups are made of */
-      ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->instnum_pred, SQ_TYPE_PRED);
-      if (ret == ER_FAILED)
-	{
-	  return ER_FAILED;
-	}
-      cnt += ret;
-      ret = pt_make_sq_cache_key_struct (key_struct, (void *) xasl_src->ordbynum_pred, SQ_TYPE_PRED);
-      if (ret == ER_FAILED)
-	{
-	  return ER_FAILED;
-	}
-      cnt += ret;
-      if (xasl_src->outptr_list)
-	{
-	  regu_var_list_p = xasl_src->outptr_list->valptrp;
-	  for (i = 0; i < xasl_src->outptr_list->valptr_cnt; i++)
-	    {
-	      if (!regu_var_list_p)
-		{
-		  assert (false);
-		  return ER_FAILED;
-		}
-	      regu_src = &regu_var_list_p->value;
-	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) regu_src, SQ_TYPE_REGU_VAR);
-	      if (ret == ER_FAILED)
-		{
-		  return ER_FAILED;
-		}
-	      else
-		{
-		  cnt += ret;
-		}
-	      regu_var_list_p = regu_var_list_p->next;
-	    }
-	}
-      if (xasl_src->type == BUILDVALUE_PROC || xasl_src->type == BUILDLIST_PROC)
-	{
-	  AGGREGATE_TYPE *agg_list =
-	    (xasl_src->type ==
-	     BUILDVALUE_PROC) ? xasl_src->proc.buildvalue.agg_list : xasl_src->proc.buildlist.g_agg_list;
-	  PRED_EXPR *having_pred =
-	    (xasl_src->type ==
-	     BUILDVALUE_PROC) ? xasl_src->proc.buildvalue.having_pred : xasl_src->proc.buildlist.g_having_pred;
-	  while (agg_list)
-	    {
-	      regu_var_list_p = agg_list->operands;
-	      while (regu_var_list_p)
-		{
-		  ret = pt_make_sq_cache_key_struct (key_struct, (void *) &regu_var_list_p->value, SQ_TYPE_REGU_VAR);
-		  if (ret == ER_FAILED)
-		    {
-		      return ER_FAILED;
-		    }
-		  else
-		    {
-		      cnt += ret;
-		    }
-		  regu_var_list_p = regu_var_list_p->next;
-		}
-	      agg_list = agg_list->next;
-	    }
-
-	  /* HAVING can compare with outer columns, so its correlated values are part of the key too. */
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) having_pred, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  cnt += ret;
-	}
-      break;
-    case SQ_TYPE_PRED:
-      pred_src = (PRED_EXPR *) p;
-      if (pred_src->type == T_PRED)
-	{
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) pred_src->pe.m_pred.lhs, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) pred_src->pe.m_pred.rhs, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	}
-      else if (pred_src->type == T_EVAL_TERM)
-	{
-	  COMP_EVAL_TERM t = pred_src->pe.m_eval_term.et.et_comp;
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) t.lhs, SQ_TYPE_REGU_VAR);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) t.rhs, SQ_TYPE_REGU_VAR);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	}
-      else if (pred_src->type == T_NOT_TERM)
-	{
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) pred_src->pe.m_not_term, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	}
-      else
-	{
-	  return ER_FAILED;
-	}
-      break;
-    case SQ_TYPE_REGU_VAR:
-      regu_src = (REGU_VARIABLE *) p;
-      switch (regu_src->type)
-	{
-	case TYPE_CONSTANT:
-	  if (!REGU_VARIABLE_IS_FLAGED (regu_src, REGU_VARIABLE_CORRELATED))
-	    {
-	      break;
-	    }
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) regu_src, SQ_TYPE_DBVAL);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	  break;
-	case TYPE_INARITH:
-	case TYPE_OUTARITH:
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) regu_src->value.arithptr->leftptr, SQ_TYPE_REGU_VAR);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) regu_src->value.arithptr->rightptr, SQ_TYPE_REGU_VAR);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) regu_src->value.arithptr->thirdptr, SQ_TYPE_REGU_VAR);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  else
-	    {
-	      cnt += ret;
-	    }
-	  /* IF, CASE, DECODE and a predicate used as a value keep their condition here, not in the operands. */
-	  ret = pt_make_sq_cache_key_struct (key_struct, (void *) regu_src->value.arithptr->pred, SQ_TYPE_PRED);
-	  if (ret == ER_FAILED)
-	    {
-	      return ER_FAILED;
-	    }
-	  cnt += ret;
-	  break;
-	case TYPE_FUNC:
-	  if (regu_src->value.funcp->operand)
-	    {
-	      regu_var_list_p = regu_src->value.funcp->operand;
-	      while (regu_var_list_p)
-		{
-		  ret = pt_make_sq_cache_key_struct (key_struct, (void *) &regu_var_list_p->value, SQ_TYPE_REGU_VAR);
-		  if (ret == ER_FAILED)
-		    {
-		      return ER_FAILED;
-		    }
-		  else
-		    {
-		      cnt += ret;
-		    }
-		  regu_var_list_p = regu_var_list_p->next;
-		}
-	    }
-	  break;
-	case TYPE_SP:
-	  /* a stored function not DETERMINISTIC was refused before, in CS and SA alike (pt_is_result_reuse_safe ()) */
-	  regu_var_list_p = regu_src->value.sp_ptr->args;
-
-	  while (regu_var_list_p)
-	    {
-	      regu_src = &regu_var_list_p->value;
-	      ret = pt_make_sq_cache_key_struct (key_struct, (void *) regu_src, SQ_TYPE_REGU_VAR);
-	      if (ret == ER_FAILED)
-		{
-		  return ER_FAILED;
-		}
-	      else
-		{
-		  cnt += ret;
-		}
-	      regu_var_list_p = regu_var_list_p->next;
-	    }
-	  break;
-	case TYPE_POSITION:
-	case TYPE_LIST_ID:
-	  /* Currently not supported, implement later */
-	  return ER_FAILED;
-	  break;
-
-	case TYPE_POS_VALUE:
-	case TYPE_DBVAL:
-	case TYPE_ORDERBY_NUM:
-	  /* constants */
-	  break;
-
-	case TYPE_ATTR_ID:
-	case TYPE_CLASS_ATTR_ID:
-	case TYPE_SHARED_ATTR_ID:
-	  /* This is column in subquery */
-	  break;
-
-	case TYPE_OID:
-	case TYPE_CLASSOID:
-	case TYPE_REGUVAL_LIST:
-	case TYPE_REGU_VAR_LIST:
-	  /* Result Cache not supported */
-	  return ER_FAILED;
-	  break;
-
-	default:
-	  return ER_FAILED;
-	  break;
-	}
-      break;
-    case SQ_TYPE_DBVAL:
-      /* a correlated constant regu: its value keys the cache (domain_key_values_identical () compares the values by
-       * their own types); the domain is kept with the value, as the other value lists keep it */
-      if (key_struct)
-	{
-	  QPROC_DB_VALUE_LIST new_dbv, list_p;
-	  if (key_struct->val != NULL)
-	    {
-	      list_p = key_struct;
-	      while (list_p->next)
-		{
-		  list_p = list_p->next;
-		}
-	      regu_alloc (new_dbv);
-	      new_dbv->next = NULL;
-	      new_dbv->val = ((REGU_VARIABLE *) p)->value.dbvalptr;
-	      new_dbv->dom = ((REGU_VARIABLE *) p)->original_domain != NULL
-		? ((REGU_VARIABLE *) p)->original_domain : ((REGU_VARIABLE *) p)->domain;
-	      list_p->next = new_dbv;
-	    }
-	  else
-	    {
-	      key_struct->val = ((REGU_VARIABLE *) p)->value.dbvalptr;
-	      key_struct->dom = ((REGU_VARIABLE *) p)->original_domain != NULL
-		? ((REGU_VARIABLE *) p)->original_domain : ((REGU_VARIABLE *) p)->domain;
-	    }
-	}
-      cnt++;
-      break;
-
-    default:
-      return ER_FAILED;
-      break;
-    }
-
-  return cnt;
-}
 
 /*
  * pt_check_reuse_unsafe_expr () - CBRD-27993: an expression that can give another value for the same inputs within

@@ -71,16 +71,6 @@ struct sq_cache
 #endif				/* defined (SERVER_MODE) || defined (SA_MODE) */
 };
 
-enum sq_type
-{
-  SQ_TYPE_XASL = 0,
-  SQ_TYPE_PRED,
-  SQ_TYPE_REGU_VAR,
-  SQ_TYPE_DBVAL
-};
-
-typedef enum sq_type SQ_TYPE;
-
 union sq_regu_value
 {
   /* fields used by both XASL interpreter and regulator */
