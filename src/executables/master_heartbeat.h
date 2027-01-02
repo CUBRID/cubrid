@@ -84,6 +84,7 @@ enum HB_RESOURCE_JOB
   HB_RJOB_DEMOTE_CONFIRM_SHUTDOWN = 6,
   HB_RJOB_CLEANUP_ALL = 7,
   HB_RJOB_CONFIRM_CLEANUP_ALL = 8,
+  HB_RJOB_PUSH_VERDICT = 9,
   HB_RJOB_MAX
 };
 
@@ -209,6 +210,15 @@ struct hb_node_entry
   short heartbeat_gap;
 
   struct timeval last_recv_hbtime;	/* last received heartbeat time */
+
+  /* for the HA verdict (hb_cluster_compute_verdict) */
+  INT64 last_heard;		/* the last time any heartbeat came from it (monotonic msecs), 0 if never. not cleared */
+  bool seen_master;		/* it has been heard as master */
+  bool resigned;		/* it was heard telling it was no longer master, and not heard as master since */
+  bool last_told_master;	/* the last state it told was master, even if this node has marked it unknown since */
+  INT64 quiet_since;		/* since when no node but this and it has been heard (monotonic msecs), 0 if not */
+  bool lost;			/* it has been declared lost in the promotion in progress: it stays so */
+  bool came_back_told;		/* it came back after a node was declared lost, and that was logged */
 };
 
 /* heartbeat ping host entries */
