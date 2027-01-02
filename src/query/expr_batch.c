@@ -215,13 +215,15 @@ struct eb_loc
   int location;			/* fixed: byte offset in the fixed area; variable: offset-table index */
   int position;			/* fixed: bound-bit index */
   int size;			/* a key in the fixed area: its bytes */
+  const HEAP_REC_LAYOUT *dflt;	/* a column added after the representation: its default value as a record of that one
+				 * column (eb_default_layout ()), read instead of the row's; NULL for a stored column */
 };
 
 /* One representation the plan decodes: its constants and where each use column and key sits in
  * its records.  Entry 0 is the one the plan was built from (the attribute caches' last); the
  * others were learned from records the scan met (expr_batch_plan_learn_repr ()), each with every
- * column and key present in the same type, width and domain, so a cell reads the same whichever
- * representation its record carries. */
+ * column and key in the same type, width and domain, or absent and read from its default value, so
+ * a cell reads the same whichever representation its record carries. */
 typedef struct eb_repr EB_REPR;
 struct eb_repr
 {
@@ -730,6 +732,10 @@ eb_cell_fixed (const EB_COL * col, const EB_LOC * loc, const HEAP_REC_LAYOUT * l
 {
   const char *p;
 
+  if (loc->dflt != NULL)
+    {
+      lay = loc->dflt;
+    }
   if (lay->bound_bits != NULL && !OR_GET_BOUND_BIT (lay->bound_bits, loc->position))
     {
       return 0;
@@ -809,9 +815,14 @@ static inline int eb_cell_num (const EB_COL * col, const EB_LOC * loc, const HEA
 static inline int
 eb_cell_num (const EB_COL * col, const EB_LOC * loc, const HEAP_REC_LAYOUT * lay, NUMERIC_AGG_EXPR_VAL * num)
 {
-  int this_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location, lay->offset_size);
-  int next_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location + 1, lay->offset_size);
+  int this_off, next_off;
 
+  if (loc->dflt != NULL)
+    {
+      lay = loc->dflt;
+    }
+  this_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location, lay->offset_size);
+  next_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location + 1, lay->offset_size);
   if (next_off - this_off == 0)
     {
       return 0;
@@ -832,11 +843,16 @@ eb_cell_num (const EB_COL * col, const EB_LOC * loc, const HEAP_REC_LAYOUT * lay
 static inline int
 eb_cell_num_signed (const EB_COL * col, const EB_LOC * loc, const HEAP_REC_LAYOUT * lay, __int128 * v)
 {
-  const int this_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location, lay->offset_size);
-  const int next_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location + 1, lay->offset_size);
-  const int avail = next_off - this_off;
-  const unsigned char *disk = (const unsigned char *) lay->var_table + this_off;
+  int this_off, avail;
+  const unsigned char *disk;
 
+  if (loc->dflt != NULL)
+    {
+      lay = loc->dflt;
+    }
+  this_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location, lay->offset_size);
+  avail = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location + 1, lay->offset_size) - this_off;
+  disk = (const unsigned char *) lay->var_table + this_off;
   if (avail == 0)
     {
       return 0;
@@ -1134,6 +1150,7 @@ eb_new_col_vec (EB_BUILD * b, HEAP_CACHE_ATTRINFO * attr_cache, ATTR_ID attrid)
   b->col_loc[plan->n_cols].location = loc.location;
   b->col_loc[plan->n_cols].position = loc.position;
   b->col_loc[plan->n_cols].size = 0;
+  b->col_loc[plan->n_cols].dflt = NULL;
   plan->n_cols++;
   col->attrid = attrid;
   col->vec = vec;
@@ -1534,10 +1551,15 @@ eb_cell_str_long (const EB_COL * col, int r, const unsigned char *d, int avail, 
 static inline int
 eb_cell_str (const EB_COL * col, int r, const EB_LOC * loc, const HEAP_REC_LAYOUT * lay, const char **str, int *len)
 {
-  int this_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location, lay->offset_size);
-  int next_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location + 1, lay->offset_size);
+  int this_off, next_off;
   const unsigned char *d;
 
+  if (loc->dflt != NULL)
+    {
+      lay = loc->dflt;
+    }
+  this_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location, lay->offset_size);
+  next_off = OR_VAR_TABLE_ELEMENT_OFFSET_INTERNAL (lay->var_table, loc->location + 1, lay->offset_size);
   if (next_off - this_off == 0)
     {
       return 0;
@@ -4257,7 +4279,6 @@ eb_build_gby (EB_BUILD * b)
 int
 expr_batch_key_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, int r, unsigned char *buf, int cap)
 {
-  const HEAP_REC_LAYOUT *lay = &batch->layout[r];
   const EB_LOC *locs = plan->reprs[batch->repr_ix[r]].keys;
   int k, n = 0;
 
@@ -4265,6 +4286,7 @@ expr_batch_key_bytes (const EXPR_BATCH_PLAN * plan, const EXPR_BATCH * batch, in
     {
       const EB_KEY *key = &plan->keys[k];
       const EB_LOC *loc = &locs[k];
+      const HEAP_REC_LAYOUT *lay = (loc->dflt != NULL) ? loc->dflt : &batch->layout[r];
       const char *p;
       int len;
 
@@ -7879,21 +7901,91 @@ eb_repr_attr (const OR_CLASSREP * rep, ATTR_ID attrid)
   return NULL;
 }
 
-/* A representation the scan met is learned when every column and key of the plan is present in it with the
- * type, width and domain (precision, scale, codeset, collation) the plan was built for, so that the cell readers
- * read a record of it as they read one of entry 0: then its locators make a new entry.  Anything else -- a column
- * the representation lacks (the row path supplies its default value), a column of another type or domain, the
- * table full, the representation unreadable -- rejects it, and the rejected id is remembered so it is not fetched
- * again (the row path takes a page from its first record).  NO_ERROR when the representation is (now) decoded, ER_FAILED
- * when it is not; no error is set either way (a capability, not a fault) -- but an interrupt the class record's fix
- * met, ER_INTERRUPTED, which stays set and goes up, the representation neither learned nor rejected. */
+/* The value a row has in a column added after the row was stored, as a record of that one column (EB_LOC.dflt): the
+ * default value the column was added with, which the class's last representation keeps in its disk form
+ * (OR_ATTRIBUTE.default_value, what heap_attrvalue_read () reads for such a row), or NULL when it has none.  last_attr:
+ * the column in the last representation.  The record is a copy in the plan's arena, as a plan kept between two opens
+ * (SCAN_BATCH_KEEP) outlives the attribute caches' hold on the representation.  NULL on OOM (error set), or for a
+ * default the readers would read past (no error set). */
+static const HEAP_REC_LAYOUT *
+eb_default_layout (EXPR_BATCH_PLAN * plan, const OR_ATTRIBUTE * last_attr)
+{
+  const int len = MAX (last_attr->default_value.val_length, 0);
+  const int table_size = OR_VAR_TABLE_SIZE_INTERNAL (1, BIG_VAR_OFFSET_SIZE);
+  const int end = table_size + DB_ALIGN (len, INT_ALIGNMENT);	/* an offset's low bits are flags */
+  HEAP_REC_LAYOUT *lay;
+  char *rec;
+
+  if (last_attr->is_fixed != 0 && len > 0 && len < tp_domain_disk_size (last_attr->domain))
+    {
+      return NULL;
+    }
+  lay = (HEAP_REC_LAYOUT *) eb_arena_alloc (plan, sizeof (HEAP_REC_LAYOUT) + (size_t) end);
+  if (lay == NULL)
+    {
+      return NULL;
+    }
+  rec = (char *) (lay + 1);
+  memset (rec, 0, (size_t) end);
+  OR_PUT_OFFSET (rec, table_size);
+  OR_PUT_LAST_VAR_OFFSET (rec + BIG_VAR_OFFSET_SIZE, end);
+  if (len > 0)
+    {
+      memcpy (rec + table_size, last_attr->default_value.value, (size_t) len);
+    }
+  lay->offset_size = BIG_VAR_OFFSET_SIZE;
+  lay->var_table = rec;
+  lay->fixed_base = rec + table_size;
+  /* a fixed NULL: the bound bit read is the table's first byte, 0 */
+  lay->bound_bits = (len > 0) ? NULL : rec;
+  return lay;
+}
+
+/* Where a column or key of the plan sits in a representation: in its records, or, for one the representation lacks,
+ * in the record of its default value.  attr: the column in the representation, or NULL.  *last_rep: the class's last
+ * representation, fetched for the first column that needs it (the caller frees it).  false when the representation
+ * cannot be learned (an error may be set). */
+static bool
+eb_repr_loc (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, ATTR_ID attrid, const OR_ATTRIBUTE * attr,
+	     OR_CLASSREP ** last_rep, int *last_idx_incache, EB_LOC * loc)
+{
+  if (attr != NULL)
+    {
+      loc->location = attr->location;
+      loc->position = attr->position;
+      loc->dflt = NULL;
+      return true;
+    }
+  if (*last_rep == NULL)
+    {
+      *last_rep = heap_classrepr_get (thread_p, &plan->class_oid, NULL, plan->reprs[0].repid, last_idx_incache);
+      if (*last_rep == NULL)
+	{
+	  return false;
+	}
+    }
+  attr = eb_repr_attr (*last_rep, attrid);
+  loc->location = 0;
+  loc->position = 0;
+  loc->dflt = (attr != NULL) ? eb_default_layout (plan, attr) : NULL;
+  return loc->dflt != NULL;
+}
+
+/* A representation the scan met is learned when every column and key of the plan either is in it with the type,
+ * width and domain (precision, scale, codeset, collation) the plan was built for or was added after it, its rows then
+ * having the column's default value, so that the cell readers read a record of it as they read one of entry 0: then
+ * its locators make a new entry.  Anything else -- a column of another type or domain, the table full, the
+ * representation unreadable -- rejects it, and the rejected id is remembered so it is not fetched again (the row
+ * path takes a page from its first record).  NO_ERROR when the representation is (now) decoded, ER_FAILED when it is
+ * not; no error is set either way (a capability, not a fault) -- but an interrupt the class record's fix met,
+ * ER_INTERRUPTED, which stays set and goes up, the representation neither learned nor rejected. */
 int
 expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REPR_ID repid)
 {
-  OR_CLASSREP *rep = NULL;
+  OR_CLASSREP *rep = NULL, *last_rep = NULL;
   EB_REPR *e;
   EB_LOC *cols = NULL, *keys = NULL;
-  int idx_incache = -1;
+  int idx_incache = -1, last_idx_incache = -1;
   bool rejected = false;
   bool ok = true;
   int err_before = er_errid_if_has_error ();
@@ -7947,41 +8039,35 @@ expr_batch_plan_learn_repr (THREAD_ENTRY * thread_p, EXPR_BATCH_PLAN * plan, REP
       const EB_VEC_SRC *src = &plan->vsrc[col->vec];
       const OR_ATTRIBUTE *attr = eb_repr_attr (rep, col->attrid);
 
-      if (attr == NULL || attr->domain == NULL || attr->type != (DB_TYPE) col->type
-	  || (attr->is_fixed != 0) != (col->is_fixed != 0) || attr->domain->precision != src->precision
-	  || attr->domain->scale != src->scale || (int) TP_DOMAIN_CODESET (attr->domain) != col->codeset
-	  || TP_DOMAIN_COLLATION (attr->domain) != col->collation)
+      if (attr != NULL
+	  && (attr->domain == NULL || attr->type != (DB_TYPE) col->type
+	      || (attr->is_fixed != 0) != (col->is_fixed != 0) || attr->domain->precision != src->precision
+	      || attr->domain->scale != src->scale || (int) TP_DOMAIN_CODESET (attr->domain) != col->codeset
+	      || TP_DOMAIN_COLLATION (attr->domain) != col->collation))
 	{
 	  ok = false;
 	  break;
 	}
-      cols[i].location = attr->location;
-      cols[i].position = attr->position;
       cols[i].size = 0;
+      ok = eb_repr_loc (thread_p, plan, col->attrid, attr, &last_rep, &last_idx_incache, &cols[i]);
     }
   for (i = 0; i < plan->n_keys && ok; i++)
     {
       const EB_KEY *key = &plan->keys[i];
       const OR_ATTRIBUTE *attr = eb_repr_attr (rep, key->attrid);
-      int size;
 
-      if (attr == NULL || attr->domain == NULL || attr->type != (DB_TYPE) key->type
-	  || (attr->is_fixed != 0) != (key->is_fixed != 0) || attr->domain->precision != key->precision
-	  || attr->domain->scale != key->scale || (int) TP_DOMAIN_CODESET (attr->domain) != key->codeset
-	  || TP_DOMAIN_COLLATION (attr->domain) != key->collation)
+      if (attr != NULL
+	  && (attr->domain == NULL || attr->type != (DB_TYPE) key->type
+	      || (attr->is_fixed != 0) != (key->is_fixed != 0) || attr->domain->precision != key->precision
+	      || attr->domain->scale != key->scale || (int) TP_DOMAIN_CODESET (attr->domain) != key->codeset
+	      || TP_DOMAIN_COLLATION (attr->domain) != key->collation
+	      || (key->is_fixed && tp_domain_disk_size (attr->domain) != key->size)))
 	{
 	  ok = false;
 	  break;
 	}
-      size = key->is_fixed ? tp_domain_disk_size (attr->domain) : 0;
-      if (size != key->size)
-	{
-	  ok = false;
-	  break;
-	}
-      keys[i].location = attr->location;
-      keys[i].position = attr->position;
-      keys[i].size = size;
+      keys[i].size = key->size;
+      ok = eb_repr_loc (thread_p, plan, key->attrid, attr, &last_rep, &last_idx_incache, &keys[i]);
     }
   if (ok)
     {
@@ -8005,6 +8091,10 @@ done:
     {
       /* not learned (idx_incache -1: the representation was read for this call alone and is freed here) */
       heap_classrepr_free (rep, &idx_incache);
+    }
+  if (last_rep != NULL)
+    {
+      heap_classrepr_free (last_rep, &last_idx_incache);
     }
   db_private_free_and_init (thread_p, cols);
   db_private_free_and_init (thread_p, keys);
