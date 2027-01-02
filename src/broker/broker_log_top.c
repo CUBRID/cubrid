@@ -673,11 +673,13 @@ log_top (FILE * fp, char *filename, long start_offset, long end_offset)
 
 	  /*
 	   * execute log format:
-	   * <execute_cmd> srv_h_id <handle_id> <query_string>
+	   * <execute_cmd> srv_h_id <handle_id> [<bind_count>] <query_string>
 	   * bind <bind_index> : <TYPE> <VALUE>
 	   * <execute_cmd> [error:]<res> tuple <tuple_count> time <runtime_msec>
 	   * <execute_cmd>:
-	   *      execute, execute_all or execute_call
+	   *      execute, execute_all, execute_call or execute_array
+	   * <bind_count>:
+	   *      only in execute_array, the number of the bind values of all rows
 	   *
 	   * ex)
 	   * execute srv_h_id 1 select 'a' from db_root
@@ -833,6 +835,11 @@ log_execute (T_QUERY_INFO * qi, char *linebuf, char **query_p)
     }
   exec_h_id = atoi (p + 9);
   *query_p = strchr (p + 9, ' ');
+  if (*query_p != NULL && strncmp (get_msg_start_ptr (linebuf), "execute_array ", 14) == 0)
+    {
+      /* skip <bind_count>, which fn_execute_array () logs before the query */
+      *query_p = strchr (*query_p + 1, ' ');
+    }
   if (*query_p)
     *query_p = *query_p + 1;
 
