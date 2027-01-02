@@ -59,6 +59,8 @@ extern int dwb_synchronize (THREAD_ENTRY *thread_p, int vol_fd, const char *vlab
 #if defined (SERVER_MODE)
 extern void dwb_daemons_init ();
 extern void dwb_daemons_destroy ();
+extern void dwb_notify_shutdown (void);
+extern void dwb_end_server (void);
 #endif /* SERVER_MODE */
 
 #endif /* _DOUBLE_WRITE_BUFFER_HPP_ */
