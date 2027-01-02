@@ -99,6 +99,8 @@ static char scratch_filepath[BROKER_PATH_MAX * 2];	/* longer than log_filepath, 
  *   file.  scratch_log_fd positions, and so saved_log_fpos and saved_temp_stmt_fpos, count from the unit start.
  *   In that case, sql_log_fd keeps buf_used at 0, and its file_buf_base is the SQL log position where
  *   copy_scratch_to_sql_log () writes the unit.
+ *   The slow log is opened with O_APPEND and always written at the current end of the file.  Its positions
+ *   no longer match the file once another process empties it.
  */
 typedef struct cas_log_fd CAS_LOG_FD;
 struct cas_log_fd
@@ -199,7 +201,7 @@ static volatile sig_atomic_t sql_log_timer_armed = 0;
 
 static void arm_flush_timer (void);
 static void cas_log_timer_init (void);
-static int pwrite_all (int fd, const char *p, size_t len, INT64 off);
+static int pwrite_all (int fd, const char *p, size_t len, INT64 off, size_t * written);
 static int ftruncate_all (int fd, INT64 len);
 static void cas_log_start_unit (void);
 static void copy_scratch_to_sql_log (void);
@@ -607,7 +609,7 @@ copy_scratch_to_sql_log (void)
 
   if (unit->file_buf_base == 0)
     {
-      if (pwrite_all (file->fd, unit->buf, (size_t) unit->buf_used, file->file_buf_base) == 0)
+      if (pwrite_all (file->fd, unit->buf, (size_t) unit->buf_used, file->file_buf_base, NULL) == 0)
 	{
 	  file->file_buf_base += unit->buf_used;
 	}
@@ -1354,10 +1356,20 @@ cas_slow_log_end ()
 
   if (slow_log_fp != NULL)
     {
-      long slow_log_fpos;
-      slow_log_fpos = cas_ftell (slow_log_fp);
+      INT64 slow_log_size;
 
-      if ((slow_log_fpos / 1000) > shm_appl->sql_log_max_size)
+      /* another process may have emptied the file, so take its size from the file */
+      slow_log_size = lseek (slow_log_fp->fd, 0, SEEK_END);
+      if (slow_log_size >= 0)
+	{
+	  slow_log_size += slow_log_fp->buf_used - slow_log_fp->buf_flushed;
+	}
+      else
+	{
+	  slow_log_size = cas_ftell (slow_log_fp);
+	}
+
+      if ((slow_log_size / 1000) > shm_appl->sql_log_max_size)
 	{
 	  cas_slow_log_close ();
 	  cas_log_backup (FID_SLOW_LOG_DIR);
@@ -1590,9 +1602,19 @@ arm_flush_timer (void)
     }
 }
 
+/*
+ * pwrite_all () - write len bytes at off.
+ *   return: 0, or -1 when not all bytes were written
+ *   written(out): number of bytes written, also on failure.  May be NULL.
+ */
 static int
-pwrite_all (int fd, const char *p, size_t len, INT64 off)
+pwrite_all (int fd, const char *p, size_t len, INT64 off, size_t * written)
 {
+  if (written != NULL)
+    {
+      *written = 0;
+    }
+
   while (len > 0)
     {
       ssize_t w = pwrite (fd, p, len, (off_t) off);
@@ -1608,6 +1630,10 @@ pwrite_all (int fd, const char *p, size_t len, INT64 off)
       p += w;
       len -= (size_t) w;
       off += w;
+      if (written != NULL)
+	{
+	  *written += (size_t) w;
+	}
     }
   return 0;
 }
@@ -1644,6 +1670,7 @@ static inline int
 cas_fflush_partial (CAS_LOG_FD * lfd, int end)
 {
   int flushed;
+  size_t written;
 
   if (lfd->fd < 0)
     {
@@ -1654,10 +1681,15 @@ cas_fflush_partial (CAS_LOG_FD * lfd, int end)
     {
       return 0;
     }
-  if (pwrite_all (lfd->fd, lfd->buf + flushed, (size_t) (end - flushed), lfd->file_buf_base + flushed) < 0)
+  if (pwrite_all (lfd->fd, lfd->buf + flushed, (size_t) (end - flushed), lfd->file_buf_base + flushed, &written) < 0)
     {
       /* pwrite_all () handles EINTR.
-       * Other failures are a no-op for buf_flushed. */
+       * On other failures the SQL log keeps buf_flushed, and the next flush writes over the same position.
+       * The slow log only appends, so it skips the bytes already written. */
+      if (lfd == &slow_log_fd)
+	{
+	  lfd->buf_flushed = flushed + (int) written;
+	}
       return -1;
     }
   lfd->buf_flushed = end;
@@ -1718,7 +1750,7 @@ cas_fwrite (const void *ptr, size_t size, size_t nmemb, CAS_LOG_FD * lfd)
   if (oversized_log_data)
     {
       /* larger than the buffer, so write it straight to the file */
-      if (pwrite_all (lfd->fd, (const char *) ptr, n, lfd->file_buf_base) < 0)
+      if (pwrite_all (lfd->fd, (const char *) ptr, n, lfd->file_buf_base, NULL) < 0)
 	{
 	  result = 0;
 	}
@@ -1853,7 +1885,13 @@ cas_fopen (CAS_LOG_FD * lfd, const char *path, const char *mode)
       return lfd;
     }
 
-  flags = O_WRONLY | O_CREAT;	/* not O_APPEND, or pwrite () would ignore its offset */
+  flags = O_WRONLY | O_CREAT;
+  if (lfd == &slow_log_fd)
+    {
+      /* With O_APPEND, pwrite () ignores its offset and writes at the current end, so a file emptied by another
+       * process gets no hole.  The SQL log needs the offset, and sendfile () does not accept O_APPEND. */
+      flags |= O_APPEND;
+    }
   if (mode != NULL && mode[0] == 'w')
     {
       flags |= O_TRUNC;
