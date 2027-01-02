@@ -2248,9 +2248,47 @@ css_push_server_task (CSS_CONN_ENTRY &conn_ref, cubthread::task_submission_optio
 					    static_cast<size_t> (conn_ref.idx), options);
 }
 
+static void
+css_execute_external_task_inline (CSS_CONN_ENTRY *conn, cubthread::entry_task *task)
+{
+  /* The request worker pool is absent (e.g., already destroyed in css_init () before xboot_shutdown_server ()).
+   * Run inline on the caller's thread while preserving its thread-entry context so the caller (such as
+   * Main_entry_p) is never marked TS_FREE or left with a clobbered tran_index / private_lru_index. */
+  cubthread::entry &thread_ref = cubthread::get_entry ();
+  CSS_CONN_ENTRY *saved_conn = thread_ref.conn_entry;
+  int saved_private_lru_index = thread_ref.private_lru_index;
+  int saved_tran_index = thread_ref.tran_index;
+  cubthread::entry::status saved_status = thread_ref.m_status;
+
+  thread_ref.conn_entry = conn;
+  session_state *session_p = thread_ref.conn_entry != NULL ? thread_ref.conn_entry->session_p : NULL;
+  thread_ref.private_lru_index = session_p != NULL ? session_get_private_lru_idx (session_p) : -1;
+  if (saved_status != cubthread::entry::status::TS_RUN && saved_status != cubthread::entry::status::TS_CHECK)
+    {
+      thread_ref.m_status = cubthread::entry::status::TS_RUN;
+    }
+
+  pthread_mutex_lock (&thread_ref.tran_index_lock);
+  task->execute (thread_ref);
+  task->retire ();
+
+  thread_ref.conn_entry = saved_conn;
+  thread_ref.private_lru_index = saved_private_lru_index;
+  thread_ref.tran_index = saved_tran_index;
+  thread_ref.m_status = saved_status;
+}
+
 void
 css_push_external_task (CSS_CONN_ENTRY *conn, cubthread::entry_task *task)
 {
+  assert (task != NULL);
+
+  if (css_Server_request_worker_pool == NULL)
+    {
+      css_execute_external_task_inline (conn, task);
+      return;
+    }
+
   thread_get_manager ()->push_task (css_Server_request_worker_pool, new css_server_external_task (conn, task));
 }
 
