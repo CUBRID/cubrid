@@ -157,7 +157,7 @@ extern int log_recreate (THREAD_ENTRY * thread_p, const char *db_fullname, const
 extern bool log_is_active_log_sane (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 				    const char *prefix_logname);
 extern PGLENGTH log_get_io_page_size (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
-				      const char *prefix_logname);
+				      const char *prefix_logname, const char *prm_db_name);
 extern int log_get_charset_from_header_page (THREAD_ENTRY * thread_p, const char *db_fullname, const char *logpath,
 					     const char *prefix_logname);
 extern int log_rv_copy_char (THREAD_ENTRY * thread_p, LOG_RCV * rcv);

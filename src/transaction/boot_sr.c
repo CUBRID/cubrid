@@ -1738,13 +1738,23 @@ xboot_initialize_server (const BOOT_CLIENT_CREDENTIAL * client_credential, BOOT_
 	      goto exit_on_error;
 	    }
 
-	  /* boot_remove_all_volumes sets the page sizes of the old database and reloads the system parameters without
-	   * the [@db_name] section. Load them again as checked above. */
+	  /* boot_remove_all_volumes loads the system parameters without the [@db_name] section, which can replace the
+	   * values given there with those of [common], and, when the old database has other page sizes, sets those and
+	   * reloads the parameters at them. Load them again at the desired page sizes as checked above. */
 	  error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
 	  if (error_code != NO_ERROR)
 	    {
 	      goto exit_on_error;
 	    }
+	}
+    }
+  else
+    {
+      /* The parameters were loaded before the page sizes of the new database were set */
+      error_code = boot_load_new_db_parameters (client_credential, db_desired_pagesize, db_desired_log_page_size);
+      if (error_code != NO_ERROR)
+	{
+	  goto exit_on_error;
 	}
     }
 
@@ -2297,9 +2307,10 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
 
   /* The database pagesize is set by log_get_io_page_size */
 
-  if (log_get_io_page_size (thread_p, boot_Db_full_name, log_path, log_prefix) == -1)
+  if (log_get_io_page_size (thread_p, boot_Db_full_name, log_path, log_prefix, log_prefix) == -1)
     {
-      if (from_backup == false || er_errid () == ER_IO_MOUNT_LOCKED)
+      /* A restore goes on without a readable active log, but not with parameters that are loaded in part */
+      if (from_backup == false || er_errid () == ER_IO_MOUNT_LOCKED || er_errid () == ER_BO_CANT_LOAD_SYSPRM)
 	{
 	  error_code = ER_FAILED;
 	  goto error;
@@ -2962,8 +2973,13 @@ xboot_restart_from_backup (THREAD_ENTRY * thread_p, int print_restart, const cha
       return NULL_TRAN_INDEX;
     }
 
-  /* initialize system parameters */
-  if (sysprm_load_and_init (NULL, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
+  /* A restore must replay the log; the value is for a restart of a database that recovery cannot open. Force it, as
+   * a value given in the environment is set again at each load. */
+  sysprm_set_force (PRM_ID_FORCE_RESTART_TO_SKIP_RECOVERY, "no");
+
+  /* initialize system parameters, with the [@db_name] section: boot_restart_server () loads them again only in
+   * SERVER_MODE */
+  if (sysprm_load_and_init (db_name, NULL, SYSPRM_LOAD_ALL) != NO_ERROR)
     {
       return NULL_TRAN_INDEX;
     }
@@ -5597,7 +5613,9 @@ boot_remove_all_volumes (THREAD_ENTRY * thread_p, const char *db_fullname, const
 
       /* The database pagesize is set by log_get_io_page_size */
 
-      if (log_get_io_page_size (thread_p, db_fullname, log_path, log_prefix) == -1)
+      /* Without the [@db_name] section, as loaded above: a value given there must not make the removal skip the
+       * temporary volumes */
+      if (log_get_io_page_size (thread_p, db_fullname, log_path, log_prefix, NULL) == -1)
 	{
 	  /*
 	   * There is something wrong with this database... We will only remove
@@ -5821,8 +5839,14 @@ xboot_emergency_patch (const char *db_name, bool recreate_log, DKNPAGES log_npag
 
   /* The database pagesize is set by log_get_io_page_size */
 
-  if (log_get_io_page_size (thread_p, boot_Db_full_name, log_path, log_prefix) == -1)
+  if (log_get_io_page_size (thread_p, boot_Db_full_name, log_path, log_prefix, log_prefix) == -1)
     {
+      if (er_errid () == ER_BO_CANT_LOAD_SYSPRM)
+	{
+	  /* The page sizes were read from the log header; do not replace them with the default ones */
+	  error_code = ER_BO_CANT_LOAD_SYSPRM;
+	  goto error_exit;
+	}
       if (recreate_log != 0)
 	{
 	  /*
