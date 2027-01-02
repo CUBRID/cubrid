@@ -209,6 +209,7 @@ struct hb_node_entry
   short heartbeat_gap;
 
   struct timeval last_recv_hbtime;	/* last received heartbeat time */
+  bool is_reply_received;	/* it has answered a request of the local node since it was lost */
 };
 
 /* heartbeat ping host entries */
@@ -258,6 +259,7 @@ struct hb_cluster
   bool shutdown;
   bool hide_to_demote;
   bool is_isolated;
+  bool is_score_calculated;	/* the calc score job has run at least once */
   bool is_ping_check_enabled;
 
   HB_PING_HOST_ENTRY *ping_hosts;

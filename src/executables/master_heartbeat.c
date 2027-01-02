@@ -38,6 +38,7 @@
 #include <errno.h>
 #include <sys/wait.h>
 #include <assert.h>
+#include <limits.h>
 
 #if !defined(WINDOWS)
 #include <unistd.h>
@@ -145,6 +146,11 @@ static int hb_cluster_send_heartbeat_internal (struct sockaddr_in *saddr, sockle
 
 static void hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, socklen_t from_len);
 static bool hb_cluster_is_isolated (void);
+static bool hb_cluster_are_all_nodes_back (void);
+static int hb_cluster_max_heartbeat_gap (void);
+static bool hb_cluster_is_gap_exceeded (const HB_NODE_ENTRY * node);
+static bool hb_cluster_is_node_lost (const HB_NODE_ENTRY * node, struct timeval now);
+static bool hb_cluster_has_lost_node (void);
 static bool hb_cluster_is_received_heartbeat_from_all (void);
 static bool hb_cluster_check_valid_ping_server (void);
 static int hb_ping_targets_copy (HB_PING_TARGETS * targets);
@@ -455,6 +461,13 @@ hb_add_timeval (struct timeval *tv_p, unsigned int msec)
 
   tv_p->tv_sec += (msec / 1000);
   tv_p->tv_usec += ((msec % 1000) * 1000);
+  if (tv_p->tv_usec >= 1000000)
+    {
+      /* hb_compare_timeval () compares tv_sec first. without the carry, the time is reached early, as
+       * soon as the next second begins */
+      tv_p->tv_sec++;
+      tv_p->tv_usec -= 1000000;
+    }
 }
 
 /*
@@ -814,15 +827,32 @@ static void
 hb_cluster_job_heartbeat (HB_JOB_ARG * arg)
 {
   int error, rv;
+  bool has_lost_node = false;
 
   rv = pthread_mutex_lock (&hb_Cluster->lock);
 
   if (hb_Cluster->hide_to_demote == false)
     {
+      /* the calc score job runs only every ha_calc_score_interval_in_msecs. check here as well whether a node has left
+       * more than ha_max_heartbeat_gap requests unanswered, before sending the next one that cannot be answered yet,
+       * so that the loss is decided in time, at most one ha_heartbeat_interval_in_msecs after the
+       * (ha_max_heartbeat_gap + 1)th unanswered request. skip it before the first calc score job has run, and on a
+       * replica, which never takes over. */
+      if (hb_Cluster->is_score_calculated == true && hb_Cluster->state != HB_NSTATE_REPLICA)
+	{
+	  has_lost_node = hb_cluster_has_lost_node ();
+	}
+
       hb_cluster_request_heartbeat_to_all ();
     }
 
   pthread_mutex_unlock (&hb_Cluster->lock);
+
+  if (has_lost_node == true)
+    {
+      hb_cluster_job_set_expire_and_reorder (HB_CJOB_CALC_SCORE, HB_JOB_TIMER_IMMEDIATELY);
+    }
+
   error = hb_cluster_job_queue (HB_CJOB_HEARTBEAT, NULL, prm_get_integer_value (PRM_ID_HA_HEARTBEAT_INTERVAL_IN_MSECS));
   assert (error == NO_ERROR);
 
@@ -855,6 +885,129 @@ hb_cluster_is_isolated (void)
 	}
     }
   return true;
+}
+
+/*
+ * hb_cluster_max_heartbeat_gap() - ha_max_heartbeat_gap, bounded so that heartbeat_gap (short) can exceed it
+ *   return: MIN (ha_max_heartbeat_gap, SHRT_MAX - 1)
+ */
+static int
+hb_cluster_max_heartbeat_gap (void)
+{
+  return MIN (prm_get_integer_value (PRM_ID_HA_MAX_HEARTBEAT_GAP), SHRT_MAX - 1);
+}
+
+/*
+ * hb_cluster_is_gap_exceeded() - whether more than ha_max_heartbeat_gap heartbeat requests to the node are unanswered
+ *   return: true if exceeded
+ *
+ *   node(in):
+ *
+ *   Note: the caller holds hb_Cluster->lock. the only gap condition of the loss, shared by hb_cluster_is_node_lost ()
+ *         and hb_cluster_has_lost_node () so that the job pulled by the heartbeat job decides the same loss.
+ */
+static bool
+hb_cluster_is_gap_exceeded (const HB_NODE_ENTRY * node)
+{
+  return node->heartbeat_gap > hb_cluster_max_heartbeat_gap ();
+}
+
+/*
+ * hb_cluster_is_node_lost() - whether the heartbeat from the node has stopped
+ *   return: true if more than ha_max_heartbeat_gap heartbeat requests have been unanswered, or no heartbeat message has
+ *           been received for (ha_max_heartbeat_gap + 1) * ha_heartbeat_interval_in_msecs, the time that the
+ *           ha_max_heartbeat_gap + 1 requests take
+ *
+ *   node(in):
+ *   now(in):
+ *
+ *   Note: the caller holds hb_Cluster->lock.
+ */
+static bool
+hb_cluster_is_node_lost (const HB_NODE_ENTRY * node, struct timeval now)
+{
+  double max_wait_time =
+    ((double) hb_cluster_max_heartbeat_gap () + 1) * prm_get_integer_value (PRM_ID_HA_HEARTBEAT_INTERVAL_IN_MSECS);
+
+  if (hb_cluster_is_gap_exceeded (node))
+    {
+      return true;
+    }
+
+  return (!HB_IS_INITIALIZED_TIME (node->last_recv_hbtime)
+	  && HB_GET_ELAPSED_TIME (now, node->last_recv_hbtime) > max_wait_time);
+}
+
+/*
+ * hb_cluster_has_lost_node() - whether a node that is not known as lost yet has left more than ha_max_heartbeat_gap
+ *                              heartbeat requests unanswered
+ *   return: true if hb_cluster_calc_score () would change the state of a node other than a replica to unknown by the
+ *           gap condition
+ *
+ *   Note: the caller holds hb_Cluster->lock. replica nodes are skipped as in hb_cluster_is_isolated ().
+ *         the time condition of hb_cluster_is_node_lost () is not checked here: it also holds when this node itself
+ *         could not read heartbeat messages for a while (e.g. this cub_master was stopped), whereas the gap grows
+ *         only with the requests that this node has actually sent.
+ */
+static bool
+hb_cluster_has_lost_node (void)
+{
+  HB_NODE_ENTRY *node;
+
+  for (node = hb_Cluster->nodes; node; node = node->next)
+    {
+      if (hb_Cluster->myself == node || node->state == HB_NSTATE_UNKNOWN || node->state == HB_NSTATE_REPLICA)
+	{
+	  continue;
+	}
+
+      if (hb_cluster_is_gap_exceeded (node))
+	{
+	  return true;
+	}
+    }
+  return false;
+}
+
+/*
+ * hb_cluster_are_all_nodes_back() - whether all the other nodes hear this node and are heard again, and none of them is
+ *                                   the master
+ *   return: true if so. no node has taken over from this master then, and a node that is about to do so cancels its
+ *           failover because it hears this master.
+ *
+ *   Note: the caller holds hb_Cluster->lock. used by a master that has been isolated. replica nodes are skipped as in
+ *         hb_cluster_is_isolated ().
+ *         it is not enough that some of the nodes are heard again: one that is still not heard may have been promoted.
+ *         it is not enough that a node is heard either: if only one direction of the network has come back, the node
+ *         does not hear this master and is promoted. an answer to a request of this node shows that it does.
+ *         no calc score job runs during the ping check, so check here whether a node has been lost again.
+ */
+static bool
+hb_cluster_are_all_nodes_back (void)
+{
+  HB_NODE_ENTRY *node;
+  struct timeval now;
+  int num_nodes = 0;
+
+  gettimeofday (&now, NULL);
+
+  for (node = hb_Cluster->nodes; node; node = node->next)
+    {
+      /* a replica that is not heard is in the unknown state: check the priority as well */
+      if (hb_Cluster->myself == node || node->state == HB_NSTATE_REPLICA || node->priority == HB_REPLICA_PRIORITY)
+	{
+	  continue;
+	}
+
+      if (node->state == HB_NSTATE_UNKNOWN || node->state == HB_NSTATE_MASTER || !node->is_reply_received
+	  || hb_cluster_is_node_lost (node, now))
+	{
+	  return false;
+	}
+      num_nodes++;
+    }
+
+  return num_nodes > 0;
 }
 
 /*
@@ -902,6 +1055,7 @@ hb_cluster_job_calc_score (HB_JOB_ARG * arg)
 
   rv = pthread_mutex_lock (&hb_Cluster->lock);
 
+  hb_Cluster->is_score_calculated = true;
   num_master = hb_cluster_calc_score ();
   hb_Cluster->is_isolated = hb_cluster_is_isolated ();
 
@@ -1075,6 +1229,7 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
   int ping_try_count = 0;
   bool ping_success = false;
   bool is_ping_copied = true;
+  bool are_nodes_back = false;
   unsigned int failover_wait_time;
   HB_CLUSTER_JOB_ARG *clst_arg = (arg) ? &(arg->cluster_job_arg) : NULL;
   HB_PING_TARGETS targets;
@@ -1137,7 +1292,10 @@ hb_cluster_job_check_ping (HB_JOB_ARG * arg)
 
       if (hb_Cluster->state == HB_NSTATE_MASTER)
 	{
-	  if (ping_try_count == 0 || ping_success == true)
+	  /* the nodes may have come back while the hosts were pinged. a node that was to take over cancels its failover if
+	   * it hears this master. if this node were demoted as well, no node would be the master. */
+	  are_nodes_back = hb_cluster_are_all_nodes_back ();
+	  if (ping_try_count == 0 || ping_success == true || are_nodes_back == true)
 	    {
 	      goto ping_check_cancel;
 	    }
@@ -1222,9 +1380,16 @@ ping_check_cancel:
 		    HA_FAILBACK_CANCEL_STRING);
 	  MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
 	}
+      else if (ping_success == false)
+	{
+	  assert (are_nodes_back);
+	  snprintf (hb_info_str, HB_INFO_STR_MAX,
+		    "%s All other nodes except replicas have answered heartbeat requests again, and none of them is the master",
+		    HA_FAILBACK_CANCEL_STRING);
+	  MASTER_ER_SET (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_HB_NODE_EVENT, 1, hb_info_str);
+	}
       else
 	{
-	  assert (ping_success);
 	  snprintf (hb_info_str, HB_INFO_STR_MAX,
 		    "%s Ping check succeeded for the hosts registered in ha_ping_hosts, determining that it is not a network partition",
 		    HA_FAILBACK_CANCEL_STRING);
@@ -1899,14 +2064,8 @@ hb_cluster_calc_score (void)
 
   for (node = hb_Cluster->nodes; node; node = node->next)
     {
-      /* If this node does not receive heartbeat message over than prm_get_integer_value (PRM_ID_HA_MAX_HEARTBEAT_GAP)
-       * times, (or sufficient time has been elapsed from the last received heartbeat message time), this node does not
-       * know what other node state is. */
-      if (node->heartbeat_gap > prm_get_integer_value (PRM_ID_HA_MAX_HEARTBEAT_GAP)
-	  || (!HB_IS_INITIALIZED_TIME (node->last_recv_hbtime)
-	      && HB_GET_ELAPSED_TIME (now,
-				      node->last_recv_hbtime) >
-	      prm_get_integer_value (PRM_ID_HA_CALC_SCORE_INTERVAL_IN_MSECS)))
+      /* this node does not know what other node state is (see hb_cluster_is_node_lost) */
+      if (hb_cluster_is_node_lost (node, now))
 	{
 	  if (hb_Cluster->myself != node && node->state == HB_NSTATE_MASTER)
 	    {
@@ -1918,6 +2077,7 @@ hb_cluster_calc_score (void)
 	  node->heartbeat_gap = 0;
 	  node->last_recv_hbtime.tv_sec = 0;
 	  node->last_recv_hbtime.tv_usec = 0;
+	  node->is_reply_received = false;
 	  node->state = HB_NSTATE_UNKNOWN;
 	}
 
@@ -1987,7 +2147,11 @@ hb_cluster_request_heartbeat_to_all (void)
 	}
 
       hb_cluster_send_heartbeat_req (node->host_name);
-      node->heartbeat_gap++;
+      if (node->heartbeat_gap < SHRT_MAX)
+	{
+	  /* do not wrap around, so that the gap condition of the loss keeps holding */
+	  node->heartbeat_gap++;
+	}
     }
 
   return;
@@ -2195,8 +2359,26 @@ hb_cluster_receive_heartbeat (char *buffer, int len, struct sockaddr_in *from, s
 		snprintf (hb_Master_host_name, sizeof (node->host_name), "%s", node->host_name);
 	      }
 
+	    if (hb_state == HB_NSTATE_UNKNOWN)
+	      {
+		/* the node is leaving. it has to answer again when it comes back */
+		node->is_reply_received = false;
+	      }
+	    else if (!hbp_header->r)
+	      {
+		node->is_reply_received = true;
+	      }
+	    else if (hb_Cluster->state == HB_NSTATE_MASTER && !node->is_reply_received)
+	      {
+		/* ask now whether the node hears this master. no heartbeat job runs while the hosts are pinged, so a
+		 * ping check in progress could miss the answer otherwise (see hb_cluster_are_all_nodes_back) */
+		hb_cluster_send_heartbeat_internal (from, from_len, hbp_header->orig_host_name, true);
+	      }
+
+	    /* the requests sent while the node was unknown do not count. otherwise the next hb_cluster_calc_score () could
+	     * change the state of the node that has just come back to unknown again. */
+	    node->heartbeat_gap = (node->state == HB_NSTATE_UNKNOWN) ? 0 : MAX (0, (node->heartbeat_gap - 1));
 	    node->state = hb_state;
-	    node->heartbeat_gap = MAX (0, (node->heartbeat_gap - 1));
 	    gettimeofday (&node->last_recv_hbtime, NULL);
 	  }
 	else
@@ -2483,6 +2665,7 @@ hb_add_node_to_cluster (char *host_name, unsigned short priority)
       p->heartbeat_gap = 0;
       p->last_recv_hbtime.tv_sec = 0;
       p->last_recv_hbtime.tv_usec = 0;
+      p->is_reply_received = false;
 
       p->next = NULL;
       p->prev = NULL;
@@ -5322,6 +5505,7 @@ hb_cluster_initialize (const char *nodes, const char *replicas)
   hb_Cluster->shutdown = false;
   hb_Cluster->hide_to_demote = false;
   hb_Cluster->is_isolated = false;
+  hb_Cluster->is_score_calculated = false;
   hb_Cluster->is_ping_check_enabled = true;
   hb_Cluster->sfd = INVALID_SOCKET;
   strncpy (hb_Cluster->host_name, host_name, sizeof (hb_Cluster->host_name) - 1);
@@ -6042,6 +6226,7 @@ hb_reload_config (void)
 	  new_node->heartbeat_gap = current_node->heartbeat_gap;
 	  new_node->last_recv_hbtime.tv_sec = current_node->last_recv_hbtime.tv_sec;
 	  new_node->last_recv_hbtime.tv_usec = current_node->last_recv_hbtime.tv_usec;
+	  new_node->is_reply_received = current_node->is_reply_received;
 
 	  /* mark node wouldn't deregister */
 	  current_node->host_name[0] = '\0';
