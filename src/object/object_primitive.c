@@ -9732,11 +9732,167 @@ pr_midxkey_remove_prefix (DB_VALUE * key, int prefix)
 }
 
 /*
- * pr_midxkey_common_prefix -
+ * pr_is_midxkey_column_compressible () - Check that the values of a column that compare equal are stored in the same bytes.
+ *
+ *    return: true if they are.
+ *    column(in): Domain of a column of a midxkey.
+ */
+static bool
+pr_is_midxkey_column_compressible (const TP_DOMAIN * column)
+{
+  switch (TP_DOMAIN_TYPE (column))
+    {
+    case DB_TYPE_INTEGER:
+    case DB_TYPE_SHORT:
+    case DB_TYPE_BIGINT:
+    case DB_TYPE_TIME:
+    case DB_TYPE_DATE:
+    case DB_TYPE_TIMESTAMP:
+    case DB_TYPE_TIMESTAMPLTZ:
+    case DB_TYPE_DATETIME:
+    case DB_TYPE_DATETIMELTZ:
+    case DB_TYPE_OBJECT:
+    case DB_TYPE_OID:
+    case DB_TYPE_ENUMERATION:
+    case DB_TYPE_BIT:
+      return true;
+
+    case DB_TYPE_NUMERIC:
+      /* without a declared precision each value keeps its own scale, as in 1.5 and 1.50 */
+      return column->precision != DB_DEFAULT_NUMERIC_PRECISION;
+
+    case DB_TYPE_VARCHAR:
+      if (prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE))
+	{
+	  return false;
+	}
+      [[fallthrough]];
+    case DB_TYPE_CHAR:
+      switch (TP_DOMAIN_COLLATION (column))
+	{
+	case LANG_COLL_ISO_BINARY:
+	case LANG_COLL_UTF8_BINARY:
+	case LANG_COLL_ISO_EN_CS:
+	case LANG_COLL_UTF8_EN_CS:
+	case LANG_COLL_UTF8_TR_CS:
+	case LANG_COLL_UTF8_KO_CS:
+	  return true;
+	default:
+	  /* letter case, a space of another width, or trailing zero bytes can differ */
+	  return false;
+	}
+
+    default:
+      /* 0 and -0, bit strings of different lengths, or time zones can differ */
+      return false;
+    }
+}
+
+/*
+ * pr_is_column_compressible_by_value () - Check that the lower fence value decides if a column can be compressed.
+ *
+ *    return: true for FLOAT, DOUBLE and a string of euckr_bin that is compared with its trailing spaces.
+ *    column(in): Domain of a column of a midxkey.
+ */
+static bool
+pr_is_column_compressible_by_value (const TP_DOMAIN * column)
+{
+  DB_TYPE type = TP_DOMAIN_TYPE (column);
+
+  if (type == DB_TYPE_FLOAT || type == DB_TYPE_DOUBLE)
+    {
+      return true;
+    }
+
+  return ((type == DB_TYPE_CHAR || (type == DB_TYPE_VARCHAR && !prm_get_bool_value (PRM_ID_IGNORE_TRAILING_SPACE)))
+	  && TP_DOMAIN_COLLATION (column) == LANG_COLL_EUCKR_BINARY);
+}
+
+/*
+ * pr_is_value_compressible () - Check that no other bytes compare equal to a value of a column that depends on it.
+ *
+ *    return: true if the value is NULL, a number other than 0 and NaN, or a string that has no character that weighs
+ *	      0: a space, an EUC space or a zero byte.
+ *    key(in): Lower fence.
+ *    index(in): Index of the column.
+ *
+ * Note: 0 equals -0, and a NaN equals a NaN of any bits (MR_CMP_FLOATING ()).
+ *
+ *	 The characters above are the only ones of euckr_bin that weigh the same. The string with zero bytes added to
+ *	 its end still compares equal, and it cannot be told from the fence alone.
+ */
+static bool
+pr_is_value_compressible (const DB_MIDXKEY * key, int index)
+{
+  DB_VALUE value;
+  const unsigned char *str, *str_end;
+  double number;
+  int trail = 0;
+  bool compressible = true;
+
+  db_make_null (&value);
+  if (pr_midxkey_get_element_nocopy (key, index, &value, NULL, NULL) != NO_ERROR)
+    {
+      return false;
+    }
+
+  if (DB_VALUE_TYPE (&value) == DB_TYPE_FLOAT || DB_VALUE_TYPE (&value) == DB_TYPE_DOUBLE)
+    {
+      number = (DB_VALUE_TYPE (&value) == DB_TYPE_FLOAT) ? db_get_float (&value) : db_get_double (&value);
+      compressible = (number < 0 || number > 0);
+    }
+  else if (!DB_IS_NULL (&value))
+    {
+      str = REINTERPRET_CAST (const unsigned char *, db_get_string (&value));
+      str_end = str + db_get_string_size (&value);
+      while (compressible && str < str_end)
+	{
+	  compressible = (lang_next_byte_weight_ko (&str, str_end, &trail) != 0);
+	}
+    }
+  pr_clear_value (&value);
+
+  return compressible;
+}
+
+/*
+ * pr_midxkey_compressible_prefix () - Limit a prefix to the leading columns that can be compressed.
+ *
+ *    return: Number of leading columns, at most the given prefix.
+ *    domain(in): Domain of a midxkey.
+ *    lower_fence(in): Lower fence of the leaf, or NULL to end the prefix at a column that depends on its value.
+ *    prefix(in): Number of columns.
+ *
+ * Note: A compressed key gets its prefix back from the lower fence. It would not be the key that was inserted if the
+ *	 fence held an equal value in other bytes.
+ */
+int
+pr_midxkey_compressible_prefix (const TP_DOMAIN * domain, const DB_MIDXKEY * lower_fence, int prefix)
+{
+  const TP_DOMAIN *column;
+  int i;
+
+  assert (TP_DOMAIN_TYPE (domain) == DB_TYPE_MIDXKEY);
+
+  for (i = 0, column = domain->setdomain; i < prefix && column != NULL; i++, column = column->next)
+    {
+      if (!pr_is_midxkey_column_compressible (column)
+	  && !(lower_fence != NULL && pr_is_column_compressible_by_value (column)
+	       && pr_is_value_compressible (lower_fence, i)))
+	{
+	  break;
+	}
+    }
+
+  return i;
+}
+
+/*
+ * pr_midxkey_common_prefix () - Number of leading columns that a leaf between two fence keys can leave out of its keys.
  *
  *    return:
- *    key1(in):
- *    key2(in):
+ *    key1(in): Lower fence.
+ *    key2(in): Upper fence.
  */
 int
 pr_midxkey_common_prefix (DB_VALUE * key1, DB_VALUE * key2)
@@ -9760,7 +9916,7 @@ pr_midxkey_common_prefix (DB_VALUE * key1, DB_VALUE * key2)
       diff_column = 0;
     }
 
-  return diff_column;
+  return pr_midxkey_compressible_prefix (midx_lf_key->domain, midx_lf_key, diff_column);
 }
 
 /*

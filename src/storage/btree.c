@@ -1274,8 +1274,24 @@ static int btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR 
 			     PAGE_PTR next_page, INT16 p_slot_id, VPID * child_vpid, BTREE_MERGE_STATUS status);
 static int btree_node_size_uncompressed (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr);
 static BTREE_MERGE_STATUS btree_node_mergeable (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR L, PAGE_PTR R);
+static int btree_leaf_prefix_bytes (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int prefix,
+				    int *compressible_prefix);
+static int btree_leaf_slot_restore_growth (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int slot_id,
+					   int prefix_bytes);
+static int btree_split_record_space (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int slot_id,
+				     int restore_prefix_bytes);
+static int btree_split_restore_record (THREAD_ENTRY * thread_p, BTID_INT * btid, RECDES * peek_rec, RECDES * rec,
+				       DB_VALUE * lower_fence_key, int prefix);
+static bool btree_leaf_has_overflow_key (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr);
+static bool btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr,
+						  int new_data_size);
+static bool btree_leaf_sep_key_can_be_fence (BTID_INT * btid, DB_VALUE * sep_key, int max_key_len);
+static DB_VALUE *btree_find_fence_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr,
+					       int *mid_slot, DB_VALUE * key, BTREE_INSERT_HELPER * helper,
+					       bool * clear_midkey);
 static DB_VALUE *btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int *mid_slot,
-					 DB_VALUE * key, BTREE_INSERT_HELPER * helper, bool * clear_midkey);
+					 DB_VALUE * key, BTREE_INSERT_HELPER * helper, bool * clear_midkey,
+					 int restore_prefix_bytes, int forced_mid_slot, bool * fits);
 static int btree_split_next_pivot (BTREE_NODE_SPLIT_INFO * split_info, float new_value, int max_index);
 static int btree_split_find_pivot (int total, BTREE_NODE_SPLIT_INFO * split_info);
 static int btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR Q, PAGE_PTR R,
@@ -12486,16 +12502,6 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	      goto exit_on_error;
 	    }
 	}
-
-      header = btree_get_node_header (thread_p, left_pg);
-      if (header == NULL)
-	{
-	  assert_release (false);
-	  ret = ER_FAILED;
-	  goto exit_on_error;
-	}
-
-      header->common_prefix = merged_prefix;
     }
 
   /* Left fence key no longer required. */
@@ -12526,19 +12532,6 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	      goto exit_on_error;
 	    }
 	}
-    }
-
-  if (merged_prefix != right_prefix)
-    {
-      header = btree_get_node_header (thread_p, right_pg);
-      if (header == NULL)
-	{
-	  assert_release (false);
-	  ret = ER_FAILED;
-	  goto exit_on_error;
-	}
-
-      header->common_prefix = merged_prefix;
     }
 
   /* Right fence key no longer required. */
@@ -12575,6 +12568,8 @@ btree_merge_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
   /* Remove non-fence records. */
   if (merged_prefix != left_prefix)
     {
+      left_header->common_prefix = merged_prefix;
+
       /* All records from left have changed. Remove existing records. Keep lower fence key. */
       for (i = left_last_non_fence_slotid; i >= left_first_non_fence_slotid; i--)
 	{
@@ -17406,6 +17401,325 @@ btree_get_prefix_separator (const DB_VALUE * key1, const DB_VALUE * key2, DB_VAL
 }
 
 /*
+ * btree_leaf_prefix_bytes () - Bytes of the first prefix columns in the keys of a compressed leaf.
+ *
+ * return	   : Byte count, or -1 on error.
+ * thread_p (in)   : Thread entry.
+ * btid (in)	   : B-tree info.
+ * page_ptr (in)   : Compressed leaf. Its lower fence holds the whole key.
+ * prefix (in)	   : Common prefix (columns) of the leaf.
+ * compressible_prefix (out) : Columns of the prefix that pr_midxkey_compressible_prefix () allows. May be NULL.
+ */
+static int
+btree_leaf_prefix_bytes (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int prefix,
+			 int *compressible_prefix)
+{
+  RECDES rec;
+  DB_VALUE key;
+  bool clear_key = false;
+  LEAF_REC leaf_pnt;
+  DB_MIDXKEY *midx_key;
+  int offset, bytes;
+
+  if (spage_get_record (thread_p, page_ptr, 1, &rec, PEEK) != S_SUCCESS)
+    {
+      assert (false);
+      return -1;
+    }
+  assert (btree_leaf_is_flaged (&rec, BTREE_LEAF_RECORD_FENCE));
+
+  btree_init_temp_key_value (&clear_key, &key);
+  if (btree_read_record_without_decompression (thread_p, btid, &rec, &key, &leaf_pnt, BTREE_LEAF_NODE, &clear_key,
+					       &offset, PEEK_KEY_VALUE) != NO_ERROR)
+    {
+      return -1;
+    }
+
+  midx_key = db_get_midxkey (&key);
+  bytes = pr_midxkey_get_element_offset (midx_key, prefix) - pr_midxkey_get_element_offset (midx_key, 0);
+  if (compressible_prefix != NULL)
+    {
+      *compressible_prefix = pr_midxkey_compressible_prefix (btid->key_type, midx_key, prefix);
+    }
+  btree_clear_key_value (&clear_key, &key);
+
+  return bytes;
+}
+
+/*
+ * btree_leaf_slot_restore_growth () - Bytes a leaf record grows by when its prefix is put back.
+ *
+ * return	       : Growth in bytes, 0 for fences and overflow keys (they are never compressed), -1 on error.
+ * thread_p (in)       : Thread entry.
+ * btid (in)	       : B-tree info.
+ * page_ptr (in)       : Compressed leaf.
+ * slot_id (in)	       : Slot of the record.
+ * prefix_bytes (in)   : Bytes of the prefix columns (btree_leaf_prefix_bytes ()), 0 if the leaf is not restored.
+ */
+static int
+btree_leaf_slot_restore_growth (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int slot_id,
+				int prefix_bytes)
+{
+  RECDES rec;
+  DB_VALUE key;
+  bool clear_key = false;
+  LEAF_REC leaf_pnt;
+  int offset, key_len;
+
+  if (prefix_bytes == 0)
+    {
+      return 0;
+    }
+
+  if (spage_get_record (thread_p, page_ptr, slot_id, &rec, PEEK) != S_SUCCESS)
+    {
+      assert (false);
+      return -1;
+    }
+  if (btree_leaf_is_flaged (&rec, BTREE_LEAF_RECORD_FENCE)
+      || btree_leaf_is_flaged (&rec, BTREE_LEAF_RECORD_OVERFLOW_KEY))
+    {
+      return 0;
+    }
+
+  btree_init_temp_key_value (&clear_key, &key);
+  if (btree_read_record_without_decompression (thread_p, btid, &rec, &key, &leaf_pnt, BTREE_LEAF_NODE, &clear_key,
+					       &offset, PEEK_KEY_VALUE) != NO_ERROR)
+    {
+      return -1;
+    }
+  key_len = btree_get_disk_size_of_key (&key);
+  btree_clear_key_value (&clear_key, &key);
+
+  /* btree_recompress_record () keeps the key aligned to INT_ALIGNMENT, the same as the record alignment. */
+  return (int) (DB_ALIGN (key_len + prefix_bytes, INT_ALIGNMENT) - DB_ALIGN (key_len, INT_ALIGNMENT));
+}
+
+/*
+ * btree_split_record_space () - Space of a record for btree_find_split_point (), with its prefix put back if asked.
+ *
+ * return		       : Space in bytes, -1 on error.
+ * restore_prefix_bytes (in)   : Bytes of the prefix columns to put back, 0 to take the record as it is.
+ */
+static int
+btree_split_record_space (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int slot_id,
+			  int restore_prefix_bytes)
+{
+  int growth;
+
+  growth = btree_leaf_slot_restore_growth (thread_p, btid, page_ptr, slot_id, restore_prefix_bytes);
+  if (growth < 0)
+    {
+      return -1;
+    }
+  return spage_get_space_for_record (thread_p, page_ptr, slot_id) + growth;
+}
+
+/*
+ * btree_leaf_has_overflow_key () - Does a leaf hold a record with an overflow key?
+ *
+ * return	 : True if it does.
+ * thread_p (in) : Thread entry.
+ * page_ptr (in) : Leaf node.
+ */
+static bool
+btree_leaf_has_overflow_key (THREAD_ENTRY * thread_p, PAGE_PTR page_ptr)
+{
+  const SPAGE_SLOT *first_slot, *slot;
+
+  /* Every insert into a large compressed leaf comes here, so walk the slot array (it grows downward) directly. */
+  first_slot = spage_get_slot (page_ptr, 1);
+  slot = spage_get_slot (page_ptr, btree_node_number_of_keys (thread_p, page_ptr));
+  assert (first_slot != NULL && slot != NULL);
+
+  for (; slot <= first_slot; slot++)
+    {
+      if ((OR_GET_SHORT (page_ptr + slot->offset_to_record + OR_OID_SLOTID) & BTREE_LEAF_RECORD_OVERFLOW_KEY) != 0)
+	{
+	  return true;
+	}
+    }
+
+  return false;
+}
+
+/*
+ * btree_leaf_restored_size_exceeds_cap () - Would a compressed leaf, with its prefix put back on every record, be too
+ *					     large to split into two uncompressed leaves after this insert?
+ *
+ * return	       : True if the leaf must be split before the insert.
+ * thread_p (in)       : Thread entry.
+ * btid (in)	       : B-tree info.
+ * page_ptr (in)       : Leaf node.
+ * new_data_size (in)  : Largest size the insert adds to the leaf.
+ *
+ * Note: A leaf split without a fence key leaves both halves uncompressed (btree_split_node ()). A compressed leaf
+ *	 kept under this cap, after the insert, fits both halves of that split for any later insert. The separator
+ *	 comes from two neighboring keys of the leaf, so a leaf without an overflow key never splits that way and is
+ *	 not capped, unless it was compressed on more columns than pr_midxkey_compressible_prefix () allows. A leaf
+ *	 already over the cap when its first overflow key arrives is split before its next insert.
+ *
+ *	 The cap reserves the old fences, the largest new entry three times (btree_find_split_point () reserves
+ *	 it on both sides and counts it in the total) and one largest leaf record, which a split by size can leave on
+ *	 the wrong side of the limit.
+ */
+static bool
+btree_leaf_restored_size_exceeds_cap (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int new_data_size)
+{
+  int prefix, compressible_prefix, prefix_bytes, prefix_space, key_cnt, i, growth;
+  bool is_capped_by_overflow_key;
+  int max_size, fences_size, records_size, cap, restored_size;
+  const int max_entry_size = LEAF_ENTRY_MAX_SIZE (BTREE_MAX_KEYLEN_INPAGE) + SPAGE_SLOT_SIZE;
+  const int max_record_size = LEAF_ENTRY_MAX_SIZE (BTREE_MAX_KEYLEN_INPAGE) + BTREE_MAX_OIDLEN_INPAGE + SPAGE_SLOT_SIZE;
+
+  prefix = btree_node_get_common_prefix (thread_p, btid, page_ptr);
+  if (prefix <= 0)
+    {
+      return false;
+    }
+
+  /* Read the lower fence only if the types and collations alone do not allow the prefix. */
+  is_capped_by_overflow_key = prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY);
+  if (is_capped_by_overflow_key && VFID_ISNULL (&btid->ovfid)
+      && pr_midxkey_compressible_prefix (btid->key_type, NULL, prefix) == prefix)
+    {
+      return false;
+    }
+
+  prefix_bytes = btree_leaf_prefix_bytes (thread_p, btid, page_ptr, prefix, &compressible_prefix);
+  if (prefix_bytes < 0)
+    {
+      return true;
+    }
+  is_capped_by_overflow_key = is_capped_by_overflow_key && compressible_prefix == prefix;
+  if (is_capped_by_overflow_key && VFID_ISNULL (&btid->ovfid))
+    {
+      return false;
+    }
+
+  key_cnt = btree_node_number_of_keys (thread_p, page_ptr);
+  max_size = BTREE_NODE_MAX_SPLIT_SIZE (thread_p, page_ptr);
+  fences_size = spage_get_space_for_record (thread_p, page_ptr, 1);
+  fences_size += spage_get_space_for_record (thread_p, page_ptr, key_cnt);
+  records_size = max_size - spage_get_free_space (thread_p, page_ptr) - fences_size;
+  cap = 2 * max_size - fences_size - 3 * max_entry_size - max_record_size;
+
+  prefix_space = (int) DB_ALIGN (prefix_bytes, INT_ALIGNMENT);
+
+  /* Count the insert, with the prefix put back on its key. */
+  records_size += new_data_size + prefix_space;
+
+  /* Bound first: each record grows by at most the aligned prefix. */
+  if (records_size + (key_cnt - 2) * prefix_space <= cap)
+    {
+      return false;
+    }
+  if (is_capped_by_overflow_key && !btree_leaf_has_overflow_key (thread_p, page_ptr))
+    {
+      return false;
+    }
+
+  restored_size = records_size;
+  for (i = 2; i < key_cnt; i++)
+    {
+      growth = btree_leaf_slot_restore_growth (thread_p, btid, page_ptr, i, prefix_bytes);
+      if (growth < 0)
+	{
+	  return true;
+	}
+      restored_size += growth;
+    }
+
+  if (restored_size > cap)
+    {
+      return true;
+    }
+  return false;
+}
+
+/*
+ * btree_leaf_sep_key_can_be_fence () - Can the separator of a leaf split be stored as fence key?
+ *
+ * return	    : True if the separator is shorter than an overflow key and fits the key length counted in the leaf.
+ * btid (in)	    : B-tree info.
+ * sep_key (in)	    : Separator.
+ * max_key_len (in) : Max key length of the leaf.
+ */
+static bool
+btree_leaf_sep_key_can_be_fence (BTID_INT * btid, DB_VALUE * sep_key, int max_key_len)
+{
+  int sep_key_len = btid->key_type->type->get_index_size_of_value (sep_key);
+
+  return sep_key_len < BTREE_MAX_KEYLEN_INPAGE && sep_key_len <= max_key_len;
+}
+
+/*
+ * btree_find_fence_split_point () - Find a split point of a compressed leaf whose separator can be a fence key.
+ *
+ * return	       : Separator, or NULL on error (ER_GENERIC_ERROR if no split point has one).
+ * thread_p (in)       : Thread entry.
+ * btid (in)	       : B-tree info.
+ * page_ptr (in)       : Compressed leaf that cannot be split without a fence (its restored records do not fit two
+ *			 pages).
+ * mid_slot (out)      : Last slot of the left half.
+ * key (in)	       : Inserted key.
+ * helper (in)	       : Insert helper.
+ * clear_midkey (out)  : Clear flag of the separator.
+ *
+ * Note: The points are tried from the middle of the leaf outward. Both halves of a split with fence stay compressed,
+ *	 each with less restored size than the leaf.
+ */
+static DB_VALUE *
+btree_find_fence_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int *mid_slot,
+			      DB_VALUE * key, BTREE_INSERT_HELPER * helper, bool * clear_midkey)
+{
+  BTREE_NODE_HEADER *header;
+  DB_VALUE *sep_key;
+  int key_cnt, middle, distance, side, slot_id;
+  bool fits;
+
+  header = btree_get_node_header (thread_p, page_ptr);
+  if (header == NULL)
+    {
+      return NULL;
+    }
+  key_cnt = btree_node_number_of_keys (thread_p, page_ptr);
+  middle = key_cnt / 2;
+
+  for (distance = 0; distance < key_cnt; distance++)
+    {
+      for (side = -1; side <= 1; side += 2)
+	{
+	  slot_id = middle + side * distance;
+	  if (slot_id < 2 || slot_id > key_cnt - 2 || (distance == 0 && side == 1))
+	    {
+	      continue;
+	    }
+	  *clear_midkey = false;
+	  sep_key =
+	    btree_find_split_point (thread_p, btid, page_ptr, mid_slot, key, helper, clear_midkey, 0, slot_id, &fits);
+	  if (sep_key == NULL)
+	    {
+	      if (fits)
+		{
+		  return NULL;
+		}
+	      continue;
+	    }
+	  if (!DB_IS_NULL (sep_key) && btree_leaf_sep_key_can_be_fence (btid, sep_key, header->max_key_len))
+	    {
+	      return sep_key;
+	    }
+	  btree_clear_key_value (clear_midkey, sep_key);
+	  db_private_free_and_init (thread_p, sep_key);
+	}
+    }
+
+  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
+  return NULL;
+}
+
+/*
  * btree_find_split_point () -
  *   return: the key or key separator (prefix) to be moved to the
  *           parent page, or NULL_KEY. The length of the returned
@@ -17417,6 +17731,12 @@ btree_get_prefix_separator (const DB_VALUE * key1, const DB_VALUE * key2, DB_VAL
  *   key(in): Key to be inserted to the index (or modified).
  *   helper(in): B-tree insert helper.
  *   clear_midkey(in):
+ *   restore_prefix_bytes(in): Bytes of the common prefix put back on every record of a compressed leaf that is split
+ *                             without a fence key. 0 to split the records as they are.
+ *   forced_mid_slot(in): Split point given by the caller (leaf only), checked against the size rules with new fences.
+ *                        -1 to find the split point by size.
+ *   fits(out): False if the records do not fit the halves, which only restore_prefix_bytes or forced_mid_slot can
+ *              cause. NULL is then returned without an error. May be NULL when neither is given.
  *
  * Note: Finds the split point of the given page by considering the
  * length of the existing records and the length of the key.
@@ -17437,7 +17757,8 @@ btree_get_prefix_separator (const DB_VALUE * key1, const DB_VALUE * key2, DB_VAL
  */
 static DB_VALUE *
 btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr, int *mid_slot, DB_VALUE * key,
-			BTREE_INSERT_HELPER * helper, bool * clear_midkey)
+			BTREE_INSERT_HELPER * helper, bool * clear_midkey, int restore_prefix_bytes,
+			int forced_mid_slot, bool * fits)
 {
   RECDES rec;
   BTREE_NODE_HEADER *header = NULL;
@@ -17445,7 +17766,7 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
   INT16 slot_id = NULL_SLOTID;
   int new_ent_size = 0, new_fence_size = 0;
   int key_cnt = 0, key_len = 0, max_key_len = 0, offset = 0;
-  INT16 tot_rec = 0;
+  int tot_rec = 0;
   int i = 0, mid_size = 0;
   bool m_clear_key = false, n_clear_key = false;
   DB_VALUE *mid_key = NULL, *next_key = NULL, *prefix_key = NULL, *tmp_key;
@@ -17462,6 +17783,12 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
   int right_max_size = 0;
   int record_size = 0;
   int do_increment = 1;
+
+  assert (fits != NULL || (restore_prefix_bytes == 0 && forced_mid_slot < 0));
+  if (fits != NULL)
+    {
+      *fits = true;
+    }
 
   key_cnt = btree_node_number_of_keys (thread_p, page_ptr);
   if (key_cnt <= 0)
@@ -17551,7 +17878,7 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
       /* TODO: Fences currently optimize only midxkey key types. Save storage by not using fence keys when they are not
        * required. */
       max_key_len = MAX (key_len, header->max_key_len);
-      new_fence_size = LEAF_FENCE_MAX_SIZE (max_key_len) + SPAGE_SLOT_SIZE;
+      new_fence_size = (restore_prefix_bytes > 0) ? 0 : LEAF_FENCE_MAX_SIZE (max_key_len) + SPAGE_SLOT_SIZE;
 
       /* Adjust maximum size for both leaves. */
       left_max_size -= new_fence_size;
@@ -17579,7 +17906,12 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
   /* First find out the size of the data on the page, don't count the header record or fences. */
   for (i = start_with, tot_rec = 0; i <= stop_at; i++)
     {
-      tot_rec += spage_get_space_for_record (thread_p, page_ptr, i);
+      record_size = btree_split_record_space (thread_p, btid, page_ptr, i, restore_prefix_bytes);
+      if (record_size < 0)
+	{
+	  goto error;
+	}
+      tot_rec += record_size;
     }
   tot_rec += new_ent_size;
 
@@ -17589,8 +17921,43 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
   /* Split records and new entity considering mid_size, left_max_size, and right_max_size. Since we work with left
    * node, translate right_max_size into left_min_size by subtracting from total records size. */
   left_min_size = tot_rec - right_max_size;
+  if (restore_prefix_bytes > 0 && left_min_size >= left_max_size)
+    {
+      /* The restored records do not fit two pages: the caller splits with a fence instead. */
+      *fits = false;
+      goto error;
+    }
   /* Safe guard. */
   assert (left_min_size < left_max_size);
+
+  if (forced_mid_slot >= 0)
+    {
+      /* Both halves get a new fence. The new key stays on one side, never between the halves. */
+      int half_max_size = BTREE_NODE_MAX_SPLIT_SIZE (thread_p, page_ptr) - new_fence_size;
+
+      assert (node_type == BTREE_LEAF_NODE && restore_prefix_bytes == 0);
+      if (forced_mid_slot < start_with || forced_mid_slot >= stop_at || (!found && slot_id == forced_mid_slot + 1))
+	{
+	  *fits = false;
+	  goto error;
+	}
+      is_key_added_to_left = (slot_id <= forced_mid_slot);
+      for (i = start_with, left_size = 0; i <= forced_mid_slot; i++)
+	{
+	  left_size += spage_get_space_for_record (thread_p, page_ptr, i);
+	}
+      if (is_key_added_to_left)
+	{
+	  left_size += new_ent_size;
+	}
+      if (left_fence_size + left_size > half_max_size || right_fence_size + tot_rec - left_size > half_max_size)
+	{
+	  *fits = false;
+	  goto error;
+	}
+      *mid_slot = forced_mid_slot;
+      goto split_point_found;
+    }
 
   /* Find the last slot ID belonging to left node (and save it in the mid_slot pointer). */
   for (i = start_with, left_size = 0; true; i = i + do_increment)
@@ -17609,7 +17976,11 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
 	  if (found)
 	    {
 	      /* Consider current record with new data. */
-	      record_size = spage_get_space_for_record (thread_p, page_ptr, i);
+	      record_size = btree_split_record_space (thread_p, btid, page_ptr, i, restore_prefix_bytes);
+	      if (record_size < 0)
+		{
+		  goto error;
+		}
 	      record_size += new_ent_size;
 	    }
 	  else
@@ -17622,7 +17993,11 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
 	}
       else
 	{
-	  record_size = spage_get_space_for_record (thread_p, page_ptr, i);
+	  record_size = btree_split_record_space (thread_p, btid, page_ptr, i, restore_prefix_bytes);
+	  if (record_size < 0)
+	    {
+	      goto error;
+	    }
 	}
       if (left_size < left_min_size)
 	{
@@ -17636,10 +18011,7 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
 	{
 	  /* We reached the desired size, or the maximum size allowed for left node. Stop one record before this. */
 	  *mid_slot = i - 1;
-#if !defined (NDEBUG)
-	  /* Update left_size for debug checks. */
 	  left_size -= record_size;
-#endif /* !NDEBUG */
 	  break;
 	}
       if (i == stop_at)
@@ -17656,19 +18028,58 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
       /* There are no records in the left node. Adjust mid_slot. */
       (*mid_slot)++;
 
-#if !defined (NDEBUG)
-      /* Update left_size for debug checks. */
-      left_size += spage_get_space_for_record (thread_p, page_ptr, *mid_slot);
-#endif /* !NDEBUG */
+      record_size = btree_split_record_space (thread_p, btid, page_ptr, *mid_slot, restore_prefix_bytes);
+      if (record_size < 0)
+	{
+	  goto error;
+	}
+      left_size += record_size + ((found && *mid_slot == slot_id) ? new_ent_size : 0);
     }
   if (*mid_slot == stop_at && (node_type == BTREE_NON_LEAF_NODE || is_key_added_to_left || found))
     {
       /* There are no records in the right leaf. Adjust mid_slot. */
+      record_size = btree_split_record_space (thread_p, btid, page_ptr, *mid_slot, restore_prefix_bytes);
+      if (record_size < 0)
+	{
+	  goto error;
+	}
+      left_size -= record_size + ((found && *mid_slot == slot_id) ? new_ent_size : 0);
       (*mid_slot)--;
-#if !defined (NDEBUG)
-      /* Update left_size for debug checks. */
-      left_size -= spage_get_space_for_record (thread_p, page_ptr, *mid_slot);
-#endif /* !NDEBUG */
+    }
+
+  if (restore_prefix_bytes > 0)
+    {
+      /* The loop leaves the new key out of left_size when that key is the one that reaches the limit, though it still
+       * goes to the left half as the last key. Count the left half again. */
+      bool is_new_key_last_of_left = !found && is_key_added_to_left && slot_id == *mid_slot + 1;
+
+      for (i = start_with, left_size = 0; i <= *mid_slot; i++)
+	{
+	  record_size = btree_split_record_space (thread_p, btid, page_ptr, i, restore_prefix_bytes);
+	  if (record_size < 0)
+	    {
+	      goto error;
+	    }
+	  left_size += record_size;
+	}
+      if (is_new_key_last_of_left && left_size + new_ent_size > left_max_size && *mid_slot > start_with)
+	{
+	  /* Start the right half at the record before the new key. */
+	  left_size -= record_size;
+	  (*mid_slot)--;
+	  is_key_added_to_left = false;
+	}
+      else if (is_new_key_last_of_left || slot_id <= *mid_slot)
+	{
+	  left_size += new_ent_size;
+	}
+    }
+
+  if (restore_prefix_bytes > 0 && (left_size > left_max_size || tot_rec - left_size > right_max_size))
+    {
+      /* No split by size leaves both halves of restored records within a page. */
+      *fits = false;
+      goto error;
     }
 
   /* Safe guard: Rule #2. */
@@ -17685,6 +18096,7 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
   /* Right node will have at least one non-fence record. */
   assert (*mid_slot < stop_at || (*mid_slot == stop_at && node_type == BTREE_LEAF_NODE && !is_key_added_to_left));
 
+split_point_found:
   /* TODO: Optimize memory usage. We don't need to allocated/deallocate all DB_VALUE types and their content in all
    * cases. */
   mid_key = (DB_VALUE *) db_private_alloc (thread_p, sizeof (DB_VALUE));
@@ -17753,8 +18165,10 @@ btree_find_split_point (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_
 
   btree_init_temp_key_value (&n_clear_key, next_key);
 
-  if (*mid_slot == key_cnt && slot_id == (key_cnt + 1))
+  if (*mid_slot == stop_at && slot_id == (stop_at + 1))
     {
+      /* The new key is the only record of the right leaf. The next slot, if any, is the upper fence, and a separator
+       * made from it would leave the right leaf empty between two equal fences. */
       assert (node_type == BTREE_LEAF_NODE);
 
       n_clear_key = true;
@@ -18209,11 +18623,17 @@ btree_recompress_record (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * 
   db_make_null (&recompress_key);
   if (old_prefix > 0)
     {
-      pr_midxkey_add_prefix (&recompress_key, fence_key, &key, old_prefix);
+      error_code = pr_midxkey_add_prefix (&recompress_key, fence_key, &key, old_prefix);
     }
   else
     {
-      pr_clone_value (&key, &recompress_key);
+      error_code = pr_clone_value (&key, &recompress_key);
+    }
+  if (error_code != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+      btree_clear_key_value (&clear_key, &key);
+      return error_code;
     }
 
   /* Compress. */
@@ -18244,6 +18664,37 @@ btree_recompress_record (THREAD_ENTRY * thread_p, BTID_INT * btid_int, RECDES * 
   return NO_ERROR;
 }
 
+/*
+ * btree_split_restore_record () - Copy a record of a compressed leaf with its prefix put back.
+ *
+ * return		  : Error code.
+ * peek_rec (in)	  : Record of the compressed leaf.
+ * rec (out)		  : Copy of the record. Fences and overflow keys are copied as they are.
+ * lower_fence_key (in)	  : Lower fence key of the leaf.
+ * prefix (in)		  : Common prefix (columns) of the leaf.
+ */
+static int
+btree_split_restore_record (THREAD_ENTRY * thread_p, BTID_INT * btid, RECDES * peek_rec, RECDES * rec,
+			    DB_VALUE * lower_fence_key, int prefix)
+{
+  int error;
+
+  memcpy (rec->data, peek_rec->data, peek_rec->length);
+  rec->length = peek_rec->length;
+  rec->type = peek_rec->type;
+  if (btree_leaf_is_flaged (rec, BTREE_LEAF_RECORD_FENCE))
+    {
+      return NO_ERROR;
+    }
+
+  error = btree_recompress_record (thread_p, btid, rec, lower_fence_key, prefix, 0);
+  if (error != NO_ERROR)
+    {
+      ASSERT_ERROR ();
+    }
+  return error;
+}
+
 static int
 btree_compress_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr)
 {
@@ -18263,13 +18714,21 @@ btree_compress_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr
   key_cnt = btree_node_number_of_keys (thread_p, page_ptr);
 
   diff_column = btree_node_calculate_common_prefix (thread_p, btid, page_ptr);
-  if (diff_column == 0)
-    {
-      return 0;
-    }
-  else if (diff_column < 0)
+  if (diff_column < 0)
     {
       return diff_column;
+    }
+
+  header = btree_get_node_header (thread_p, page_ptr);
+  if (header == NULL)
+    {
+      assert_release (false);
+      return ER_FAILED;
+    }
+  if (diff_column <= header->common_prefix)
+    {
+      /* The records are without these columns already. */
+      return NO_ERROR;
     }
 
   btree_init_temp_key_value (&clear_key, &key);
@@ -18320,13 +18779,6 @@ btree_compress_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR page_ptr
 
       spage_update (thread_p, page_ptr, i, &rec);
       btree_clear_key_value (&clear_key, &key);
-    }
-
-  header = btree_get_node_header (thread_p, page_ptr);
-  if (header == NULL)
-    {
-      assert_release (false);
-      return ER_FAILED;
     }
 
   header->common_prefix = diff_column;
@@ -18391,6 +18843,9 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
   int leftsize, rightsize;
   VPID right_next_vpid;
   int right_max_key_len;
+  int q_prefix = 0;
+  DB_VALUE q_lower_fence_key;
+  bool clear_q_lower_fence_key = false;
 
   /* for recovery purposes */
   char *p_redo_data;
@@ -18411,6 +18866,7 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
   /* initialize child page identifier */
   VPID_SET_NULL (child_vpid);
   sep_key = NULL;
+  btree_init_temp_key_value (&clear_q_lower_fence_key, &q_lower_fence_key);
 
   /* Assert expected arguments. */
   assert (P != NULL);
@@ -18467,7 +18923,7 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
       goto exit_on_error;
     }
 
-  sep_key = btree_find_split_point (thread_p, btid, Q, &leftcnt, key, helper, &clear_sep_key);
+  sep_key = btree_find_split_point (thread_p, btid, Q, &leftcnt, key, helper, &clear_sep_key, 0, -1, NULL);
   if (sep_key == NULL || DB_IS_NULL (sep_key))
     {
       er_log_debug (ARG_FILE_LINE, "btree_split_node: Null middle key after split. Operation Ignored.\n");
@@ -18476,37 +18932,79 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
     }
   assert (leftcnt <= key_cnt && leftcnt >= 0);
 
-  /* make fence record */
+  /* do not insert fence key if sep_key is overflow key */
   if (node_type == BTREE_LEAF_NODE)
     {
-      const PR_TYPE *pr_type = btid->key_type->type;
-      sep_key_len = pr_type->get_index_size_of_value (sep_key);
-
-      if (sep_key_len < BTREE_MAX_KEYLEN_INPAGE && sep_key_len <= qheader->max_key_len)
-	{
-	  ret =
-	    btree_write_record (thread_p, btid, NULL, sep_key, BTREE_LEAF_NODE, BTREE_NORMAL_KEY, sep_key_len,
-				&btid->topclass_oid, &dummy_oid, NULL, &rec);
-	  if (ret != NO_ERROR)
-	    {
-	      ASSERT_ERROR ();
-	      goto exit_on_error;
-	    }
-
-	  btree_leaf_set_flag (&rec, BTREE_LEAF_RECORD_FENCE);
-
-	  flag_fence_insert = true;
-	}
-      else
-	{
-	  /* do not insert fence key if sep_key is overflow key */
-	  flag_fence_insert = false;
-	}
+      flag_fence_insert = (prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY)
+			   && btree_leaf_sep_key_can_be_fence (btid, sep_key, qheader->max_key_len));
     }
 
-  if (prm_get_bool_value (PRM_ID_USE_BTREE_FENCE_KEY) == false)
+  /* Without a new fence neither half of a compressed leaf has both fences, so both halves are left uncompressed. The
+   * split point is found again with the prefix put back on every record. */
+  if (node_type == BTREE_LEAF_NODE && flag_fence_insert == false)
     {
-      flag_fence_insert = false;
+      q_prefix = btree_node_get_common_prefix (thread_p, btid, Q);
+    }
+  if (q_prefix > 0)
+    {
+      int prefix_bytes, offset;
+      LEAF_REC leaf_pnt;
+      bool fits;
+
+      prefix_bytes = btree_leaf_prefix_bytes (thread_p, btid, Q, q_prefix, NULL);
+      if (prefix_bytes < 0 || spage_get_record (thread_p, Q, 1, &peek_rec, PEEK) != S_SUCCESS)
+	{
+	  ASSERT_ERROR_AND_SET (ret);
+	  goto exit_on_error;
+	}
+      ret =
+	btree_read_record_without_decompression (thread_p, btid, &peek_rec, &q_lower_fence_key, &leaf_pnt,
+						 BTREE_LEAF_NODE, &clear_q_lower_fence_key, &offset, COPY_KEY_VALUE);
+      if (ret != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit_on_error;
+	}
+
+      btree_clear_key_value (&clear_sep_key, sep_key);
+      db_private_free_and_init (thread_p, sep_key);
+      sep_key =
+	btree_find_split_point (thread_p, btid, Q, &leftcnt, key, helper, &clear_sep_key, prefix_bytes, -1, &fits);
+      if (sep_key == NULL && !fits)
+	{
+	  /* The restored records do not fit two pages: the leaf grew past the cap before it had an overflow key,
+	   * or by a binary without the cap. Split it with a fence at another point, even with fences turned off.
+	   * The insert fails only if no point has a separator that can be a fence. */
+	  sep_key = btree_find_fence_split_point (thread_p, btid, Q, &leftcnt, key, helper, &clear_sep_key);
+	  if (sep_key == NULL)
+	    {
+	      ASSERT_ERROR_AND_SET (ret);
+	      goto exit_on_error;
+	    }
+	  flag_fence_insert = true;
+	  q_prefix = 0;
+	}
+      else if (sep_key == NULL || DB_IS_NULL (sep_key))
+	{
+	  ASSERT_ERROR_AND_SET (ret);
+	  goto exit_on_error;
+	}
+      assert (leftcnt <= key_cnt && leftcnt >= 0);
+    }
+
+  /* make fence record */
+  if (flag_fence_insert)
+    {
+      sep_key_len = btid->key_type->type->get_index_size_of_value (sep_key);
+      ret =
+	btree_write_record (thread_p, btid, NULL, sep_key, BTREE_LEAF_NODE, BTREE_NORMAL_KEY, sep_key_len,
+			    &btid->topclass_oid, &dummy_oid, NULL, &rec);
+      if (ret != NO_ERROR)
+	{
+	  ASSERT_ERROR ();
+	  goto exit_on_error;
+	}
+      btree_leaf_set_flag (&rec, BTREE_LEAF_RECORD_FENCE);
     }
 
   rightcnt = key_cnt - leftcnt;
@@ -18569,7 +19067,8 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
     }
 
   rheader->split_info = qheader->split_info;
-  rheader->common_prefix = 0;
+  /* Records moved as they are stay without the prefix of Q. */
+  rheader->common_prefix = (q_prefix > 0) ? 0 : qheader->common_prefix;
 
   FI_TEST (thread_p, FI_TEST_BTREE_MANAGER_RANDOM_EXIT, 0);
 
@@ -18618,6 +19117,15 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	  ret = ER_FAILED;
 	  goto exit_on_error;
 	}
+      if (q_prefix > 0)
+	{
+	  ret = btree_split_restore_record (thread_p, btid, &peek_rec, &rec, &q_lower_fence_key, q_prefix);
+	  if (ret != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+	  peek_rec = rec;
+	}
 
       assert (j > 0);
       if (spage_insert_at (thread_p, R, j, &peek_rec) != SP_SUCCESS)
@@ -18660,6 +19168,32 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
 	  fprintf (stdout, "\n");
 	}
 #endif
+    }
+
+  if (q_prefix > 0)
+    {
+      /* Put the prefix back on the records kept in Q. Slot 1 is the lower fence. */
+      for (i = 2; i <= leftcnt; i++)
+	{
+	  if (spage_get_record (thread_p, Q, i, &peek_rec, PEEK) != S_SUCCESS)
+	    {
+	      assert_release (false);
+	      ret = ER_FAILED;
+	      goto exit_on_error;
+	    }
+	  ret = btree_split_restore_record (thread_p, btid, &peek_rec, &rec, &q_lower_fence_key, q_prefix);
+	  if (ret != NO_ERROR)
+	    {
+	      goto exit_on_error;
+	    }
+	  if (spage_update (thread_p, Q, i, &rec) != SP_SUCCESS)
+	    {
+	      assert_release (false);
+	      ret = ER_FAILED;
+	      goto exit_on_error;
+	    }
+	}
+      qheader->common_prefix = 0;
     }
 
   FI_TEST (thread_p, FI_TEST_BTREE_MANAGER_RANDOM_EXIT, 0);
@@ -18803,6 +19337,7 @@ btree_split_node (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
       btree_clear_key_value (&clear_sep_key, sep_key);
       db_private_free_and_init (thread_p, sep_key);
     }
+  btree_clear_key_value (&clear_q_lower_fence_key, &q_lower_fence_key);
 
   pgbuf_set_dirty (thread_p, P, DONT_FREE);
   pgbuf_set_dirty (thread_p, Q, DONT_FREE);
@@ -18849,6 +19384,7 @@ exit_on_error:
       btree_clear_key_value (&clear_sep_key, sep_key);
       db_private_free_and_init (thread_p, sep_key);
     }
+  btree_clear_key_value (&clear_q_lower_fence_key, &q_lower_fence_key);
 
   assert (ret != NO_ERROR);
   return ret;
@@ -19344,7 +19880,7 @@ btree_split_root (THREAD_ENTRY * thread_p, BTID_INT * btid, PAGE_PTR P, PAGE_PTR
    ***   keys after split in pages Q and R, respectively
    ********************************************************************/
 
-  sep_key = btree_find_split_point (thread_p, btid, P, &leftcnt, key, helper, &clear_sep_key);
+  sep_key = btree_find_split_point (thread_p, btid, P, &leftcnt, key, helper, &clear_sep_key, 0, -1, NULL);
   if (sep_key == NULL || DB_IS_NULL (sep_key))
     {
       er_log_debug (ARG_FILE_LINE, "btree_split_root: Null middle key after split. Operation Ignored.\n");
@@ -25938,7 +26474,8 @@ btree_verify_leaf_node (THREAD_ENTRY * thread_p, BTID_INT * btid_int, PAGE_PTR p
   if (common_prefix > 0)
     {
       assert (btree_is_fence_key (page_ptr, 1));
-      assert (common_prefix == btree_node_calculate_common_prefix (thread_p, btid_int, page_ptr));
+      /* A leaf compressed before pr_midxkey_compressible_prefix () keeps a longer prefix. */
+      assert (common_prefix >= btree_node_calculate_common_prefix (thread_p, btid_int, page_ptr));
       if (spage_get_record (thread_p, page_ptr, 1, &rec, PEEK) != S_SUCCESS)
 	{
 	  btree_dump_page (thread_p, stdout, NULL, btid_int, NULL, page_ptr, NULL, 2, 2);
@@ -33810,6 +34347,10 @@ btree_split_node_and_advance (THREAD_ENTRY * thread_p, BTID_INT * btid_int, DB_V
     btree_get_max_new_data_size (thread_p, btid_int, child_page, node_type, max_key_len, insert_helper, false);
 
   need_split = max_new_data_size > spage_get_free_space_without_saving (thread_p, child_page);
+  if (!need_split && is_child_leaf)
+    {
+      need_split = btree_leaf_restored_size_exceeds_cap (thread_p, btid_int, child_page, max_new_data_size);
+    }
 
   /* If split is needed, we first need to make sure current node is latched exclusively. A new entry must be added.
    * Promoting latch from read to write may be required if the node is not already latched exclusively. Node is not
@@ -34461,14 +35002,24 @@ btree_key_insert_does_leaf_need_split (THREAD_ENTRY * thread_p, BTID_INT * btid_
   if (search_key->result == BTREE_KEY_FOUND)
     {
       /* Does a new object fit the page? */
-      return (BTREE_OBJECT_MAX_SIZE > spage_get_free_space_without_saving (thread_p, leaf_page));
+      max_new_data_size = BTREE_OBJECT_MAX_SIZE;
+      if (max_new_data_size > spage_get_free_space_without_saving (thread_p, leaf_page))
+	{
+	  return true;
+	}
     }
   else
     {
       /* Does a new key fit the page? */
       max_new_data_size = BTREE_NEW_ENTRY_MAX_SIZE (insert_helper->key_len_in_page, BTREE_LEAF_NODE);
-      return (max_new_data_size > spage_max_space_for_new_record (thread_p, leaf_page));
+      if (max_new_data_size > spage_max_space_for_new_record (thread_p, leaf_page))
+	{
+	  return true;
+	}
     }
+
+  /* Would a split without a fence key leave a half too large to stay uncompressed? */
+  return btree_leaf_restored_size_exceeds_cap (thread_p, btid_int, leaf_page, max_new_data_size);
 }
 
 /*
@@ -40499,9 +41050,10 @@ btree_key_online_index_IB_insert_list (THREAD_ENTRY * thread_p, BTID_INT * btid_
       bool key_already_in_page = false;
       int new_ent_size = btree_get_max_new_data_size (thread_p, btid_int, *leaf_page, BTREE_LEAF_NODE, key_len,
 						      &helper->insert_helper, key_already_in_page);
-      if (new_ent_size > spage_get_free_space_without_saving (thread_p, *leaf_page))
+      if (new_ent_size > spage_get_free_space_without_saving (thread_p, *leaf_page)
+	  || btree_leaf_restored_size_exceeds_cap (thread_p, btid_int, *leaf_page, new_ent_size))
 	{
-	  /* no more space in page */
+	  /* no more space in page, or the leaf must be split first (btree_split_node_and_advance ()) */
 	  perfmon_inc_stat (thread_p, PSTAT_BT_ONLINE_NUM_RETRY);
 	  break;
 	}
