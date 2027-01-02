@@ -3216,13 +3216,27 @@ qo_sscan_cost (QO_PLAN * planp)
 static bool
 qo_index_has_bit_attr (QO_INDEX_ENTRY * index_entryp)
 {
+  const SM_CLASS_CONSTRAINT *consp = index_entryp->constraints;
   TP_DOMAIN *domain;
-  int col_num = index_entryp->col_num;
+  int n_key_attrs = index_entryp->col_num;
   int j;
 
-  for (j = 0; j < col_num; j++)
+  if (consp->func_index_info != NULL)
     {
-      domain = index_entryp->constraints->attributes[j]->domain;
+      /* attributes[] lists the key columns without the function key, then the function arguments that are not key
+       * columns: check the function result here and only the key columns below
+       */
+      domain = consp->func_index_info->fi_domain;
+      if (TP_DOMAIN_TYPE (domain) == DB_TYPE_BIT || TP_DOMAIN_TYPE (domain) == DB_TYPE_VARBIT)
+	{
+	  return true;
+	}
+      n_key_attrs = consp->func_index_info->attr_index_start;
+    }
+
+  for (j = 0; j < n_key_attrs; j++)
+    {
+      domain = consp->attributes[j]->domain;
       if (TP_DOMAIN_TYPE (domain) == DB_TYPE_BIT || TP_DOMAIN_TYPE (domain) == DB_TYPE_VARBIT)
 	{
 	  return true;
