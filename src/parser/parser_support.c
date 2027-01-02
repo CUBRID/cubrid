@@ -3426,6 +3426,15 @@ pt_has_aggregate (PARSER_CONTEXT * parser, PT_NODE * node)
 	}
 
       /* STEP 3: check tree */
+      if (pt_never_made (parser, node, PT_FUNCTION))
+	{
+	  /* no aggregate function in it */
+	  if (found)
+	    {
+	      PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_HAS_AGG);
+	    }
+	  return found;
+	}
       if (PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_IS_UPD_DEL_QUERY)
 	  || PT_SELECT_INFO_IS_FLAGED (node, PT_SELECT_INFO_IS_MERGE_QUERY))
 	{
@@ -3452,6 +3461,10 @@ pt_has_aggregate (PARSER_CONTEXT * parser, PT_NODE * node)
 	  PT_SELECT_INFO_SET_FLAG (node, PT_SELECT_INFO_HAS_AGG);
 	  return true;
 	}
+    }
+  else if (pt_never_made (parser, node, PT_FUNCTION))
+    {
+      return false;
     }
   else if (node->node_type == PT_MERGE)
     {
@@ -3597,7 +3610,7 @@ pt_has_analytic (PARSER_CONTEXT * parser, PT_NODE * node)
   bool has_analytic_arg1 = false;
   bool has_analytic_arg2 = false;
 
-  if (!node)
+  if (!node || pt_never_made (parser, node, PT_FUNCTION))
     {
       return false;
     }

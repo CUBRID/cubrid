@@ -5727,8 +5727,11 @@ pt_find_aggregate_analytic_in_where (PARSER_CONTEXT * parser, PT_NODE * node)
     case PT_MERGE:
     case PT_INSERT:
       /* walk tree to search */
-      (void) parser_walk_tree (parser, node, pt_find_aggregate_analytic_pre, &find, pt_find_aggregate_analytic_post,
-			       &find);
+      if (!pt_never_made (parser, node, PT_FUNCTION))
+	{
+	  (void) parser_walk_tree (parser, node, pt_find_aggregate_analytic_pre, &find, pt_find_aggregate_analytic_post,
+				   &find);
+	}
       break;
 
     case PT_UPDATE:
@@ -14511,7 +14514,11 @@ pt_bind_remote_dml_subq (PARSER_CONTEXT * parser, PT_NODE * subq, SEMANTIC_CHK_I
   subq = pt_check_where (parser, subq);
   if (subq != NULL && !pt_has_error (parser))
     {
-      subq = parser_walk_tree (parser, subq, pt_mark_union_leaf_nodes, NULL, pt_continue_walk, NULL);
+      if (!pt_never_made (parser, subq, PT_UNION) || !pt_never_made (parser, subq, PT_DIFFERENCE)
+	  || !pt_never_made (parser, subq, PT_INTERSECTION))
+	{
+	  subq = parser_walk_tree (parser, subq, pt_mark_union_leaf_nodes, NULL, pt_continue_walk, NULL);
+	}
     }
   if (subq != NULL && !pt_has_error (parser))
     {
@@ -15605,7 +15612,11 @@ pt_check_with_info (PARSER_CONTEXT * parser, PT_NODE * node, SEMANTIC_CHK_INFO *
 		}
 	    }
 
-	  node = parser_walk_tree (parser, node, pt_mark_union_leaf_nodes, NULL, pt_continue_walk, NULL);
+	  if (!pt_never_made (parser, node, PT_UNION) || !pt_never_made (parser, node, PT_DIFFERENCE)
+	      || !pt_never_made (parser, node, PT_INTERSECTION))
+	    {
+	      node = parser_walk_tree (parser, node, pt_mark_union_leaf_nodes, NULL, pt_continue_walk, NULL);
+	    }
 
 	  if (merge_src_from != NULL && !pt_has_error (parser))
 	    {

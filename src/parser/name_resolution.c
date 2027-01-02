@@ -1750,7 +1750,7 @@ pt_bind_names_post (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *con
 	    PT_NODE *arg_list = node->info.value.data_value.set;
 	    /* roll back error messages for set values. this is a set function reference, which we just realized, since
 	     * the syntax for constant sets and set functions is the same. Convert the node to a set function. */
-	    node->node_type = PT_FUNCTION;
+	    pt_change_node_type (parser, node, PT_FUNCTION);
 	    /* make info set up properly */
 	    memset (&(node->info), 0, sizeof (node->info));
 	    node->info.function.arg_list = arg_list;

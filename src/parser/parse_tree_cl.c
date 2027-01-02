@@ -2805,11 +2805,74 @@ parser_new_node (PARSER_CONTEXT * parser, PT_NODE_TYPE node_type)
   if (node)
     {
       parser_init_node (node, node_type);
+      parser->made_node_types[node_type / 64] |= (UINT64) 1 << (node_type % 64);
       pt_parser_line_col (node);
       node->sql_user_text = g_query_string;
       node->sql_user_text_len = g_query_string_len;
     }
   return node;
+}
+
+/*
+ * pt_change_node_type () - make a node of another type out of a node of a tree
+ *   parser(in):
+ *   node(in/out): its info is left as it is
+ *   node_type(in):
+ */
+void
+pt_change_node_type (PARSER_CONTEXT * parser, PT_NODE * node, PT_NODE_TYPE node_type)
+{
+  parser->made_node_types[node_type / 64] |= (UINT64) 1 << (node_type % 64);
+  node->node_type = node_type;
+}
+
+#if !defined (NDEBUG)
+/*
+ * pt_find_node_type () - parser_walk_tree () function: is there a node of a type?
+ *   arg(in/out): the type; PT_NODE_NONE once found
+ */
+static PT_NODE *
+pt_find_node_type (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  PT_NODE_TYPE *node_type = (PT_NODE_TYPE *) arg;
+
+  if (node->node_type == *node_type)
+    {
+      *node_type = PT_NODE_NONE;
+      *continue_walk = PT_STOP_WALK;
+    }
+  return node;
+}
+#endif /* !NDEBUG */
+
+/*
+ * pt_never_made () - is it known without a walk that a tree has no node of a type?
+ *   return: true when the parser never made one. False says nothing: the node may be in another tree, or freed
+ *   parser(in):
+ *   tree(in): the tree a walk would look in. The query of a view has a parser of its own, and is looked at with the
+ *	       parser of the statement too: nothing is known of a tree another parser made
+ *   node_type(in): a type that a node takes only in parser_new_node () and pt_change_node_type ()
+ */
+bool
+pt_never_made (PARSER_CONTEXT * parser, const PT_NODE * tree, PT_NODE_TYPE node_type)
+{
+  if (tree == NULL)
+    {
+      return true;
+    }
+  if (tree->parser_id != parser->id
+      || (parser->made_node_types[node_type / 64] & ((UINT64) 1 << (node_type % 64))) != 0)
+    {
+      return false;
+    }
+
+#if !defined (NDEBUG)
+  PT_NODE_TYPE looked_for = node_type;
+
+  (void) parser_walk_tree (parser, (PT_NODE *) tree, pt_find_node_type, &looked_for, NULL, NULL);
+  assert (looked_for == node_type);
+#endif /* !NDEBUG */
+  return true;
 }
 
 /*

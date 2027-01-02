@@ -18207,6 +18207,12 @@ do_prepare_subquery (PARSER_CONTEXT * parser, PT_NODE * stmt)
       parser->context.sql_plan_buf = context.context.sql_plan_buf;
       parser->context.sql_plan_alloc_size = context.context.sql_plan_alloc_size;
     }
+  /* and the types of node context made: a mark is never removed, so that a walk that looks for a type is skipped only
+   * when no tree of parser can have a node of it (pt_never_made ()) */
+  for (i = 0; i < (int) DIM (parser->made_node_types); i++)
+    {
+      parser->made_node_types[i] |= context.made_node_types[i];
+    }
 
   /* restore the flag */
   stmt->info.query.is_subquery = save_flag;
