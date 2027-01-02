@@ -46,6 +46,7 @@
 #include "query_planner.h"
 #include "row_snapshot_cl.hpp"
 #include "schema_manager.h"
+#include "semantic_check.h"
 #include "statistics.h"
 #include "system_parameter.h"
 #include "environment_variable.h"
@@ -291,7 +292,22 @@ struct qo_ils_agg_check
   UINTPTR spec_id;
   bool plain;
 };
+
+/* the select list and the ORDER BY of the query, and whether an analytic function seen so far reads rows that a
+ * SORT-LIMIT plan drops (qo_check_sort_limit_analytic_pre ()) */
+typedef struct qo_sort_limit_analytic_check QO_SORT_LIMIT_ANALYTIC_CHECK;
+struct qo_sort_limit_analytic_check
+{
+  PT_NODE *select_list;
+  PT_NODE *order_by;
+  bool needs_all_rows;
+};
 static bool qo_is_iss_index (QO_ENV * env, QO_NODE * nodep, QO_INDEX_ENTRY * index_entry);
+static bool qo_is_window_col_of_order_by (PARSER_CONTEXT * parser, PT_NODE * select_list, PT_NODE * window_col,
+					  PT_NODE * query_col);
+static bool qo_is_analytic_of_preceding_rows (const PT_NODE * func);
+static PT_NODE *qo_check_sort_limit_analytic_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg,
+						  int *continue_walk);
 static void qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * nodep, BITSET * order_nodes, BITSET * dep_nodes);
 static bool qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node);
 static QO_TERM *qo_find_equi_join_term (QO_ENV * env, QO_SEGMENT * seg1, QO_SEGMENT * seg2);
@@ -12212,6 +12228,7 @@ qo_discover_sort_limit_nodes (QO_ENV * env)
   QO_DETACHED_LINK col_link;
   int i, pos_spec, limit_max_count;
   QO_NODE *node;
+  QO_SORT_LIMIT_ANALYTIC_CHECK analytic_check;
   BITSET order_nodes, dep_nodes, expr_segs, tmp_bitset;
   BITSET_ITERATOR bi;
 
@@ -12283,6 +12300,19 @@ qo_discover_sort_limit_nodes (QO_ENV * env)
 
   select_list = pt_get_select_list (QO_ENV_PARSER (env), query);
   assert_release (select_list != NULL);
+
+  /* The select list is evaluated on the rows the SORT-LIMIT plan keeps: ROWNUM and most analytic functions need the
+   * dropped ones too.
+   */
+  analytic_check.select_list = select_list;
+  analytic_check.order_by = orderby;
+  analytic_check.needs_all_rows = false;
+  (void) parser_walk_tree (QO_ENV_PARSER (env), select_list, qo_check_sort_limit_analytic_pre, &analytic_check, NULL,
+			   NULL);
+  if (analytic_check.needs_all_rows || pt_has_inst_num (QO_ENV_PARSER (env), select_list))
+    {
+      goto abandon_stop_limit;
+    }
 
   /* Only consider ORDER BY expression which is evaluable during a scan. This means any expression except analytic and
    * aggregate functions.
@@ -13073,6 +13103,129 @@ qo_check_type_index_covering (QO_INDEX_ENTRY * ent)
 }
 
 /*
+ * qo_is_window_col_of_order_by () - check if a column of a window sorts as a column of the ORDER BY of the query
+ * return : true if both are the same select list item or the same table column
+ * parser (in) : parser context
+ * select_list (in) : select list of the query
+ * window_col (in) : sort spec of a PARTITION BY or ORDER BY of a window
+ * query_col (in) : sort spec of the ORDER BY of the query
+ */
+static bool
+qo_is_window_col_of_order_by (PARSER_CONTEXT * parser, PT_NODE * select_list, PT_NODE * window_col, PT_NODE * query_col)
+{
+  PT_NODE *window_expr, *query_expr;
+  int pos_no;
+
+  /* a window column that is not in the select list has no position */
+  pos_no = window_col->info.sort_spec.pos_descr.pos_no;
+  window_expr = pos_no > 0 ? pt_get_node_from_list (select_list, pos_no - 1) : window_col->info.sort_spec.expr;
+  query_expr = pt_get_node_from_list (select_list, query_col->info.sort_spec.pos_descr.pos_no - 1);
+
+  /* two copies of an expression may differ in value (RAND ()), two copies of a column do not */
+  return (window_expr == query_expr
+	  || (PT_IS_NAME_NODE (window_expr) && pt_compare_sort_spec_expr (parser, window_expr, query_expr)));
+}
+
+/*
+ * qo_is_analytic_of_preceding_rows () - check if an analytic function reads no row that sorts after the current one
+ * return : true if it reads only the current row of the partition and the rows before it
+ * func (in) : analytic function
+ */
+static bool
+qo_is_analytic_of_preceding_rows (const PT_NODE * func)
+{
+  const PT_NODE *offset;
+
+  switch (func->info.function.function_type)
+    {
+    case PT_ROW_NUMBER:
+    case PT_RANK:
+    case PT_DENSE_RANK:
+      return true;
+
+    case PT_FIRST_VALUE:
+      /* IGNORE NULLS can go on to a row which sorts equal to the current one */
+      return !func->info.function.analytic.ignore_nulls;
+
+    case PT_LAG:
+      /* a negative offset reads the rows after the current one */
+      offset = func->info.function.analytic.offset;
+      return (offset->node_type == PT_VALUE && offset->type_enum == PT_TYPE_INTEGER
+	      && offset->info.value.data_value.i >= 0);
+
+    default:
+      return false;
+    }
+}
+
+/*
+ * qo_check_sort_limit_analytic_pre () - check if an analytic function needs rows that a SORT-LIMIT plan drops
+ * return : node
+ * parser (in) : parser context
+ * node (in)   : node of the select list
+ * arg (in/out) : QO_SORT_LIMIT_ANALYTIC_CHECK
+ * continue_walk (in/out) :
+ *
+ * Note: A SORT-LIMIT plan keeps every row which sorts before the last row it keeps. The functions of
+ *  qo_is_analytic_of_preceding_rows () need no dropped row if the ORDER BY of the query sorts a partition as their own
+ *  ORDER BY does.
+ */
+static PT_NODE *
+qo_check_sort_limit_analytic_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *continue_walk)
+{
+  QO_SORT_LIMIT_ANALYTIC_CHECK *check = (QO_SORT_LIMIT_ANALYTIC_CHECK *) arg;
+  PT_NODE *window_col, *query_col, *partition_col;
+
+  if (PT_IS_QUERY_NODE_TYPE (node->node_type))
+    {
+      *continue_walk = PT_LIST_WALK;
+      return node;
+    }
+  if (!PT_IS_ANALYTIC_NODE (node))
+    {
+      return node;
+    }
+
+  window_col = node->info.function.analytic.order_by;
+  if (qo_is_analytic_of_preceding_rows (node) && window_col != NULL)
+    {
+      for (query_col = check->order_by; window_col != NULL && query_col != NULL; query_col = query_col->next)
+	{
+	  if (qo_is_window_col_of_order_by (parser, check->select_list, window_col, query_col)
+	      && window_col->info.sort_spec.asc_or_desc == query_col->info.sort_spec.asc_or_desc
+	      && pt_to_null_ordering (window_col) == pt_to_null_ordering (query_col))
+	    {
+	      window_col = window_col->next;
+	      continue;
+	    }
+
+	  /* a PARTITION BY column has one value in a partition: it does not change the order there */
+	  for (partition_col = node->info.function.analytic.partition_by; partition_col != NULL;
+	       partition_col = partition_col->next)
+	    {
+	      if (qo_is_window_col_of_order_by (parser, check->select_list, partition_col, query_col))
+		{
+		  break;
+		}
+	    }
+	  if (partition_col == NULL)
+	    {
+	      break;
+	    }
+	}
+      if (window_col == NULL)
+	{
+	  return node;
+	}
+    }
+
+  check->needs_all_rows = true;
+  *continue_walk = PT_STOP_WALK;
+
+  return node;
+}
+
+/*
  * qo_discover_sort_limit_join_nodes () - discover nodes which are joined to
  *					  this node and do not need to be
  *					  taken into consideration when
@@ -13164,6 +13317,9 @@ qo_discover_sort_limit_join_nodes (QO_ENV * env, QO_NODE * node, BITSET * order_
  *     that the of the primary key.
  *  5. pk_node is not joined by an anti join, which drops the fk_node rows
  *     that find a pk_node row.
+ *  6. All columns of the foreign key are NOT NULL. A row with a NULL in any of
+ *     them, joined or not, is not checked against the primary key.
+ *  7. No outer join fills fk_node with NULLs.
  */
 static bool
 qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
@@ -13173,6 +13329,8 @@ qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
   QO_INDEX_ENTRY *pk_idx = NULL, *fk_idx = NULL;
   QO_TERM *term;
   QO_SEGMENT *fk_seg, *pk_seg;
+  BITSET fk_nodes, null_suppliers;
+  bool is_null_supplied;
 
   if (QO_NODE_PT_JOIN_TYPE (pk_node) == PT_JOIN_ANTI)
     {
@@ -13230,6 +13388,26 @@ qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
   if (fk_idx == NULL)
     {
       /* No matching foreign key */
+      return false;
+    }
+
+  for (i = 0; fk_idx->constraints->attributes[i] != NULL; i++)
+    {
+      if (!(fk_idx->constraints->attributes[i]->flags & SM_ATTFLAG_NON_NULL))
+	{
+	  return false;
+	}
+    }
+
+  bitset_init (&fk_nodes, env);
+  bitset_init (&null_suppliers, env);
+  bitset_add (&fk_nodes, QO_NODE_IDX (fk_node));
+  qo_get_null_suppliers_of_nodes (env, NULL, &fk_nodes, &null_suppliers);
+  is_null_supplied = !bitset_is_empty (&null_suppliers);
+  bitset_delset (&fk_nodes);
+  bitset_delset (&null_suppliers);
+  if (is_null_supplied)
+    {
       return false;
     }
 
@@ -13339,12 +13517,6 @@ qo_is_pk_fk_full_join (QO_ENV * env, QO_NODE * fk_node, QO_NODE * pk_node)
 	{
 	  pk_seg = QO_TERM_INDEX_SEG (term, 0);
 	  fk_seg = QO_TERM_INDEX_SEG (term, 1);
-	}
-
-      /* fk must have the NOT_NULL constraint */
-      if (!QO_SEG_IS_NOT_NULL (fk_seg))
-	{
-	  return false;
 	}
 
       /* make sure pk_seg and fk_seg reference the same position in the two indexes */
