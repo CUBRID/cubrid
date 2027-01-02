@@ -23,7 +23,9 @@
 #define _COMPRESSOR_HPP_
 
 #if !defined (WINDOWS)
-/* LZ4_compress_fast_extState_fastReset (), which the static library has and the DLL of Windows does not export */
+/* LZ4_compress_fast_extState_fastReset (), which the static library has and the DLL of Windows does not export.
+ * lz4.h declares it also when another file included lz4.h before this one: that part of the header has an include
+ * guard of its own. */
 #define LZ4_STATIC_LINKING_ONLY
 #endif
 #include "lz4.h"
@@ -72,7 +74,8 @@ namespace cubcompress
 	context.reset (LZ4_createStream ());
 	if (!context)
 	  {
-	    er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, "failed to create LZ4 stream context");
+	    er_set_with_reason (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR,
+				" Failed to create LZ4 stream context.", 0);
 	  }
       }
     return context.get ();
@@ -87,6 +90,7 @@ namespace cubcompress
   {
     LZ4_stream_t *ctx;
     int compressed_size;
+    const char *error_message;
 
     ctx = lz4_stream ();
     if (!ctx)
@@ -99,16 +103,18 @@ namespace cubcompress
     LZ4_resetStream_fast (ctx);
 
     compressed_size = LZ4_compress_fast_extState (ctx, src, dst, src_size, dst_capacity, accel);
+    error_message = " Failed to compress with LZ4_compress_fast_extState.";
 #else
     /* LZ4_compress_fast_extState () clears the whole state (16 KB) on every call, which costs more than compressing
      * a small block such as a log record. This one keeps the hash table while the entries of the earlier blocks
      * cannot be taken for those of this block, and clears it otherwise. The compressed bytes are the same. */
     compressed_size = LZ4_compress_fast_extState_fastReset (ctx, src, dst, src_size, dst_capacity, accel);
+    error_message = " Failed to compress with LZ4_compress_fast_extState_fastReset.";
 #endif
     if (compressed_size <= 0)
       {
 	/* failed to compress */
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, "failed to compress with LZ4_compress_fast_extState");
+	er_set_with_reason (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, error_message, 0);
       }
     return compressed_size;
   }
@@ -121,7 +127,8 @@ namespace cubcompress
     if (decompressed_size < 0)
       {
 	/* failed to decompress */
-	er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 1, "failed to decompress with LZ4_decompress_safe");
+	er_set_with_reason (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR,
+			    " Failed to decompress with LZ4_decompress_safe.", 0);
       }
     return decompressed_size;
   }
