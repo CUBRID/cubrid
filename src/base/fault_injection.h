@@ -74,10 +74,13 @@ typedef enum
   FI_TEST_FILE_IO_WRITE_PARTS2 = 100102,
   FI_TEST_FILE_IO_BACKUP_READ_TASK_ALLOC_FAIL = 100103,	/* fail the allocation of the last backup read task */
   FI_TEST_FILE_IO_BACKUP_KEYS_FILE_AFTER_HEADER_FAIL = 100104,	/* fail the backup of the keys file after its header */
+  FI_TEST_FILE_IO_DWB_DAEMON_ALLOC_FAIL = 100140,	/* fail the start of the second double write buffer daemon as
+							 * out of memory */
 
   /* PAGE BUFFER (100200 ~ 100299) */
   FI_TEST_PAGE_BUFFER_PAGE_FLUSH_HOLD = 100200,	/* hold the first write of a heap page by the page flush thread, after
 						 * it took the page's oldest unflushed LSA and before it writes */
+  FI_TEST_PAGE_BUFFER_DAEMON_ALLOC_FAIL = 100240,	/* fail the start of the page flush daemon as out of memory */
 
   /* DOUBLE WRITE BUFFER (100300 ~ 100399) */
   FI_TEST_DWB_FLUSH_BLOCK_WRITE_FAIL = 100300,	/* (FI_INSERTED only) the first write of a block to the double write
@@ -100,6 +103,8 @@ typedef enum
   /* BTREE MANAGER */
   FI_TEST_BTREE_MANAGER_RANDOM_EXIT = 300000,
   FI_TEST_BTREE_MANAGER_PAGE_DEALLOC_FAIL = 300001,
+  FI_TEST_BTREE_UNIQUE_STATS_BAD_ALLOC = 300040,	/* throw std::bad_alloc where a statement adds up the unique
+							 * statistics of its scan caches */
   FI_TEST_BTREE_LOAD_ONLINE_INSERT_FAIL = 300004,	/* fail the first key insert of each online index load task */
   FI_TEST_BTREE_LOAD_ONLINE_PROMOTE_HOLD = 300005,	/* (FI_INSERTED only) hold an online index build before it
 							 * promotes its class lock, until another transaction writes

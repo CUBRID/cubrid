@@ -19,6 +19,7 @@
 
 #include "internal_lob_dml_session.hpp"
 
+#include "alloc_error.hpp"
 #include "error_manager.h"
 #include "heap_file.h"
 #include "log_impl.h"
@@ -87,10 +88,18 @@ internal_lob_repl_tracking_capture (THREAD_ENTRY *thread_p, internal_lob_repl_tr
       return stream_session_set_error ("invalid LOB replication tracking state");
     }
 
-  tracking.oids.insert (tracking.oids.end (), thread_p->oos_oids.begin () + tracking.oid_start,
-			thread_p->oos_oids.end ());
-  tracking.lsas.insert (tracking.lsas.end (), tdes->oos_insert_lsa_queue.m_queue.begin () + tracking.lsa_start,
-			tdes->oos_insert_lsa_queue.m_queue.end ());
+  /* the loader calls this too, outside the catches of the session entry points below */
+  int error = cubmem::catch_alloc_error ([&]
+  {
+    tracking.oids.insert (tracking.oids.end (), thread_p->oos_oids.begin () + tracking.oid_start,
+			  thread_p->oos_oids.end ());
+    tracking.lsas.insert (tracking.lsas.end (), tdes->oos_insert_lsa_queue.m_queue.begin () + tracking.lsa_start,
+			  tdes->oos_insert_lsa_queue.m_queue.end ());
+  }, sizeof (LOG_LSA));
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
 
   thread_p->oos_oids.resize (tracking.oid_start);
   tdes->oos_insert_lsa_queue.m_queue.resize (tracking.lsa_start);
@@ -115,11 +124,18 @@ internal_lob_repl_tracking_restore (THREAD_ENTRY *thread_p, internal_lob_repl_tr
       return stream_session_set_error ("missing transaction for LOB adoption");
     }
 
-  for (const LOG_LSA &lsa : tracking.lsas)
+  int error = cubmem::catch_alloc_error ([&]
+  {
+    for (const LOG_LSA &lsa : tracking.lsas)
+      {
+	tdes->oos_insert_lsa_queue.push (lsa);
+      }
+    thread_p->oos_oids.insert (thread_p->oos_oids.end (), tracking.oids.begin (), tracking.oids.end ());
+  }, sizeof (LOG_LSA));
+  if (error != NO_ERROR)
     {
-      tdes->oos_insert_lsa_queue.push (lsa);
+      return error;
     }
-  thread_p->oos_oids.insert (thread_p->oos_oids.end (), tracking.oids.begin (), tracking.oids.end ());
   tracking.lsas.clear ();
   tracking.oids.clear ();
   return NO_ERROR;

@@ -102,7 +102,8 @@ class multi_index_unique_stats
 
     multi_index_unique_stats &operator= (multi_index_unique_stats &&other);
     multi_index_unique_stats &operator= (const multi_index_unique_stats &other) = delete;
-    void operator+= (const multi_index_unique_stats &other);
+    // add the statistics of other; NO_ERROR or ER_OUT_OF_VIRTUAL_MEMORY. after an error only a part may be added
+    int add_stats (const multi_index_unique_stats &other);
     void copy_to (multi_index_unique_stats &dest) const;
 
   private:

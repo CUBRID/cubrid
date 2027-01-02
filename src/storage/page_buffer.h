@@ -553,7 +553,7 @@ extern void pgbuf_mark_new_page_for_lru_bottom (THREAD_ENTRY * thread_p, PAGE_PT
 extern bool pgbuf_is_io_stressful (void);
 
 #if defined (SERVER_MODE)
-extern void pgbuf_daemons_init ();
+extern int pgbuf_daemons_init ();
 extern void pgbuf_daemons_destroy ();
 #endif /* SERVER_MODE */
 
