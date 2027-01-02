@@ -67,6 +67,7 @@
 #include "serial.h"
 #include "server_interface.h"
 #include "pl_sr.h"
+#include "sp_code.hpp"
 #include "xserver_interface.h"
 #include "session.h"
 #include "event_log.h"
@@ -2753,6 +2754,17 @@ boot_restart_server (THREAD_ENTRY * thread_p, bool print_restart, const char *db
   if (error_code != NO_ERROR)
     {
       goto error;
+    }
+
+  /* the _db_stored_procedure_code attribute layout, before any session can call a stored procedure. Skipped in the
+   * same cases as _db_serial above: neither restoring from a backup nor upgradedb calls a stored procedure. */
+  if (!from_backup && !skip_to_check_ct_classes_for_rebuild)
+    {
+      error_code = sp_load_sp_code_attribute_info (thread_p);
+      if (error_code != NO_ERROR)
+	{
+	  goto error;
+	}
     }
 
   error_code = pl_server_wait_for_ready ();
