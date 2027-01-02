@@ -24300,6 +24300,7 @@ do_find_class_by_query (const char *name, char *buf, int buf_size)
   const char *class_name = NULL;
   char qualifier_name[DB_MAX_USER_LENGTH] = { '\0' };
   int error = NO_ERROR;
+  int au_save;
 
   db_make_null (&value);
   query_error.err_lineno = 0;
@@ -24333,6 +24334,9 @@ do_find_class_by_query (const char *name, char *buf, int buf_size)
   assert (QUERY_BUF_SIZE > snprintf (NULL, 0, query, CT_CLASS_NAME, class_name, qualifier_name));
   snprintf (query_buf, QUERY_BUF_SIZE, query, CT_CLASS_NAME, class_name, qualifier_name);
   assert (query_buf[0] != '\0');
+
+  /* the user may be the owner of a view, who cannot read the catalog class */
+  AU_SAVE_AND_DISABLE (au_save);
 
   error = db_compile_and_execute_local (query_buf, &query_result, &query_error);
   if (error < NO_ERROR)
@@ -24385,6 +24389,8 @@ do_find_class_by_query (const char *name, char *buf, int buf_size)
     }
 
 end:
+  AU_RESTORE (au_save);
+
   if (query_result)
     {
       db_query_end (query_result);
