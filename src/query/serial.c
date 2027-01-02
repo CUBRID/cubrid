@@ -1868,7 +1868,7 @@ serial_update_serial_object (THREAD_ENTRY * thread_p, PAGE_PTR pgptr, PGSLOTID s
   scan = heap_attrinfo_transform_to_disk_keep_form (thread_p, attr_info, recdesc, &new_recdesc);
   if (scan != S_SUCCESS)
     {
-      assert (false);
+      ASSERT_ERROR ();
       goto exit_on_error;
     }
 
