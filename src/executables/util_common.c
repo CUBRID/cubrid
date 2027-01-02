@@ -139,6 +139,9 @@ util_print_usage (int utility_index, const char *argv0)
     case ADDVOLDB:
       msg_set = MSGCAT_UTIL_SET_ADDVOLDB;
       break;
+    case DELVOLDB:
+      msg_set = MSGCAT_UTIL_SET_DELVOLDB;
+      break;
     case SPACEDB:
       msg_set = MSGCAT_UTIL_SET_SPACEDB;
       break;

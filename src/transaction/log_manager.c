@@ -1234,6 +1234,7 @@ log_run_deferred_restart_checkpoint (THREAD_ENTRY * thread_p)
 	  LOG_CS_ENTER (thread_p);
 	  log_Restore_mark_until_chkpt = false;
 	  log_Gl.hdr.is_restore_incomplete = 0;
+	  logpb_clear_restore_incomplete_in_header ();
 	  logpb_flush_header (thread_p);
 	  LOG_CS_EXIT (thread_p);
 	}
@@ -2121,6 +2122,7 @@ log_final (THREAD_ENTRY * thread_p)
   if (is_redo_point_moved && log_Restore_mark_until_chkpt)
     {
       log_Gl.hdr.is_restore_incomplete = 0;
+      logpb_clear_restore_incomplete_in_header ();
     }
   log_Restore_mark_until_chkpt = false;
 

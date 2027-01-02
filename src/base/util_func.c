@@ -566,6 +566,7 @@ util_log_write_command (int argc, char *argv[], int util_name_pos)
 	}
       else if ((strcasecmp ("tde", argv[util_name_pos]) == 0)
 	       || (strcasecmp ("killtran", argv[util_name_pos]) == 0)
+	       || (strcasecmp ("delvoldb", argv[util_name_pos]) == 0)
 	       || (strcasecmp ("flashback", argv[util_name_pos]) == 0))
 	{
 	  long_pwd_arg_len = strlen ("--dba-password");

@@ -25,6 +25,7 @@
 #include "log_recovery.h"
 
 #include "boot_sr.h"
+#include "disk_manager.h"
 #include "file_io.h"
 #include "locator_sr.h"
 #include "log_impl.h"
@@ -977,6 +978,9 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
 
   boot_reset_db_parm (thread_p);
 
+  /* volume deletions noted by redo are finished or rolled back according to the final boot_Db_parm */
+  disk_rv_complete_delete_volume (thread_p);
+
   // *INDENT-OFF*
   log_system_tdes::rv_final ();
   // *INDENT-ON*
@@ -1041,6 +1045,7 @@ log_recovery (THREAD_ENTRY * thread_p, int ismedia_crash, time_t * stopat)
       if (chkpt_done || !log_Rcv_is_volume_relocation)
 	{
 	  log_Gl.hdr.is_restore_incomplete = 0;
+	  logpb_clear_restore_incomplete_in_header ();
 	}
     }
   logpb_flush_header (thread_p);
@@ -4622,6 +4627,9 @@ log_recovery_redo (THREAD_ENTRY * thread_p, const LOG_LSA * start_redolsa, const
   log_recovery_2pc_restore_saved_spaces (thread_p);
 
   er_set (ER_NOTIFICATION_SEVERITY, ARG_FILE_LINE, ER_LOG_RECOVERY_PHASE_FINISHING_UP, 1, "REDO");
+
+  /* what runs from here to the end of undo may allocate pages; not in the volumes whose deletion was noted by redo */
+  disk_rv_exclude_pending_delete_volume (thread_p);
 
   /* Abort all atomic system operations that were open when server crashed */
   log_recovery_abort_all_atomic_sysops (thread_p);

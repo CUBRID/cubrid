@@ -223,7 +223,10 @@ typedef enum
 
   RVHF_UNDO_CREATE_AUX_FILES = 152,	/* logical undo: destroy auxiliary files created in the same txn as the heap */
 
-  RV_LAST_LOGID = RVHF_UNDO_CREATE_AUX_FILES,
+  RVDK_DELETE_VOLUME = 153,
+  RVDK_UNLINK_VOLUME = 154,	/* undo only: bring the restored link of the previous volume to disk */
+
+  RV_LAST_LOGID = RVDK_UNLINK_VOLUME,
 
   RV_NOT_DEFINED = 999
 } LOG_RCVINDEX;
@@ -322,6 +325,7 @@ extern void rv_check_rvfuns (void);
    || RCV_IS_BTREE_LOGICAL_LOG (idx) \
    || (idx) == RVBT_MVCC_INCREMENTS_UPD \
    || (idx) == RVPGBUF_FLUSH_PAGE \
+   || (idx) == RVDK_UNLINK_VOLUME \
    || (idx) == RVFL_DESTROY \
    || (idx) == RVFL_ALLOC \
    || (idx) == RVFL_DEALLOC \

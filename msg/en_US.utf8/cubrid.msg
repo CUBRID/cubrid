@@ -1637,7 +1637,9 @@ Check the path of the key file (_keys) and make sure that it includes proper key
 
 1473 Vacuum stopped taking new log blocks at block %1$lld: out of memory. Archive logs pile up until the server restarts. Restart it with the TDE key file (_keys) in place; vacuum then processes those blocks.
 
-1474 Last Error
+1474 Volume %1$d cannot be deleted. Only the last permanent volume, other than volume 0, can be deleted when it has no used sectors.
+
+1475 Last Error
 
 $set 6 MSGCAT_SET_INTERNAL
 1 Error in error subsystem (line %1$d):

@@ -1171,22 +1171,29 @@ restoreslave: 恢复一个从数据库.\n\
   -k, --keys-file-path              还原期间要使用的TDE的密钥文件（_keys）路径\n
 
 $set 54 MSGCAT_UTIL_SET_DELVOLDB
-21 准备删除下面的卷:\n\n
-22 你希望继续吗? (Y/N)
-31 不能删除系统卷或者第一个卷 (Volid : %1$d).\n
-32 找不到卷 (Volid : %1$d).\n
-33 有太多的Volid (Volid的最大值: %1$d).\n
-34 无效的 Volid(%1$s).\n
+21 Enter DBA password: 
+22 Enter the volume id to delete (q: quit): 
+23 Do you wish to delete the volume (volume id: %1$d)? (y/n) 
+31 Volumes that can be deleted:\n\n
+32 volid  purpose            total_pages   free_pages  volume_name\n
+33 %1$5d  %2$-16s  %3$12d %4$12d  %5$s\n
+34 There is no volume that can be deleted. Only the last permanent volume, other than volume 0, can be deleted when it has no used sectors.\n
+35 The volume was not deleted.\n
+36 The volume (volume id: %1$d) has been deleted. The next backup must be a full backup (level 0); a level 1 or 2 backup is refused until then.\n
+37 The volume file %1$s could not be removed. It is no longer part of the database; remove it manually before the database is started again.\n
+41 Invalid volume id (%1$s).\n
+42 Cannot delete the first volume (volume id: %1$d).\n
+43 Cannot find the permanent volume (volume id: %1$d).\n
+44 Cannot delete the volume (volume id: %1$d). Only the last permanent volume (volume id: %2$d) can be deleted.\n
+45 Cannot delete the volume (volume id: %1$d). It has used pages.\n
 60 \
-delvoldb: 删除一个空的数据库卷文件.\n\
-用法: %1$s delvoldb [选项] 数据库名 -i Volid\n\
+delvoldb: Delete an empty volume from the database.\n\
+usage: %1$s delvoldb [OPTION] database-name\n\
 \n\
-可用选项:\n\
-  -c, --clear-cache                清除临时卷中所有的缓存文件\n\
-  -f, --force                      不提示验证直接删除卷\n\
-  -p, --dba-password=PASS          DBA用户密码; 如果未指定会提示\n\
-  -S, --SA-mode                    单机模式执行\n\
-  -C, --CS-mode                    客户端-服务器模式执行\n
+valid options:\n\
+  -S, --SA-mode                    stand-alone mode execution\n\
+  -i, --volid=ID                   id of the volume to delete; prompts for one if not specified\n\
+  -p, --dba-password=PASS          password of the DBA user; will prompt if not specified\n
 
 $set 55 MSGCAT_UTIL_SET_VACUUMDB
 20 Vacuumdb 对于客户端-服务器模式临时不可用\n

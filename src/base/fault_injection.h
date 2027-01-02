@@ -65,6 +65,9 @@ typedef enum
   FI_TEST_DISK_MANAGER_VOLUME_ADD = 100000,
   FI_TEST_DISK_MANAGER_VOLUME_EXPAND = 100001,
   FI_TEST_DISK_MANAGER_VOLHEADER_HOLD = 100002,	/* keep the volume header latched, to make contention observable */
+  FI_TEST_DISK_MANAGER_VOLUME_DELETE_BEFORE_COMMIT = 100003,	/* exit before a volume deletion is decided */
+  FI_TEST_DISK_MANAGER_VOLUME_DELETE_AFTER_COMMIT = 100004,	/* exit after a volume deletion is decided */
+  FI_TEST_DISK_MANAGER_VOLUME_DELETE_BEFORE_UNLINK = 100005,	/* exit after boot_Db_parm changes, before the link */
   FI_TEST_DISK_MANAGER_VOLUME_ADD_EXIT_BEFORE_COMMIT = 100006,	/* exit after boot_Db_parm counts a new permanent volume,
 								 * before the addition commits */
 
