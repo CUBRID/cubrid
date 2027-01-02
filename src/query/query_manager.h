@@ -146,7 +146,8 @@ struct qmgr_query_entry
   struct xasl_unpack_info *xasl_unpack_info;	/* a one-shot (not cached) XASL's unpack info, set while the query runs:
 						 * the stream its parallel workers unpack again (NULL for a cached
 						 * clone) */
-  unsigned int alloc_no;	/* incremented on every retrieval from the free list (qmgr_allocate_query_entry()) */
+  UINT64 alloc_no;		/* the number of the query, unlike query_id never used again (qmgr_allocate_query_entry()). A
+				 * holdable result keeps it in the session */
   rtmem_query_ctx_t *qctx;	/* query-lifetime runtime memory context */
 };
 

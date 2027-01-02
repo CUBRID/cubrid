@@ -3084,7 +3084,7 @@ tran_server_abort (void)
 
   reply = OR_ALIGNED_BUF_START (a_reply);
 
-  /* Queries will be aborted. */
+  /* The server ends every query with the abort, the holdable ones of the session too (xtran_server_abort ()). */
   net_Deferred_end_queries_count = 0;
 
   req_error =

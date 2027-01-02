@@ -124,6 +124,8 @@ namespace cubpl
       void add_session_cursor (cubthread::entry *thread_p, QUERY_ID query_id);
       void remove_session_cursor (cubthread::entry *thread_p, QUERY_ID query_id);
       bool is_session_cursor (QUERY_ID query_id);
+      bool leave_query_to_cursor (QUERY_ID query_id, UINT64 query_no);
+      void return_cursor (cubthread::entry *thread_p, QUERY_ID query_id, PL_STACK_ID sid);
 
       /* stack management */
       // Currently these functions are used for debugging purpose.

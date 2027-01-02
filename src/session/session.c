@@ -129,6 +129,7 @@ struct session_query_entry
   int num_tmp;			/* number of temp files allocated */
   int total_count;		/* total number of file pages allocated for the entire query */
   QUERY_FLAG query_flag;
+  UINT64 alloc_no;		/* the number of the query (QMGR_QUERY_ENTRY) */
 
   SESSION_QUERY_ENTRY *next;
 };
@@ -2935,6 +2936,7 @@ qentry_to_sentry (QMGR_QUERY_ENTRY * qentry_p)
   sqentry_p->num_tmp = qentry_p->num_tmp;
   sqentry_p->total_count = qentry_p->total_count;
   sqentry_p->query_flag = qentry_p->query_flag;
+  sqentry_p->alloc_no = qentry_p->alloc_no;
 
   sqentry_p->next = NULL;
 
@@ -3004,6 +3006,7 @@ sentry_to_qentry (const SESSION_QUERY_ENTRY * sentry_p, QMGR_QUERY_ENTRY * qentr
   qentry_p->total_count = sentry_p->total_count;
   qentry_p->query_status = QUERY_COMPLETED;
   qentry_p->query_flag = sentry_p->query_flag;
+  qentry_p->alloc_no = sentry_p->alloc_no;
   XASL_ID_SET_NULL (&qentry_p->xasl_id);
   qentry_p->xasl_ent = NULL;
   qentry_p->er_msg = NULL;
@@ -3152,6 +3155,73 @@ session_remove_query_entry_all (THREAD_ENTRY * thread_p)
       free_and_init (prev);
     }
   state_p->queries = NULL;
+}
+
+#if defined (SERVER_MODE)
+/*
+ * session_get_client_tran_state () - the session state of the client whose own transaction the thread runs
+ * return : the session state, or NULL for a thread that runs no transaction of the client of its connection
+ * thread_p (in/out) : active thread, looked up when NULL
+ *
+ * Note: Checked here, as session_get_session_state () sets an error for a thread with no session. A loaddb worker has
+ *	 the connection of its session but a transaction of its own, and a daemon has no session.
+ */
+static SESSION_STATE *
+session_get_client_tran_state (THREAD_ENTRY ** thread_p)
+{
+  if (*thread_p == NULL)
+    {
+      *thread_p = thread_get_thread_entry_info ();
+    }
+  if (*thread_p == NULL || (*thread_p)->conn_entry == NULL || (*thread_p)->conn_entry->session_p == NULL
+      || (*thread_p)->conn_entry->get_tran_index () != (*thread_p)->tran_index)
+    {
+      return NULL;
+    }
+
+  return (*thread_p)->conn_entry->session_p;
+}
+#endif /* SERVER_MODE */
+
+/*
+ * session_end_holdable_queries_of_aborted_tran () - end the holdable queries of the session whose client transaction
+ *						     was just aborted
+ * thread_p (in) : active thread
+ *
+ * Note: An abort closes every result of the client, the holdable ones too (db_clear_client_query_result ()), and the
+ *	 client tells nothing about them: it expects the abort to end their queries. The abort ends the queries of the
+ *	 transaction only; those that outlived an earlier commit belong to the session and are ended here.
+ *	 A cursor of a running SP is not the client's: the ones the commit kept are read on after an abort that did not
+ *	 close them (EXECUTE IMMEDIATE 'ROLLBACK', a lock escalation), and end their queries themselves.
+ *	 Only the client's own transaction counts (session_get_client_tran_state ()).
+ */
+void
+session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
+{
+#if defined (SERVER_MODE)
+  SESSION_STATE *state_p = NULL;
+  SESSION_QUERY_ENTRY *sentry_p = NULL, **link_p = NULL;
+
+  state_p = session_get_client_tran_state (&thread_p);
+  if (state_p == NULL)
+    {
+      return;
+    }
+
+  link_p = &state_p->queries;
+  while ((sentry_p = *link_p) != NULL)
+    {
+      if (state_p->pl_session_p != NULL
+	  && state_p->pl_session_p->leave_query_to_cursor (sentry_p->query_id, sentry_p->alloc_no))
+	{
+	  link_p = &sentry_p->next;
+	  continue;
+	}
+      *link_p = sentry_p->next;
+      session_free_sentry_data (thread_p, sentry_p);
+      free_and_init (sentry_p);
+    }
+#endif /* SERVER_MODE */
 }
 
 /*
