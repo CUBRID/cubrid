@@ -64,6 +64,7 @@
 #include "cas_net_buf.h"
 #include "query_replace.h"
 #include "cas_execute.h"
+#include "cas_optimization.h"
 #include "network_interface_cl.h"
 #include "connection_support.hpp"
 #include "broker_process_size.h"
@@ -605,6 +606,10 @@ extern FN_RETURN cas_main_fn_ret;
 static void
 cas_cleanup_session (void)
 {
+  /* a level the query info raised and no execution put back belongs to this client: the saved level must not be put
+   * back for the next client, which starts with the level of its own session */
+  reset_optimization_level_as_saved ();
+
   if (!is_xa_prepared ())
     {
       if (ux_end_tran (CCI_TRAN_ROLLBACK, false, true) < 0)
@@ -865,6 +870,10 @@ conn_retry:
 	  }
 	/* This is a only use in proxy-cas internal message */
 	req_info.client_version = CAS_PROTO_CURRENT_VER;
+
+	/* a level the query info raised and no execution put back belongs to this client: the saved level must not be
+	 * put back for the next client, which starts with the level of its own session */
+	reset_optimization_level_as_saved ();
 
 	if (as_info->cur_statement_pooling)
 	  {

@@ -2473,7 +2473,21 @@ db_compile_statement_local_internal (DB_SESSION * session)
        * compiled here goes through db_execute_and_keep_statement_local (), which makes the plan the prepare left
        * to it */
       parser->flag.may_defer_plan = 1;
-      err = do_prepare_statement (parser, statement);
+      if (parser->flag.is_plan_info_requested)
+	{
+	  /* as the RECOMPILE hint, for this prepare only: a later one of the kept statement may use the cache */
+	  unsigned int save_recompile = statement->flag.recompile;
+
+	  statement->flag.recompile = 1;
+	  err = do_prepare_statement (parser, statement);
+	  statement->flag.recompile = save_recompile;
+	  /* a plan variant would run without its text: the plan is made with the values, and written, instead */
+	  statement->flag.bind_watch_candidate = 0;
+	}
+      else
+	{
+	  err = do_prepare_statement (parser, statement);
+	}
       parser->flag.may_defer_plan = 0;
 #if 0
       if (err == ER_QPROC_INVALID_XASLNODE)
@@ -2819,6 +2833,25 @@ db_session_set_xasl_cache_pinned (DB_SESSION * session, bool is_pinned, bool rec
     }
   session->parser->flag.is_xasl_pinned_reference = is_pinned ? 1 : 0;
   session->parser->flag.recompile_xasl_pinned = recompile ? 1 : 0;
+}
+
+/*
+ * db_session_set_plan_info_requested () - make the compilations of the session write the text of their plans
+ * return : void
+ * session (in) :
+ * is_requested (in) :
+ *
+ * Note: The plan dump (the optimization level) is written while the optimizer makes a plan. A statement whose plan is
+ *	 in the XASL cache would be prepared with no text at all.
+ */
+void
+db_session_set_plan_info_requested (DB_SESSION * session, bool is_requested)
+{
+  if (session == NULL || session->parser == NULL)
+    {
+      return;
+    }
+  session->parser->flag.is_plan_info_requested = is_requested ? 1 : 0;
 }
 
 /*
@@ -3552,6 +3585,7 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
   typed->parser->flag.return_generated_keys = old_parser->flag.return_generated_keys;
   typed->parser->flag.is_xasl_pinned_reference = old_parser->flag.is_xasl_pinned_reference;
   typed->parser->flag.recompile_xasl_pinned = old_parser->flag.recompile_xasl_pinned;
+  typed->parser->flag.is_plan_info_requested = old_parser->flag.is_plan_info_requested;
   typed->parser->flag.is_system_generated_stmt = old_parser->flag.is_system_generated_stmt;
   typed->parser->flag.plan_only_signature = qo_need_skip_execution ();
   typed->column_check = DB_COLUMNS_NEW_COMPILE;
@@ -3577,6 +3611,10 @@ db_compile_signature_text (DB_SESSION * session, int count, DB_VALUE * values,
 	}
     }
   typed->bind_domains_from = bind_domains_from;
+  if (typed->parser->flag.is_plan_info_requested)
+    {
+      db_query_plan_dump_file_clear ();
+    }
   err = db_compile_statement_local (typed);
   typed->bind_domains_from = NULL;
   return err < 0 ? err : NO_ERROR;
@@ -6045,7 +6083,15 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
    * dependency on the optimizer for test cases that do not verify plans at all. Keep the
    * optimization level itself, drop only the dump bits for the span of the replan. */
   qo_get_optimization_param (&save_level, QO_PARAM_LEVEL);
-  qo_set_optimization_param (NULL, QO_PARAM_LEVEL, save_level & 0xFF);
+  if (parser->flag.is_plan_info_requested && PLAN_DUMP_ENABLED (save_level))
+    {
+      /* the driver asked for the plan of the statement: the one made here runs, in place of the one written before */
+      db_query_plan_dump_file_clear ();
+    }
+  else
+    {
+      qo_set_optimization_param (NULL, QO_PARAM_LEVEL, save_level & 0xFF);
+    }
 
   /* the marker compilation queued its plan in parser->plan_trace; that plan is about to
    * be superseded and will never execute, so sending it to the session trace would show
@@ -6077,6 +6123,10 @@ do_replan_statement_internal (PARSER_CONTEXT * parser, PT_NODE * statement, bool
     }
 
   err = do_prepare_statement (parser, statement);
+  if (parser->flag.is_plan_info_requested)
+    {
+      statement->flag.bind_watch_candidate = 0;
+    }
 
   qo_set_optimization_param (NULL, QO_PARAM_LEVEL, save_level);
 

@@ -331,6 +331,8 @@ static int set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in
 static int check_unexecuted_statements (T_SRV_HANDLE * srv_handle, int batch_no, int num_statements);
 static void log_skipped_statements (unsigned int seq_num, const char *func_name, int num_statements);
 static bool has_only_queries (DB_SESSION * session);
+static int prepare_again_for_query_info (T_SRV_HANDLE * srv_handle, char flag, int num_bind, DB_VALUE * value_list);
+static void restore_kept_session (T_SRV_HANDLE * srv_handle);
 static int check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag, bool may_refuse);
 static int compile_and_check_result_columns (T_SRV_HANDLE * srv_handle, DB_SESSION * session, char flag);
 static int compile_original_with_values (T_SRV_HANDLE * srv_handle, int num_bind, DB_VALUE * value_list, int num_skip,
@@ -1547,6 +1549,14 @@ ux_stmt_cache_keep (T_SRV_HANDLE * srv_handle)
   T_QUERY_RESULT *q_result = srv_handle->q_result;
   int i;
 
+  if (stmt_cache_is_on () && srv_handle->kept_session != NULL)
+    {
+      /* the prepared session, not the one an execution asking for the query info compiled for itself */
+      hm_qresult_end (srv_handle, FALSE);
+      restore_kept_session (srv_handle);
+      session = (DB_SESSION *) srv_handle->session;
+    }
+
   /* a schema info handle holds no DB_SESSION */
   if (!stmt_cache_is_on () || srv_handle->schema_type >= 0 || session == NULL || !stmt_cache::has_record (session)
       || srv_handle->is_prepared != TRUE || srv_handle->num_q_result != 1 || q_result == NULL)
@@ -1986,6 +1996,13 @@ prepare_error:
     {
       db_close_session (session);
     }
+
+  if (flag & CCI_PREPARE_QUERY_INFO)
+    {
+      /* no execution of this handle puts back the level the query info raised. Left raised, the saved level of this
+       * client would be put back for the next one */
+      reset_optimization_level_as_saved ();
+    }
   return err_code;
 }
 
@@ -2133,25 +2150,15 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
   DB_QUERY_RESULT *result = NULL;
   DB_SESSION *session;
   T_BROKER_VERSION client_version = req_info->client_version;
-  bool recompile = false;
+  bool reset_level = false;
   bool compiled_with_values = false;
+  bool values_bound = false;
 
   char stmt_type;
 
 
   hm_qresult_end (srv_handle, FALSE);
-
-  if (srv_handle->is_prepared == TRUE && srv_handle->query_info_flag == FALSE && (flag & CCI_EXEC_QUERY_INFO))
-    {
-      /* A statement was already prepared, but an user wants to see a plan for the statement after execution. See the
-       * following Java codes: PreparedStatement ps = con.prepareStatement("..."); ((CUBRIDPreparedStatement)
-       * ps).setQueryInfo(true); ps.executeQuery(); String plan = ((CUBRIDPreparedStatement) ps).getQueryplan(); In
-       * this case, we just recompile the statement at execution time and writes its plan to a temporary plan dump
-       * file. */
-      srv_handle->is_prepared = FALSE;
-      recompile = true;
-      logddl_reset_query_text ();
-    }
+  restore_kept_session (srv_handle);
 
   if (srv_handle->is_prepared == FALSE)
     {
@@ -2193,17 +2200,42 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 	  goto execute_error;
 	}
       note_internal_lob_upload_tokens (srv_handle, value_list, num_bind);
+    }
 
-      /* a query replace fallback compiles the original without the values below, as a PREPARE does, because the
-       * handle keeps that compilation and a compilation made with the values would keep them */
-      if (srv_handle->is_prepared == TRUE || !srv_handle->replace_fallback)
+  if (srv_handle->is_prepared == TRUE && (flag & CCI_EXEC_QUERY_INFO))
+    {
+      /* A statement was already prepared, but an user wants to see a plan for the statement after execution. See the
+       * following Java codes: PreparedStatement ps = con.prepareStatement("..."); ((CUBRIDPreparedStatement)
+       * ps).setQueryInfo(true); ps.executeQuery(); String plan = ((CUBRIDPreparedStatement) ps).getQueryplan(); In
+       * this case, we prepare the statement again at execution time, for this execution only, and write its plan to a
+       * temporary plan dump file.
+       * A handle prepared with the query info is prepared again too, at every such execution: only so the file holds
+       * the plan of this execution, and nothing else. What the prepare or an earlier execution wrote may be the plan of
+       * other values or bind types, or the text of a handle prepared later.
+       * The prepared session of the handle is kept as it is, and the next execution takes it back. */
+      logddl_reset_query_text ();
+      /* the level raised for the plan dump is put back when the execution ends, by an error too */
+      reset_level = true;
+      err_code = prepare_again_for_query_info (srv_handle, flag, num_bind, value_list);
+      session = (DB_SESSION *) srv_handle->session;
+      if (err_code != NO_ERROR)
 	{
-	  err_code = set_host_variables (session, num_bind, value_list);
-	  if (err_code != NO_ERROR)
-	    {
-	      err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
-	      goto execute_error;
-	    }
+	  goto execute_error;
+	}
+      /* the plan only was compiled with the values: binding them again would compile the statement once more for
+       * their bind types (db_push_values ()), without the values, and write that plan instead */
+      values_bound = (flag & CCI_EXEC_ONLY_QUERY_PLAN) && num_bind > 0;
+    }
+
+  /* a query replace fallback compiles the original without the values below, as a PREPARE does, because the handle
+   * keeps that compilation and a compilation made with the values would keep them */
+  if (num_bind > 0 && !values_bound && (srv_handle->is_prepared == TRUE || !srv_handle->replace_fallback))
+    {
+      err_code = set_host_variables (session, num_bind, value_list);
+      if (err_code != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  goto execute_error;
 	}
     }
 
@@ -2230,12 +2262,14 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       if (flag & CCI_EXEC_QUERY_INFO)
 	{
 	  cas_log_query_info_init (srv_handle->id, flag & CCI_EXEC_ONLY_QUERY_PLAN);
+	  reset_level = true;
 	  srv_handle->query_info_flag = TRUE;
+	  db_session_set_plan_info_requested (session, true);
 	}
 
       if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
 	{
-	  db_session_set_xasl_cache_pinned (session, true, recompile);
+	  db_session_set_xasl_cache_pinned (session, true, false);
 	}
 
       stmt_id = db_compile_statement (session);
@@ -2272,6 +2306,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
       if (flag & CCI_EXEC_ONLY_QUERY_PLAN)
 	{
 	  set_optimization_level (514);
+	  reset_level = true;
 	}
 
       stmt_id = srv_handle->q_result->stmt_id;
@@ -2336,6 +2371,7 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
     {
       SQL_LOG2_EXEC_APPEND (as_info->cur_sql_log2, stmt_id, n, cas_log_query_plan_file (srv_handle->id));
       reset_optimization_level_as_saved ();
+      reset_level = false;
     }
   else
     {
@@ -2506,6 +2542,13 @@ ux_execute (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_row,
 execute_error:
   NET_BUF_ERR_SET (net_buf);
 
+  if (reset_level)
+    {
+      /* a level of 514 left behind would skip the execution of the next statements of the connection. Only the level
+       * this execution raised is put back */
+      reset_optimization_level_as_saved ();
+    }
+
   ux_stream_give_up_after_error ();
   keep_internal_lob_uploads_for_retry (srv_handle);
 
@@ -2556,9 +2599,10 @@ ux_execute_all (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max_
 
   srv_handle->query_info_flag = FALSE;
 
-  is_prepared = srv_handle->is_prepared;
-
   hm_qresult_end (srv_handle, FALSE);
+  restore_kept_session (srv_handle);
+
+  is_prepared = srv_handle->is_prepared;
 
   /* The result slots of the previous execution are rebuilt below: the array shrinks to one slot at the first
    * statement and every slot that is not prepared is cleared.  Release their column information first, or it
@@ -3005,6 +3049,7 @@ ux_execute_call (T_SRV_HANDLE * srv_handle, char flag, int max_col_size, int max
   call_info = srv_handle->prepare_call_info;
   srv_handle->query_info_flag = FALSE;
   hm_qresult_end (srv_handle, FALSE);
+  restore_kept_session (srv_handle);
   srv_handle->is_from_current_transaction = true;
   session = (DB_SESSION *) srv_handle->session;
 
@@ -3555,6 +3600,7 @@ ux_execute_array (T_SRV_HANDLE * srv_handle, int argc, void **argv, T_NET_BUF * 
     }
 
   hm_qresult_end (srv_handle, FALSE);
+  restore_kept_session (srv_handle);
   is_prepared = srv_handle->is_prepared;
 
   if (is_prepared == FALSE)
@@ -12850,6 +12896,111 @@ set_host_variables (DB_SESSION * session, int num_bind, DB_VALUE * in_values)
 }
 
 /*
+ * prepare_again_for_query_info () - prepare the statement of a prepared handle again in a new session, as ux_prepare ()
+ *   did, for an execution that asks for the query info: the compilation writes its plan to the plan file of the handle,
+ *   which holds the plan of this execution only. The values are bound after it, as after a PREPARE: a compilation made
+ *   with the values would fold them into the statement (CAST (? AS INT) of '1.5', the columns of CONCAT ('a', ?)).
+ *   The prepared session of the handle is set aside, untouched, and the next execution of the handle takes it back
+ *   (restore_kept_session ()): only this execution runs the plan made for the query info, or makes no plan to run at
+ *   all for the plan only. The handle stays prepared, by a failure too, and the execution compares the result columns
+ *   with those of the PREPARE reply.
+ *   The plan only runs nothing and reads no row: it is compiled with the values, at the level that makes no plan to
+ *   run, as for a handle not prepared. A plan made before the values would not be the plan of the values, and the
+ *   execution has no plan it could make again with them.
+ *   flag(in): of the execution
+ *   num_bind(in), value_list(in): the values of the execution
+ */
+static int
+prepare_again_for_query_info (T_SRV_HANDLE * srv_handle, char flag, int num_bind, DB_VALUE * value_list)
+{
+  DB_SESSION *session;
+  int stmt_id, err_code;
+
+  assert (srv_handle->kept_session == NULL);
+  srv_handle->kept_session = srv_handle->session;
+  srv_handle->session = NULL;
+
+  db_init_lexer_lineno ();
+  session = db_open_buffer (srv_handle->sql_stmt);
+  if (session == NULL)
+    {
+      err_code = ERROR_INFO_SET (db_error_code (), DBMS_ERROR_INDICATOR);
+      restore_kept_session (srv_handle);
+      return err_code;
+    }
+  srv_handle->session = session;
+
+  if (srv_handle->prepare_flag & (CCI_PREPARE_INCLUDE_OID | CCI_PREPARE_UPDATABLE))
+    {
+      db_include_oid (session, DB_ROW_OIDS);
+    }
+  if (srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED)
+    {
+      db_session_set_xasl_cache_pinned (session, true, true);
+    }
+  db_session_set_plan_info_requested (session, true);
+
+  cas_log_query_info_init (srv_handle->id, flag & CCI_EXEC_ONLY_QUERY_PLAN);
+  srv_handle->query_info_flag = TRUE;
+
+  if ((flag & CCI_EXEC_ONLY_QUERY_PLAN) && num_bind > 0)
+    {
+      err_code = set_host_variables (session, num_bind, value_list);
+      if (err_code != NO_ERROR)
+	{
+	  err_code = ERROR_INFO_SET (err_code, DBMS_ERROR_INDICATOR);
+	  restore_kept_session (srv_handle);
+	  return err_code;
+	}
+    }
+
+  stmt_id = db_compile_statement (session);
+  if (session->statements && session->statements[0])
+    {
+      int t_type = (stmt_id < 0) ? session->statements[0]->node_type : db_get_statement_type (session, stmt_id);
+      logddl_check_and_set_query_text (session->statements[0], t_type, session->parser);
+    }
+  if (stmt_id < 0)
+    {
+      /* the prepared session comes back now: the next execution runs it as before */
+      err_code = ERROR_INFO_SET (stmt_id, DBMS_ERROR_INDICATOR);
+      restore_kept_session (srv_handle);
+      return err_code;
+    }
+
+  session->column_check = DB_COLUMNS_NEW_COMPILE;
+  return NO_ERROR;
+}
+
+/*
+ * restore_kept_session () - give back to the handle the prepared session an execution asking for the query info set
+ *   aside, and close the session it compiled for itself. Called when the result of that execution is over.
+ */
+static void
+restore_kept_session (T_SRV_HANDLE * srv_handle)
+{
+  DB_SESSION *kept = (DB_SESSION *) srv_handle->kept_session;
+
+  if (kept == NULL)
+    {
+      return;
+    }
+
+  srv_handle->kept_session = NULL;
+  if (srv_handle->session != NULL)
+    {
+      db_close_session ((DB_SESSION *) srv_handle->session);
+    }
+  srv_handle->session = kept;
+
+  if (!(srv_handle->prepare_flag & CCI_PREPARE_XASL_CACHE_PINNED))
+    {
+      /* the execution that ended the pin did it on the session it compiled */
+      db_session_set_xasl_cache_pinned (kept, false, false);
+    }
+}
+
+/*
  * check_result_columns () - when the execution request compiled the statement again, whether the result columns of the
  *   compilation are the ones the PREPARE reply gave the client. The result stays with the compilation, and a kept one
  *   brings its own back.
@@ -12915,6 +13066,7 @@ compile_original_with_values (T_SRV_HANDLE * srv_handle, int num_bind, DB_VALUE 
       db_session_set_xasl_cache_pinned (session, true, false);
     }
   db_session_set_return_generated_keys (session, (flag & CCI_EXEC_RETURN_GENERATED_KEYS) != 0);
+  db_session_set_plan_info_requested (session, (flag & CCI_EXEC_QUERY_INFO) && srv_handle->query_info_flag == TRUE);
 
   stmt_id = set_host_variables (session, num_bind, value_list);
   if (stmt_id != NO_ERROR)
@@ -13186,6 +13338,9 @@ recompile_statement (T_SRV_HANDLE * srv_handle)
   int err_code = 0;
   int stmt_id = 0;
   DB_SESSION *session = NULL;
+
+  /* the execution that calls this took back a session kept for the query info (restore_kept_session ()) */
+  assert (srv_handle->kept_session == NULL);
 
   db_init_lexer_lineno ();
   session = db_open_buffer (srv_handle->sql_stmt);

@@ -4605,6 +4605,8 @@ struct parser_context
 						 * happen when a jdbc/cci driver retries to prepare/execute a query due to
 						 * CAS_ER_STMT_POOLING. */
     unsigned recompile_xasl_pinned:1;	/* set to 1 when recompile again even the xasl cache entry has been pinned */
+    unsigned is_plan_info_requested:1;	/* set to 1 if the driver asked for the text of the plan. The optimizer writes
+					 * it, so the compilation does not take a plan from the xasl cache */
     unsigned dont_collect_exec_stats:1;
     unsigned return_generated_keys:1;
     unsigned is_system_generated_stmt:1;

@@ -611,6 +611,7 @@ extern "C"
 
 /* query post-processing functions */
   extern int db_query_plan_dump_file (char *filename);
+  extern void db_query_plan_dump_file_clear (void);
   extern FILE *db_query_plan_dump_fp_open ();
   extern void db_query_plan_dump_fp_close ();
   extern FILE *db_query_get_plan_dump_fp ();
@@ -639,6 +640,7 @@ extern "C"
   extern DB_SESSION_ERROR *db_get_next_warning (DB_SESSION_WARNING * errors, int *linenumber, int *columnnumber);
   extern void db_session_set_holdable (DB_SESSION * session, bool holdable);
   extern void db_session_set_xasl_cache_pinned (DB_SESSION * session, bool is_pinned, bool recompile);
+  extern void db_session_set_plan_info_requested (DB_SESSION * session, bool is_requested);
   extern void db_session_set_return_generated_keys (DB_SESSION * session, bool return_generated_keys);
   extern DB_PARAMETER *db_get_parameters (DB_SESSION * session, int statement_id);
   extern DB_PARAMETER *db_parameter_next (DB_PARAMETER * param);

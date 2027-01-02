@@ -121,6 +121,8 @@ struct t_srv_handle
 {
   int id;
   void *session;		/* query : DB_SESSION* schema : schema info table pointer */
+  void *kept_session;		/* query : the prepared DB_SESSION, set aside while session is the one an execution asking
+				 * for the query info compiled for itself; back at the next execution of the handle */
   T_PREPARE_CALL_INFO *prepare_call_info;
   T_QUERY_RESULT *q_result;
   void *cur_result;		/* query : &(q_result[cur_result]) schema info : &(session[cursor_pos]) */

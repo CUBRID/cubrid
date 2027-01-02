@@ -9030,6 +9030,7 @@ static int update_real_class (PARSER_CONTEXT * parser, PT_NODE * statement, bool
 static XASL_NODE *statement_to_update_xasl (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE ** non_null_attrs);
 static int do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
 static int do_append_share_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp, PT_NODE * statement);
+static int do_append_plan_info_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp);
 static int is_server_update_allowed (PARSER_CONTEXT * parser, PT_NODE ** non_null_attrs, int *has_uniques,
 				     int *const server_allowed, const PT_NODE * statement);
 static int delete_object_tuple (DB_OBJECT * obj);
@@ -11271,6 +11272,11 @@ do_prepare_update (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    {
 	      return err;
 	    }
+	  err = do_append_plan_info_key (parser, contextp);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
 	  err =
 	    SHA1Compute ((unsigned char *) contextp->sql_hash_text, (unsigned) strlen (contextp->sql_hash_text),
 			 &contextp->sha1);
@@ -13170,6 +13176,11 @@ do_prepare_delete (PARSER_CONTEXT * parser, PT_NODE * statement, PT_NODE * paren
 	    {
 	      return err;
 	    }
+	  err = do_append_plan_info_key (parser, contextp);
+	  if (err != NO_ERROR)
+	    {
+	      return err;
+	    }
 	  err =
 	    SHA1Compute ((unsigned char *) contextp->sql_hash_text, (unsigned) strlen (contextp->sql_hash_text),
 			 &contextp->sha1);
@@ -13986,6 +13997,11 @@ do_prepare_insert_internal (PARSER_CONTEXT * parser, PT_NODE * statement)
   parser->flag.print_type_ambiguity = 0;
   PT_NODE_PRINT_TO_ALIAS (parser, statement, CUSTOM_PRINT_4_SHA_COMPUTE | PT_PRINT_LOWER);
   contextp->sql_hash_text = (char *) statement->alias_print;
+  error = do_append_plan_info_key (parser, contextp);
+  if (error != NO_ERROR)
+    {
+      return error;
+    }
   error =
     SHA1Compute ((unsigned char *) contextp->sql_hash_text, (unsigned) strlen (contextp->sql_hash_text),
 		 &contextp->sha1);
@@ -17525,6 +17541,40 @@ do_append_bind_variant_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp,
 }
 
 /*
+ * do_append_plan_info_key () - name the plan compiled for a driver that asked for its text: a cache entry of its own
+ * return : error code
+ *
+ * Note: such a request compiles even when the cache has the plan, maybe with other values than the plan in the cache
+ *	 was made for. Under the key of the statement it would replace the plan the other sessions run, and under one key
+ *	 for all requests the plan another session has compiled for its request and is about to run.
+ */
+static int
+do_append_plan_info_key (PARSER_CONTEXT * parser, COMPILE_CONTEXT * contextp)
+{
+  char *text;
+  char key[64];
+
+  if (!parser->flag.is_plan_info_requested || contextp->sql_hash_text == NULL)
+    {
+      return NO_ERROR;
+    }
+
+  /* append to a copy: the hash text may be the statement's alias_print */
+  text = pt_append_string (parser, NULL, contextp->sql_hash_text);
+  snprintf (key, sizeof (key), " /* plan info %d */", tm_Tran_index);
+  text = (text != NULL) ? pt_append_string (parser, text, key) : NULL;
+  if (text == NULL)
+    {
+      int err;
+
+      ASSERT_ERROR_AND_SET (err);
+      return err;
+    }
+  contextp->sql_hash_text = text;
+  return NO_ERROR;
+}
+
+/*
  * do_append_share_key () - CBRD-27351: write the share groups of a query after its hash text, as the bind-value
  *   variant key is: a query sharing a view result and one that does not may print alike, the views expanded and
  *   their constants turned into host variables, and must not use each other's plan. Each group is written as
@@ -17704,6 +17754,11 @@ do_prepare_select (PARSER_CONTEXT * parser, PT_NODE * statement)
       return err;
     }
   err = do_append_share_key (parser, contextp, statement);
+  if (err != NO_ERROR)
+    {
+      return err;
+    }
+  err = do_append_plan_info_key (parser, contextp);
   if (err != NO_ERROR)
     {
       return err;
@@ -21394,6 +21449,11 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
       parser->flag.print_type_ambiguity = 0;
       PT_NODE_PRINT_TO_ALIAS (parser, statement, CUSTOM_PRINT_4_SHA_COMPUTE | PT_PRINT_LOWER);
       contextp->sql_hash_text = (char *) statement->alias_print;
+      err = do_append_plan_info_key (parser, contextp);
+      if (err != NO_ERROR)
+	{
+	  return err;
+	}
       err = SHA1Compute ((unsigned char *) contextp->sql_hash_text, (unsigned) strlen (contextp->sql_hash_text),
 			 &contextp->sha1);
       if (err != NO_ERROR)
@@ -21596,6 +21656,9 @@ do_prepare_merge (PARSER_CONTEXT * parser, PT_NODE * statement)
 	    }
 	  else if (select_statement)
 	    {
+	      /* as for an UPDATE or DELETE (pt_copy_upddel_hints_to_select ()) */
+	      select_statement->flag.recompile = statement->flag.recompile;
+
 	      /* get XASL_ID by calling do_prepare_select() */
 	      err = do_prepare_select (parser, select_statement);
 
