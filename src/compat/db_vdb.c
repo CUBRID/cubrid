@@ -283,29 +283,16 @@ static BIND_WATCH_STATE *
 db_stmt_bind_watch_state (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
   BIND_WATCH_STATE **ws_p = db_stmt_bind_watch_ptr (statement);
-  BIND_WATCH_STATE *ws;
 
   if (ws_p == NULL)
     {
       return NULL;
     }
-  if (*ws_p != NULL)
+  if (*ws_p == NULL)
     {
-      return *ws_p;
+      *ws_p = histogram_bind_watch_state_alloc (parser);
     }
-  ws = (BIND_WATCH_STATE *) parser_alloc (parser, sizeof (BIND_WATCH_STATE));
-  if (ws == NULL)
-    {
-      er_clear ();
-      return NULL;
-    }
-  memset (ws, 0, sizeof (BIND_WATCH_STATE));
-  ws->terms = -1;
-  ws->base_known = false;
-  ws->state = BIND_VARIANT_STATE_WATCH;
-  ws->cur_variant = -1;
-  *ws_p = ws;
-  return ws;
+  return *ws_p;
 }
 
 /*
@@ -508,6 +495,7 @@ db_bind_variant_remember (PT_NODE * statement)
     }
   XASL_ID_COPY (&ws->variant_id[ws->cur_variant], statement->xasl_id);
   ws->id_known[ws->cur_variant] = true;
+  ws->variant_limit_flags[ws->cur_variant] = PT_IS_QUERY (statement) ? statement->info.query.limit_opt_flags : 0;
 }
 
 /*
@@ -547,6 +535,13 @@ db_bind_variant_switch (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
 	  free_and_init (statement->xasl_id);
 	  statement->xasl_id = xasl_id;
 	  ws->cur_variant = variant;
+	  /* the LIMIT marks are of the plan the statement had: a prepare would have set them to this plan's, and its
+	   * lookup would have checked the LIMIT values of this execution against them */
+	  if (PT_IS_QUERY (statement))
+	    {
+	      statement->info.query.limit_opt_flags = ws->variant_limit_flags[variant];
+	    }
+	  statement->flag.limit_opt_unchecked = 0;
 	  return NO_ERROR;
 	}
     }
@@ -618,6 +613,7 @@ db_bind_variant_rebase (PARSER_CONTEXT * parser, PT_NODE * statement, BIND_WATCH
   int err, i;
 
   ws->base_known = false;
+  ws->dir_from_prepare = false;
   ws->state = BIND_VARIANT_STATE_WATCH;
   ws->n_records = 0;
   ws->cur_variant = -1;
@@ -689,8 +685,16 @@ db_bind_variant_choose (PARSER_CONTEXT * parser, PT_NODE * statement)
   if (ws->state == BIND_VARIANT_STATE_DONE)
     {
       /* one plan, or nothing to choose by: the values are not looked at again, not even hashed */
+      if (ws->dir_from_prepare && ws->n_records > 0)
+	{
+	  /* the statement was prepared to the base entry, whose plan is not the one the query settled on:
+	   * every record reaches that one */
+	  ws->dir_from_prepare = false;
+	  return db_bind_variant_switch (parser, statement, ws, ws->records[0].variant, false);
+	}
       return NO_ERROR;
     }
+  ws->dir_from_prepare = false;
 
   value_hash = histogram_bind_value_hash (parser);
   if (histogram_bind_same_values (ws, value_hash) && ws->cur_variant >= 0)
@@ -5899,7 +5903,14 @@ db_reset_cte_xasl_pre (PARSER_CONTEXT * parser, PT_NODE * node, void *arg, int *
 static int
 do_replan_statement_with_bind_peek (PARSER_CONTEXT * parser, PT_NODE * statement)
 {
-  return do_replan_statement_internal (parser, statement, true);
+  int err = do_replan_statement_internal (parser, statement, true);
+
+  if (err == NO_ERROR)
+    {
+      /* the plan of the current variant was replaced, and the new one can have other LIMIT marks */
+      db_bind_variant_remember (statement);
+    }
+  return err;
 }
 
 /*
@@ -6137,14 +6148,7 @@ do_reexecute_prepared_statement_from_kept_tree (DB_SESSION * session, DB_SESSION
 
   {
     PT_NODE *stmt0 = kept->statements[0];
-    /* CBRD-27583: the LIMIT values decide again whether the plan's MRO / SORT-LIMIT choice holds, the check
-     * do_get_prepared_statement_info makes on a plan the PREPARE made */
     bool replan = force_replan;
-
-    if (!replan && PT_IS_QUERY (stmt0))
-      {
-	replan = pt_recompile_for_limit_optimizations (kept->parser, stmt0, stmt0->info.query.limit_opt_flags);
-      }
 
     if (db_bind_variant_mode (stmt0) && stmt0->xasl_id != NULL)
       {
@@ -6176,6 +6180,14 @@ do_reexecute_prepared_statement_from_kept_tree (DB_SESSION * session, DB_SESSION
 	    replan = true;
 	  }
 	stmt0->flag.hv_pred_plan_unpeeked = 0;
+      }
+
+    if (!replan && PT_IS_QUERY (stmt0))
+      {
+	/* CBRD-27583: the LIMIT values decide again whether the plan's MRO / SORT-LIMIT choice holds, the check
+	 * do_get_prepared_statement_info makes on a plan the PREPARE made. The marks are of the plan this execution
+	 * runs, which the values chose above */
+	replan = pt_recompile_for_limit_optimizations (kept->parser, stmt0, stmt0->info.query.limit_opt_flags);
       }
 
     if (replan)

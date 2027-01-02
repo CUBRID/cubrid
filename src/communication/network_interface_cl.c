@@ -7850,6 +7850,51 @@ qfile_get_list_file_page (QUERY_ID query_id, VOLID volid, PAGEID pageid, char *b
 #endif /* !CS_MODE */
 }
 
+#if defined(CS_MODE)
+/*
+ * unpack_bind_directory () - unpack the plan variants of a query from the reply to its prepare. The counterpart is
+ *			      pack_bind_directory ()
+ *   return: the end of what was unpacked, or NULL when a number in it is outside the arrays of dir
+ */
+static char *
+unpack_bind_directory (char *ptr, BIND_VARIANT_DIRECTORY * dir)
+{
+  int found, i, j;
+
+  ptr = or_unpack_int (ptr, &found);
+  dir->found = (found != 0);
+  if (dir->found)
+    {
+      ptr = or_unpack_int (ptr, &dir->state);
+      ptr = or_unpack_int (ptr, &dir->plans);
+      ptr = or_unpack_int (ptr, &dir->n_records);
+      if (dir->n_records < 0 || dir->n_records > BIND_VARIANT_MAX_COMPILES)
+	{
+	  return NULL;
+	}
+      for (i = 0; i < dir->n_records; i++)
+	{
+	  BIND_VARIANT_RECORD *record = &dir->records[i];
+
+	  ptr = or_unpack_int (ptr, &record->variant);
+	  ptr = or_unpack_int (ptr, &record->fp.terms);
+	  if (record->variant < 0 || record->variant >= BIND_VARIANT_MAX_COMPILES
+	      || record->fp.terms < 0 || record->fp.terms > BIND_WATCH_MAX_TERMS)
+	    {
+	      return NULL;
+	    }
+	  for (j = 0; j < record->fp.terms; j++)
+	    {
+	      OR_GET_DOUBLE (ptr, &record->fp.rows[j]);
+	      ptr += OR_DOUBLE_SIZE;
+	    }
+	  OR_UNPACK_XASL_ID (ptr, &dir->variant_id[i]);
+	}
+    }
+  return ptr;
+}
+#endif /* CS_MODE */
+
 /*
  * qmgr_prepare_query - Send a SERVER_QM_PREPARE request to the server
  *
@@ -7876,6 +7921,7 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE + OR_XASL_ID_SIZE) a_reply;
   int get_xasl_header = stream->xasl_header != NULL;
   int get_stmt_info = stream->stmt_info != NULL;
+  int get_bind_dir = stream->bind_dir != NULL;
 
   INIT_XASL_NODE_HEADER (stream->xasl_header);
 
@@ -7893,6 +7939,7 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
   request_size += OR_INT_SIZE;	/* size */
   request_size += OR_INT_SIZE;	/* get_xasl_header */
   request_size += OR_INT_SIZE;	/* get_stmt_info */
+  request_size += OR_INT_SIZE;	/* get_bind_dir */
   request_size += OR_INT_SIZE;	/* whether to pin xasl cache entry */
   request_size += OR_INT_SIZE;	/* whether to recompile the pinned xasl cache entry */
   request_size += OR_INT_SIZE;	/* context->recompile_xasl */
@@ -7917,6 +7964,7 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
   /* Pack get_xasl_header. */
   ptr = or_pack_int (ptr, get_xasl_header);
   ptr = or_pack_int (ptr, get_stmt_info);
+  ptr = or_pack_int (ptr, get_bind_dir);
   /* Pack context. */
   ptr = or_pack_int (ptr, (int) context->is_xasl_pinned_reference);
   ptr = or_pack_int (ptr, (int) context->recompile_xasl_pinned);
@@ -7949,7 +7997,16 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
 		{
 		  ptr = xasl_stmt_info_unpack (ptr, *stream->stmt_info);
 		}
-	      if (ptr < reply_buffer + reply_buffer_size)
+	      if (get_bind_dir)
+		{
+		  ptr = unpack_bind_directory (ptr, stream->bind_dir);
+		}
+	      if (ptr == NULL)
+		{
+		  error = ER_NET_SERVER_DATA_RECEIVE;
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, error, 0);
+		}
+	      else if (ptr < reply_buffer + reply_buffer_size)
 		{
 		  /* Doesn't really matter what it's packed... We need to force recompile; see sqmgr_prepare_query */
 		  assert ((ptr + OR_INT_SIZE) == (reply_buffer + reply_buffer_size));
@@ -7992,6 +8049,7 @@ qmgr_prepare_query (COMPILE_CONTEXT * context, xasl_stream * stream)
   server_stream.xasl_id = stream->xasl_id;
   server_stream.xasl_header = stream->xasl_header;
   server_stream.stmt_info = stream->stmt_info;
+  server_stream.bind_dir = stream->bind_dir;
   server_stream.buffer_size = stream->buffer_size;
   if (stream->buffer_size > 0)
     {

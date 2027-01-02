@@ -196,5 +196,6 @@ extern bool xcache_uses_clones (void);
 extern int xcache_invalidate_qcaches (THREAD_ENTRY * thread_p, const OID * oid);
 
 extern int xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, BIND_VARIANT_REPLY * reply);
+extern void xcache_get_bind_directory (XASL_CACHE_ENTRY * xcache_entry, BIND_VARIANT_DIRECTORY * out);
 
 #endif /* _XASL_CACHE_H_ */

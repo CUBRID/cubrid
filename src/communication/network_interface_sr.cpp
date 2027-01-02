@@ -6208,6 +6208,58 @@ empty_page:
 }
 
 /*
+ * get_bind_directory_packed_size () - the size pack_bind_directory () writes
+ */
+static int
+get_bind_directory_packed_size (const BIND_VARIANT_DIRECTORY &dir)
+{
+  int size = OR_INT_SIZE;
+
+  if (dir.found)
+    {
+      size += OR_INT_SIZE * 3;
+      for (int i = 0; i < dir.n_records; i++)
+	{
+	  size += OR_INT_SIZE * 2 + OR_DOUBLE_SIZE * dir.records[i].fp.terms + OR_XASL_ID_SIZE;
+	}
+    }
+  return size;
+}
+
+/*
+ * pack_bind_directory () - pack the plan variants of a query for the reply to its prepare (bind_variant.h)
+ *
+ * Only the predicates a fingerprint has are packed: most statements have one or two of the 32. The rows are put
+ * without alignment, so that the size does not depend on what is packed before. The counterpart is
+ * unpack_bind_directory ().
+ */
+static char *
+pack_bind_directory (char *ptr, const BIND_VARIANT_DIRECTORY &dir)
+{
+  ptr = or_pack_int (ptr, dir.found ? 1 : 0);
+  if (dir.found)
+    {
+      ptr = or_pack_int (ptr, dir.state);
+      ptr = or_pack_int (ptr, dir.plans);
+      ptr = or_pack_int (ptr, dir.n_records);
+      for (int i = 0; i < dir.n_records; i++)
+	{
+	  const BIND_VARIANT_RECORD &record = dir.records[i];
+
+	  ptr = or_pack_int (ptr, record.variant);
+	  ptr = or_pack_int (ptr, record.fp.terms);
+	  for (int j = 0; j < record.fp.terms; j++)
+	    {
+	      OR_PUT_DOUBLE (ptr, record.fp.rows[j]);
+	      ptr += OR_DOUBLE_SIZE;
+	    }
+	  OR_PACK_XASL_ID (ptr, &dir.variant_id[i]);
+	}
+    }
+  return ptr;
+}
+
+/*
  * sqmgr_prepare_query - Process a SERVER_QM_PREPARE request
  *
  * return:
@@ -6229,15 +6281,16 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   XASL_ID xasl_id;
   char *ptr = NULL;
   char *reply = NULL, *reply_buffer = NULL;
-  int csserror, reply_buffer_size = 0, get_xasl_header = 0, get_stmt_info = 0;
+  int csserror, reply_buffer_size = 0, get_xasl_header = 0, get_stmt_info = 0, get_bind_dir = 0;
   int xasl_cache_pinned = 0, recompile_xasl_cache_pinned = 0;
   int recompile_xasl = 0;
   XASL_NODE_HEADER xasl_header;
   XASL_STMT_INFO stmt_info;
+  BIND_VARIANT_DIRECTORY bind_dir;
   OR_ALIGNED_BUF (OR_INT_SIZE + OR_INT_SIZE + OR_XASL_ID_SIZE) a_reply;
   int error = NO_ERROR;
   COMPILE_CONTEXT context = { NULL, NULL, 0, NULL, NULL, NULL, 0, false, false, false, SHA1_HASH_INITIALIZER };
-  XASL_STREAM stream = { NULL, NULL, NULL, 0, NULL };
+  XASL_STREAM stream = { NULL, NULL, NULL, 0, NULL, NULL };
   bool was_recompile_xasl = false;
   bool force_recompile = false;
   char *buffer = NULL;
@@ -6258,6 +6311,7 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   /* unpack get XASL node header boolean */
   ptr = or_unpack_int (ptr, &get_xasl_header);
   ptr = or_unpack_int (ptr, &get_stmt_info);
+  ptr = or_unpack_int (ptr, &get_bind_dir);
   /* unpack pinned xasl cache flag boolean */
   ptr = or_unpack_int (ptr, &xasl_cache_pinned);
   context.is_xasl_pinned_reference = (bool) xasl_cache_pinned;
@@ -6280,6 +6334,12 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
   if (get_stmt_info)
     {
       stream.stmt_info = &stmt_info;
+    }
+
+  bind_dir.found = false;
+  if (get_bind_dir)
+    {
+      stream.bind_dir = &bind_dir;
     }
 
   if (stream.buffer_size > 0)
@@ -6340,13 +6400,17 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       /* Check if we need to force client to recompile. */
       force_recompile = !was_recompile_xasl && context.recompile_xasl;
       if (stream.xasl_id != NULL && !XASL_ID_IS_NULL (stream.xasl_id)
-	  && (get_xasl_header || get_stmt_info || force_recompile))
+	  && (get_xasl_header || get_stmt_info || get_bind_dir || force_recompile))
 	{
 	  /* pack XASL node header */
 	  reply_buffer_size = get_xasl_header ? XASL_NODE_HEADER_SIZE : 0;
 	  if (get_stmt_info)
 	    {
 	      reply_buffer_size += xasl_stmt_info_get_packed_size (stmt_info);
+	    }
+	  if (get_bind_dir)
+	    {
+	      reply_buffer_size += get_bind_directory_packed_size (bind_dir);
 	    }
 	  reply_buffer_size += force_recompile ? OR_INT_SIZE : 0;
 	  assert (reply_buffer_size > 0);
@@ -6368,6 +6432,10 @@ sqmgr_prepare_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
 	      if (get_stmt_info)
 		{
 		  ptr = xasl_stmt_info_pack (ptr, stmt_info);
+		}
+	      if (get_bind_dir)
+		{
+		  ptr = pack_bind_directory (ptr, bind_dir);
 		}
 	      if (force_recompile)
 		{

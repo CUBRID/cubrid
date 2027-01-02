@@ -90,6 +90,9 @@ struct xcache_bind_dir
   bool resolved[BIND_VARIANT_MAX_COMPILES];	/* its compile came back, as a new plan or a known one */
   UINT64 plan_sig[BIND_VARIANT_MAX_COMPILES];
   time_t reserved_at[BIND_VARIANT_MAX_COMPILES];	/* when the compile was handed out */
+  /* the entry each variant was last cached under, for the clients that prepare the query; null = none yet. It can
+   * have been evicted since: the execution then fails to find it, as with an XASL_ID a client kept */
+  XASL_ID variant_id[BIND_VARIANT_MAX_COMPILES];
 };
 
 /* xcache statistics. */
@@ -379,6 +382,7 @@ static void xcache_stats_slots_free (void);
 STATIC_INLINE XCACHE_STATS *xcache_own_stats (THREAD_ENTRY * thread_p) __attribute__ ((ALWAYS_INLINE));
 static INT64 xcache_stat_get (size_t offset);
 static bool xcache_entry_is_related_to_oid (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
+static void xcache_remember_variant_id (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry);
 static bool xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *arg);
 static XCACHE_CLEANUP_REASON xcache_need_cleanup (void);
 
@@ -2357,6 +2361,8 @@ xcache_insert (THREAD_ENTRY * thread_p, const compile_context * context, XASL_ST
     }
   else
     {
+      xcache_remember_variant_id (thread_p, *xcache_entry);
+
       if (xcache_need_cleanup () != XCACHE_CLEANUP_NONE && xcache_Cleanup_flag == 0)
 	{
 	  /* Try to clean up some of the oldest entries. */
@@ -2662,34 +2668,32 @@ xcache_entry_is_related_to_sha1 (XASL_CACHE_ENTRY * xcache_entry, const void *ar
 }
 
 /*
- * xcache_entry_print_query_sha1 () - Print the sha1 that the base entry and the bind-value plan variants of one query
- *				      have in common.
+ * xcache_entry_get_variant_query () - Get the query and the number of a bind-value plan variant from its hash text.
  *
- * return	     : Void.
+ * return	     : True if the entry is a variant, false if it is the base entry of its query or has no variants.
  * xcache_entry (in) : XASL cache entry.
- * sha1_query (out)  : sha1 string, 45 bytes.
+ * query_hash (out)  : sha1 of the base entry of the query.
+ * generation (out)  : creation time of the base entry the variant belongs to.
+ * variant (out)     : number of the variant.
  *
  * A variant is a cache entry of its own. Its hash text is that of the query with the variant key in it (see
- * do_append_bind_variant_key), so the hash text without the key has the sha1 of the base entry. Any other entry has its
- * own sha1 here.
+ * do_append_bind_variant_key), so the hash text without the key has the sha1 of the base entry.
  */
-static void
-xcache_entry_print_query_sha1 (XASL_CACHE_ENTRY * xcache_entry, char *sha1_query)
+static bool
+xcache_entry_get_variant_query (const XASL_CACHE_ENTRY * xcache_entry, SHA1Hash * query_hash, CACHE_TIME * generation,
+				int *variant)
 {
   const char *text, *key, *next, *key_tail;
   char *query_text;
   size_t head_len, tail_len;
-  SHA1Hash query_hash;
+  bool is_variant;
 
   assert (xcache_entry != NULL);
-  assert (sha1_query != NULL);
-
-  sprintf (sha1_query, "%08x %08x %08x %08x %08x", SHA1_AS_ARGS (&xcache_entry->xasl_id.sha1));
 
   text = xcache_entry->sql_info.sql_hash_text;
   if (text == NULL)
     {
-      return;
+      return false;
     }
 
   /* The key is the last one in the text, and only the share key of the query may follow it: a string of the query may
@@ -2701,19 +2705,23 @@ xcache_entry_print_query_sha1 (XASL_CACHE_ENTRY * xcache_entry, char *sha1_query
     }
   if (key == NULL)
     {
-      return;
+      return false;
     }
   key_tail = strstr (key + strlen (BIND_VARIANT_KEY_HEAD), BIND_VARIANT_KEY_TAIL);
   if (key_tail == NULL)
     {
-      return;
+      return false;
     }
   key_tail += strlen (BIND_VARIANT_KEY_TAIL);
   if (key_tail[0] != '\0'
       && (strncmp (key_tail, SHARE_KEY_HEAD, strlen (SHARE_KEY_HEAD)) != 0 || strchr (key_tail, '\'') != NULL))
     {
       /* a closing quote after it: it is in a string of the query */
-      return;
+      return false;
+    }
+  if (sscanf (key, BIND_VARIANT_KEY_FORMAT, &generation->sec, &generation->usec, variant) != 3)
+    {
+      return false;
     }
 
   /* the text before the key and the text after it (the share key of the query, if any) are the text of the query */
@@ -2723,20 +2731,43 @@ xcache_entry_print_query_sha1 (XASL_CACHE_ENTRY * xcache_entry, char *sha1_query
   if (query_text == NULL)
     {
       /* the entry is taken by its own sha1 only */
-      return;
+      return false;
     }
   memcpy (query_text, text, head_len);
   memcpy (query_text + head_len, key_tail, tail_len + 1);
 
-  if (SHA1Compute ((const unsigned char *) query_text, head_len + tail_len, &query_hash) == NO_ERROR)
-    {
-      sprintf (sha1_query, "%08x %08x %08x %08x %08x", SHA1_AS_ARGS (&query_hash));
-    }
-  else
+  is_variant = (SHA1Compute ((const unsigned char *) query_text, head_len + tail_len, query_hash) == NO_ERROR);
+  if (!is_variant)
     {
       er_clear ();
     }
   free_and_init (query_text);
+  return is_variant;
+}
+
+/*
+ * xcache_entry_print_query_sha1 () - Print the sha1 of the query of XASL cache entry: that of its base entry when the
+ *				      entry is a bind-value plan variant, its own otherwise.
+ *
+ * return	     : Void.
+ * xcache_entry (in) : XASL cache entry.
+ * sha1_query (out)  : sha1 string, 45 bytes.
+ */
+static void
+xcache_entry_print_query_sha1 (XASL_CACHE_ENTRY * xcache_entry, char *sha1_query)
+{
+  SHA1Hash query_hash;
+  CACHE_TIME generation;
+  int variant;
+
+  assert (xcache_entry != NULL);
+  assert (sha1_query != NULL);
+
+  if (!xcache_entry_get_variant_query (xcache_entry, &query_hash, &generation, &variant))
+    {
+      query_hash = xcache_entry->xasl_id.sha1;
+    }
+  sprintf (sha1_query, "%08x %08x %08x %08x %08x", SHA1_AS_ARGS (&query_hash));
 }
 
 /*
@@ -3631,6 +3662,161 @@ xcache_uses_clones (void)
 }
 
 /*
+ * xcache_bind_dir_count_pending () - count the variants reserved but not compiled yet
+ * return	: the count
+ * dir (in/out) : directory of a query, its entry's cache_clones_mutex held
+ * now (in)	: current time
+ */
+static int
+xcache_bind_dir_count_pending (struct xcache_bind_dir *dir, time_t now)
+{
+  int i, pending = 0;
+
+  for (i = 0; i < dir->next_variant; i++)
+    {
+      if (!dir->resolved[i] && now - dir->reserved_at[i] >= BIND_VARIANT_RESERVE_TIMEOUT)
+	{
+	  /* the client the compile was handed to never came back (it died, or lost the
+	   * connection): the variant is given up, or the query would wait for it while its base
+	   * entry lives. A REGISTER that still arrives is taken as usual. */
+	  dir->resolved[i] = true;
+	}
+      if (!dir->resolved[i])
+	{
+	  pending++;
+	}
+    }
+  return pending;
+}
+
+/*
+ * xcache_bind_dir_state () - how far the query has learned
+ * return	: BIND_VARIANT_STATE
+ */
+static BIND_VARIANT_STATE
+xcache_bind_dir_state (const struct xcache_bind_dir *dir, int pending)
+{
+  if ((dir->plans < dir->limit && dir->next_variant < BIND_VARIANT_MAX_COMPILES) || pending > 0)
+    {
+      /* done learning only once every reserved variant came back: a client that settled while the
+       * last compile was in flight would never see that plan */
+      return BIND_VARIANT_STATE_WATCH;
+    }
+  return (dir->plans <= 1) ? BIND_VARIANT_STATE_DONE : BIND_VARIANT_STATE_SELECT;
+}
+
+/*
+ * xcache_get_bind_directory () - copy the plan variants of a query for the reply to its prepare (bind_variant.h)
+ * xcache_entry (in) : base entry of the query, fixed. Any other entry has no directory.
+ * out (out)	     : the directory; found = false when there is none, or while a recompiled entry waits for it
+ */
+void
+xcache_get_bind_directory (XASL_CACHE_ENTRY * xcache_entry, BIND_VARIANT_DIRECTORY * out)
+{
+  struct xcache_bind_dir *dir;
+  int i;
+
+  out->found = false;
+  if (xcache_entry->bind_dir == NULL)
+    {
+      /* most queries: no mutex. A directory that comes up right now is asked for by the execution. */
+      return;
+    }
+
+  pthread_mutex_lock (&xcache_entry->cache_clones_mutex);
+  dir = xcache_entry->bind_dir;
+  if (dir != NULL)
+    {
+      out->found = true;
+      out->state = xcache_bind_dir_state (dir, xcache_bind_dir_count_pending (dir, time (NULL)));
+      out->plans = dir->plans;
+      out->n_records = dir->n_records;
+      for (i = 0; i < dir->n_records; i++)
+	{
+	  out->records[i] = dir->records[i];
+	  out->variant_id[i] = dir->variant_id[dir->records[i].variant];
+	}
+    }
+  pthread_mutex_unlock (&xcache_entry->cache_clones_mutex);
+}
+
+/*
+ * xcache_remember_variant_id () - keep the XASL_ID of a plan variant just cached in the directory of its query
+ * thread_p (in)     : thread entry
+ * xcache_entry (in) : the new entry, fixed; nothing is done unless it is a variant
+ */
+static void
+xcache_remember_variant_id (THREAD_ENTRY * thread_p, XASL_CACHE_ENTRY * xcache_entry)
+{
+  XASL_CACHE_ENTRY *base;
+  XASL_ID lookup_key;
+  CACHE_TIME generation;
+  XASL_NODE_HEADER header;
+  int variant, attempt;
+
+  XASL_ID_SET_NULL (&lookup_key);
+  if (!xcache_entry_get_variant_query (xcache_entry, &lookup_key.sha1, &generation, &variant)
+      || variant < 0 || variant >= BIND_VARIANT_MAX_COMPILES)
+    {
+      return;
+    }
+
+  for (attempt = 0;; attempt++)
+    {
+      /* not xcache_find_sha1 (): this is no use of the base plan, for the statistics or the recompile threshold */
+      base = xcache_Hashmap.find (thread_p, lookup_key);
+      if (base == NULL)
+	{
+	  return;
+	}
+      xcache_Hashmap.end_tran (thread_p);
+
+      if (!CACHE_TIME_EQ (&base->xasl_id.time_stored, &generation))
+	{
+	  xcache_unfix (thread_p, base);
+	  return;
+	}
+
+      pthread_mutex_lock (&base->cache_clones_mutex);
+      if (attempt >= XCACHE_BIND_VARIANT_HANDOVER_TRIES
+	  || (!base->bind_dir_pending
+	      && !(base->xasl_id.cache_flag & (XCACHE_ENTRY_TO_BE_RECOMPILED | XCACHE_ENTRY_WAS_RECOMPILED))))
+	{
+	  break;
+	}
+      /* the base entry is being recompiled: the directory is on its way from the old entry to the new one
+       * (xcache_insert ()), and neither has it now. Without the wait the directory would keep the XASL_ID of the
+       * plan this one replaces, which fails the first execution of every session that gets it with its prepare. */
+      pthread_mutex_unlock (&base->cache_clones_mutex);
+      xcache_unfix (thread_p, base);
+#if defined (SERVER_MODE)
+      thread_sleep (1);
+#endif /* SERVER_MODE */
+    }
+
+  /* An entry deleted or replaced by a recompile by now can have been cached again already, and that one's XASL_ID must
+   * stay. If that happens after this check, the entry that takes its place comes here later. */
+  if (base->bind_dir != NULL
+      && (xcache_entry->xasl_id.cache_flag & (XCACHE_ENTRY_MARK_DELETED | XCACHE_ENTRY_WAS_RECOMPILED)) == 0)
+    {
+      qfile_load_xasl_node_header (thread_p, xcache_entry->stream.buffer, &header);
+      if (header.xasl_flag & (XASL_LIMIT_OPT_FLAGS | LIKE_RECOMPILE_CANDIDATE))
+	{
+	  /* a client that looks this plan up checks its LIMIT and LIKE values against the header, and compiles
+	   * when the plan does not suit them. One that had the XASL_ID from its prepare would skip that, so it
+	   * is not told the XASL_ID and looks the plan up. */
+	  XASL_ID_SET_NULL (&base->bind_dir->variant_id[variant]);
+	}
+      else
+	{
+	  XASL_ID_COPY (&base->bind_dir->variant_id[variant], &xcache_entry->xasl_id);
+	}
+    }
+  pthread_mutex_unlock (&base->cache_clones_mutex);
+  xcache_unfix (thread_p, base);
+}
+
+/*
  * xcache_bind_variant () - find or reserve the plan variant of a query that suits a fingerprint
  *   nothing in the client's directory suited, or register the plan a reserved variant compiled
  *   to (see bind_variant.h)
@@ -3736,21 +3922,7 @@ xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, 
   limit = dir->limit;
 
   now = time (NULL);
-  pending = 0;
-  for (i = 0; i < dir->next_variant; i++)
-    {
-      if (!dir->resolved[i] && now - dir->reserved_at[i] >= BIND_VARIANT_RESERVE_TIMEOUT)
-	{
-	  /* the client the compile was handed to never came back (it died, or lost the
-	   * connection): the variant is given up, or the query would wait for it while its base
-	   * entry lives. A REGISTER that still arrives is taken as usual. */
-	  dir->resolved[i] = true;
-	}
-      if (!dir->resolved[i])
-	{
-	  pending++;
-	}
-    }
+  pending = xcache_bind_dir_count_pending (dir, now);
 
   if (req->op == BIND_VARIANT_OP_CHECK)
     {
@@ -3824,20 +3996,8 @@ xcache_bind_variant (THREAD_ENTRY * thread_p, const BIND_VARIANT_REQUEST * req, 
 
   reply->compiles = dir->next_variant;
   reply->plans = dir->plans;
-  reply->pending = 0;
-  for (i = 0; i < dir->next_variant; i++)
-    {
-      if (!dir->resolved[i])
-	{
-	  reply->pending++;
-	}
-    }
-  if ((dir->plans >= limit || dir->next_variant >= BIND_VARIANT_MAX_COMPILES) && reply->pending == 0)
-    {
-      /* done learning -- final only once every reserved variant came back: a client that
-       * settled while the last compile was in flight would never see that plan */
-      reply->state = (dir->plans <= 1) ? BIND_VARIANT_STATE_DONE : BIND_VARIANT_STATE_SELECT;
-    }
+  reply->pending = xcache_bind_dir_count_pending (dir, now);
+  reply->state = xcache_bind_dir_state (dir, reply->pending);
   reply->n_records = dir->n_records;
   for (i = 0; i < dir->n_records; i++)
     {
