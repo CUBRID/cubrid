@@ -633,19 +633,27 @@ namespace cubpl
 	cursor = search->second;
 	assert (cursor != nullptr);
 
-	cursor->change_owner (thread_p);
-	return cursor;
-      }
-    else
-      {
-	// not found, create a new server-side cursor
-	cursor = new query_cursor (thread_p, query_id, is_oid_included);
+	if (cursor->holds_query ())
+	  {
+	    cursor->change_owner (thread_p);
+	    return cursor;
+	  }
 
-	// store a new cursor in map
-	m_cursor_map [query_id] = cursor;
-
-	assert (cursor != nullptr);
+	/* the cursor ended its query itself, or an abort or the client ended it, and the query id is used again by
+	 * this new query: the cursor is of no use any more */
+	delete cursor;
+	m_cursor_map.erase (search);
       }
+
+    // not found, create a new server-side cursor
+    cursor = new query_cursor (thread_p, query_id, is_oid_included);
+
+    // store a new cursor in map
+    m_cursor_map [query_id] = cursor;
+    // a cursor that a function returned and no SP received may have left the id, which names this new query now
+    m_session_cursors.erase (query_id);
+
+    assert (cursor != nullptr);
 
     return cursor;
   }
@@ -665,7 +673,9 @@ namespace cubpl
     auto search = m_cursor_map.find (query_id);
     if (search != m_cursor_map.end ())
       {
-	delete search->second;  // search->second cannot be null
+	// search->second cannot be null. Its owner may be the thread of a request that is over
+	search->second->change_owner (thread_p);
+	delete search->second;
 	m_cursor_map.erase (search);
       }
   }
@@ -713,11 +723,141 @@ namespace cubpl
 	query_cursor *cursor = it.second;
 	if (cursor)
 	  {
+	    cursor->change_owner (thread_get_thread_entry_info ());
 	    delete cursor;
 	  }
       }
     m_cursor_map.clear ();
     m_session_cursors.clear ();
+  }
+
+  /*
+   * return_cursor () - a function returns the cursor of a query to its caller
+   *   query_id(in):
+   *   sid(in): the stack of the function
+   *
+   * Note: a calling SP may receive the cursor later (execution_stack::get_cursor ()), and reads it from the first
+   *	   row. The client, which called the outermost function, reads the query itself, and no SP receives the cursor
+   *	   any more: it is destroyed.
+   */
+  void
+  session::return_cursor (cubthread::entry *thread_p, QUERY_ID query_id, PL_STACK_ID sid)
+  {
+    bool is_outermost;
+    {
+      std::lock_guard<std::mutex> lock (m_mutex_stack);
+      is_outermost = m_stack_idx == 0 && m_exec_stack[0] == sid;
+    }
+
+    if (!is_outermost)
+      {
+	add_session_cursor (thread_p, query_id);
+
+	/* the scan holds a page, which the end of the request of the function must not find fixed */
+	std::lock_guard<std::mutex> lock (m_mutex_cursor);
+	auto search = m_cursor_map.find (query_id);
+	if (search != m_cursor_map.end ())
+	  {
+	    search->second->close_scan ();
+	  }
+	return;
+      }
+
+    std::lock_guard<std::mutex> lock (m_mutex_cursor);
+    m_session_cursors.erase (query_id);
+    auto search = m_cursor_map.find (query_id);
+    if (search != m_cursor_map.end ())
+      {
+	search->second->leave_query_to_client ();
+	delete search->second;
+	m_cursor_map.erase (search);
+      }
+  }
+
+  /*
+   * leave_query_to_running_cursor () - whether a cursor of a running SP reads the query, and ends it itself
+   *   return: true when the query is left to the cursor
+   *   query_id(in): the query that an abort or the client ends
+   *   sp_running(in): whether an SP of the session is running
+   *
+   * Note: m_mutex_cursor is held. A cursor stays in the map until its SP ends, also after it ended its query itself
+   *	   (it read the result to the end), or an abort or the client ended it: such a cursor reads no query, and the
+   *	   id may name another query of the transaction now. A cursor a function returned and no SP received yet
+   *	   (m_session_cursors), or any cursor with no SP running, is not read by a running SP: it closes its scan and
+   *	   forgets the query, which goes with the abort or the client, and a later fetch reports it closed.
+   */
+  bool
+  session::leave_query_to_running_cursor (QUERY_ID query_id, bool sp_running)
+  {
+    auto search = m_cursor_map.find (query_id);
+    if (search == m_cursor_map.end () || search->second == nullptr || !search->second->holds_query ())
+      {
+	return false;
+      }
+
+    if (sp_running && m_session_cursors.find (query_id) == m_session_cursors.end ())
+      {
+	search->second->set_ends_query_unopened ();
+	return true;
+      }
+
+    search->second->end_scan_of_ended_query ();
+    return false;
+  }
+
+  /*
+   * leave_query_to_cursor () - whether a cursor of a running SP reads the query, which an abort would end otherwise
+   *   return: true when the query is left to the cursor, which ends it when it is closed or destroyed
+   *
+   * Note: see leave_query_to_running_cursor ()
+   */
+  bool
+  session::leave_query_to_cursor (QUERY_ID query_id)
+  {
+    bool sp_running = is_sp_running ();
+
+    std::lock_guard<std::mutex> lock (m_mutex_cursor);
+    return leave_query_to_running_cursor (query_id, sp_running);
+  }
+
+  /*
+   * leave_client_end_to_cursor () - the client ends a query (it closed its result): whether a cursor reads the query
+   *   return: true when a cursor of a running SP reads the query: the cursor ends it, and the client must not
+   *
+   * Note: The client closes its results before an abort (db_clear_client_query_result ()) and asks the server to end
+   *	   their queries, NET_DEFER_END_QUERIES_MAX at a time, ahead of the abort; also the queries of the cursors of a
+   *	   running SP, whose scans are open. Such a query is left to the cursor, as an abort leaves it
+   *	   (leave_query_to_cursor ()): the cursor reads it on, or, when the abort ends it, closes its scan before that
+   *	   (end_cursor_scans_before_abort ()). The other cursors in the map close their scans and forget the query,
+   *	   which the client ends (leave_query_to_running_cursor ()).
+   */
+  bool
+  session::leave_client_end_to_cursor (QUERY_ID query_id)
+  {
+    bool sp_running = is_sp_running ();
+
+    std::lock_guard<std::mutex> lock (m_mutex_cursor);
+    return leave_query_to_running_cursor (query_id, sp_running);
+  }
+
+  /*
+   * end_cursor_scans_before_abort () - the transaction is about to abort, which ends its queries and frees their lists
+   *   tran_index(in): the transaction
+   *
+   * Note: a cursor that reads such a query closes its scan now, while the list is still there, and forgets the query:
+   *	   the abort ends it. A cursor of a holdable query that outlived a commit keeps its scan.
+   */
+  void
+  session::end_cursor_scans_before_abort (cubthread::entry *thread_p, int tran_index)
+  {
+    std::lock_guard<std::mutex> lock (m_mutex_cursor);
+    for (auto &it : m_cursor_map)
+      {
+	if (it.second != nullptr)
+	  {
+	    it.second->end_scan_before_abort (thread_p, tran_index);
+	  }
+      }
   }
 
   cubmethod::db_parameter_info *

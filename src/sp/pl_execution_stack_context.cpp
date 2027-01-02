@@ -103,6 +103,10 @@ namespace cubpl
   void
   execution_stack::add_query_handler (int handler_id)
   {
+    /* the CAS gives an id again once the statement that had it is closed, also with no closing reported here, as a
+     * COMMIT does: a cursor of that statement may still be read (OPEN c; COMMIT; OPEN k; CLOSE k; FETCH c), and must
+     * not be destroyed when the new statement is released. It stays until the end of the stack */
+    m_handler_cursors.erase (handler_id);
     m_stack_handler_id.insert (handler_id);
   }
 
@@ -213,7 +217,16 @@ namespace cubpl
     if (sess)
       {
 	cursor = sess->get_cursor (m_thread_p, query_id);
-	if (cursor == nullptr)
+	if (cursor != nullptr)
+	  {
+	    if (sess->is_session_cursor (query_id))
+	      {
+		// a function returned the cursor, which stays in the map: add it to the clearing list of the receiver
+		sess->remove_session_cursor (m_thread_p, query_id);
+		m_stack_cursor_id.insert (query_id);
+	      }
+	  }
+	else
 	  {
 	    if (sess->is_session_cursor (query_id))
 	      {
@@ -242,7 +255,7 @@ namespace cubpl
     session *sess = get_session ();
     if (sess)
       {
-	sess->add_session_cursor (m_thread_p, query_id);
+	sess->return_cursor (m_thread_p, query_id, m_id);
       }
 
     // remove from stack resource

@@ -124,6 +124,10 @@ namespace cubpl
       void add_session_cursor (cubthread::entry *thread_p, QUERY_ID query_id);
       void remove_session_cursor (cubthread::entry *thread_p, QUERY_ID query_id);
       bool is_session_cursor (QUERY_ID query_id);
+      bool leave_query_to_cursor (QUERY_ID query_id);
+      bool leave_client_end_to_cursor (QUERY_ID query_id);
+      void end_cursor_scans_before_abort (cubthread::entry *thread_p, int tran_index);
+      void return_cursor (cubthread::entry *thread_p, QUERY_ID query_id, PL_STACK_ID sid);
 
       /* stack management */
       // Currently these functions are used for debugging purpose.
@@ -183,6 +187,9 @@ namespace cubpl
       /* px worker execution: registered in m_stack_map, kept out of the ordered stack */
       execution_stack *create_px_stack (cubthread::entry *thread_p);
       void destroy_px_stack (const PL_STACK_ID sid);
+
+      /* callers hold m_mutex_cursor */
+      bool leave_query_to_running_cursor (QUERY_ID query_id, bool sp_running);
 
       /* unlocked internals of the session parameter state; callers hold m_mutex_session_param */
       void set_session_param_unlocked (const sys_param &param);

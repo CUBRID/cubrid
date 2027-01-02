@@ -312,6 +312,7 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
   QUERY_ID hint_query_id;
   int i;
   bool usable = false;
+  bool hinted = false;
 
   static int prm_max_entry = prm_get_integer_value (PRM_ID_QMGR_MAX_QUERY_PER_TRAN);
 
@@ -365,17 +366,27 @@ qmgr_allocate_query_entry (THREAD_ENTRY * thread_p, QMGR_TRAN_ENTRY * tran_entry
       usable = session_is_queryid_idle (thread_p, query_p->query_id, &hint_query_id);
       if (usable == true)
 	{
-	  /* it is usable */
-	  break;
+	  /* The ids come round while a query of the transaction that has this one is still read, e.g. by a cursor of an
+	   * SP that loops over its rows: two queries with one id would be taken for each other when one is ended. */
+	  pthread_mutex_lock (&tran_entry_p->mutex);
+	  usable = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_p->query_id) == NULL;
+	  pthread_mutex_unlock (&tran_entry_p->mutex);
+	  if (usable == true)
+	    {
+	      /* it is usable */
+	      break;
+	    }
+	  continue;
 	}
 
-      if (i == 0)
+      if (hinted == false)
 	{
-	  /* optimization: The second try uses the current max query_id as hint.
+	  /* optimization: The try after the first id a holdable result holds uses the current max query_id as hint.
 	   * This may help us to quickly locate an available id.
 	   */
 	  assert (hint_query_id != 0);
 	  tran_entry_p->query_id_generator = (int) hint_query_id;
+	  hinted = true;
 	}
     }
   assert (usable == true);
@@ -607,6 +618,38 @@ qmgr_find_query_entry (QMGR_QUERY_ENTRY * query_list_p, QUERY_ID query_id)
     }
 
   return query_p;
+}
+
+/*
+ * qmgr_is_query_ended_with_tran () - whether the end of the transaction ends the query and frees its list
+ *   return: true for a query in the query entries of the transaction that is not in progress
+ *   query_id(in):
+ *   tran_index(in):
+ *
+ * Note: A holdable query that outlived a commit is in the session state only, until a reader loads it again
+ *	 (qmgr_get_query_entry ()). qmgr_clear_trans_wakeup () ends every entry of the transaction, the loaded ones
+ *	 too, except those in progress under a running SP.
+ */
+bool
+qmgr_is_query_ended_with_tran (THREAD_ENTRY * thread_p, QUERY_ID query_id, int tran_index)
+{
+  QMGR_QUERY_ENTRY *query_p = NULL;
+  QMGR_TRAN_ENTRY *tran_entry_p;
+  bool ended;
+
+  if (qmgr_Query_table.tran_entries_p == NULL || tran_index < 0 || tran_index >= qmgr_Query_table.num_trans)
+    {
+      return false;
+    }
+
+  tran_entry_p = &qmgr_Query_table.tran_entries_p[tran_index];
+
+  pthread_mutex_lock (&tran_entry_p->mutex);
+  query_p = qmgr_find_query_entry (tran_entry_p->query_entry_list_p, query_id);
+  ended = query_p != NULL && query_p->query_status != QUERY_IN_PROGRESS;
+  pthread_mutex_unlock (&tran_entry_p->mutex);
+
+  return ended;
 }
 
 /*

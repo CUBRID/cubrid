@@ -3154,6 +3154,121 @@ session_remove_query_entry_all (THREAD_ENTRY * thread_p)
   state_p->queries = NULL;
 }
 
+#if defined (SERVER_MODE)
+/*
+ * session_get_client_tran_state () - the session state of the client whose own transaction the thread runs
+ * return : the session state, or NULL for a thread that runs no transaction of the client of its connection
+ * thread_p (in/out) : active thread, looked up when NULL
+ *
+ * Note: Checked here, as session_get_session_state () sets an error for a thread with no session. A loaddb worker has
+ *	 the connection of its session but a transaction of its own, and a daemon has no session.
+ */
+static SESSION_STATE *
+session_get_client_tran_state (THREAD_ENTRY ** thread_p)
+{
+  if (*thread_p == NULL)
+    {
+      *thread_p = thread_get_thread_entry_info ();
+    }
+  if (*thread_p == NULL || (*thread_p)->conn_entry == NULL || (*thread_p)->conn_entry->session_p == NULL
+      || (*thread_p)->conn_entry->get_tran_index () != (*thread_p)->tran_index)
+    {
+      return NULL;
+    }
+
+  return (*thread_p)->conn_entry->session_p;
+}
+#endif /* SERVER_MODE */
+
+/*
+ * session_end_holdable_queries_of_aborted_tran () - end the holdable queries of the session whose client transaction
+ *						     was just aborted
+ * thread_p (in) : active thread
+ *
+ * Note: An abort closes every result of the client, the holdable ones too (db_clear_client_query_result ()), and the
+ *	 client tells nothing about them: it expects the abort to end their queries. The abort ends the queries of the
+ *	 transaction only; those that outlived an earlier commit belong to the session and are ended here.
+ *	 A cursor of a running SP is not the client's: the ones the commit kept are read on after an abort that did not
+ *	 close them (EXECUTE IMMEDIATE 'ROLLBACK', a lock escalation), and end their queries themselves.
+ *	 Only the client's own transaction counts (session_get_client_tran_state ()).
+ */
+void
+session_end_holdable_queries_of_aborted_tran (THREAD_ENTRY * thread_p)
+{
+#if defined (SERVER_MODE)
+  SESSION_STATE *state_p = NULL;
+  SESSION_QUERY_ENTRY *sentry_p = NULL, **link_p = NULL;
+
+  state_p = session_get_client_tran_state (&thread_p);
+  if (state_p == NULL)
+    {
+      return;
+    }
+
+  link_p = &state_p->queries;
+  while ((sentry_p = *link_p) != NULL)
+    {
+      if (state_p->pl_session_p != NULL && state_p->pl_session_p->leave_query_to_cursor (sentry_p->query_id))
+	{
+	  link_p = &sentry_p->next;
+	  continue;
+	}
+      *link_p = sentry_p->next;
+      session_free_sentry_data (thread_p, sentry_p);
+      free_and_init (sentry_p);
+    }
+#endif /* SERVER_MODE */
+}
+
+/*
+ * session_end_pl_cursor_scans_before_abort () - close the scans of the PL cursors that read a query of the client
+ *						 transaction about to be aborted
+ * thread_p (in) : active thread
+ * tran_index (in) : the transaction about to be aborted
+ *
+ * Note: The abort ends the queries of the transaction and frees their lists (qmgr_clear_trans_wakeup () of
+ *	 log_abort_local ()), also those a cursor of a running SP reads (EXECUTE IMMEDIATE 'ROLLBACK' in a function that
+ *	 fetched from it, or a COMMIT that DBLink turns into an abort). A scan left open would be closed later on a list
+ *	 file the abort already gave back, so it is closed while the list is still there.
+ */
+void
+session_end_pl_cursor_scans_before_abort (THREAD_ENTRY * thread_p, int tran_index)
+{
+#if defined (SERVER_MODE)
+  SESSION_STATE *state_p = NULL;
+
+  state_p = session_get_client_tran_state (&thread_p);
+  if (state_p != NULL && state_p->pl_session_p != NULL && tran_index == thread_p->tran_index)
+    {
+      state_p->pl_session_p->end_cursor_scans_before_abort (thread_p, tran_index);
+    }
+#endif /* SERVER_MODE */
+}
+
+/*
+ * session_leave_client_end_to_pl_cursor () - the client asks to end a query: whether a PL cursor reads it and ends it
+ *					      instead
+ * return : true when the query must not be ended for the client
+ * thread_p (in) : active thread
+ * query_id (in) : the query the client ends
+ *
+ * Note: see cubpl::session::leave_client_end_to_cursor ().
+ */
+bool
+session_leave_client_end_to_pl_cursor (THREAD_ENTRY * thread_p, QUERY_ID query_id)
+{
+#if defined (SERVER_MODE)
+  SESSION_STATE *state_p = NULL;
+
+  state_p = session_get_client_tran_state (&thread_p);
+  if (state_p != NULL && state_p->pl_session_p != NULL)
+    {
+      return state_p->pl_session_p->leave_client_end_to_cursor (query_id);
+    }
+#endif /* SERVER_MODE */
+  return false;
+}
+
 /*
  * session_remove_query_entry_info () - remove a query entry from the holdable queries list
  * return : error code or NO_ERROR

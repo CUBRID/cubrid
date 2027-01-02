@@ -61,6 +61,7 @@
 #include "disk_manager.h"
 #include "porting_inline.hpp"
 #include "query_manager.h"
+#include "session.h"
 #include "message_catalog.h"
 #include "msgcat_set_log.hpp"
 #include "environment_variable.h"
@@ -6103,6 +6104,9 @@ log_abort_local (THREAD_ENTRY * thread_p, LOG_TDES * tdes, bool is_local_tran)
 {
   const bool was_prepared = LOG_ISTRAN_2PC_PREPARE (tdes);
 
+  /* every abort comes here, a COMMIT that DBLink turns into one too: a scan of a PL cursor may read a list of the
+   * queries that are ended below, and is closed while the list is still there */
+  session_end_pl_cursor_scans_before_abort (thread_p, tdes->tran_index);
   qmgr_clear_trans_wakeup (thread_p, tdes->tran_index, false, true);
 
   tdes->state = TRAN_UNACTIVE_ABORTED;

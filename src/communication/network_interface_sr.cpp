@@ -141,7 +141,8 @@ STATIC_INLINE int stran_can_end_after_query_execution (THREAD_ENTRY *thread_p, i
     bool *can_end_transaction) __attribute__ ((ALWAYS_INLINE));
 
 static bool need_to_abort_tran (THREAD_ENTRY *thread_p, int *errid);
-static TRAN_STATE return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted);
+static TRAN_STATE return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted,
+    bool with_commit = false);
 static int server_capabilities (void);
 static int check_client_capabilities (THREAD_ENTRY *thread_p, int client_cap, int rel_compare,
 				      REL_COMPATIBILITY *compatibility, const char *client_host);
@@ -164,6 +165,28 @@ static bool net_check_copyarea_sizes (int num_objs, int packed_desc_size, int co
 				      int extra_size_per_obj);
 static bool auth_may_switch_user (THREAD_ENTRY *thread_p, const char *user_name);
 static char *cdc_flashback_unpack_bounded_string (char *ptr, char *request, int reqlen, char **out_string);
+static int net_end_query_of_client (THREAD_ENTRY *thread_p, QUERY_ID query_id);
+
+/*
+ * net_end_query_of_client - end a query whose result the client closed
+ *
+ * return: error code
+ *
+ *   thread_p(in): thread entry
+ *   query_id(in): the query
+ *
+ * NOTE: A cursor of a running SP may read the query: the cursor ends it then
+ *	 (session_leave_client_end_to_pl_cursor ()).
+ */
+static int
+net_end_query_of_client (THREAD_ENTRY *thread_p, QUERY_ID query_id)
+{
+  if (session_leave_client_end_to_pl_cursor (thread_p, query_id))
+    {
+      return NO_ERROR;
+    }
+  return xqmgr_end_query (thread_p, query_id);
+}
 
 /*
  * stran_server_commit_internal - commit transaction on server.
@@ -304,7 +327,7 @@ stran_server_auto_commit_or_abort (THREAD_ENTRY *thread_p, unsigned int rid, QUE
 	{
 	  if (p_end_queries[i] > 0)
 	    {
-	      error_code = xqmgr_end_query (thread_p, p_end_queries[i]);
+	      error_code = net_end_query_of_client (thread_p, p_end_queries[i]);
 	      if (error_code != NO_ERROR)
 		{
 		  all_error_code = error_code;
@@ -419,9 +442,10 @@ return_error_to_client (THREAD_ENTRY *thread_p, unsigned int rid)
  *
  *   rid(in):
  *   aborted(in): the request ended the transaction as an abort: one more would end the next transaction
+ *   with_commit(in): the request executes a query with a commit: the client learns of the abort from the reply
  */
 static TRAN_STATE
-return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted)
+return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool aborted, bool with_commit)
 {
   LOG_TDES *tdes;
   int errid;
@@ -468,7 +492,9 @@ return_error_to_client_internal (THREAD_ENTRY *thread_p, unsigned int rid, bool 
        * still running on the session is waited for (session_take_stream_session). */
       session_end_stream_session (thread_p);
 
-      tran_state = tran_server_unilaterally_abort_tran (thread_p);
+      /* ER_DB_NO_MODIFICATIONS is an error of the statement for the client, which goes on reading its holdable results.
+       * It closes them for a deadlock victim, and for a query with a commit (tran_abort_only_client ()). */
+      tran_state = tran_server_unilaterally_abort_tran (thread_p, errid == ER_DB_NO_MODIFICATIONS && !with_commit);
       er_stack_pop ();
     }
 
@@ -3927,7 +3953,7 @@ stran_server_commit (THREAD_ENTRY *thread_p, unsigned int rid, char *request, in
       ptr = or_unpack_ptr (ptr, &query_id);
       if (query_id > 0)
 	{
-	  (void) xqmgr_end_query (thread_p, query_id);
+	  (void) net_end_query_of_client (thread_p, query_id);
 	}
     }
 
@@ -6705,7 +6731,7 @@ null_list:
 	  has_updated = logtb_has_updated (thread_p);
 	}
 
-      tran_state = return_error_to_client (thread_p, rid);
+      tran_state = return_error_to_client_internal (thread_p, rid, false, IS_QUERY_EXECUTE_WITH_COMMIT (query_flag));
     }
 
   page_size = 0;
@@ -6867,7 +6893,7 @@ null_list:
 	{
 	  if (p_net_Deferred_end_queries[i] > 0)
 	    {
-	      (void) xqmgr_end_query (thread_p, p_net_Deferred_end_queries[i]);
+	      (void) net_end_query_of_client (thread_p, p_net_Deferred_end_queries[i]);
 	    }
 	}
     }
@@ -7520,7 +7546,7 @@ sqmgr_end_query (THREAD_ENTRY *thread_p, unsigned int rid, char *request, int re
       ptr = or_unpack_ptr (ptr, &query_id);
       if (query_id > 0)
 	{
-	  error_code = xqmgr_end_query (thread_p, query_id);
+	  error_code = net_end_query_of_client (thread_p, query_id);
 	  if (error_code != NO_ERROR)
 	    {
 	      all_error_code = error_code;
