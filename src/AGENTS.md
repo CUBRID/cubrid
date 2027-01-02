@@ -69,7 +69,6 @@ When adding a new source file under `src/`:
 - **`memory_wrapper.hpp` include order** (`.github/workflows/check.yml`, `memory-monitor-check` job):
   - Applies to `.c`/`.cpp` files whose basename appears in `cubrid/CMakeLists.txt`: `src/base/memory_monitor_sr.cpp`, `src/base/memory_monitor_api.cpp`, and `src/base/memory_wrapper.cpp` are exempt.
   - Place `#include "memory_wrapper.hpp"` as the last `^#include` line (including conditional includes inside `#if` blocks), with exact comment `// XXX: SHOULD BE THE LAST INCLUDE HEADER` (no trailing space) on the immediately preceding line.
-  - **Checked exception**: `src/debugging/strict_warnings_on.hpp` and `src/debugging/strict_warnings_off.hpp` may follow `memory_wrapper.hpp`.
   - Keep `memory_wrapper.hpp` out of header files (`.h`/`.hpp`); its macros do not work there, so define a function that allocates or frees memory in a source file.
 - **Macros named `strlen` or `pthread_mutex_*`** (same CI job): define them after the last `#include` of the file.
 - **Conventions & static analysis**: new `.c` files include `"config.h"` first; new headers use the guard style of their neighboring headers (`#ifndef _FILENAME_H_` / `_FILENAME_HPP_`, or `#pragma once`). Do not retrofit untouched legacy files. Avoid inline `cppcheck` suppressions without justification in the PR.

@@ -222,12 +222,12 @@ namespace cuberr
   }
 
   context::context (bool automatic_registration, bool logging)
-    : m_base_level (m_logging)
+    : m_logging (LOG_ME && logging)
+    , m_base_level (m_logging)
     , m_stack ()
     , m_spare_level (m_logging)
     , m_spare_depth (0)
     , m_automatic_registration (automatic_registration)
-    , m_logging (LOG_ME && logging)
     , m_destroyed (false)
   {
     if (automatic_registration)

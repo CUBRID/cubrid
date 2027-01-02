@@ -37,15 +37,15 @@ target_compile_definitions(test_json_builder PRIVATE
   ${COMMON_DEFS}
   )
 
+# Mark 3rdparty headers as SYSTEM ahead of TEST_INCLUDES so RapidJSON does not trigger -Wunknown-pragmas.
+target_include_directories(test_json_builder SYSTEM PRIVATE
+  ${EP_INCLUDES}
+  )
 target_include_directories(test_json_builder PRIVATE
   ${TEST_INCLUDES}
   ${BASE_DIR}
   ${COMPAT_DIR}
   )
-
-if(UNIX)
-  set_source_files_properties(${BASE_DIR}/json_builder.cpp PROPERTIES COMPILE_FLAGS -Wno-unknown-pragmas)
-endif(UNIX)
 
 add_dependencies(test_json_builder
   ${CATCH2_TARGET}
