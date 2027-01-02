@@ -1035,6 +1035,10 @@ typedef struct cdc_consumer
 
   int consumed_queue_size;
 
+  /* An item taken out of the queue for which there was no memory. It is still to be sent, before what is in the queue,
+   * and its length stays in produced_queue_size until then. */
+  CDC_LOGINFO_ENTRY *held_entry;
+
   volatile CDC_CONSUMER_REQUEST request;
 
   LOG_LSA start_lsa;		/* first LSA of log info that should be sent */

@@ -442,6 +442,7 @@ static bool cdc_is_filtered_class (OID classoid);
 static bool cdc_is_filtered_user (char *user);
 
 static void cdc_release_arv_num_to_keep (THREAD_ENTRY * thread_p);
+static void cdc_free_held_entry ();
 
 #if defined(SERVER_MODE)
 // *INDENT-OFF*
@@ -19391,15 +19392,16 @@ cdc_reinitialize_queue (LOG_LSA * start_lsa)
   CDC_LOGINFO_ENTRY *consume = NULL;
 
   /* With LOB pieces, the queue is never kept in part: the pieces of a DML item carry its next_lsa, so cutting at
-   * start_lsa could keep them without the item, and the producer may be in the middle of a value. */
+   * start_lsa could keep them without the item, and the producer may be in the middle of a value. Nor with a held item:
+   * it comes before the queue, so taking items out of the queue only would leave a gap after it. */
   if (cdc_Gl.producer.produced_queue_size == 0 && !cdc_Gl.producer.lob_in_pieces)
     {
       cdc_log ("cdc_reinitialize_queue : don't need to be reinitialized");
       goto end;
     }
 
-  if (!cdc_Gl.producer.lob_in_pieces && LSA_LT (&cdc_Gl.first_loginfo_queue_lsa, start_lsa)
-      && LSA_GE (&cdc_Gl.last_loginfo_queue_lsa, start_lsa))
+  if (!cdc_Gl.producer.lob_in_pieces && cdc_Gl.consumer.held_entry == NULL
+      && LSA_LT (&cdc_Gl.first_loginfo_queue_lsa, start_lsa) && LSA_GE (&cdc_Gl.last_loginfo_queue_lsa, start_lsa))
     {
       cdc_log
 	("cdc_reinitialize_queue : reconstruct existing log info queue to remove the log infos before the LOG_LSA (%lld | %d)",
@@ -19429,6 +19431,8 @@ cdc_reinitialize_queue (LOG_LSA * start_lsa)
   else
     {
       cdc_log ("cdc_reinitialize_queue : initialize the whole log infos in the queue");
+
+      cdc_free_held_entry ();
 
       while (!cdc_Gl.loginfo_queue->is_empty ())
 	{
@@ -19833,6 +19837,32 @@ cdc_session_lock_as_owner (THREAD_ENTRY * thread_p)
   return true;
 }
 
+/*
+ * cdc_free_loginfo_entry () - free an item taken out of the queue
+ */
+static void
+cdc_free_loginfo_entry (CDC_LOGINFO_ENTRY * entry)
+{
+  if (entry->log_info != NULL)
+    {
+      free_and_init (entry->log_info);
+    }
+  free_and_init (entry);
+}
+
+/*
+ * cdc_free_held_entry () - free the item held for the next request, if there is one. The caller empties the queue too.
+ */
+static void
+cdc_free_held_entry ()
+{
+  if (cdc_Gl.consumer.held_entry != NULL)
+    {
+      cdc_free_loginfo_entry (cdc_Gl.consumer.held_entry);
+      cdc_Gl.consumer.held_entry = NULL;
+    }
+}
+
 int
 cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 {
@@ -19853,7 +19883,7 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 
   begin = (int) time (NULL);
 
-  while (cdc_Gl.loginfo_queue->is_empty ())
+  while (cdc_Gl.consumer.held_entry == NULL && cdc_Gl.loginfo_queue->is_empty ())
     {
       if (cdc_Gl.consumer.request == CDC_REQUEST_CONSUMER_TO_WAIT)
 	{
@@ -19919,10 +19949,16 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
   log_infos = cdc_Gl.consumer.log_info;
   memset (log_infos, 0, cdc_Gl.consumer.log_info_size);
 
-  while (cdc_Gl.loginfo_queue->is_empty () == false && (num_log_info < cdc_Gl.consumer.max_log_item))
+  while ((cdc_Gl.consumer.held_entry != NULL || cdc_Gl.loginfo_queue->is_empty () == false)
+	 && (num_log_info < cdc_Gl.consumer.max_log_item))
     {
       /* *INDENT-OFF* */
-      if (cdc_Gl.loginfo_queue->consume (consume) == false)
+      if (cdc_Gl.consumer.held_entry != NULL)
+        {
+          consume = cdc_Gl.consumer.held_entry;
+          cdc_Gl.consumer.held_entry = NULL;
+        }
+      else if (cdc_Gl.loginfo_queue->consume (consume) == false)
         {
           /* consume failed, queue is blocked by producer */
           continue;
@@ -19936,6 +19972,10 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	      temp_log_infos = (char *) realloc (log_infos, total_length + consume->length + MAX_ALIGNMENT);
 	      if (temp_log_infos == NULL)
 		{
+		  /* The next request starts with it. This one sends what it has so far, or fails if it has nothing. */
+		  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_OUT_OF_VIRTUAL_MEMORY, 1,
+			  (size_t) (total_length + consume->length + MAX_ALIGNMENT));
+		  cdc_Gl.consumer.held_entry = consume;
 		  goto end;
 		}
 	      else
@@ -19966,21 +20006,20 @@ cdc_make_loginfo (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa)
 	  cdc_Gl.consumer.lob_open = consume->lob_open;
 	  cdc_Gl.consumer.lob_failed = cdc_Gl.consumer.lob_failed || consume->lob_failed;
 
-	  if (consume->log_info != NULL)
-	    {
-	      free_and_init (consume->log_info);
-	    }
-
-	  if (consume != NULL)
-	    {
-	      free_and_init (consume);
-	    }
+	  cdc_free_loginfo_entry (consume);
 
 	  /* the client returns max_log_item items at most: the call ends with the LOB value it is in */
 	  if (!cdc_Gl.consumer.lob_open && cdc_Gl.consumer.call_items >= cdc_Gl.consumer.max_log_item)
 	    {
 	      break;
 	    }
+	}
+      else
+	{
+	  /* before the position the client asks for */
+	  LSA_COPY (&cdc_Gl.first_loginfo_queue_lsa, &consume->next_lsa);
+	  cdc_Gl.consumer.consumed_queue_size += consume->length;
+	  cdc_free_loginfo_entry (consume);
 	}
 
       end = (int) time (NULL);
@@ -19998,6 +20037,14 @@ end:
   cdc_Gl.consumer.log_info_size = total_length;
   cdc_Gl.consumer.num_log_info = num_log_info;
   LSA_COPY (&cdc_Gl.consumer.next_lsa, start_lsa);	/* stores next lsa to consume */
+
+  if (cdc_Gl.consumer.held_entry != NULL && num_log_info == 0)
+    {
+      /* No memory for the first item, so the request fails. The LSA of the client does not move: when it extracts
+       * again, it asks for the start of this extraction call, which is this position or, in the middle of a LOB value,
+       * an earlier one. */
+      return ER_OUT_OF_VIRTUAL_MEMORY;
+    }
 
   if (cdc_Gl.consumer.request == CDC_REQUEST_CONSUMER_TO_WAIT)
     {
@@ -20035,6 +20082,7 @@ cdc_initialize ()
   cdc_Gl.loginfo_queue = new lockfree::circular_queue <CDC_LOGINFO_ENTRY *> (MAX_CDC_LOGINFO_QUEUE_ENTRY);
   /* *INDENT-ON* */
 
+  cdc_Gl.consumer.held_entry = NULL;
   cdc_Gl.consumer.consumed_queue_size = 0;
   cdc_Gl.producer.produced_queue_size = 0;
 
@@ -20125,6 +20173,7 @@ cdc_cleanup (THREAD_ENTRY * thread_p)
 
   assert (cdc_Gl.loginfo_queue != NULL);
 
+  cdc_free_held_entry ();
   while (!cdc_Gl.loginfo_queue->is_empty ())
     {
       CDC_LOGINFO_ENTRY *tmp = NULL;
@@ -20203,6 +20252,7 @@ cdc_finalize ()
 /* *INDENT-ON* */
   cdc_forget_tran_changes (&cdc_Null_lsa);
 
+  cdc_free_held_entry ();
   if (cdc_Gl.loginfo_queue != NULL)
     {
       while (!cdc_Gl.loginfo_queue->is_empty ())
