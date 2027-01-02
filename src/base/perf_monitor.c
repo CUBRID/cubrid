@@ -1007,7 +1007,7 @@ perfmon_server_is_stats_on (THREAD_ENTRY * thread_p)
 {
   int tran_index;
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   assert (tran_index >= 0);
 
   if (tran_index >= pstat_Global.n_trans)
@@ -1027,7 +1027,7 @@ perfmon_server_get_stats (THREAD_ENTRY * thread_p)
 {
   int tran_index;
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   assert (tran_index >= 0);
 
   if (tran_index >= pstat_Global.n_trans)
@@ -3511,7 +3511,7 @@ perfmon_start_watch (THREAD_ENTRY * thread_p)
 
   assert (pstat_Global.initialized);
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   assert (tran_index >= 0 && tran_index < pstat_Global.n_trans);
 
   if (pstat_Global.is_watching[tran_index])
@@ -3545,7 +3545,7 @@ perfmon_stop_watch (THREAD_ENTRY * thread_p)
 
   assert (pstat_Global.initialized);
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   assert (tran_index >= 0 && tran_index < pstat_Global.n_trans);
 
   if (!pstat_Global.is_watching[tran_index])
@@ -3727,7 +3727,7 @@ perfmon_add_values_to_local (THREAD_ENTRY * thread_p, const UINT64 * values)
       return;
     }
 
-  tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
+  tran_index = perfmon_tran_slot (LOG_FIND_THREAD_TRAN_INDEX (thread_p));
   if (tran_index >= 0 && tran_index < pstat_Global.n_trans
       && (pstat_Global.is_watching[tran_index] || (thread_p != NULL && thread_p->on_trace)))
     {
