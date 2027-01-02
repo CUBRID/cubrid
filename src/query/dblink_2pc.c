@@ -143,7 +143,13 @@ dblink_2pc_send_prepare (THREAD_ENTRY * thread_p, int gtrid, int num_particps, v
       memcpy (xid.data, &gtrid, xid.gtrid_length);
       memcpy (xid.data + xid.gtrid_length, &(dblink[i].conn_handle), xid.bqual_length);
 
-      if (cci_xa_prepare (dblink[i].conn_handle, &xid, &err_buf) != NO_ERROR)
+      int prepare_error;
+
+      {
+	dblink_request_scope request (thread_p, dblink[i].conn_handle);
+	prepare_error = cci_xa_prepare (dblink[i].conn_handle, &xid, &err_buf);
+      }
+      if (prepare_error != NO_ERROR)
 	{
 	  if (err_buf.err_code == CAS_ER_NOT_IMPLEMENTED && !one_phase_allowed)
 	    {
