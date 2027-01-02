@@ -53,13 +53,6 @@ typedef enum
 
 typedef enum
 {
-  FILEIO_ERROR_INTERRUPT,	/* error/interrupt */
-  FILEIO_READ,			/* access device for read */
-  FILEIO_WRITE			/* access device for write */
-} FILEIO_TYPE;
-
-typedef enum
-{
   FILEIO_BACKUP_WRITE,		/* access backup device for write */
   FILEIO_BACKUP_READ		/* access backup device for read */
 } FILEIO_BACKUP_TYPE;
@@ -202,7 +195,6 @@ struct file_zip_info
 typedef struct fileio_node FILEIO_NODE;
 struct fileio_node
 {
-  struct fileio_node *prev;
   struct fileio_node *next;
   int pageid;
   bool writeable;
@@ -217,29 +209,37 @@ struct fileio_queue
   int size;
   FILEIO_NODE *head;
   FILEIO_NODE *tail;
+  FILEIO_NODE *compress_next;	/* the oldest node that no thread has taken to compress */
   FILEIO_NODE *free_list;
 };
+
+struct css_conn_entry;
 
 typedef struct fileio_thread_info FILEIO_THREAD_INFO;
 struct fileio_thread_info
 {
 #if defined(SERVER_MODE)
   pthread_mutex_t mtx;
-  pthread_cond_t rcv;		/* condition variable of read_thread */
-  pthread_cond_t wcv;		/* condition variable of write_thread */
+  pthread_cond_t worker_cv;	/* the workers wait here for a page to read or to compress */
+  pthread_cond_t writer_cv;	/* the backup request thread waits here for any job */
 #endif				/* SERVER_MODE */
 
   int tran_index;
+  css_conn_entry *conn_entry;	/* the connection of the backup request thread, which a worker takes while it works */
 
-  int num_threads;		/* number of read threads plus one write thread */
-  int act_r_threads;		/* number of activated read threads */
-  int end_r_threads;		/* number of ended read threads */
+  int num_threads;		/* number of workers plus the backup request thread */
+  int num_workers;		/* number of activated workers */
+  int num_ended_workers;	/* number of ended workers */
+  int max_queue_size;		/* no page is read while io_queue holds this many nodes */
 
-  int pageid;
+  int pageid;			/* the next page to read */
   int from_npages;
 
-  FILEIO_TYPE io_type;
-  int errid;
+  bool is_reading;		/* a thread is reading, so no other one may */
+  int errid;			/* the first error of any thread, which ends all of them */
+  bool is_worker_error;		/* a worker met errid, so the backup request thread sets it from the two below */
+  int error_severity;
+  char error_msg[1024];
 
   bool only_updated_pages;
   bool initialized;

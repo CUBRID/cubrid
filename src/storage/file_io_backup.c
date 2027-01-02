@@ -153,6 +153,12 @@
 #define FILEIO_DBVOLS_IO_PAGE_SIZE(backup_header_p)  \
   ((backup_header_p)->bkpagesize + FILEIO_BACKUP_PAGE_OVERHEAD)
 
+/* the bytes of the pages that a backup holds between the read and the write */
+#define FILEIO_BACKUP_QUEUE_BYTES                 (16 * 1024 * 1024)
+
+/* the thread count when the user gives none: only one thread reads and one writes, so more than this bring no speed */
+#define FILEIO_BACKUP_MAX_AUTO_THREADS            8
+
 #define FILEIO_BACKUP_FILE_HEADER_PAGE_SIZE  \
   (sizeof(FILEIO_BACKUP_FILE_HEADER) + offsetof(FILEIO_BACKUP_PAGE, iopage))
 
@@ -254,11 +260,16 @@ static FILEIO_BACKUP_INFO_QUEUE fileio_Backup_vol_info_data[2] =
 static int io_Bkuptrace_debug = -1;
 #endif /* CUBRID_DEBUG */
 
-static int fileio_create_backup_volume (THREAD_ENTRY * thread_p, const char *db_fullname, const char *vlabel,
-					VOLID volid, bool dolock, bool dosync, int atleast_pages);
+static int fileio_create_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session,
+					const char *db_fullname, const char *vlabel, VOLID volid, bool dolock,
+					bool dosync, int atleast_pages);
+#if defined(SERVER_MODE)
+static bool fileio_is_backup_job_failed (FILEIO_BACKUP_SESSION * session);
+#endif /* SERVER_MODE */
 
 static int fileio_flush_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session);
-static ssize_t fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session, int pageid);
+static ssize_t fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session, int pageid,
+				   FILEIO_BACKUP_PAGE * area);
 static int fileio_write_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session, ssize_t towrite_nbytes);
 static int fileio_write_backup_header (FILEIO_BACKUP_SESSION * session);
 
@@ -300,8 +311,10 @@ static void fileio_write_backup_end_time_to_last_page (FILEIO_BACKUP_SESSION * s
 static void fileio_read_backup_end_time_from_last_page (FILEIO_BACKUP_SESSION * session_p);
 
 #if defined(SERVER_MODE)
-static void fileio_read_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session);
-static FILEIO_TYPE fileio_write_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session);
+static int fileio_read_next_backup_page (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session);
+static int fileio_compress_next_backup_page (FILEIO_BACKUP_SESSION * session);
+static int fileio_write_next_backup_page (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session);
+static void fileio_run_backup_jobs (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session, bool is_writer);
 static FILEIO_NODE *fileio_append_queue (FILEIO_QUEUE * qp, FILEIO_NODE * node);
 #endif /* SERVER_MODE */
 
@@ -312,6 +325,7 @@ static void fileio_page_bitmap_dump (FILE * out_fp, const FILEIO_RESTORE_PAGE_BI
 /*
  * fileio_create_backup_volume () - CREATE A BACKUP VOLUME (INSURE ENOUGH SPACE EXISTS)
  *   return: volume descriptor identifier on success, NULL_VOLDES on failure
+ *   session(in): The backup session
  *   db_fullname(in): Name of the database where the volume belongs
  *   vlabel(in): Volume label
  *   volid(in): Volume identifier
@@ -327,8 +341,9 @@ static void fileio_page_bitmap_dump (FILE * out_fp, const FILEIO_RESTORE_PAGE_BI
  *       Note: Space checking does not apply to devices, only files.
  */
 static int
-fileio_create_backup_volume (THREAD_ENTRY * thread_p, const char *db_full_name_p, const char *vol_label_p, VOLID vol_id,
-			     bool is_do_lock, bool is_do_sync, int atleast_npages)
+fileio_create_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, const char *db_full_name_p,
+			     const char *vol_label_p, VOLID vol_id, bool is_do_lock, bool is_do_sync,
+			     int atleast_npages)
 {
   struct stat stbuf;
   int num_free;
@@ -360,6 +375,13 @@ fileio_create_backup_volume (THREAD_ENTRY * thread_p, const char *db_full_name_p
 		    {
 		      return NULL_VOLDES;
 		    }
+#if defined(SERVER_MODE)
+		  if (fileio_is_backup_job_failed (session_p))
+		    {
+		      /* a worker may have taken the interrupt, which clears it */
+		      return NULL_VOLDES;
+		    }
+#endif /* SERVER_MODE */
 		  continue;
 		}
 	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_FORMAT_FAIL, 3, vol_label_p, -1, -1LL);
@@ -512,14 +534,14 @@ fileio_initialize_backup_thread (FILEIO_BACKUP_SESSION * session_p, int num_thre
       return ER_CSS_PTHREAD_MUTEX_INIT;
     }
 
-  rv = pthread_cond_init (&thread_info_p->rcv, NULL);
+  rv = pthread_cond_init (&thread_info_p->worker_cv, NULL);
   if (rv != 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_COND_INIT, 0);
       return ER_CSS_PTHREAD_COND_INIT;
     }
 
-  rv = pthread_cond_init (&thread_info_p->wcv, NULL);
+  rv = pthread_cond_init (&thread_info_p->writer_cv, NULL);
   if (rv != 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_COND_INIT, 0);
@@ -533,7 +555,7 @@ fileio_initialize_backup_thread (FILEIO_BACKUP_SESSION * session_p, int num_thre
   /* check for the upper bound of threads */
   if (num_threads == FILEIO_BACKUP_NUM_THREADS_AUTO)
     {
-      thread_info_p->num_threads = num_cpus;
+      thread_info_p->num_threads = MIN (num_cpus, FILEIO_BACKUP_MAX_AUTO_THREADS);
     }
   else
     {
@@ -550,6 +572,7 @@ fileio_initialize_backup_thread (FILEIO_BACKUP_SESSION * session_p, int num_thre
   queue_p->size = 0;
   queue_p->head = NULL;
   queue_p->tail = NULL;
+  queue_p->compress_next = NULL;
   queue_p->free_list = NULL;
 
   thread_info_p->initialized = true;
@@ -828,13 +851,13 @@ fileio_finalize_backup_thread (FILEIO_BACKUP_SESSION * session_p, FILEIO_ZIP_MET
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_MUTEX_DESTROY, 0);
     }
 
-  rv = pthread_cond_destroy (&tp->rcv);
+  rv = pthread_cond_destroy (&tp->worker_cv);
   if (rv != 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_COND_DESTROY, 0);
     }
 
-  rv = pthread_cond_destroy (&tp->wcv);
+  rv = pthread_cond_destroy (&tp->writer_cv);
   if (rv != 0)
     {
       er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_CSS_PTHREAD_COND_DESTROY, 0);
@@ -1007,7 +1030,8 @@ fileio_start_backup (THREAD_ENTRY * thread_p, const char *db_full_name_p, INT64 
   /* Complete the session array initialization and create/open the backup destination device. */
   LSA_COPY (&session_p->dbfile.lsa, backup_start_lsa_p);
   session_p->bkup.vdes =
-    fileio_create_backup_volume (thread_p, db_full_name_p, session_p->bkup.vlabel, LOG_DBCOPY_VOLID, false, false,
+    fileio_create_backup_volume (thread_p, session_p, db_full_name_p, session_p->bkup.vlabel, LOG_DBCOPY_VOLID, false,
+				 false,
 				 (session_p->dbfile.level == FILEIO_BACKUP_FULL_LEVEL)
 				 ? FILEIO_BACKUP_MINIMUM_NUM_PAGES_FULL_LEVEL : FILEIO_BACKUP_MINIMUM_NUM_PAGES);
   if (session_p->bkup.vdes == NULL_VOLDES)
@@ -1476,7 +1500,6 @@ fileio_free_node (FILEIO_QUEUE * queue_p, FILEIO_NODE * node_p)
 {
   if (node_p)
     {
-      node_p->prev = node_p->next = NULL;
       node_p->next = queue_p->free_list;	/* add to free list */
       queue_p->free_list = node_p;
     }
@@ -1496,11 +1519,10 @@ fileio_append_queue (FILEIO_QUEUE * queue_p, FILEIO_NODE * node_p)
 {
   if (node_p)
     {
-      node_p->prev = node_p->next = NULL;
-      node_p->next = queue_p->tail;	/* add to tail */
+      node_p->next = NULL;
       if (queue_p->tail)
 	{
-	  queue_p->tail->prev = node_p;
+	  queue_p->tail->next = node_p;	/* add to tail */
 	}
       queue_p->tail = node_p;
       if (queue_p->head == NULL)
@@ -1533,12 +1555,8 @@ fileio_delete_queue_head (FILEIO_QUEUE * queue_p)
 	{
 	  queue_p->tail = NULL;
 	}
-      else
-	{
-	  node->prev->next = NULL;	/* cut-off */
-	}
 
-      queue_p->head = node->prev;
+      queue_p->head = node->next;
       queue_p->size--;
     }
 
@@ -1687,373 +1705,248 @@ exit_on_error:
   goto exit_on_end;
 }
 
-/*
- * fileio_read_backup_volume () -
- *   return:
- *   session(in/out):
- */
 #if defined(SERVER_MODE)
-static void
-fileio_read_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p)
+/*
+ * fileio_is_backup_job_failed () - Has a thread of the backup failed in the volume that is backed up?
+ *   return: true if so
+ *   session_p(in):
+ *
+ * Note: The backup request thread asks this while it waits for a new backup volume, where it does not see errid.
+ */
+static bool
+fileio_is_backup_job_failed (FILEIO_BACKUP_SESSION * session_p)
 {
-  FILEIO_THREAD_INFO *thread_info_p;
-  FILEIO_QUEUE *queue_p;
-  FILEIO_NODE *node_p = NULL;
-  int rv;
-  bool need_unlock = false;
-  FILEIO_BACKUP_HEADER *backup_header_p;
-  FILEIO_BACKUP_PAGE *save_area_p;
+  FILEIO_THREAD_INFO *thread_info_p = &session_p->read_thread_info;
+  bool is_failed;
 
-  if (thread_p == NULL)
+  pthread_mutex_lock (&thread_info_p->mtx);
+  is_failed = (thread_info_p->errid != NO_ERROR);
+  pthread_mutex_unlock (&thread_info_p->mtx);
+
+  return is_failed;
+}
+
+/*
+ * fileio_read_next_backup_page () - Read the next page to back up and put it at the queue tail
+ *   return: NO_ERROR, or an error code
+ *   thread_p(in):
+ *   session_p(in/out):
+ *
+ * Note: The caller holds mtx, which is released during the read. is_reading keeps the reads one at a time, so the
+ *       device sees one sequential stream and the queue stays in pageid order.
+ */
+static int
+fileio_read_next_backup_page (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p)
+{
+  FILEIO_THREAD_INFO *thread_info_p = &session_p->read_thread_info;
+  FILEIO_QUEUE *queue_p = &thread_info_p->io_queue;
+  FILEIO_BACKUP_HEADER *backup_header_p = session_p->bkup.bkuphdr;
+  FILEIO_NODE *node_p;
+  int page_id, end_page_id;
+  bool is_found = false;
+  int error = NO_ERROR;
+
+  node_p = fileio_allocate_node (queue_p, backup_header_p);
+  if (node_p == NULL)
     {
-      thread_p = thread_get_thread_entry_info ();
-      if (thread_p == NULL)
-	{
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_GENERIC_ERROR, 0);
-	  return;
-	}
+      return ER_FAILED;
     }
 
-  if (!session_p)
+  thread_info_p->is_reading = true;
+  page_id = thread_info_p->pageid;
+  /* pages that need no backup are skipped here, but not too many, so that a failure of another thread is noticed */
+  end_page_id = MIN (page_id + FILEIO_CHECK_FOR_INTERRUPT_INTERVAL, thread_info_p->from_npages);
+  pthread_mutex_unlock (&thread_info_p->mtx);
+
+  while (!is_found && error == NO_ERROR && page_id < end_page_id)
     {
-      return;
-    }
-
-  thread_info_p = &session_p->read_thread_info;
-  queue_p = &thread_info_p->io_queue;
-  thread_p->tran_index = thread_info_p->tran_index;
-#if defined(CUBRID_DEBUG)
-  fprintf (stdout, "start io_backup_volume_read, session = %p\n", session_p);
-#endif /* CUBRID_DEBUG */
-  backup_header_p = session_p->bkup.bkuphdr;
-  node_p = NULL;		/* init */
-  while (1)
-    {
-      rv = pthread_mutex_lock (&thread_info_p->mtx);
-      while (thread_info_p->io_type == FILEIO_WRITE)
-	{
-	  pthread_cond_wait (&thread_info_p->rcv, &thread_info_p->mtx);
-	}
-
-      if (thread_info_p->io_type == FILEIO_ERROR_INTERRUPT)
-	{
-	  need_unlock = true;
-	  node_p = NULL;
-	  goto exit_on_error;
-	}
-
-      /* get one page from queue head and do write */
-      if (node_p)
-	{
-	  node_p->writeable = true;
-	  thread_info_p->io_type = FILEIO_WRITE;
-	  pthread_cond_signal (&thread_info_p->wcv);	/* wake up write thread */
-	  while (thread_info_p->io_type == FILEIO_WRITE)
-	    {
-	      pthread_cond_wait (&thread_info_p->rcv, &thread_info_p->mtx);
-	    }
-
-	  if (thread_info_p->io_type == FILEIO_ERROR_INTERRUPT)
-	    {
-	      need_unlock = true;
-	      node_p = NULL;
-	      goto exit_on_error;
-	    }
-	}
-
-      /* check EOF */
-      if (thread_info_p->pageid >= thread_info_p->from_npages)
-	{
-	  thread_info_p->end_r_threads++;
-	  if (thread_info_p->end_r_threads >= thread_info_p->act_r_threads)
-	    {
-	      thread_info_p->io_type = FILEIO_WRITE;
-	      pthread_cond_signal (&thread_info_p->wcv);	/* wake up write thread */
-	    }
-	  pthread_mutex_unlock (&thread_info_p->mtx);
-	  break;
-	}
-
-      /* alloc queue node */
-      node_p = fileio_allocate_node (queue_p, backup_header_p);
-      if (node_p == NULL)
-	{
-	  thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
-	  need_unlock = true;
-	  goto exit_on_error;
-	}
-
-      /* read one page from Disk sequentially */
-
-      save_area_p = session_p->dbfile.area;	/* save link */
-      session_p->dbfile.area = node_p->area;
-      node_p->pageid = thread_info_p->pageid;
-      node_p->writeable = false;	/* init */
-      node_p->nread = fileio_read_backup (thread_p, session_p, node_p->pageid);
-      session_p->dbfile.area = save_area_p;	/* restore link */
+      node_p->nread = fileio_read_backup (thread_p, session_p, page_id, node_p->area);
       if (node_p->nread == -1)
 	{
-	  thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
-	  need_unlock = true;
-	  goto exit_on_error;
+	  error = ER_FAILED;
 	}
       else if (node_p->nread == 0)
 	{
-	  /* This could be an error since we estimated more pages. End of file/volume.
-	   * The read sets no error at the end of the file, but the error exit needs one. */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, node_p->pageid, session_p->dbfile.vlabel);
-	  thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
-	  need_unlock = true;
-	  goto exit_on_error;
+	  /* The volume ends before the pages we estimated. The read sets no error at the end of the file. */
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2, page_id, session_p->dbfile.vlabel);
+	  error = ER_FAILED;
 	}
-
-      /* Have to allow other threads to run and check for interrupts from the user (i.e. Ctrl-C ) */
-      if ((thread_info_p->pageid % FILEIO_CHECK_FOR_INTERRUPT_INTERVAL) == 0
-	  && pgbuf_is_log_check_for_interrupts (thread_p) == true)
+      else if ((page_id % FILEIO_CHECK_FOR_INTERRUPT_INTERVAL) == 0
+	       && pgbuf_is_log_check_for_interrupts (thread_p) == true)
 	{
-#if defined(CUBRID_DEBUG)
-	  fprintf (stdout, "io_backup_volume_read interrupt\n");
-#endif /* CUBRID_DEBUG */
-	  thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
-	  need_unlock = true;
-	  goto exit_on_error;
+	  error = ER_FAILED;
 	}
-
-      /*
-       * Do we need to backup this page ?
-       * In other words, has it been changed since either the previous backup
-       * of this level or a lower level.
-       */
-
-      if (thread_info_p->only_updated_pages == false || LSA_ISNULL (&session_p->dbfile.lsa)
-	  || LSA_LT (&session_p->dbfile.lsa, &node_p->area->iopage.prv.lsa))
+      else if (thread_info_p->only_updated_pages == false || LSA_ISNULL (&session_p->dbfile.lsa)
+	       || LSA_LT (&session_p->dbfile.lsa, &node_p->area->iopage.prv.lsa))
 	{
-	  /* Backup the content of this page along with its page identifier add alloced node to the queue */
-	  (void) fileio_append_queue (queue_p, node_p);
+	  /* back up the page, which an incremental backup does only if it changed since the previous backup */
+	  is_found = true;
+	  node_p->pageid = page_id;
+	  node_p->nread += FILEIO_BACKUP_PAGE_OVERHEAD;
+	  FILEIO_SET_BACKUP_PAGE_ID_COPY (node_p->area, node_p->pageid, backup_header_p->bkpagesize);
+	}
+      page_id++;
+    }
+
+  pthread_mutex_lock (&thread_info_p->mtx);
+  thread_info_p->is_reading = false;
+  thread_info_p->pageid = page_id;
+  if (!is_found)
+    {
+      (void) fileio_free_node (queue_p, node_p);
+      return error;
+    }
+
+  (void) fileio_append_queue (queue_p, node_p);
+  node_p->writeable = (backup_header_p->zip_method == FILEIO_ZIP_NONE_METHOD);
+  if (!node_p->writeable && queue_p->compress_next == NULL)
+    {
+      queue_p->compress_next = node_p;
+    }
+  return NO_ERROR;
+}
+
+/*
+ * fileio_compress_next_backup_page () - Compress the oldest page that no thread has taken
+ *   return: NO_ERROR, or an error code
+ *   session_p(in/out):
+ *
+ * Note: The caller holds mtx, which is released during the compression. The node stays in the queue.
+ */
+static int
+fileio_compress_next_backup_page (FILEIO_BACKUP_SESSION * session_p)
+{
+  FILEIO_THREAD_INFO *thread_info_p = &session_p->read_thread_info;
+  FILEIO_NODE *node_p = thread_info_p->io_queue.compress_next;
+  int error;
+
+  thread_info_p->io_queue.compress_next = node_p->next;
+  pthread_mutex_unlock (&thread_info_p->mtx);
+
+  error = fileio_compress_backup_node (node_p, session_p->bkup.bkuphdr);
+
+  pthread_mutex_lock (&thread_info_p->mtx);
+  node_p->writeable = (error == NO_ERROR);
+  return error;
+}
+
+/*
+ * fileio_write_next_backup_page () - Write the page at the queue head to the backup
+ *   return: NO_ERROR, or an error code
+ *   thread_p(in):
+ *   session_p(in/out):
+ *
+ * Note: The caller holds mtx, which is released during the write. Only the thread that got the backup request may
+ *       call this, since the prompt for a new backup volume is a reply to its request.
+ */
+static int
+fileio_write_next_backup_page (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p)
+{
+  FILEIO_THREAD_INFO *thread_info_p = &session_p->read_thread_info;
+  FILEIO_NODE *node_p = fileio_delete_queue_head (&thread_info_p->io_queue);
+  FILEIO_BACKUP_PAGE *save_area_p;
+  int error;
+
+  pthread_mutex_unlock (&thread_info_p->mtx);
+
+  save_area_p = session_p->dbfile.area;	/* save link */
+  error = fileio_write_backup_node (thread_p, session_p, node_p, session_p->bkup.bkuphdr);
+  session_p->dbfile.area = save_area_p;	/* restore link */
+  if (session_p->verbose_fp && thread_info_p->from_npages >= 25 && node_p->pageid >= thread_info_p->check_npages)
+    {
+      fprintf (session_p->verbose_fp, "#");
+      thread_info_p->check_ratio++;
+      thread_info_p->check_npages = (int) (((float) thread_info_p->from_npages / 25.0) * thread_info_p->check_ratio);
+    }
+
+  pthread_mutex_lock (&thread_info_p->mtx);
+  (void) fileio_free_node (&thread_info_p->io_queue, node_p);
+  return error;
+}
+
+/*
+ * fileio_run_backup_jobs () - Write, read and compress the pages of the volume until none is left
+ *   return: void
+ *   thread_p(in):
+ *   session_p(in/out):
+ *   is_writer(in): true for the thread that got the backup request
+ *
+ * Note: Every thread of the backup runs this loop and takes whichever job is ready. The queue keeps the pages in
+ *       pageid order from the read to the write.
+ */
+static void
+fileio_run_backup_jobs (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, bool is_writer)
+{
+  FILEIO_THREAD_INFO *thread_info_p = &session_p->read_thread_info;
+  FILEIO_QUEUE *queue_p = &thread_info_p->io_queue;
+  int error;
+
+  pthread_mutex_lock (&thread_info_p->mtx);
+  while (thread_info_p->errid == NO_ERROR)
+    {
+      if (is_writer && queue_p->head != NULL && queue_p->head->writeable)
+	{
+	  error = fileio_write_next_backup_page (thread_p, session_p);
+	}
+      else if (!thread_info_p->is_reading && thread_info_p->pageid < thread_info_p->from_npages
+	       && queue_p->size < thread_info_p->max_queue_size)
+	{
+	  error = fileio_read_next_backup_page (thread_p, session_p);
+	}
+      else if (queue_p->compress_next != NULL)
+	{
+	  error = fileio_compress_next_backup_page (session_p);
+	}
+      else if (thread_info_p->pageid >= thread_info_p->from_npages && (!is_writer || queue_p->size == 0))
+	{
+	  break;
 	}
       else
 	{
-	  /* free node */
-	  (void) fileio_free_node (queue_p, node_p);
-	  node_p = NULL;
+	  pthread_cond_wait (is_writer ? &thread_info_p->writer_cv : &thread_info_p->worker_cv, &thread_info_p->mtx);
+	  continue;
 	}
 
-#if defined(CUBRID_DEBUG)
-      fprintf (stdout, "read_thread from_npages = %d, pageid = %d\n", thread_info_p->from_npages,
-	       thread_info_p->pageid);
-#endif /* CUBRID_DEBUG */
-      thread_info_p->pageid++;
-      pthread_mutex_unlock (&thread_info_p->mtx);
-      if (node_p)
+      if (error != NO_ERROR && thread_info_p->errid == NO_ERROR)
 	{
-	  node_p->nread += FILEIO_BACKUP_PAGE_OVERHEAD;
-	  FILEIO_SET_BACKUP_PAGE_ID_COPY (node_p->area, node_p->pageid, backup_header_p->bkpagesize);
-
-#if defined(CUBRID_DEBUG)
-	  fprintf (stdout, "fileio_read_backup_volume: %d\t%d,\t%d\n",
-		   ((FILEIO_BACKUP_PAGE *) (node_p->area))->iopageid,
-		   *(PAGEID *) (((char *) (node_p->area)) + offsetof (FILEIO_BACKUP_PAGE, iopage) +
-				backup_header_p->bkpagesize), backup_header_p->bkpagesize);
-#endif
-
-	  if (backup_header_p->zip_method != FILEIO_ZIP_NONE_METHOD
-	      && fileio_compress_backup_node (node_p, backup_header_p) != NO_ERROR)
+	  thread_info_p->errid = (er_errid () != NO_ERROR) ? er_errid () : error;
+	  if (!is_writer && er_errid () != NO_ERROR)
 	    {
-	      /* the node is already in the queue and is freed with it, so do not free it here */
-	      rv = pthread_mutex_lock (&thread_info_p->mtx);
-	      thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
-	      need_unlock = true;
-	      node_p = NULL;
-	      goto exit_on_error;
-	    }
-	}
-    }
-
-exit_on_end:
-
-#if defined(CUBRID_DEBUG)
-  fprintf (stdout, "end io_backup_volume_read\n");
-#endif /* CUBRID_DEBUG */
-  return;
-exit_on_error:
-
-  /* set error info */
-  if (thread_info_p->errid == NO_ERROR)
-    {
-      assert (er_errid () != NO_ERROR);
-      thread_info_p->errid = er_errid ();
-    }
-
-  thread_info_p->end_r_threads++;
-  if (thread_info_p->end_r_threads >= thread_info_p->act_r_threads)
-    {
-      pthread_cond_signal (&thread_info_p->wcv);	/* wake up write thread */
-    }
-
-  if (node_p != NULL)
-    {
-      (void) fileio_free_node (queue_p, node_p);
-    }
-
-  if (need_unlock)
-    {
-      pthread_mutex_unlock (&thread_info_p->mtx);
-    }
-
-  goto exit_on_end;
-}
-
-/*
- * fileio_write_backup_volume () -
- *   return:
- *   session(in/out):
- */
-static FILEIO_TYPE
-fileio_write_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p)
-{
-  FILEIO_THREAD_INFO *thread_info_p;
-  FILEIO_QUEUE *queue_p;
-  FILEIO_NODE *node_p;
-  int rv;
-  bool need_unlock = false;
-  FILEIO_BACKUP_HEADER *backup_header_p;
-  FILEIO_BACKUP_PAGE *save_area_p;
-
-  if (!session_p)
-    {
-      return FILEIO_WRITE;
-    }
-
-  thread_info_p = &session_p->read_thread_info;
-  queue_p = &thread_info_p->io_queue;
-#if defined(CUBRID_DEBUG)
-  fprintf (stdout, "start io_backup_volume_write\n");
-#endif /* CUBRID_DEBUG */
-  backup_header_p = session_p->bkup.bkuphdr;
-  rv = pthread_mutex_lock (&thread_info_p->mtx);
-  while (1)
-    {
-      while (thread_info_p->io_type == FILEIO_READ)
-	{
-	  pthread_cond_wait (&thread_info_p->wcv, &thread_info_p->mtx);
-	}
-
-      if (thread_info_p->io_type == FILEIO_ERROR_INTERRUPT)
-	{
-	  need_unlock = true;
-	  goto exit_on_error;
-	}
-
-      /* do write */
-      while (queue_p->head && queue_p->head->writeable == true)
-	{
-	  /* delete the head node of the queue */
-	  node_p = fileio_delete_queue_head (queue_p);
-	  if (node_p == NULL)
-	    {
-	      thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
-	      if (thread_info_p->errid == NO_ERROR)
-		{
-		  thread_info_p->errid = ER_FAILED;
-		}
-	    }
-	  else
-	    {
-	      save_area_p = session_p->dbfile.area;	/* save link */
-	      rv = fileio_write_backup_node (thread_p, session_p, node_p, backup_header_p);
-	      if (rv != NO_ERROR)
-		{
-		  thread_info_p->io_type = FILEIO_ERROR_INTERRUPT;
-		  if (thread_info_p->errid == NO_ERROR)
-		    {
-		      /* readers that see the error do not hold an error of their own */
-		      thread_info_p->errid = rv;
-		    }
-		}
-	      session_p->dbfile.area = save_area_p;	/* restore link */
-#if defined(CUBRID_DEBUG)
-	      fprintf (stdout, "write_thread node->pageid = %d, node->nread = %d\n", node_p->pageid, node_p->nread);
-#endif /* CUBRID_DEBUG */
-	      if (session_p->verbose_fp && thread_info_p->from_npages >= 25
-		  && node_p->pageid >= thread_info_p->check_npages)
-		{
-		  fprintf (session_p->verbose_fp, "#");
-		  thread_info_p->check_ratio++;
-		  thread_info_p->check_npages =
-		    (int) (((float) thread_info_p->from_npages / 25.0) * thread_info_p->check_ratio);
-		}
-
-	      /* free node */
-	      (void) fileio_free_node (queue_p, node_p);
-	    }
-
-	  if (thread_info_p->io_type == FILEIO_ERROR_INTERRUPT)
-	    {
-	      need_unlock = true;
-	      goto exit_on_error;
+	      /* only this thread sees its error, so hand it over to the backup request thread */
+	      thread_info_p->is_worker_error = true;
+	      thread_info_p->error_severity = er_get_severity ();
+	      strncpy_bufsize (thread_info_p->error_msg, er_msg ());
 	    }
 	}
 
-      thread_info_p->io_type = FILEIO_READ;	/* reset */
-      /* check EOF */
-      if (thread_info_p->end_r_threads >= thread_info_p->act_r_threads)
+      /* the finished job may have made a job for another thread */
+      pthread_cond_signal (&thread_info_p->writer_cv);
+      if (thread_info_p->errid != NO_ERROR || thread_info_p->pageid >= thread_info_p->from_npages)
 	{
-	  /* only write thread alive */
-	  pthread_mutex_unlock (&thread_info_p->mtx);
-	  break;
+	  /* the workers may end */
+	  pthread_cond_broadcast (&thread_info_p->worker_cv);
 	}
-
-      pthread_cond_broadcast (&thread_info_p->rcv);	/* wake up all read threads */
-    }
-
-#if defined(CUBRID_DEBUG)
-  fprintf (stdout, "end io_backup_volume_write\n");
-#endif /* CUBRID_DEBUG */
-exit_on_end:
-
-  return thread_info_p->io_type;
-exit_on_error:
-
-  /* set error info */
-  if (er_errid () == NO_ERROR)
-    {
-      switch (thread_info_p->errid)
+      else
 	{
-	case ER_INTERRUPTED:
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_INTERRUPTED, 0);
-	  break;
-	default:		/* give up to handle this case */
-	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_DBBACKUP_FAIL, 1,
-		  fileio_get_base_file_name (backup_header_p->db_fullname));
-	  break;
+	  pthread_cond_signal (&thread_info_p->worker_cv);
 	}
     }
 
-  if (thread_info_p->end_r_threads >= thread_info_p->act_r_threads)
+  if (!is_writer)
     {
-      /* only write thread alive an error (i.e, INTERRUPT) was broken out, so terminate the all threads. But, I am the
-       * last one, and all the readers are terminated */
-      pthread_mutex_unlock (&thread_info_p->mtx);
-      goto exit_on_end;
-    }
-
-  /* wake up all read threads and wait for all killed */
-  pthread_cond_broadcast (&thread_info_p->rcv);
-  while (thread_info_p->end_r_threads < thread_info_p->act_r_threads)
-    {
-      pthread_cond_wait (&thread_info_p->wcv, &thread_info_p->mtx);
+      thread_info_p->num_ended_workers++;
+      pthread_cond_signal (&thread_info_p->writer_cv);
     }
   pthread_mutex_unlock (&thread_info_p->mtx);
-  goto exit_on_end;
 }
 
 /*
- * fileio_create_backup_read_tasks () - allocate and construct all backup reader tasks before starting any
+ * fileio_create_backup_read_tasks () - allocate and construct all backup worker tasks before starting any
  *
  * return        : array of n_threads tasks, or NULL with ER_OUT_OF_VIRTUAL_MEMORY set
  * thread_p (in) : thread entry
  * session_p (in): backup session
- * n_threads (in): number of reader tasks to create (> 0)
+ * n_threads (in): number of worker tasks to create (> 0)
  */
 // *INDENT-OFF*
 static cubthread::entry_callable_task **
@@ -2083,7 +1976,12 @@ fileio_create_backup_read_tasks (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION 
           read_tasks[i] = cubmem::new_nothrow<cubthread::entry_callable_task> (ARG_FILE_LINE,
             [session_p] (cubthread::entry &thread_ref)
             {
-              fileio_read_backup_volume (&thread_ref, session_p);
+              thread_ref.tran_index = session_p->read_thread_info.tran_index;
+              /* an interrupt looks for the session of the backup in the connection */
+              thread_ref.conn_entry = session_p->read_thread_info.conn_entry;
+              fileio_run_backup_jobs (&thread_ref, session_p, false);
+              /* the thread pool does not clear it */
+              thread_ref.conn_entry = NULL;
             });
         }
       if (read_tasks[i] == NULL)
@@ -2106,52 +2004,71 @@ fileio_start_backup_thread (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * ses
 			    FILEIO_THREAD_INFO * thread_info_p, int from_npages, bool is_only_updated_pages,
 			    int check_ratio, int check_npages, FILEIO_QUEUE * queue_p)
 {
-  CSS_CONN_ENTRY *conn_p;
   // *INDENT-OFF*
   cubthread::entry_callable_task **read_tasks = NULL;
   // *INDENT-ON*
   int i;
 
   /* Initialize global MT variables */
-  thread_info_p->end_r_threads = 0;
+  thread_info_p->num_ended_workers = 0;
   thread_info_p->pageid = 0;
   thread_info_p->from_npages = from_npages;
-  thread_info_p->io_type = FILEIO_READ;
+  thread_info_p->is_reading = false;
+  thread_info_p->max_queue_size = FILEIO_BACKUP_QUEUE_BYTES / session_p->bkup.bkuphdr->bkpagesize;
   thread_info_p->errid = NO_ERROR;
+  thread_info_p->is_worker_error = false;
   thread_info_p->only_updated_pages = is_only_updated_pages;
   thread_info_p->check_ratio = check_ratio;
   thread_info_p->check_npages = check_npages;
   thread_info_p->tran_index = LOG_FIND_THREAD_TRAN_INDEX (thread_p);
-  /* Create every read task before starting any: once a reader runs, the write thread below must run too, because the
-   * readers wait for it. A failure to create a task leaves no reader started (pushing a task can still fail in the
-   * worker pool). The task holds a lambda with one pointer, which std::function stores without allocating. */
-  conn_p = css_get_current_conn_entry ();
-  if (thread_info_p->act_r_threads > 0)
+  thread_info_p->conn_entry = thread_p->conn_entry;
+  /* Create every task before starting any: once a worker runs, this thread must run too, because the workers wait for
+   * it to write. A failure to create a task leaves no worker started (pushing a task can still fail in the worker
+   * pool). The task holds a lambda with one pointer, which std::function stores without allocating. */
+  if (thread_info_p->num_workers > 0)
     {
       // *INDENT-OFF*
-      read_tasks = fileio_create_backup_read_tasks (thread_p, session_p, thread_info_p->act_r_threads);
+      read_tasks = fileio_create_backup_read_tasks (thread_p, session_p, thread_info_p->num_workers);
       // *INDENT-ON*
       if (read_tasks == NULL)
 	{
 	  return ER_OUT_OF_VIRTUAL_MEMORY;
 	}
 
-      /* start read threads */
-      for (i = 0; i < thread_info_p->act_r_threads; i++)
+      /* start the workers */
+      for (i = 0; i < thread_info_p->num_workers; i++)
 	{
 	  logpb_push_backup_read_task (read_tasks[i]);
 	}
       free_and_init (read_tasks);
     }
 
-  /* work as write thread */
-  (void) fileio_write_backup_volume (thread_p, session_p);
-  /* at here, finished all read threads check error, interrupt */
-  if (thread_info_p->io_type == FILEIO_ERROR_INTERRUPT || queue_p->size != 0)
+  /* this thread works too, and it alone writes */
+  fileio_run_backup_jobs (thread_p, session_p, true);
+
+  pthread_mutex_lock (&thread_info_p->mtx);
+  while (thread_info_p->num_ended_workers < thread_info_p->num_workers)
     {
+      pthread_cond_wait (&thread_info_p->writer_cv, &thread_info_p->mtx);
+    }
+  pthread_mutex_unlock (&thread_info_p->mtx);
+
+  if (thread_info_p->errid != NO_ERROR)
+    {
+      if (thread_info_p->is_worker_error)
+	{
+	  /* a worker failed first, so its error is the one to report, whatever older error this thread still has */
+	  er_set_without_log (thread_info_p->errid, thread_info_p->error_severity, thread_info_p->error_msg);
+	}
+      else if (er_errid () == NO_ERROR)
+	{
+	  er_set (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_LOG_DBBACKUP_FAIL, 1,
+		  fileio_get_base_file_name (session_p->bkup.bkuphdr->db_fullname));
+	}
       return ER_FAILED;
     }
 
+  assert (queue_p->size == 0 && queue_p->compress_next == NULL);
   return NO_ERROR;
 }
 #endif /* SERVER_MODE */
@@ -2331,10 +2248,10 @@ fileio_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p
 
   thread_info_p = &session_p->read_thread_info;
   queue_p = &thread_info_p->io_queue;
-  /* set the number of activated read threads */
-  thread_info_p->act_r_threads = MAX (thread_info_p->num_threads - 1, 0);
-  thread_info_p->act_r_threads = MIN (thread_info_p->act_r_threads, from_npages);
-  if (thread_info_p->act_r_threads > 0)
+  /* set the number of workers */
+  thread_info_p->num_workers = MAX (thread_info_p->num_threads - 1, 0);
+  thread_info_p->num_workers = MIN (thread_info_p->num_workers, from_npages);
+  if (thread_info_p->num_workers > 0)
     {
 #if defined(SERVER_MODE)
       if (fileio_start_backup_thread (thread_p, session_p, thread_info_p, from_npages, is_only_updated_pages,
@@ -2369,11 +2286,8 @@ fileio_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p
 	    }
 
 	  /* read one page sequentially */
-	  save_area_p = session_p->dbfile.area;	/* save link */
-	  session_p->dbfile.area = node_p->area;
 	  node_p->pageid = page_id;
-	  node_p->nread = fileio_read_backup (thread_p, session_p, node_p->pageid);
-	  session_p->dbfile.area = save_area_p;	/* restore link */
+	  node_p->nread = fileio_read_backup (thread_p, session_p, node_p->pageid, node_p->area);
 	  if (node_p->nread == -1)
 	    {
 	      goto error;
@@ -2695,6 +2609,7 @@ fileio_flush_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p)
  *   return:
  *   session(in/out): The session array
  *   pageid(in): The page from which we are reading
+ *   area(out): Where the page is read into
  *
  * Note: If we run into an end of file, we filled the page with nulls. This is
  *       needed since we write full pages to back up destination. Without this,
@@ -2702,7 +2617,8 @@ fileio_flush_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p)
  *       the whole volume/file is backed up.
  */
 static ssize_t
-fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, int page_id)
+fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, int page_id,
+		    FILEIO_BACKUP_PAGE * area_p)
 {
   int io_page_size = session_p->bkup.bkuphdr->bkpagesize;
 #if defined(WINDOWS)
@@ -2714,15 +2630,14 @@ fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, 
 
   /* Read until you acumulate io_pagesize or the EOF mark is reached. */
   nread = 0;
-  FILEIO_SET_BACKUP_PAGE_ID (session_p->dbfile.area, page_id, io_page_size);
+  FILEIO_SET_BACKUP_PAGE_ID (area_p, page_id, io_page_size);
 
 #if defined(CUBRID_DEBUG)
-  fprintf (stdout, "fileio_read_backup: %d\t%d,\t%d\n", ((FILEIO_BACKUP_PAGE *) (session_p->dbfile.area))->iopageid,
-	   *(PAGEID *) (((char *) (session_p->dbfile.area)) + offsetof (FILEIO_BACKUP_PAGE, iopage) + io_page_size),
-	   io_page_size);
+  fprintf (stdout, "fileio_read_backup: %d\t%d,\t%d\n", area_p->iopageid,
+	   *(PAGEID *) (((char *) area_p) + offsetof (FILEIO_BACKUP_PAGE, iopage) + io_page_size), io_page_size);
 #endif
 
-  buffer_p = (char *) &session_p->dbfile.area->iopage;
+  buffer_p = (char *) &area_p->iopage;
   while (nread < io_page_size)
     {
       /* Read the desired amount of bytes */
@@ -2740,7 +2655,7 @@ fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, 
 	  if (errno != EINTR)
 	    {
 	      er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_READ, 2,
-				   FILEIO_GET_BACKUP_PAGE_ID (session_p->dbfile.area), session_p->dbfile.vlabel);
+				   FILEIO_GET_BACKUP_PAGE_ID (area_p), session_p->dbfile.vlabel);
 	      return -1;
 	    }
 	}
@@ -2773,7 +2688,7 @@ fileio_read_backup (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * session_p, 
        * session attached to it, not to whatever is restored from this backup, so it is taken out of the copy.
        * The log on disk is not touched. Only a server or a stand-alone utility takes a backup, and only those
        * link the log module. */
-      logpb_strip_cdc_arv_num_from_header_page (&session_p->dbfile.area->iopage);
+      logpb_strip_cdc_arv_num_from_header_page (&area_p->iopage);
     }
 #endif /* !defined (CS_MODE) */
 
@@ -4894,12 +4809,19 @@ fileio_get_next_backup_volume (THREAD_ENTRY * thread_p, FILEIO_BACKUP_SESSION * 
       session_p->bkup.vlabel = session_p->bkup.name;
       /* Create the new volume and go on with our lives */
       session_p->bkup.vdes =
-	fileio_create_backup_volume (thread_p, session_p->bkup.bkuphdr->db_fullname, session_p->bkup.vlabel,
+	fileio_create_backup_volume (thread_p, session_p, session_p->bkup.bkuphdr->db_fullname, session_p->bkup.vlabel,
 				     LOG_DBCOPY_VOLID, false, false,
 				     ((session_p->dbfile.level == FILEIO_BACKUP_FULL_LEVEL)
 				      ? FILEIO_BACKUP_MINIMUM_NUM_PAGES_FULL_LEVEL : FILEIO_BACKUP_MINIMUM_NUM_PAGES));
       if (session_p->bkup.vdes < 0)
 	{
+#if defined(SERVER_MODE)
+	  if (fileio_is_backup_job_failed (session_p))
+	    {
+	      /* the backup cannot go on, so do not ask for another volume */
+	      return ER_FAILED;
+	    }
+#endif /* SERVER_MODE */
 
 	  er_set_with_oserror (ER_ERROR_SEVERITY, ARG_FILE_LINE, ER_IO_MOUNT_FAIL, 1, session_p->bkup.vlabel);
 	  if (asprintf (&message_area_p, "%s\n", er_msg ()) >= 0)
