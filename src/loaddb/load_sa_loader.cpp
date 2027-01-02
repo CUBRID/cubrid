@@ -7519,7 +7519,7 @@ ldr_init_driver ()
 }
 
 void
-ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
+ldr_sa_load (load_args *args, int *status, volatile bool *interrupted, std::vector<std::string> &loaded_classes)
 {
   int errors = 0;
   int64_t objects = 0;
@@ -7747,6 +7747,11 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 	}
     }
 
+  if (ldr_Load_interrupted != LDR_NO_INTERRUPT)
+    {
+      /* interrupted after the last row was loaded */
+      *interrupted = true;
+    }
   if (errors > 0 || *interrupted == true)
     {
       *status = 3;
@@ -7754,7 +7759,24 @@ ldr_sa_load (load_args *args, int *status, volatile bool *interrupted)
 
 exit:
 
+  /* ldr_final () forgets the classes. A class without a loaded row is checked as well, as in CS mode: a file with only
+   * its %class line checks a table that was loaded with --no-fk-check. */
+  for (CLASS_TABLE *table = Classes; table != NULL; table = table->next)
+    {
+      const char *class_name = sm_get_ch_name (table->class_);
+      if (class_name == NULL)
+	{
+	  /* its foreign keys cannot be checked: do not end as a success */
+	  fprintf (stderr, "%s\n", db_error_string (3));
+	  *status = 3;
+	  continue;
+	}
+      loaded_classes.emplace_back (class_name);
+    }
+
   ldr_final ();
+  /* the statements of the index and trigger files that follow are checked as any other */
+  locator_Dont_check_foreign_key = false;
   locator_set_flush_ignored_handler (NULL);
   ldr_Reserved_mops.clear ();
 

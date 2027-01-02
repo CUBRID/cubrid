@@ -161,6 +161,8 @@ namespace cubload
     // the partition names (<table>__p__<partition>) of the object file --repartitioning applies to, each named after
     // the class of the target database its table part names; with repartition_tables empty too, it applies to all
     std::vector<std::string> repartition_partitions;
+    // --no-fk-check: only the client reads it, so it is not packed
+    bool no_fk_check;
   };
 
   /*
