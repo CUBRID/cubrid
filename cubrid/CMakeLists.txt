@@ -839,6 +839,11 @@ target_link_libraries(cubrid PUBLIC cascci)
 add_dependencies(cubrid ${EP_TARGETS} gen_loader_grammar gen_loader_lexer)
 
 if(AT_LEAST_ONE_UNIT_TEST)
+  if(UNIX)
+    # each test program that links libcubrid; cub_server has no C++ code of its own
+    target_sources(cubrid INTERFACE
+      "$<$<NOT:$<STREQUAL:$<TARGET_PROPERTY:NAME>,cub_server>>:${CMAKE_SOURCE_DIR}/unit_tests/common/test_operator_delete.cpp>")
+  endif(UNIX)
   if (WIN32)
   # in order to avoid adding all the functions used by unit tests in def file, it is more convenient to build a static
   # lib too. more compile time, but less head-ache
