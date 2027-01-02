@@ -131,6 +131,7 @@ namespace cubthread
     , resume_status (THREAD_RESUME_NONE)
     , request_latch_mode (PGBUF_NO_LATCH)
     , request_fix_count (0)
+    , flush_wait_error (NO_ERROR)
     , victim_request_fail (false)
     , interrupted (false)
     , shutdown (false)
