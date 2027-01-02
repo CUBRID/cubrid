@@ -172,6 +172,8 @@ struct t_srv_handle
   bool use_query_cache;
   bool is_fetch_completed;
   bool is_holdable;
+  bool holdable_per_execute;	/* the PREPARE_AND_EXECUTE that opened the handle told no holdability: each execution sets
+				 * is_holdable, and it lasts until the end of that transaction */
   bool is_from_current_transaction;
   bool has_column_signature;	/* the PREPARE reply typed every result column of a SELECT */
   UINT64 column_signature;	/* of the result columns of the PREPARE reply (db_get_column_signature ()) */

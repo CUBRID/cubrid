@@ -112,6 +112,7 @@ hm_new_srv_handle (T_SRV_HANDLE ** new_handle, unsigned int seq_num)
   srv_handle->use_plan_cache = false;
   srv_handle->use_query_cache = false;
   srv_handle->is_holdable = false;
+  srv_handle->holdable_per_execute = false;
   srv_handle->is_from_current_transaction = true;
   srv_handle->is_pooled = as_info->cur_statement_pooling;
   srv_handle->replace_rule_idx = -1;
@@ -278,6 +279,12 @@ hm_srv_handle_end_transaction_all (void)
       if (srv_handle != NULL)
 	{
 	  srv_handle->is_from_current_transaction = false;
+	  if (srv_handle->holdable_per_execute)
+	    {
+	      /* the client takes the handle for one that is not holdable and may drop it at any transaction end, so
+	       * the next one ends it here too */
+	      srv_handle->is_holdable = false;
+	    }
 	}
     }
 }
@@ -858,7 +865,9 @@ hm_set_cgw_free_stmt_func (cgw_free_stmt_func_t func)
   cgw_free_stmt_func = func;
 }
 
-/* true if a commit would end a result set still open, or drop the locks a holdable updatable one updates under */
+/* true if a commit would end a result set still open, or drop the locks a holdable updatable one updates under.
+ * a value kept past the commit of its own statement (holdable_per_execute) does not count: that commit is done, so
+ * reading the value would not make the one withheld for it */
 bool
 hm_has_result_tied_to_tran (void)
 {
@@ -877,7 +886,8 @@ hm_has_result_tied_to_tran (void)
 
       for (j = 0; j < srv_handle->num_q_result; j++)
 	{
-	  if (srv_handle->q_result[j].result != NULL)
+	  if (srv_handle->q_result[j].result != NULL
+	      && !(srv_handle->holdable_per_execute && srv_handle->q_result[j].is_holdable))
 	    {
 	      return true;
 	    }

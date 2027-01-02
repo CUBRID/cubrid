@@ -1003,6 +1003,13 @@ fn_prepare_and_execute (SOCKET sock_fd, int argc, void **argv, T_NET_BUF * net_b
       goto prepare_and_execute_end;
     }
 
+  srv_handle = hm_find_srv_handle (srv_h_id);
+  if (srv_handle != NULL && !srv_handle->is_holdable)
+    {
+      /* CCI sends no holdability with this request, whatever the connection has */
+      srv_handle->holdable_per_execute = true;
+    }
+
   /* execute argv begins at prepare argv + 1 + prepare_argc_count */
   fn_execute_internal (sock_fd, 10, argv + 1 + prepare_argc_count, net_buf, req_info, &srv_h_id);
   if (IS_ERROR_INFO_SET ())
