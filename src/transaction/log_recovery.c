@@ -6140,6 +6140,27 @@ log_recovery_resetlog (THREAD_ENTRY * thread_p, const LOG_LSA * new_append_lsa, 
 #define LOG_LSA_OFFSET_SAFE_STEP 8192
 
 /*
+ * log_add_align_in_steps - ADVANCE OVER DATA THAT CAN BE LARGER THAN THE LSA OFFSET FIELD
+ *
+ * return: nothing
+ *
+ *   size(in): Length of the data
+ *   log_lsa(in/out): Log address to advance
+ *   log_pgptr(in/out): Log page of log_lsa
+ */
+static void
+log_add_align_in_steps (THREAD_ENTRY * thread_p, size_t size, LOG_LSA * log_lsa, LOG_PAGE * log_pgptr)
+{
+  while (size > 0)
+    {
+      size_t step = (size < LOG_LSA_OFFSET_SAFE_STEP) ? size : LOG_LSA_OFFSET_SAFE_STEP;
+
+      LOG_READ_ADD_ALIGN (thread_p, step, log_lsa, log_pgptr);
+      size -= step;
+    }
+}
+
+/*
  * log_startof_nxrec - FIND START OF NEXT RECORD (USED FOR PARTIAL RECOVERY)
  *
  * return: lsa or NULL in case of error
@@ -6179,7 +6200,6 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
   unsigned int nlocks;
   int gtrinfo_length;
   int repl_log_length;
-  size_t size;
 
   aligned_log_pgbuf = PTR_ALIGN (log_pgbuf, MAX_ALIGNMENT);
 
@@ -6246,8 +6266,8 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       redo_length = (int) GET_ZIP_LEN (undoredo->rlength);
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_UNDOREDO), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, undo_length, &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, redo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, undo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, redo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_MVCC_UNDOREDO_DATA:
@@ -6260,8 +6280,8 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       redo_length = (int) GET_ZIP_LEN (mvcc_undoredo->undoredo.rlength);
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_MVCC_UNDOREDO), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, undo_length, &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, redo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, undo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, redo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_UNDO_DATA:
@@ -6272,7 +6292,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       undo_length = (int) GET_ZIP_LEN (undo->length);
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_UNDO), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, undo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, undo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_MVCC_UNDO_DATA:
@@ -6283,7 +6303,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       undo_length = (int) GET_ZIP_LEN (mvcc_undo->undo.length);
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_MVCC_UNDO), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, undo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, undo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_MVCC_REDO_DATA:
@@ -6293,7 +6313,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       redo_length = (int) GET_ZIP_LEN (mvcc_redo->redo.length);
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_MVCC_REDO), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, redo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, redo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_REDO_DATA:
@@ -6304,7 +6324,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       redo_length = (int) GET_ZIP_LEN (redo->length);
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_REDO), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, redo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, redo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_RUN_POSTPONE:
@@ -6314,7 +6334,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       redo_length = run_posp->length;
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_RUN_POSTPONE), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, redo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, redo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_DBEXTERN_REDO_DATA:
@@ -6324,7 +6344,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       redo_length = dbout_redo->length;
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_DBOUT_REDO), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, redo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, redo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_COMPENSATE:
@@ -6334,7 +6354,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       redo_length = compensate->length;
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_COMPENSATE), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, redo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, redo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_COMMIT_WITH_POSTPONE:
@@ -6376,7 +6396,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
 	    undo_size = sysop_start_postpone->sysop_end.mvcc_undo.undo.length;
 	  }
 	LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_SYSOP_START_POSTPONE), &log_lsa, log_pgptr);
-	LOG_READ_ADD_ALIGN (thread_p, undo_size, &log_lsa, log_pgptr);
+	log_add_align_in_steps (thread_p, undo_size, &log_lsa, log_pgptr);
       }
       break;
 
@@ -6399,6 +6419,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
 	    undo_size = sysop_end->mvcc_undo.undo.length;
 	  }
 	LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_SYSOP_END), &log_lsa, log_pgptr);
+	log_add_align_in_steps (thread_p, undo_size, &log_lsa, log_pgptr);
       }
       break;
 
@@ -6410,10 +6431,10 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       redo_length = sizeof (LOG_INFO_CHKPT_SYSOP) * chkpt->ntops;
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_CHKPT), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, undo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, undo_length, &log_lsa, log_pgptr);
       if (redo_length > 0)
 	{
-	  LOG_READ_ADD_ALIGN (thread_p, redo_length, &log_lsa, log_pgptr);
+	  log_add_align_in_steps (thread_p, redo_length, &log_lsa, log_pgptr);
 	}
       break;
 
@@ -6424,7 +6445,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       undo_length = savept->length;
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_SAVEPT), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, undo_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, undo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_2PC_PREPARE:
@@ -6440,19 +6461,12 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
 
       if (gtrinfo_length > 0)
 	{
-	  LOG_READ_ADD_ALIGN (thread_p, gtrinfo_length, &log_lsa, log_pgptr);
+	  log_add_align_in_steps (thread_p, gtrinfo_length, &log_lsa, log_pgptr);
 	}
 
       if (nlocks > 0)
 	{
-	  size = nlocks * sizeof (LK_ACQ_LOCK);
-	  while (size > 0)
-	    {
-	      size_t step = (size < LOG_LSA_OFFSET_SAFE_STEP) ? size : LOG_LSA_OFFSET_SAFE_STEP;
-
-	      LOG_READ_ADD_ALIGN (thread_p, step, &log_lsa, log_pgptr);
-	      size -= step;
-	    }
+	  log_add_align_in_steps (thread_p, nlocks * sizeof (LK_ACQ_LOCK), &log_lsa, log_pgptr);
 	}
       break;
 
@@ -6460,9 +6474,11 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       /* Get the DATA HEADER */
       LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_2PC_START), &log_lsa, log_pgptr);
       start_2pc = (LOG_REC_2PC_START *) ((char *) log_pgptr->area + log_lsa.offset);
+      /* Read before the first advance: it may refetch the page start_2pc points into. */
+      undo_length = start_2pc->particp_id_length * start_2pc->num_particps;
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_2PC_START), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, (start_2pc->particp_id_length * start_2pc->num_particps), &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, undo_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_2PC_RECV_ACK:
@@ -6475,8 +6491,12 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
     case LOG_SUPPLEMENTAL_INFO:
       LOG_READ_ADVANCE_WHEN_DOESNT_FIT (thread_p, sizeof (LOG_REC_SUPPLEMENT), &log_lsa, log_pgptr);
       supplement = (LOG_REC_SUPPLEMENT *) ((char *) log_pgptr->area + log_lsa.offset);
+      undo_length = (int) GET_ZIP_LEN (supplement->length);
+
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_SUPPLEMENT), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, supplement->length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, undo_length, &log_lsa, log_pgptr);
+      break;
+
     case LOG_START_CHKPT:
     case LOG_2PC_COMMIT_DECISION:
     case LOG_2PC_ABORT_DECISION:
@@ -6502,7 +6522,7 @@ log_startof_nxrec (THREAD_ENTRY * thread_p, LOG_LSA * lsa, bool canuse_forwaddr)
       repl_log_length = (int) GET_ZIP_LEN (repl_log->length);
 
       LOG_READ_ADD_ALIGN (thread_p, sizeof (LOG_REC_REPLICATION), &log_lsa, log_pgptr);
-      LOG_READ_ADD_ALIGN (thread_p, repl_log_length, &log_lsa, log_pgptr);
+      log_add_align_in_steps (thread_p, repl_log_length, &log_lsa, log_pgptr);
       break;
 
     case LOG_DUMMY_HA_SERVER_STATE:
