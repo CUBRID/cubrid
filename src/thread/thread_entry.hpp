@@ -319,7 +319,7 @@ namespace cubthread
       struct log_prior_chunk *log_chunk_reserve;	/* set aside for the commit this thread runs (log_prior_reserve ()) */
       struct log_prior_chunk *log_chunk;	/* the log records this thread makes are cut from it */
 
-      bool no_logging;
+      bool no_logging;		/* NO_LOGGING hint: do not replicate the rows the statement changes; they are logged */
 
       int net_request_index;	/* request index of net server functions */
       tx_exec_token *exec_token;	/* the execution token this request took (logtb_exec_begin ()) */

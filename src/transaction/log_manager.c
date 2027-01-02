@@ -2938,21 +2938,17 @@ log_append_undoredo_recdes2 (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, con
 }
 
 /*
- * log_append_undo_recdes - LOG UNDO (BEFORE) RECORD DESCRIPTOR
+ * log_append_undo_recdes2 - LOG UNDO (BEFORE) RECORD DESCRIPTOR
  *
  * return: nothing
  *
  *   rcvindex(in): Index to recovery function
- *   addr(in): Address (Volume, page, and offset) of data
+ *   vfid(in): File of the page
+ *   pgptr(in): Page of the data
+ *   offset(in): Offset of the data in the page
  *   recdes(in): Undo(before) record descriptor
  *
  */
-void
-log_append_undo_recdes (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, LOG_DATA_ADDR * addr, const RECDES * recdes)
-{
-  log_append_undo_recdes2 (thread_p, rcvindex, addr->vfid, addr->pgptr, addr->offset, recdes);
-}
-
 void
 log_append_undo_recdes2 (THREAD_ENTRY * thread_p, LOG_RCVINDEX rcvindex, const VFID * vfid, PAGE_PTR pgptr,
 			 PGLENGTH offset, const RECDES * recdes)
