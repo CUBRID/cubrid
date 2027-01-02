@@ -2985,8 +2985,17 @@ log_recovery_analysis (THREAD_ENTRY * thread_p, LOG_LSA * start_lsa, LOG_LSA * s
 
 		  if (start_record_block != end_record_block)
 		    {
+		      const LOG_RECORD_HEADER *next_rec = LOG_GET_LOG_RECORD_HEADER (log_page_p, &log_rec->forw_lsa);
+		      const bool is_linked_back = LSA_EQ (&next_rec->back_lsa, &log_lsa);
+		      const char *end_block = ((char *) log_page_p) + (end_record_block * block_size);
+		      const bool is_null_block = memcmp (end_block, null_block, block_size) == 0;
+
 		      assert (start_record_block < end_record_block);
-		      if (memcmp (((char *) log_page_p) + (end_record_block * block_size), null_block, block_size) == 0)
+
+		      /* A block of 0xff may be data of the record or a block that was not written. If the record was
+		       * written, the next record links back to it. Without that link, the record is corrupted. With
+		       * it, the block may still be one that was not written, but this page alone cannot tell. */
+		      if (is_null_block && !is_linked_back)
 			{
 			  /* The current record is corrupted - ends into a corrupted block. */
 			  LSA_COPY (&first_corrupted_rec_lsa, &log_lsa);
