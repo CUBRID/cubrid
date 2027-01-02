@@ -3543,6 +3543,42 @@ qfile_sort_nk_limit (SORTKEY_INFO * key_info_p, int nkeys)
     }
 }
 
+/*
+ * qfile_sort_nk_max_len () - the most bytes the normalized key of a record of the sort takes, or INT_MAX when it has
+ *   a key whose bytes have no fixed size (a string, NUMERIC)
+ */
+int
+qfile_sort_nk_max_len (const SORTKEY_INFO * key_info_p)
+{
+  int i, len = 0;
+
+  for (i = 0; i < key_info_p->nk_nkeys; i++)
+    {
+      /* the marker and the value */
+      switch (key_info_p->key[i].nk_kind)
+	{
+	case QFILE_SORT_NK_SHORT:
+	case QFILE_SORT_NK_ENUM:
+	  len += 1 + 2;
+	  break;
+	case QFILE_SORT_NK_INT:
+	case QFILE_SORT_NK_FLOAT:
+	case QFILE_SORT_NK_UINT32:
+	  len += 1 + 4;
+	  break;
+	case QFILE_SORT_NK_BIGINT:
+	case QFILE_SORT_NK_DOUBLE:
+	case QFILE_SORT_NK_MONETARY:
+	case QFILE_SORT_NK_DATETIME:
+	  len += 1 + 8;
+	  break;
+	default:
+	  return INT_MAX;
+	}
+    }
+  return len;
+}
+
 /* NUMERIC: the powers of ten one multiplication scales by, and 10^39 and 10^40 as 3 limbs (most significant first),
  * the bounds of a coefficient scaled to 40 digits */
 struct qfile_sort_nk_pow10
@@ -5469,6 +5505,43 @@ qfile_compare_partial_sort_record_general (SORTKEY_INFO * key_info_p, SORT_REC *
 	}
     }
 
+  return order;
+}
+
+/*
+ * qfile_sort_rec_cmp_all_from () - qfile_compare_all_sort_record () of two sort records whose keys before start are
+ *   known to be equal (their normalized keys are equal and hold those keys whole): the keys from start on
+ *   key_info_p(in): without use_original (A_sort_key)
+ *   start(in): the first key compared
+ */
+int
+qfile_sort_rec_cmp_all_from (SORTKEY_INFO * key_info_p, const char *rec0, const char *rec1, int start)
+{
+  const SORT_REC *k0 = (const SORT_REC *) rec0;
+  const SORT_REC *k1 = (const SORT_REC *) rec1;
+  int i, n = key_info_p->nkeys, order = 0, o0, o1;
+
+  assert (!key_info_p->use_original && start >= 0 && start <= n);
+
+  for (i = start; i < n; i++)
+    {
+      o0 = k0->s.offset[i];
+      o1 = k1->s.offset[i];
+      if (o0 && o1)
+	{
+	  order = (*key_info_p->key[i].sort_f) ((char *) k0 + o0, (char *) k1 + o1, key_info_p->key[i].col_dom, 0, 1,
+						NULL);
+	  order = key_info_p->key[i].is_desc ? -order : order;
+	}
+      else
+	{
+	  order = qfile_compare_with_null_value (o0, o1, key_info_p->key[i]);
+	}
+      if (order != 0)
+	{
+	  break;
+	}
+    }
   return order;
 }
 

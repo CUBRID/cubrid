@@ -7338,8 +7338,17 @@ lang_sort_key_put_internal (const LANG_COLLATION * lang_coll, LANG_SORT_KEY_KIND
       zeros = 0;
       while (str < end && pos < limit)
 	{
-	  cp = intl_utf8_to_cp (str, CAST_BUFLEN (end - str), &str_next);
-	  next = str_next;
+	  if (*str < 0x80)
+	    {
+	      /* (one byte: not worth a call) */
+	      cp = *str;
+	      next = str + 1;
+	    }
+	  else
+	    {
+	      cp = intl_utf8_to_cp (str, CAST_BUFLEN (end - str), &str_next);
+	      next = str_next;
+	    }
 	  if (cp < (unsigned int) lang_coll->coll.w_count)
 	    {
 	      w = (cp == SPACE) ? ZERO : weight[cp];
