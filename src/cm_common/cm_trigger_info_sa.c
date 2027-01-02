@@ -38,6 +38,7 @@
 
 #include "dbi.h"
 #include "cm_execute_sa.h"
+#include "error_manager.h"
 
 #define MSGFMT	"%s:%s\n"
 
@@ -74,6 +75,15 @@ main (int argc, char *argv[])
   passwd = argv[3];
   outfile = argv[4];
   errfile = argv[5];
+
+  /*
+   * db_restart () refuses an empty name before it initializes the error module.
+   * Without a file name, er_init () would write the error to the log file of the server, cub_server.err.
+   */
+  if (dbname[0] == '\0')
+    {
+      (void) er_init (NULL_DEVICE, ER_NEVER_EXIT);
+    }
 
   db_login (uid, passwd);
   if (db_restart (argv[0], 0, dbname) < 0)

@@ -39,6 +39,7 @@
 #include "cm_portable.h"
 #include "cm_execute_sa.h"
 #include "dbtype.h"
+#include "error_manager.h"
 
 #define MSGFMT	"%s %s\n"
 
@@ -114,6 +115,15 @@ class_info (int argc, char *argv[], int opt_begin)
 
   ver_str = argv[opt_begin++];
   ver_str = (ver_str) ? ver_str : "";
+
+  /*
+   * db_restart () refuses an empty name before it initializes the error module.
+   * Without a file name, er_init () would write the error to the log file of the server, cub_server.err.
+   */
+  if (dbname[0] == '\0')
+    {
+      (void) er_init (NULL_DEVICE, ER_NEVER_EXIT);
+    }
 
   db_login (uid, passwd);
   if (db_restart (argv[0], 0, dbname) < 0)
@@ -206,6 +216,7 @@ dbmt_user_login (int argc, char *argv[], int opt_begin)
   const char *outfile, *errfile, *dbname, *dbuser, *dbpasswd;
   FILE *outfp = NULL, *errfp = NULL;
   bool isdba = false;
+  bool is_db_opened = false;
 
   if (argc - opt_begin < 5)
     return -1;
@@ -232,12 +243,22 @@ dbmt_user_login (int argc, char *argv[], int opt_begin)
       goto login_err;
     }
 
+  /*
+   * db_restart () refuses an empty name before it initializes the error module.
+   * Without a file name, er_init () would write the error to the log file of the server, cub_server.err.
+   */
+  if (dbname[0] == '\0')
+    {
+      (void) er_init (NULL_DEVICE, ER_NEVER_EXIT);
+    }
+
   db_login (dbuser, dbpasswd);
   if (db_restart (argv[0], 0, dbname) < 0)
     {
       fprintf (errfp, "%s", db_error_string (1));
       goto login_err;
     }
+  is_db_opened = true;
 
   if (strcasecmp (dbuser, "DBA") == 0)
     {
@@ -284,7 +305,10 @@ dbmt_user_login (int argc, char *argv[], int opt_begin)
   return 0;
 
 login_err:
-  db_shutdown ();
+  if (is_db_opened)
+    {
+      db_shutdown ();
+    }
   if (outfp != NULL)
     fclose (outfp);
   if (errfp != NULL)
